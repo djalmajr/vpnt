@@ -20,6 +20,16 @@ impl Interface {
             && self.flags & libc::IFF_POINTOPOINT as u32 != 0
             && self.flags & libc::IFF_LOOPBACK as u32 == 0
     }
+
+    /// A foreign interface that carries a VIP is tolerated only when it is an
+    /// active point-to-point tunnel: UP, POINTOPOINT and not loopback. The
+    /// caller still decides whether the interface is foreign (a different
+    /// name from the owned target).
+    pub fn tolerated_foreign(&self) -> bool {
+        self.flags & libc::IFF_UP as u32 != 0
+            && self.flags & libc::IFF_POINTOPOINT as u32 != 0
+            && self.flags & libc::IFF_LOOPBACK as u32 == 0
+    }
 }
 
 /// Snapshot before spawning a client. Production never creates interfaces here.
