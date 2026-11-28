@@ -314,10 +314,6 @@ fn every_icon_names_a_distinct_symbol() {
     assert_eq!(Icon::Warning.symbol(), "exclamationmark.triangle.fill");
 }
 
-/// Resolves every symbol the selector can produce through the production
-/// [`super::load`], i.e. the real AppKit lookup and the real menu-bar fitting.
-/// It creates no status item, no window and no screen capture; only an immutable
-/// symbol image is read from the system catalog.
 fn dismissed_entry(state: ConnectionState, log_len: u32, last_timestamp: Option<u64>) -> Dismissed {
     Dismissed {
         state,
@@ -400,6 +396,10 @@ fn only_dismissible_states_are_closed_by_a_notice() {
     }
 }
 
+/// Resolves every symbol the selector can produce through the production
+/// [`super::load`], i.e. the real AppKit lookup and the real menu-bar fitting.
+/// It creates no status item, no window and no screen capture; only an immutable
+/// symbol image is read from the system catalog.
 #[test]
 fn every_symbol_resolves_through_appkit() {
     for icon in Icon::ALL {

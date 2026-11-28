@@ -174,6 +174,19 @@ fn timeout_retains_exclusion_while_the_child_lives_and_never_replays_or_sends_la
             )
             .is_ok()
     );
+    assert!(
+        h.broker
+            .dispatch(
+                Command::Dismiss {
+                    id: "one".into(),
+                    state: crate::session::ConnectionState::Dropped,
+                    log_len: 1,
+                    last_timestamp: Some(1),
+                },
+                Instant::now() + Duration::from_secs(1)
+            )
+            .is_ok()
+    );
     h.release();
     wait(|| {
         h.broker.poll();

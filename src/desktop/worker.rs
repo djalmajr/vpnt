@@ -112,6 +112,10 @@ mod tests {
             (serde_json::json!({"type":"quit"}), 9),
             (serde_json::json!({"type":"resize","height":320}), 9),
             (
+                serde_json::json!({"type":"dismiss","id":"one","state":"dropped","log_len":1,"last_timestamp":1}),
+                9,
+            ),
+            (
                 serde_json::json!({"type":"set_demo_state","id":"one","state":"off"}),
                 9,
             ),
