@@ -12,9 +12,10 @@
 use super::{
     fortinet_instance::{Event, Failure},
     network::{
-        PolicyInventory, SetupCancellation, check_deadline, check_ipv4_rules, check_shadow,
-        cidr_text, collision, fib_destination, holder, is_connected_network, overlaps, prefix,
-        probe_addresses, rollback_error, route_key, valid_generation, verify_tunnel_routes,
+        PolicyInventory, RouteRefusal, SetupCancellation, check_deadline, check_ipv4_rules,
+        check_shadow, cidr_text, collision, fib_destination, holder, is_connected_network,
+        overlaps, prefix, probe_addresses, refusal_error, rollback_error, route_key,
+        valid_generation, verify_tunnel_routes,
     },
     policy::Entry,
     protocol::{CidrV4, Generation, ProbeBinding},
@@ -890,8 +891,8 @@ impl FortinetNetwork {
             if (existing.main_table() || existing.table.as_deref() == Some("local"))
                 && takes_dns_server(receipt, dst)
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(refusal_error(
+                    RouteRefusal::DnsShadowed,
                     format!(
                         "VPN DNS server is shadowed by a more specific route /{} {}",
                         dst.1,
@@ -1639,7 +1640,7 @@ pub(super) mod fixture {
 mod tests {
     use super::{fixture::*, *};
     use crate::netlease::NetworkLock;
-    use crate::tunneld::network::coexistence_tests;
+    use crate::tunneld::network::{coexistence_tests, route_refusal};
     use serde_json::{Value, json};
     use std::{
         os::unix::fs::PermissionsExt,
@@ -2146,6 +2147,16 @@ mod tests {
         assert!(fixture.writes().is_empty(), "{:?}", fixture.writes());
     }
 
+    #[test]
+    fn a_generic_error_with_a_refusal_text_carries_no_typed_cause() {
+        // Same text, one typed and one not: only the typed cause is classifiable.
+        let typed = collision(16, Some("wlan-fixture"));
+        let generic = io::Error::new(io::ErrorKind::InvalidData, typed.to_string());
+        assert_eq!(generic.to_string(), typed.to_string());
+        assert_eq!(route_refusal(&generic), None);
+        assert_eq!(route_refusal(&typed), Some(RouteRefusal::DestinationTaken));
+    }
+
     fn external_route(dst: &str, table: &str) -> Value {
         json!({"dst": dst, "dev": "eth-other", "type": "unicast", "table": table})
     }
@@ -2222,6 +2233,11 @@ mod tests {
                 "VPN route /16 collides with an existing route on docker0",
                 "{table}"
             );
+            assert_eq!(
+                route_refusal(&error),
+                Some(RouteRefusal::DestinationTaken),
+                "{table}"
+            );
             assert_no_network_effects(&fixture);
         }
     }
@@ -2250,6 +2266,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.to_string(), message);
+            assert_eq!(route_refusal(&error), Some(RouteRefusal::DestinationTaken));
             assert_no_network_effects(&fixture);
         }
     }
@@ -2423,9 +2440,15 @@ mod tests {
     fn a_more_specific_main_route_that_is_not_a_connected_network_is_refused() {
         for (label, route) in not_connected("10.20.1.0/24", "wlan-fixture") {
             let (fixture, receipt, result) = apply_beside("10.20.0.0/16", vec![route], false);
+            let error = result.expect_err(&label);
             assert_eq!(
-                result.expect_err(&label).to_string(),
+                error.to_string(),
                 "VPN route /16 is shadowed by a non-connected route /24 on wlan-fixture",
+                "{label}"
+            );
+            assert_eq!(
+                route_refusal(&error),
+                Some(RouteRefusal::ShadowedNonConnected),
                 "{label}"
             );
             assert!(!receipt.confirmed);
@@ -2437,9 +2460,14 @@ mod tests {
             vec![json!({"dst": "10.20.1.7", "type": "blackhole", "table": "main"})],
             false,
         );
+        let error = result.unwrap_err();
         assert_eq!(
-            result.unwrap_err().to_string(),
+            error.to_string(),
             "VPN route /16 is shadowed by a non-connected route /32 without an interface"
+        );
+        assert_eq!(
+            route_refusal(&error),
+            Some(RouteRefusal::ShadowedNonConnected)
         );
         assert_no_network_effects(&fixture);
     }
@@ -2519,6 +2547,11 @@ mod tests {
             let error = result.expect_err(label);
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{label}");
             assert_eq!(error.to_string(), format!("{MESSAGE} {tail}"), "{label}");
+            assert_eq!(
+                route_refusal(&error),
+                Some(RouteRefusal::DnsShadowed),
+                "{label}"
+            );
             assert_no_network_effects(&fixture);
         }
     }
@@ -2612,6 +2645,7 @@ mod tests {
                 error.to_string(),
                 "VPN DNS server is shadowed by a more specific route /24 on eth-lan"
             );
+            assert_eq!(route_refusal(&error), Some(RouteRefusal::DnsShadowed));
             assert!(!receipt.confirmed);
             let wrote_dns = fixture.ops().iter().any(|op| op.starts_with(RESOLVECTL));
             assert_eq!(wrote_dns, after_dns, "{:?}", fixture.ops());
@@ -2653,6 +2687,7 @@ mod tests {
                 error.to_string(),
                 "VPN route /16 is entirely covered by local networks"
             );
+            assert_eq!(route_refusal(&error), Some(RouteRefusal::TotalCoverage));
             assert!(!receipt.confirmed);
             assert!(probes(&fixture).is_empty());
             assert_no_network_effects(&fixture);
@@ -2694,6 +2729,11 @@ mod tests {
                 "VPN route /16 is entirely covered by local networks",
                 "domains {domains}, after DNS {after_dns}"
             );
+            assert_eq!(
+                route_refusal(&error),
+                Some(RouteRefusal::TotalCoverage),
+                "domains {domains}, after DNS {after_dns}"
+            );
             assert!(!receipt.confirmed);
             let wrote_dns = fixture.ops().iter().any(|op| op.starts_with(RESOLVECTL));
             assert_eq!(wrote_dns, after_dns);
@@ -2717,10 +2757,12 @@ mod tests {
             vec![connected("10.20.0.0/24", "eth-lan")],
             true,
         );
+        let error = result.unwrap_err();
         assert_eq!(
-            result.unwrap_err().to_string(),
+            error.to_string(),
             "tunnel route lookup selected a different interface"
         );
+        assert_eq!(route_refusal(&error), None);
         assert_eq!(probes(&fixture), ["10.20.1.0"]);
         assert!(!receipt.confirmed);
         let kernel = fixture.kernel.lock().unwrap();
@@ -2763,6 +2805,11 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 "VPN route /16 is shadowed by a non-connected route /24 on wlan-fixture",
+                "domains {domains}, after DNS {after_dns}"
+            );
+            assert_eq!(
+                route_refusal(&error),
+                Some(RouteRefusal::ShadowedNonConnected),
                 "domains {domains}, after DNS {after_dns}"
             );
             assert!(!receipt.confirmed);

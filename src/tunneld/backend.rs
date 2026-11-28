@@ -9,7 +9,7 @@ use super::{
         UnitIdentity, Writer,
     },
     instance_protocol::{Order, Reply, Start, encode_credentials},
-    network::{Network, Receipt, SetupCancellation, parse_cidr, valid_generation},
+    network::{Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation},
     policy::{Entry, MAX_IPSEC_ROUTES},
     protocol::{
         self, CidrV4, Credentials, ErrorCode, FortinetRequest, Prepare, ProbeBinding, State,
@@ -277,6 +277,15 @@ fn setup_wait_failure(error: &io::Error, delivered: &fortinet_network::Delivered
     failure
 }
 
+/// A typed network refusal becomes the fixed category; every other error
+/// keeps the existing io projection (Timeout, otherwise Backend).
+fn fortinet_failure(step: &str, error: &io::Error) -> Failure {
+    if route_refusal(error).is_some() {
+        return Failure::new(ErrorCode::FortinetRouteConflict, format!("{step}: {error}"));
+    }
+    Failure::io(step, error)
+}
+
 /// What an attempt ended with, in the codes the writer's clients know.
 fn fatal_code(fatal: &fortinet_network::Fatal) -> ErrorCode {
     use fortinet_instance::Failure as Reported;
@@ -377,7 +386,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 let receipt = self
                     .fortinet
                     .plan(&guard, &attempt.generation, setup.remote, &setup.grant)
-                    .map_err(|e| Failure::io("network admission", &e))?;
+                    .map_err(|e| fortinet_failure("network admission", &e))?;
                 cancel.check().map_err(|e| Failure::io("lease setup", &e))?;
                 receipt
                     .save(&directory, &guard)
@@ -643,7 +652,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         };
         self.fortinet
             .apply(&guard, directory, receipt, &delivered, &scope, cancel)
-            .map_err(|e| Failure::io("configure PPP network", &e))?;
+            .map_err(|e| fortinet_failure("configure PPP network", &e))?;
         if attempt.managed_cleanup {
             self.fortinet
                 .mark_probe_link(&guard, directory, receipt, cancel)
@@ -2847,6 +2856,61 @@ mod tests {
             );
             assert!(rig.harness.log().is_empty());
             assert!(rig.kernel.lock().unwrap().ops.is_empty());
+        }
+
+        #[test]
+        fn a_typed_refusal_is_the_fixed_category_and_a_generic_error_stays_generic() {
+            use crate::tunneld::network::collision;
+            // Same text, one typed and one not: only the typed cause is classifiable.
+            let typed = collision(16, Some("wlan-fixture"));
+            let generic = io::Error::new(io::ErrorKind::InvalidData, typed.to_string());
+            assert_eq!(
+                fortinet_failure("network admission", &typed).code,
+                ErrorCode::FortinetRouteConflict
+            );
+            assert_eq!(
+                fortinet_failure("network admission", &generic).code,
+                ErrorCode::Backend
+            );
+            // A timeout outside the typed family keeps the timeout code.
+            let timeout = io::Error::new(io::ErrorKind::TimedOut, "egress changed");
+            assert_eq!(
+                fortinet_failure("configure PPP network", &timeout).code,
+                ErrorCode::Timeout
+            );
+            // The typed cause carries the effect-side message unchanged.
+            assert_eq!(
+                fortinet_failure("network admission", &typed).cause,
+                format!("network admission: {typed}")
+            );
+        }
+
+        #[test]
+        fn a_route_refusal_reaches_the_client_as_the_fixed_category() {
+            if !namespaced_in(
+                "a_route_refusal_reaches_the_client_as_the_fixed_category",
+                "tests::fortinet_tests",
+            ) {
+                return;
+            }
+            let rig = Rig::new();
+            // A non-connected main-table route overlaps the accepted route.
+            rig.kernel.lock().unwrap().foreign.push(serde_json::json!({
+                "dst": "10.20.1.0/24", "dev": "wlan-fixture", "type": "unicast",
+                "table": "main", "protocol": "dhcp", "scope": "global",
+                "gateway": "192.0.2.1"
+            }));
+            rig.instance(Script::Ready(standard_events()));
+            let launcher = rig.launcher(false);
+            assert_eq!(
+                rig.launch(&launcher, &policy(&[])).err(),
+                Some(ErrorCode::FortinetRouteConflict)
+            );
+            assert!(rig.harness.leases().is_empty());
+            assert!(rig.routes().is_empty());
+            let unit = started_unit(&rig.harness.log).unwrap();
+            assert!(rig.harness.log().contains(&format!("stop -- {unit}")));
+            assert_reverted_after_stop(&rig, &unit);
         }
 
         #[test]
