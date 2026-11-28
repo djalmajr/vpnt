@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "./bridge";
 import {
   ComponentDialog,
   ComponentStatus,
@@ -170,7 +171,7 @@ export function App() {
                           vpn.log.length,
                         ])
                       }
-                      dismiss={() =>
+                      dismiss={() => {
                         setDismissedNotices((previous) => ({
                           ...previous,
                           [vpn.profile.id]: {
@@ -181,8 +182,17 @@ export function App() {
                               vpn.log.length,
                             ]),
                           },
-                        }))
-                      }
+                        }));
+                        // The app keeps the close so the tray stops alerting;
+                        // the panel card follows the local state either way.
+                        void invoke({
+                          type: "dismiss",
+                          id: vpn.profile.id,
+                          state: vpn.state,
+                          log_len: vpn.log.length,
+                          last_timestamp: vpn.log.at(-1)?.timestamp ?? null,
+                        }).catch(() => {});
+                      }}
                       t={t}
                       run={run}
                       navigate={navigate}

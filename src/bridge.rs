@@ -77,6 +77,12 @@ pub enum Command {
     Resize {
         height: u32,
     },
+    Dismiss {
+        id: String,
+        state: ConnectionState,
+        log_len: u32,
+        last_timestamp: Option<u64>,
+    },
 }
 
 #[derive(Debug, Default, Serialize)]

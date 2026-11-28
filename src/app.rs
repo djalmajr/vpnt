@@ -117,6 +117,7 @@ impl App {
             command,
             Command::GetSnapshot {}
                 | Command::Resize { .. }
+                | Command::Dismiss { .. }
                 | Command::Hide {}
                 | Command::OpenProject {}
                 | Command::Quit {}
@@ -264,7 +265,8 @@ impl App {
             | Command::Quit {}
             | Command::Hide {}
             | Command::OpenProject {}
-            | Command::Resize { .. } => {}
+            | Command::Resize { .. }
+            | Command::Dismiss { .. } => {}
         }
         Ok(self.snapshot_at(now))
     }
