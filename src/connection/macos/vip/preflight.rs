@@ -8,7 +8,8 @@ use std::{net::IpAddr, sync::atomic::AtomicBool, time::Instant};
 
 /// Before each alias: current/check, a fresh snapshot, target identity/flags,
 /// and only the still-unwritten VIPs must be absent. Already written VIPs must
-/// stay on the owned interface and nowhere else.
+/// stay on the owned interface, plus any tolerated foreign tunnel (UP and
+/// point-to-point, not loopback) that carries the same address.
 pub(super) fn assign<A: Api, F: FnMut() -> Result<(), Error>>(
     api: &mut A,
     target: &Target,
@@ -62,15 +63,16 @@ fn preflight_next(
         if !owned.addresses.contains(vip) {
             return Err(Error::Changed);
         }
-        if foreign_has(interfaces, target, *vip) {
+        if foreign_violates(interfaces, target, *vip) {
             return Err(Error::Busy);
         }
     }
-    if interfaces
-        .entries
-        .values()
-        .any(|interface| pending.iter().any(|vip| interface.addresses.contains(vip)))
-    {
+    if interfaces.entries.values().any(|interface| {
+        pending.iter().any(|vip| {
+            interface.addresses.contains(vip)
+                && (interface.name == target.name || !interface.tolerated_foreign())
+        })
+    }) {
         return Err(Error::Busy);
     }
     Ok(())
@@ -86,23 +88,28 @@ pub(super) fn verify(
         if !owned.addresses.contains(vip) {
             return Err(Error::Unavailable);
         }
-        if foreign_has(interfaces, target, *vip) {
+        if foreign_violates(interfaces, target, *vip) {
             return Err(Error::Busy);
         }
     }
     Ok(())
 }
 
-fn foreign_has(interfaces: &Interfaces, target: &Target, vip: IpAddr) -> bool {
-    interfaces
-        .entries
-        .iter()
-        .any(|(name, interface)| name != &target.name && interface.addresses.contains(&vip))
+/// The VIP is refused when it appears on a foreign interface that is not an
+/// active point-to-point tunnel (UP + POINTOPOINT, not loopback). A foreign
+/// tunnel carrying the VIP is tolerated; the owned target is validated by
+/// identity and flags beforehand.
+fn foreign_violates(interfaces: &Interfaces, target: &Target, vip: IpAddr) -> bool {
+    interfaces.entries.values().any(|interface| {
+        interface.name != target.name
+            && !interface.tolerated_foreign()
+            && interface.addresses.contains(&vip)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Fake, expires, fake, interfaces, ok, target};
+    use super::super::tests::{Fake, expires, fake, interfaces, interfaces_with_flags, ok, target};
     use super::*;
 
     fn run(fake: &mut Fake, vips: &[&str]) -> Result<(), Error> {
@@ -123,13 +130,148 @@ mod tests {
     fn second_vip_appearing_foreign_before_its_write_is_refused_with_one_call() {
         let mut fake = fake(vec![
             interfaces(&[("utun6", 6, true, &[])]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("en0", 2, libc::IFF_UP as u32, &["2001:db8::10"]),
+            ]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("en0", 2, libc::IFF_UP as u32, &["2001:db8::10"]),
+            ]),
+        ]);
+        assert_eq!(
+            run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
+            Err(Error::Busy)
+        );
+        assert_eq!(fake.calls.len(), 1);
+    }
+
+    // Sibling: a tolerated foreign tunnel (UP + POINTOPOINT) carrying the
+    // pending VIP is not refused.
+    #[test]
+    fn second_vip_appearing_on_tolerated_foreign_before_its_write_is_allowed() {
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
+            interfaces(&[("utun6", 6, true, &["192.0.2.10"])]),
             interfaces(&[
                 ("utun6", 6, true, &["192.0.2.10"]),
                 ("ppp0", 9, true, &["2001:db8::10"]),
             ]),
             interfaces(&[
-                ("utun6", 6, true, &["192.0.2.10"]),
+                ("utun6", 6, true, &["192.0.2.10", "2001:db8::10"]),
                 ("ppp0", 9, true, &["2001:db8::10"]),
+            ]),
+        ]);
+        assert_eq!(run(&mut fake, &["192.0.2.10", "2001:db8::10"]), Ok(()));
+        assert_eq!(fake.calls.len(), 2);
+    }
+
+    // A pending VIP on a foreign tunnel that is down is refused.
+    #[test]
+    fn pending_vip_on_down_foreign_is_refused_with_one_call() {
+        // Down ppp0 keeps POINTOPOINT (a property of the link) without IFF_UP.
+        let down = libc::IFF_POINTOPOINT as u32;
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("ppp0", 9, down, &["2001:db8::10"]),
+            ]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("ppp0", 9, down, &["2001:db8::10"]),
+            ]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10", "2001:db8::10"],
+                ),
+                ("ppp0", 9, down, &["2001:db8::10"]),
+            ]),
+        ]);
+        assert_eq!(
+            run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
+            Err(Error::Busy)
+        );
+        assert_eq!(fake.calls.len(), 1);
+    }
+
+    // A pending VIP on a loopback interface is refused, even with POINTOPOINT.
+    #[test]
+    fn pending_vip_on_loopback_is_refused_with_one_call() {
+        let loopback =
+            libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32 | libc::IFF_LOOPBACK as u32;
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("lo0", 1, loopback, &["2001:db8::10"]),
+            ]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("lo0", 1, loopback, &["2001:db8::10"]),
+            ]),
+        ]);
+        assert_eq!(
+            run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
+            Err(Error::Busy)
+        );
+        assert_eq!(fake.calls.len(), 1);
+    }
+
+    // Boundary: a tolerated foreign tunnel carrying one VIP and en0
+    // carrying the other are both scanned; the en0 refusal wins.
+    #[test]
+    fn two_vips_one_tolerated_foreign_and_one_in_en0_is_refused() {
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
+            interfaces(&[("utun6", 6, true, &["192.0.2.10"])]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                (
+                    "ppp0",
+                    9,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("en0", 2, libc::IFF_UP as u32, &["2001:db8::10"]),
             ]),
         ]);
         assert_eq!(
@@ -159,13 +301,129 @@ mod tests {
     fn written_vip_duplicated_foreign_after_the_write_is_refused() {
         let mut fake = fake(vec![
             interfaces(&[("utun6", 6, true, &[])]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"]),
+            ]),
+        ]);
+        assert_eq!(run(&mut fake, &["192.0.2.10"]), Err(Error::Busy));
+        assert_eq!(fake.calls.len(), 1);
+    }
+
+    // Sibling: a written VIP duplicated on a tolerated foreign tunnel is kept.
+    #[test]
+    fn written_vip_duplicated_on_tolerated_foreign_is_accepted() {
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
             interfaces(&[
                 ("utun6", 6, true, &["192.0.2.10"]),
                 ("ppp0", 9, true, &["192.0.2.10"]),
             ]),
         ]);
+        assert_eq!(run(&mut fake, &["192.0.2.10"]), Ok(()));
+        assert_eq!(fake.calls.len(), 1);
+    }
+
+    // A written VIP duplicated on a down foreign tunnel is refused.
+    #[test]
+    fn written_vip_duplicated_on_down_foreign_is_refused() {
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                ("ppp0", 9, libc::IFF_POINTOPOINT as u32, &["192.0.2.10"]),
+            ]),
+        ]);
         assert_eq!(run(&mut fake, &["192.0.2.10"]), Err(Error::Busy));
         assert_eq!(fake.calls.len(), 1);
+    }
+
+    // A written VIP duplicated on a loopback interface is refused.
+    #[test]
+    fn written_vip_duplicated_on_loopback_is_refused() {
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                (
+                    "lo0",
+                    1,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32 | libc::IFF_LOOPBACK as u32,
+                    &["192.0.2.10"],
+                ),
+            ]),
+        ]);
+        assert_eq!(run(&mut fake, &["192.0.2.10"]), Err(Error::Busy));
+        assert_eq!(fake.calls.len(), 1);
+    }
+
+    // The real incident: VIP written on the owned utun and duplicated on an
+    // UP+POINTOPOINT ppp0 passes both assign and verify. (Drives the M4 kill.)
+    #[test]
+    fn real_case_vip_duplicated_on_tolerated_foreign_after_the_write_passes() {
+        let mut fake = fake(vec![
+            interfaces(&[("utun6", 6, true, &[])]),
+            interfaces(&[
+                ("utun6", 6, true, &["192.0.2.10"]),
+                ("ppp0", 9, true, &["192.0.2.10"]),
+            ]),
+        ]);
+        assert_eq!(run(&mut fake, &["192.0.2.10"]), Ok(()));
+        assert_eq!(fake.calls.len(), 1);
+        let after = interfaces(&[
+            ("utun6", 6, true, &["192.0.2.10"]),
+            ("ppp0", 9, true, &["192.0.2.10"]),
+        ]);
+        assert_eq!(
+            verify(&after, &target(), &["192.0.2.10".parse().unwrap()]),
+            Ok(())
+        );
+    }
+
+    // Direct verify: tolerated foreign passes, non-tolerated foreign refuses.
+    #[test]
+    fn verify_accepts_tolerated_foreign_and_refuses_non_tolerated() {
+        let vip = "192.0.2.10".parse().unwrap();
+        let tolerated = interfaces(&[
+            ("utun6", 6, true, &["192.0.2.10"]),
+            ("ppp0", 9, true, &["192.0.2.10"]),
+        ]);
+        assert_eq!(verify(&tolerated, &target(), &[vip]), Ok(()));
+        let foreign = interfaces_with_flags(&[
+            (
+                "utun6",
+                6,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &["192.0.2.10"],
+            ),
+            ("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"]),
+        ]);
+        assert_eq!(verify(&foreign, &target(), &[vip]), Err(Error::Busy));
+        let down = interfaces_with_flags(&[
+            (
+                "utun6",
+                6,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &["192.0.2.10"],
+            ),
+            ("ppp0", 9, libc::IFF_POINTOPOINT as u32, &["192.0.2.10"]),
+        ]);
+        assert_eq!(verify(&down, &target(), &[vip]), Err(Error::Busy));
     }
 
     // Mutation: drop the target flags check in the per-alias preflight.
