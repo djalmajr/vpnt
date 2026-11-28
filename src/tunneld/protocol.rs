@@ -113,6 +113,7 @@ pub enum ErrorCode {
     CleanupPending,
     PolicyReapprovalRequired,
     FortinetLocalAddressDenied,
+    FortinetRouteConflict,
 }
 
 /// Transport errors expose only the OS error kind, never frame contents.
