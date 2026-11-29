@@ -42,8 +42,33 @@ COMPRESSED = bytes.fromhex("00fd 0001 8021 0207 000a 0306 c000024d")
 COMPRESSED_PFC = bytes.fromhex("fd 0001 8021 0207 000a 0306 c000024d")
 MULTILINK = bytes.fromhex("003d c000 0001 8021 0207 000a 0306 c000024d")
 
+# IPCP Configure-Request and Configure-Nak frames. The payload starts at the
+# PPP Protocol field, as the existing frames do, and each case mirrors an inert
+# example of the pure policy fixture
+# (tests/fixtures/openfortivpn/local_ipcp_scope.c and
+# local_ipcp_scope_boundaries.c), so the behavioural verdict here is a check
+# of the same decision, not a re-derivation of it.
+# Modern CI_ADDR: in a Configure-Request the address is the technical peer's,
+# which the policy never checks; in a Configure-Ack/-Nak it is the local
+# address, which is checked. A Configure-Nak commits nothing.
+# Legacy CI_ADDRS: in a Configure-Request the address at ciaddr1 is the sender's
+# and the address at ciaddr2 is the local one; in a Configure-Ack/-Nak the
+# address at ciaddr1 is the local one. An out-of-scope or zero local address
+# ends the attempt before pppd.
+CONFREQ_MODERN_PEER_OUTSIDE = bytes.fromhex("8021 01 2a 000a 0306 cb007109")  # peer 203.0.113.9, not checked
+CONFREQ_LEGACY_LOCAL_IN = bytes.fromhex("8021 01 2b 000e 010a a9fe0201 0a630002")  # local 10.99.0.2 at ciaddr2
+CONFREQ_LEGACY_PEER_IN_LOCAL_OUT = bytes.fromhex("8021 01 2c 000e 010a 0a630002 cb007109")  # peer 10.99.0.2 in, local 203.0.113.9 out
+CONFREQ_LEGACY_ZERO_LOCAL = bytes.fromhex("8021 01 2d 000e 010a a9fe0201 00000000")  # local 0.0.0.0 at ciaddr2
+CONFNAK_MODERN_IN = bytes.fromhex("8021 03 2e 000a 0306 0a630002")  # local 10.99.0.2
+CONFNAK_MODERN_OUT = bytes.fromhex("8021 03 2f 000a 0306 cb007109")  # local 203.0.113.9
+CONFNAK_MODERN_ZERO = bytes.fromhex("8021 03 30 000a 0306 00000000")  # local 0.0.0.0
+CONFNAK_LEGACY_IN = bytes.fromhex("8021 03 31 000e 010a 0a630002 a9fe0201")  # local at ciaddr1 10.99.0.2
+CONFNAK_LEGACY_OUT = bytes.fromhex("8021 03 32 000e 010a cb007109 0a630002")  # peer 10.99.0.2 in, local at ciaddr1 203.0.113.9 out
+
 # (label, frames the gateway sends, frames pppd must read, the client must be
 # denied). A frame the client refuses ends the attempt: nothing after it counts.
+# Every refused case keeps the LCP frame delivered before the refused frame, so
+# a pass cannot come from a client that never started pppd or never delivered.
 CASES = [
     ("IPCP local inside the scope reaches the pty",
      [LCP_A, IPCP_IN, LCP_B], [LCP_A, IPCP_IN, LCP_B], False),
@@ -61,6 +86,24 @@ CASES = [
      [LCP_A, COMPRESSED_PFC], [LCP_A], True),
     ("a multilink fragment never reaches the pty",
      [LCP_A, MULTILINK], [LCP_A], True),
+    ("IPCP Configure-Request (modern CI_ADDR): peer address outside the scope is allowed",
+     [LCP_A, CONFREQ_MODERN_PEER_OUTSIDE], [LCP_A, CONFREQ_MODERN_PEER_OUTSIDE], False),
+    ("IPCP Configure-Request (legacy CI_ADDRS): explicit local at ciaddr2 inside the scope is allowed",
+     [LCP_A, CONFREQ_LEGACY_LOCAL_IN], [LCP_A, CONFREQ_LEGACY_LOCAL_IN], False),
+    ("IPCP Configure-Request (legacy CI_ADDRS): peer inside / explicit local at ciaddr2 outside is refused",
+     [LCP_A, CONFREQ_LEGACY_PEER_IN_LOCAL_OUT], [LCP_A], True),
+    ("IPCP Configure-Request (legacy CI_ADDRS): zero local at ciaddr2 is refused",
+     [LCP_A, CONFREQ_LEGACY_ZERO_LOCAL], [LCP_A], True),
+    ("IPCP Configure-Nak (modern CI_ADDR): local inside the scope is allowed",
+     [LCP_A, CONFNAK_MODERN_IN], [LCP_A, CONFNAK_MODERN_IN], False),
+    ("IPCP Configure-Nak (modern CI_ADDR): local outside the scope is refused",
+     [LCP_A, CONFNAK_MODERN_OUT], [LCP_A], True),
+    ("IPCP Configure-Nak (modern CI_ADDR): zero local address is refused",
+     [LCP_A, CONFNAK_MODERN_ZERO], [LCP_A], True),
+    ("IPCP Configure-Nak (legacy CI_ADDRS): explicit local at ciaddr1 inside the scope is allowed",
+     [LCP_A, CONFNAK_LEGACY_IN], [LCP_A, CONFNAK_LEGACY_IN], False),
+    ("IPCP Configure-Nak (legacy CI_ADDRS): peer inside / explicit local at ciaddr1 outside is refused",
+     [LCP_A, CONFNAK_LEGACY_OUT], [LCP_A], True),
 ]
 
 # Options pppd must receive: compression off, so the kernel never decompresses,
