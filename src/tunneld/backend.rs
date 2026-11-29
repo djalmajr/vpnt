@@ -112,7 +112,7 @@ pub(super) trait Running: Send {
         None
     }
     #[cfg(test)]
-    fn fortinet_proof_scope(&self) -> Option<&ActiveScope> {
+    fn fortinet_proof_scope(&self) -> Option<&fortinet_network::ActiveScope> {
         None
     }
     /// Completion pipe read end, when a proof round is in flight.
@@ -1780,7 +1780,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
     }
 
     #[cfg(test)]
-    fn fortinet_proof_scope(&self) -> Option<&ActiveScope> {
+    fn fortinet_proof_scope(&self) -> Option<&fortinet_network::ActiveScope> {
         self.attempt.active_scope.as_ref()
     }
 
@@ -3277,7 +3277,7 @@ mod tests {
             let launcher = rig.launcher(false);
             let entry = policy(&[]);
             let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
-            let expected_scope = ActiveScope::from_grant(&grant).unwrap();
+            let expected_scope = fortinet_network::ActiveScope::from_grant(&grant).unwrap();
             let mut running = rig.launch(&launcher, &entry).unwrap();
             assert_eq!(running.state(), State::NetworkReady);
             assert_eq!(
