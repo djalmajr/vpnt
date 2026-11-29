@@ -25,3 +25,7 @@
   24 px de `control-height`.
 - Não simular conexão real por haver processo ou rota: exigir teste de tráfego.
 - Percentuais e medidas de `sr-only` são estrutura de acessibilidade, não novos tokens visuais.
+- No diálogo de Quit, a lista de alvos é a única superfície com regra local:
+  sem margem, padding nem discos automáticos do browser; gap `space-xs`, recuo
+  `space-lg` e nomes longos quebram com `overflow-wrap`; nada de valores fixos
+  novos nem classe global de lista.

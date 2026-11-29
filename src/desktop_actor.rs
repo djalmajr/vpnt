@@ -1,7 +1,7 @@
 use crate::{
-    app::App,
-    bridge::{Command, Reply, Request},
-    broker::Broker,
+    app::{App, DemoPendingQuit, DemoQuitProgress},
+    bridge::{Command, QuitTargetView, Reply, Request},
+    broker::{Broker, PendingQuit},
     localization::Locale,
     model::Snapshot,
     secrets::SecretStore,
@@ -85,6 +85,116 @@ fn list_certificates_with(
     }
 }
 
+/// The opaque pending-quit handle the actor carries while the teardown is
+/// in flight. The real broker owns the authoritative representation
+/// (`PendingQuit`); the fixture carries a marker. The actor never inspects
+/// the payload — only stores and passes it back.
+#[derive(Debug)]
+pub struct QuitHandle {
+    kind: QuitHandleKind,
+}
+
+#[derive(Debug)]
+pub enum QuitHandleKind {
+    Broker(PendingQuit),
+    /// Fixture marker: the fixture drives conclusion through its own state.
+    #[cfg(test)]
+    Fixture,
+}
+
+impl QuitHandle {
+    /// A marker-only handle for the actor's fixture runtime.
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            kind: QuitHandleKind::Fixture,
+        }
+    }
+
+    fn broker(&self) -> Option<&PendingQuit> {
+        match &self.kind {
+            QuitHandleKind::Broker(pending) => Some(pending),
+            #[cfg(test)]
+            QuitHandleKind::Fixture => None,
+        }
+    }
+}
+
+/// The result of a begin-quit: either it finalizes directly, asks for the
+/// confirmation dialog, or awaits the teardown.
+#[derive(Debug)]
+pub enum QuitBeginOutcome {
+    Ready,
+    NeedsConfirmation(Vec<QuitTargetView>),
+    Waiting(QuitHandle),
+}
+
+/// The quit wait the actor keeps in a local while a request pends. The
+/// broker path holds the broker's own pending quit; the demo path holds the
+/// simulated teardown state — the actor never builds either outside the
+/// runtime it holds.
+#[derive(Debug)]
+enum QuitWait {
+    Broker {
+        id: String,
+        expires: Instant,
+        pending: QuitHandle,
+    },
+    Demo {
+        id: String,
+        expires: Instant,
+        pending: DemoPendingQuit,
+    },
+}
+
+impl QuitWait {
+    fn id(&self) -> &str {
+        match self {
+            QuitWait::Broker { id, .. } | QuitWait::Demo { id, .. } => id,
+        }
+    }
+
+    fn expires(&self) -> Instant {
+        match self {
+            QuitWait::Broker { expires, .. } | QuitWait::Demo { expires, .. } => *expires,
+        }
+    }
+}
+
+/// What the pending quit check determined this iteration.
+#[derive(Debug)]
+enum QuitCheck {
+    Exit(String, Snapshot),
+    Error(String, &'static str),
+}
+
+/// A new request mutates the app and must wait for the pending quit to
+/// finish. The unconfirmed selection query is never a mutation, and it is
+/// still refused while a quit is pending: the app is finalizing. The set is
+/// over change, not over intent: `SetPreferences` (either `reconnect` value),
+/// `Probe` and `SetDemoState` all write state, so they are refused too. The
+/// intent-bump set in `Actor::send` is intentionally unchanged.
+fn is_mutable_request(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Connect { .. }
+            | Command::Disconnect { .. }
+            | Command::Toggle { .. }
+            | Command::Reconnect { .. }
+            | Command::DisconnectAll {}
+            | Command::Probe { .. }
+            | Command::SaveProfile { .. }
+            | Command::RemoveProfile { .. }
+            | Command::SaveSecrets { .. }
+            | Command::InstallHelper {}
+            | Command::RemoveHelper {}
+            | Command::Quit {}
+            | Command::RequestQuit { .. }
+            | Command::SetPreferences { .. }
+            | Command::SetDemoState { .. }
+    )
+}
+
 trait Runtime {
     fn poll(&mut self);
     fn take_admin_result(&mut self) -> Option<(u64, ResultSnapshot)>;
@@ -99,6 +209,15 @@ trait Runtime {
     ) -> Result<u64, &'static str>;
     fn dispatch(&mut self, command: Command, expires: Instant) -> ResultSnapshot;
     fn perform_automatic(&mut self, current: impl Fn() -> bool);
+    fn snapshot(&mut self) -> Snapshot;
+    fn admin_in_progress(&self) -> bool;
+    fn begin_quit(
+        &mut self,
+        confirmed: Option<&[String]>,
+        expires: Instant,
+    ) -> Result<QuitBeginOutcome, &'static str>;
+    fn poll_quit(&mut self, pending: &QuitHandle, expires: Instant) -> Result<bool, &'static str>;
+    fn finalize_quit(&mut self) -> Snapshot;
 }
 
 pub(crate) struct Work {
@@ -136,7 +255,9 @@ impl<S: SecretStore> Runtime for Broker<S> {
     }
 
     fn observe_request(&mut self, request: &Request) {
-        self.interrupt_automatic(&request.command);
+        if !matches!(request.command, Command::RequestQuit { .. }) {
+            self.interrupt_automatic(&request.command);
+        }
         if let Some(locale) = request.locale {
             self.set_locale(locale);
         }
@@ -170,6 +291,52 @@ impl<S: SecretStore> Runtime for Broker<S> {
 
     fn perform_automatic(&mut self, current: impl Fn() -> bool) {
         Broker::perform_automatic(self, current);
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        Broker::snapshot(self)
+    }
+
+    fn admin_in_progress(&self) -> bool {
+        Broker::admin_in_progress(self)
+    }
+
+    fn begin_quit(
+        &mut self,
+        confirmed: Option<&[String]>,
+        expires: Instant,
+    ) -> Result<QuitBeginOutcome, &'static str> {
+        let outcome = Broker::begin_quit(self, confirmed, expires)?;
+        Ok(match outcome {
+            crate::broker::QuitProgress::Ready => QuitBeginOutcome::Ready,
+            crate::broker::QuitProgress::NeedsConfirmation(targets) => {
+                QuitBeginOutcome::NeedsConfirmation(
+                    targets
+                        .into_iter()
+                        .map(|target| QuitTargetView {
+                            id: target.id,
+                            name: target.name,
+                        })
+                        .collect(),
+                )
+            }
+            crate::broker::QuitProgress::Waiting(pending) => {
+                QuitBeginOutcome::Waiting(QuitHandle {
+                    kind: QuitHandleKind::Broker(pending),
+                })
+            }
+        })
+    }
+
+    fn poll_quit(&mut self, pending: &QuitHandle, expires: Instant) -> Result<bool, &'static str> {
+        let Some(pending) = pending.broker() else {
+            return Err("backend_unavailable");
+        };
+        Broker::poll_quit(self, pending, expires)
+    }
+
+    fn finalize_quit(&mut self) -> Snapshot {
+        Broker::finalize_quit(self)
     }
 }
 
@@ -221,6 +388,7 @@ impl Actor {
             .spawn(move || {
                 let (mut demo, mut normal) = init();
                 let mut administrative = std::collections::BTreeMap::new();
+                let mut quit: Option<QuitWait> = None;
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let mut listing: Option<(
                     String,
@@ -268,9 +436,132 @@ impl Actor {
                             reply(response(id, result));
                         }
                     }
+                    // A pending quit is checked at the top of every iteration,
+                    // after the broker's poll and before any request is handled:
+                    // a concluded teardown finalizes and replies, a failed or
+                    // expired one drops the wait and replies with the error.
+                    // The proof and the finalization are one block, so a new
+                    // poll() never runs between them.
+                    let mut concluded: Option<QuitCheck> = None;
+                    if let Some(wait) = quit.as_ref() {
+                        let id = wait.id().to_owned();
+                        let expires = wait.expires();
+                        match wait {
+                            QuitWait::Broker { pending, .. } => {
+                                let normal = normal.as_mut().unwrap();
+                                match normal.poll_quit(pending, expires) {
+                                    Ok(true) => {
+                                        let snapshot = normal.finalize_quit();
+                                        concluded = Some(QuitCheck::Exit(id, snapshot));
+                                    }
+                                    Ok(false) => {}
+                                    Err(code) => concluded = Some(QuitCheck::Error(id, code)),
+                                }
+                            }
+                            QuitWait::Demo { pending, .. } => {
+                                let demo = demo.as_mut().unwrap();
+                                match demo.poll_quit(pending, Instant::now(), expires) {
+                                    Ok(true) => {
+                                        let snapshot = demo.snapshot_at(Instant::now());
+                                        concluded = Some(QuitCheck::Exit(id, snapshot));
+                                    }
+                                    Ok(false) => {}
+                                    Err(code) => concluded = Some(QuitCheck::Error(id, code)),
+                                }
+                            }
+                        }
+                    }
+                    match concluded {
+                        Some(QuitCheck::Exit(id, snapshot)) => {
+                            quit = None;
+                            reply(Reply::exit_quit(id, snapshot));
+                        }
+                        Some(QuitCheck::Error(id, code)) => {
+                            quit = None;
+                            reply(Reply::error(id, code));
+                        }
+                        None => {}
+                    }
                     let observed_intent = actor_intent.load(Ordering::Acquire);
                     match requests.recv_timeout(Duration::from_millis(20)) {
                         Ok(work) => {
+                            // A pending quit suspends background work and
+                            // refuses new mutable requests with the same
+                            // unavailability code the bridge uses.
+                            if quit.is_some() && is_mutable_request(&work.request.command) {
+                                reply(Reply::error(work.request.id.clone(), "unavailable"));
+                                continue;
+                            }
+                            if let Command::RequestQuit { confirmed_ids } = &work.request.command {
+                                let id = work.request.id.clone();
+                                // The locale is applied like for any request,
+                                // but the automatic reconnect is never
+                                // interrupted by a quit query.
+                                if let Some(normal) = &mut normal {
+                                    normal.observe_request(&work.request);
+                                }
+                                if Instant::now() >= work.expires {
+                                    reply(Reply::error(id, "backend_unavailable"));
+                                    continue;
+                                }
+                                if normal.as_ref().is_some_and(|n| n.admin_in_progress()) {
+                                    reply(Reply::error(id, "admin_busy"));
+                                    continue;
+                                }
+                                if let Some(demo) = &mut demo {
+                                    #[cfg(target_os = "macos")]
+                                    let now = Instant::now();
+                                    #[cfg(target_os = "linux")]
+                                    let now = work.received;
+                                    match demo.begin_quit(
+                                        confirmed_ids.as_deref(),
+                                        now,
+                                        work.expires,
+                                    ) {
+                                        Ok(DemoQuitProgress::Ready) => {
+                                            let snapshot = demo.snapshot_at(now);
+                                            reply(Reply::exit_quit(id, snapshot));
+                                        }
+                                        Ok(DemoQuitProgress::NeedsConfirmation(targets)) => {
+                                            let snapshot = demo.snapshot_at(now);
+                                            reply(Reply::confirm_quit(id, snapshot, targets));
+                                        }
+                                        Ok(DemoQuitProgress::Waiting(pending)) => {
+                                            quit = Some(QuitWait::Demo {
+                                                id,
+                                                expires: work.expires,
+                                                pending,
+                                            });
+                                        }
+                                        Err(code) => {
+                                            reply(Reply::error(id, code));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let normal = normal.as_mut().unwrap();
+                                match normal.begin_quit(confirmed_ids.as_deref(), work.expires) {
+                                    Ok(QuitBeginOutcome::Ready) => {
+                                        let snapshot = normal.finalize_quit();
+                                        reply(Reply::exit_quit(id, snapshot));
+                                    }
+                                    Ok(QuitBeginOutcome::NeedsConfirmation(targets)) => {
+                                        let snapshot = normal.snapshot();
+                                        reply(Reply::confirm_quit(id, snapshot, targets));
+                                    }
+                                    Ok(QuitBeginOutcome::Waiting(pending)) => {
+                                        quit = Some(QuitWait::Broker {
+                                            id,
+                                            expires: work.expires,
+                                            pending,
+                                        });
+                                    }
+                                    Err(code) => {
+                                        reply(Reply::error(id, code));
+                                    }
+                                }
+                                continue;
+                            }
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
                             if let Command::ListCertificates { module } = &work.request.command {
                                 let id = work.request.id.clone();
@@ -362,7 +653,9 @@ impl Actor {
                             reply(response(work.request.id, result));
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some(normal) = &mut normal {
+                            if quit.is_none()
+                                && let Some(normal) = &mut normal
+                            {
                                 normal.perform_automatic(|| {
                                     actor_intent.load(Ordering::Acquire) == observed_intent
                                 });
@@ -402,6 +695,9 @@ impl Actor {
         {
             self.intent.fetch_add(1, Ordering::AcqRel);
         }
+        // RequestQuit joins the interactive category: it awaits the actor's
+        // own reply for up to 119 seconds. The WebView gives the actor one
+        // second to deliver its reply before the 120-second client timeout.
         let seconds = if matches!(
             request.command,
             crate::bridge::Command::InstallHelper {} | crate::bridge::Command::RemoveHelper {}
@@ -416,6 +712,7 @@ impl Actor {
                 | crate::bridge::Command::SaveSecrets { .. }
                 | crate::bridge::Command::SaveProfile { .. }
                 | crate::bridge::Command::RemoveProfile { .. }
+                | crate::bridge::Command::RequestQuit { .. }
         ) {
             119
         } else {

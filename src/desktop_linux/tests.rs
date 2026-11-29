@@ -1030,3 +1030,141 @@ fn opening_rules_stop_at_the_first_one_hyprland_accepts() {
     assert_eq!(tried, ["first", "second", "third"]);
     assert!(placement::first_accepted(&[], |_| Ok(())).is_err());
 }
+
+#[test]
+fn the_typed_exit_reply_is_the_only_reply_that_closes_the_host() {
+    use crate::{
+        app::App,
+        bridge::{QuitResult, QuitTargetView, Reply, exit_authorized, normalize_legacy_quit},
+    };
+    let snapshot = App::demo().snapshot();
+
+    // A valid exit, carrying the normal snapshot, authorizes the close.
+    let exit = Reply::exit_quit("exit".into(), snapshot.clone());
+    assert!(exit_authorized(&exit));
+
+    // A confirmation with fictional targets does not.
+    let confirm = Reply::confirm_quit(
+        "confirm".into(),
+        snapshot.clone(),
+        vec![
+            QuitTargetView {
+                id: "one".into(),
+                name: "One".into(),
+            },
+            QuitTargetView {
+                id: "two".into(),
+                name: "Two".into(),
+            },
+        ],
+    );
+    assert!(!exit_authorized(&confirm));
+
+    // An error never authorizes the close.
+    let error = Reply::error("error".into(), "backend_unavailable");
+    assert!(!exit_authorized(&error));
+
+    // The common result of any other action cannot close the host either.
+    let common = Reply::from_result("common".into(), Ok(snapshot.clone()));
+    assert!(!exit_authorized(&common));
+
+    // Hostile synthetic replies: the typed exit mark with an error attached,
+    // or a confirmation with an error attached, never authorize the close.
+    let exit_with_error = Reply {
+        error: Some("backend_unavailable".into()),
+        quit: Some(QuitResult::Exit {}),
+        snapshot: Some(snapshot.clone()),
+        ..Reply::default()
+    };
+    assert!(!exit_authorized(&exit_with_error));
+    let confirm_with_error = Reply {
+        error: Some("backend_unavailable".into()),
+        quit: Some(QuitResult::Confirm {
+            targets: vec![QuitTargetView {
+                id: "one".into(),
+                name: "One".into(),
+            }],
+        }),
+        snapshot: Some(snapshot.clone()),
+        ..Reply::default()
+    };
+    assert!(!exit_authorized(&confirm_with_error));
+
+    // The legacy WebView call is retired at the boundary: it normalizes to
+    // a selection query with no confirmed ids -- never an automatic
+    // confirmation -- while the typed variants pass through unchanged.
+    let normalized = normalize_legacy_quit(Command::Quit {});
+    assert!(matches!(
+        normalized,
+        Command::RequestQuit {
+            confirmed_ids: None
+        }
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::RequestQuit {
+            confirmed_ids: None,
+        }),
+        Command::RequestQuit {
+            confirmed_ids: None
+        }
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::RequestQuit {
+            confirmed_ids: Some(vec!["one".into(), "two".into()]),
+        }),
+        Command::RequestQuit {
+            confirmed_ids: Some(ids)
+        } if ids.len() == 2 && ids[0] == "one" && ids[1] == "two"
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::GetSnapshot {}),
+        Command::GetSnapshot {}
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::Hide {}),
+        Command::Hide {}
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::OpenProject {}),
+        Command::OpenProject {}
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::Resize { height: 320 }),
+        Command::Resize { height: 320 }
+    ));
+
+    // The typed exit remains the only close: a reply to the normalized
+    // legacy request that asks for confirmation with targets does not
+    // close the host, and neither does a typed confirmation with an error.
+    let legacy_confirm = Reply::confirm_quit(
+        "legacy-query".into(),
+        snapshot.clone(),
+        vec![QuitTargetView {
+            id: "one".into(),
+            name: "One".into(),
+        }],
+    );
+    assert!(!exit_authorized(&legacy_confirm));
+}
+
+#[test]
+fn the_request_quit_budget_matches_the_interactive_category() {
+    use crate::desktop_actor::Actor;
+    use std::sync::atomic::AtomicU64;
+    let (send, receive) = mpsc::sync_channel(1);
+    let actor = Actor {
+        input: send,
+        intent: Arc::new(AtomicU64::new(1)),
+        idle_cycles: Arc::new(AtomicU64::new(0)),
+    };
+    let body = serde_json::json!({"id":"fixture","command":{"type":"request_quit"}}).to_string();
+    let received = Instant::now();
+    actor
+        .send(crate::bridge::parse_request(&body).unwrap(), received)
+        .unwrap();
+    let work = receive.try_recv().unwrap();
+    assert_eq!(
+        work.expires.duration_since(received),
+        Duration::from_secs(119)
+    );
+}
