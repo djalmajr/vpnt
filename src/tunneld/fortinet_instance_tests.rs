@@ -1900,14 +1900,18 @@ impl io::Write for Journal {
 #[test]
 fn the_instance_journals_only_fixed_client_states_once() {
     let scratch = Scratch::new();
-    // The same recognized pppd line on both pipes and twice on one of them, and
-    // an unknown line carrying an address on each.
+    // The same recognized pppd line on both pipes and twice on one of them, the
+    // new fixed IPCP marker twice on stderr (and once with a tail, which is
+    // not recognized), and an unknown line carrying an address on each.
     let body = r#"
 print("Peer refused to agree to his IP address", file=sys.stderr, flush=True)
 print("Peer refused to agree to his IP address", file=sys.stderr, flush=True)
 print("Peer refused to agree to his IP address", flush=True)
 print("rcvd address 10.20.30.40 for alice", file=sys.stderr, flush=True)
 print("INFO:   Got addresses: [10.20.30.41]", flush=True)
+print("INFO:   IPCP request sent by local PPP.", file=sys.stderr, flush=True)
+print("INFO:   IPCP request sent by local PPP.", file=sys.stderr, flush=True)
+print("INFO:   IPCP request sent by local PPP. alice", flush=True)
 put("done", {})
 idle()
 "#;
@@ -1926,7 +1930,8 @@ idle()
     assert_eq!(instance.join().unwrap().reason, Reason::Stop);
     assert_eq!(
         String::from_utf8(journal.0.lock().unwrap().clone()).unwrap(),
-        "vpnt-tunneld: fortinet client: Peer refused to agree to his IP address\n"
+        "vpnt-tunneld: fortinet client: Peer refused to agree to his IP address\n\
+         vpnt-tunneld: fortinet client: Local PPP started IPCP.\n"
     );
     // The journal is the only new destination: nothing of it reaches the writer.
     let wire = serde_json::to_string(&events).unwrap();

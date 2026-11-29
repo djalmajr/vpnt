@@ -21,6 +21,7 @@ import os
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -28,6 +29,7 @@ import time
 
 HOLD = 4.0  # longest wait for one frame to reach the pty, in seconds
 REFUSED_HOLD = 2.0  # how long a refused frame may still be forwarded, in seconds
+LOCAL_IPCP_MARKER = "INFO:   IPCP request sent by local PPP."
 
 # Gateway-to-client PPP frames, starting at the PPP Protocol field.
 LCP_A = bytes.fromhex("c021 01 01 0004")
@@ -152,13 +154,22 @@ def fcs16(data):
     return fcs ^ 0xffff
 
 # The client lets nothing through to pppd until pppd has spoken first, as a
-# real pppd does with its LCP Configure-Request.
-hello = bytes.fromhex("ff03 c021 01 01 0004")
-hello += fcs16(hello).to_bytes(2, "little")
+# real pppd does with its LCP Configure-Request. The hello can be overridden per
+# case with a <dir>/hello.hex file (one packet per line);
+# the default stays the LCP hello.
+hello_file = os.path.join(directory, "hello.hex")
+if os.path.exists(hello_file):
+    with open(hello_file) as fh:
+        hello_frames = [bytes.fromhex(line) for line in fh]
+else:
+    hello_frames = [bytes.fromhex("ff03 c021 01 01 0004")]
 wire = bytearray(b"\x7e")
-for byte in hello:
-    wire += bytes([0x7d, byte ^ 0x20]) if byte < 0x20 or byte in (0x7d, 0x7e) else bytes([byte])
-os.write(1, bytes(wire) + b"\x7e")
+for frame in hello_frames:
+    frame += fcs16(frame).to_bytes(2, "little")
+    for byte in frame:
+        wire += bytes([0x7d, byte ^ 0x20]) if byte < 0x20 or byte in (0x7d, 0x7e) else bytes([byte])
+    wire.append(0x7e)
+os.write(1, wire)
 
 pending = bytearray()
 while True:
@@ -189,7 +200,7 @@ def delivered(directory):
 class Gateway(threading.Thread):
     """A loopback TLS gateway that logs the client in and then sends frames."""
 
-    def __init__(self, cert, key, directory, frames, expected):
+    def __init__(self, cert, key, directory, frames, expected, expected_from_ppp=()):
         super().__init__(daemon=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -197,6 +208,7 @@ class Gateway(threading.Thread):
         self.directory = directory
         self.frames = frames
         self.expected = expected
+        self.expected_from_ppp = expected_from_ppp
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", 0))
@@ -280,12 +292,33 @@ class Gateway(threading.Thread):
         except (OSError, ssl.SSLError):
             return True
 
+    @staticmethod
+    def frame_on_wire(frame):
+        return struct.pack(">HHH", len(frame) + 6, 0x5050, len(frame)) + frame
+
     def tunnel(self, conn):
+        if self.expected_from_ppp:
+            expected = b"".join(self.frame_on_wire(frame) for frame in self.expected_from_ppp)
+            received = bytearray()
+            deadline = time.monotonic() + HOLD
+            try:
+                while len(received) < len(expected):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    conn.settimeout(remaining)
+                    chunk = conn.recv(len(expected) - len(received))
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+            except (OSError, ssl.SSLError):
+                pass
+            if received != expected:
+                self.notes.append("local PPP requests did not both reach the loopback gateway")
+            return
         count = 0
         for frame in self.frames:
-            size = len(frame)
-            conn.sendall(bytes([(size + 6) >> 8, (size + 6) & 0xff, 0x50, 0x50,
-                                size >> 8, size & 0xff]) + frame)
+            conn.sendall(self.frame_on_wire(frame))
             if count < len(self.expected) and frame.hex() == self.expected[count]:
                 count += 1
                 deadline = time.monotonic() + HOLD
@@ -352,10 +385,13 @@ def main():
         print("%s %s%s" % ("PASS" if ok else "FAIL", label,
                            ": " + detail if detail else ""))
 
-    def start(name, frames, expected):
+    def start(name, frames, expected, local_requests=()):
         directory = os.path.join(work, name)
         os.makedirs(directory)
-        gateway = Gateway(cert, key, directory, frames, [f.hex() for f in expected])
+        if local_requests:
+            with open(os.path.join(directory, "hello.hex"), "w") as hello_file:
+                hello_file.writelines("ff03" + frame.hex() + "\n" for frame in local_requests)
+        gateway = Gateway(cert, key, directory, frames, [f.hex() for f in expected], local_requests)
         gateway.start()
         return directory, gateway
 
@@ -367,7 +403,11 @@ def main():
         want = [f.hex() for f in expected]
         log = client_log(directory)
         rejected = "IPCP rejected by the Fortinet local IPv4 policy" in log
+        # The default hello is LCP, so the marker must not appear.
+        marker = log.splitlines().count(LOCAL_IPCP_MARKER)
         problems = []
+        if marker:
+            problems.append("marker logged on LCP-only traffic (%d time(s))" % marker)
         if code is None:
             problems.append("client timed out")
         if got != want:
@@ -402,6 +442,29 @@ def main():
     verdict(code not in (None, 0) and not started and not delivered(directory),
             "no approved scope: pppd is never started",
             "exit=%s pppd_started=%s frames=%s" % (code, started, delivered(directory)))
+
+    # VPT-50: the marker is the fixed line the client prints when the local PPP
+    # first hands the gateway an IPCP Configure-Request. The default LCP-hello
+    # case above proves absence. Wait until both copies of a normal request
+    # with CI_ADDR reach the loopback gateway before ending this case.
+    request = bytes.fromhex("8021 01 01 000a 0306 0a630002")
+    directory, gateway = start(
+        "local-ipcp-req", [], [], local_requests=(request, request))
+    code = run_client(binary, as_root, directory, gateway.port, pin, scope)
+    gateway.stop()
+    log = client_log(directory)
+    marker = log.splitlines().count(LOCAL_IPCP_MARKER)
+    problems = []
+    if code is None:
+        problems.append("client timed out")
+    if marker != 1:
+        problems.append("marker logged %d time(s), expected exactly 1" % marker)
+    if code == DENIED_EXIT:
+        problems.append("the attempt was denied (exit=%s)" % code)
+    problems += gateway.notes
+    verdict(not problems,
+            "local IPCP request is logged exactly once",
+            "marker=%d exit=%s" % (marker, code))
 
     print("failures=%d" % failures)
     return 1 if failures else 0

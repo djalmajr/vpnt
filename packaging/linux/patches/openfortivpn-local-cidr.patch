@@ -30,6 +30,38 @@ diff --git a/src/config.h b/src/config.h
 diff --git a/src/io.c b/src/io.c
 --- a/src/io.c
 +++ b/src/io.c
+@@ -187,6 +187,7 @@
+ 	struct tunnel *tunnel = (struct tunnel *) arg;
+ 	uint8_t buf[PKT_BUF_SZ];
+ 	int first_time = 1;
++	int ipcp_logged = 0;
+ 	off_t off_r, off_w;
+ 	fd_set read_fd;
+ 
+@@ -262,6 +263,23 @@
+ 			packet = repacket;
+ 			packet->len = pktsize;
+ 
++			/*
++			 * VPT-50: one fixed line per local instance, when the local PPP
++			 * first hands the gateway an IPCP Configure-Request. Observed after the
++			 * validated HDLC decode and before the packet is queued for the gateway:
++			 * it never decides the forwarding below, and it copies no frame, address,
++			 * identifier, unit, path or clock.
++			 */
++			if (!ipcp_logged && packet->len >= 6
++			    && pkt_data(packet)[0] == 0x80
++			    && pkt_data(packet)[1] == 0x21
++			    && pkt_data(packet)[2] == 0x01
++			    && (pkt_data(packet)[4] << 8 | pkt_data(packet)[5])
++			       == (size_t)packet->len - 2) {
++				ipcp_logged = 1;
++				log_info("IPCP request sent by local PPP.\n");
++			}
++
+ 			log_debug("%s ---> gateway (%lu bytes)\n", PPP_DAEMON,
+ 			          packet->len);
+ #if HAVE_USR_SBIN_PPPD
 @@ -365,42 +365,6 @@
  	return NULL;
  }
