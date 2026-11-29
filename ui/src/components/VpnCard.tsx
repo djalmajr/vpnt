@@ -1,8 +1,18 @@
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import type { MessageKey } from "../i18n";
 import { active, type VpnView } from "../model";
 import type { Navigate, Run } from "../navigation";
 import { Icon, Notice, type T } from "./common";
+
+// Failure codes the Linux backend reports for a dropped attempt; in dropped
+// state they replace the generic reason and keep everything else.
+const LINUX_DROPPED_CODES = new Set([
+  "policy_reapproval_required",
+  "fortinet_local_address_denied",
+  "tunnel_lease_present",
+  "fortinet_route_conflict",
+]);
 
 function VerifyCleanup({
   id,
@@ -53,6 +63,7 @@ export function VpnCard({
   secrets,
   dismissed = false,
   dismiss,
+  otherConnectedName,
 }: {
   vpn: VpnView;
   t: T;
@@ -61,6 +72,9 @@ export function VpnCard({
   secrets: () => void;
   dismissed?: boolean;
   dismiss?: () => void;
+  // Name of the one other IPsec/SSL profile connected in this snapshot;
+  // renders only when a single candidate proves the identity of the other VPN.
+  otherConnectedName?: string;
 }) {
   const { profile, cleaning } = vpn;
   const isOvpn = profile.kind === "ovpn";
@@ -124,24 +138,48 @@ export function VpnCard({
               state === "reconnecting"
             ? "primary-text"
             : "muted";
-  const hint =
-    state === "cleanup_unconfirmed"
-      ? "cleanupUnconfirmedHint"
-      : state === "unresponsive"
-        ? "staleHint"
-        : state === "dropped"
-          ? vpn.failure && vpn.failure.step !== "health"
-            ? "failedAtHint"
-            : "droppedHint"
-          : state === "credentials_rejected"
-            ? isOvpn
-              ? "ovpnRejected"
-              : "credentialsHint"
-            : state === "gateway_timeout"
-              ? "timeoutHint"
-              : state === "missing_program"
-                ? "programHint"
-                : null;
+  const linuxCode =
+    state === "dropped" &&
+    vpn.failure &&
+    LINUX_DROPPED_CODES.has(vpn.failure.code)
+      ? vpn.failure.code
+      : undefined;
+  const hint: MessageKey | null =
+    linuxCode === "policy_reapproval_required"
+      ? "reaprovalHint"
+      : linuxCode === "fortinet_local_address_denied"
+        ? "addressDeniedHint"
+        : linuxCode === "tunnel_lease_present"
+          ? otherConnectedName
+            ? "leaseConnectedHint"
+            : "leaseHint"
+          : linuxCode === "fortinet_route_conflict"
+            ? "routeConflictHint"
+            : state === "cleanup_unconfirmed"
+              ? "cleanupUnconfirmedHint"
+              : state === "unresponsive"
+                ? "staleHint"
+                : state === "dropped"
+                  ? vpn.failure && vpn.failure.step !== "health"
+                    ? "failedAtHint"
+                    : "droppedHint"
+                  : state === "credentials_rejected"
+                    ? isOvpn
+                      ? "ovpnRejected"
+                      : "credentialsHint"
+                    : state === "gateway_timeout"
+                      ? "timeoutHint"
+                      : state === "missing_program"
+                        ? "programHint"
+                        : null;
+  const hintValues: Record<string, string | number> =
+    linuxCode === "tunnel_lease_present" && otherConnectedName
+      ? { name: otherConnectedName }
+      : linuxCode
+        ? {}
+        : vpn.failure
+          ? { step: t(`step.${vpn.failure.step}`) }
+          : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {
@@ -177,7 +215,7 @@ export function VpnCard({
               aria-disabled={
                 dismissed && dismissible && disabled ? true : undefined
               }
-              aria-label={`${profile.name}: ${t(`state.${state}`)}`}
+              aria-label={`${profile.name}: ${t(`state.${statusState}`)}`}
               aria-pressed={on}
               className={`switch ${on ? "on" : ""} ${busy || disabled ? "dim" : ""}`}
             >
@@ -239,9 +277,12 @@ export function VpnCard({
             <strong>{t("state.cleanup_unconfirmed")}</strong>
           )}
           <p>
-            {t(
-              hint,
-              vpn.failure ? { step: t(`step.${vpn.failure.step}`) } : {},
+            {t(hint, hintValues)}
+            {linuxCode === "policy_reapproval_required" && (
+              <>
+                <br />
+                <code>{t("reaprovalCommand")}</code>
+              </>
             )}
           </p>
           {cleaning && (

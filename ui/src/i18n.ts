@@ -226,6 +226,17 @@ const en = {
     "The tunnel appears connected, but traffic is not getting through.",
   droppedHint: "The connection dropped.",
   failedAtHint: "Could not connect: failed at {step}. See the Log.",
+  reaprovalHint:
+    "This profile's policy needs an approved local IPv4 range. Run in a terminal",
+  reaprovalCommand:
+    "vpnt tunnel-policy <id> --fortinet-local-cidr <range> | sudo /usr/lib/vpnt/vpnt-tunneld policy apply",
+  addressDeniedHint:
+    "The gateway assigned an address outside the approved range. Verify the new local range and approve the policy again.",
+  leaseHint:
+    "Another tunnel holds the reservation. Linux supports one tunnel at a time.",
+  leaseConnectedHint: "{name} is connected. Disconnect it before trying again.",
+  routeConflictHint:
+    "A VPN route or DNS server conflicts with a local network. Check the routes for the VPN, LAN, Wi-Fi or containers.",
   "step.profile": "profile",
   "step.runtime": "VPN component",
   "step.egress": "outgoing network",
@@ -487,6 +498,18 @@ const pt: Record<MessageKey, string> = {
   staleHint: "O túnel parece ligado, mas nada passa por ele.",
   droppedHint: "A conexão caiu.",
   failedAtHint: "Não foi possível ligar: falhou em {step}. Veja o Log.",
+  reaprovalHint:
+    "A política deste perfil precisa de uma faixa IPv4 local aprovada. Rode no terminal",
+  reaprovalCommand:
+    "vpnt tunnel-policy <id> --fortinet-local-cidr <faixa> | sudo /usr/lib/vpnt/vpnt-tunneld policy apply",
+  addressDeniedHint:
+    "O gateway atribuiu um endereço fora da faixa aprovada. Confira a nova faixa local e aprove a política novamente.",
+  leaseHint:
+    "Outro túnel já ocupa a reserva. O Linux permite um túnel por vez.",
+  leaseConnectedHint:
+    "A VPN {name} está ligada. Desconecte-a antes de tentar novamente.",
+  routeConflictHint:
+    "Uma rota ou um servidor DNS da VPN conflita com uma rede local. Confira as rotas da VPN, da LAN, do Wi-Fi ou de contêineres.",
   "step.profile": "perfil",
   "step.runtime": "componente da VPN",
   "step.egress": "rede de saída",
