@@ -8,6 +8,7 @@
 //! Selection is pure and exhaustively tested; only [`Controller`] touches
 //! AppKit.
 
+use super::dismissed::{self, Dismissed};
 use crate::model::{Snapshot, VpnKind};
 use crate::session::ConnectionState;
 use objc2::MainThreadMarker;
@@ -15,6 +16,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSCellImagePosition, NSImage, NSStatusBarButton, NSStatusItem};
 use objc2_foundation::{NSSize, NSString};
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use tray_icon::TrayIcon as Tray;
 
 #[cfg(test)]
@@ -85,7 +87,15 @@ const BOTH: u8 = IPSEC | SSL;
 /// `error` marks a failed reply. It always wins, even when the reply also
 /// carries a snapshot: a failed request never proves a tunnel, so the tray must
 /// not keep showing a closed lock from a possibly stale state.
-pub(crate) fn icon_for(snapshot: Option<&Snapshot>, error: bool) -> Icon {
+///
+/// `dismissed` is the set of notices the owner closed: a profile whose notice
+/// is closed (identity still matching) reads as off — it is not attention and
+/// it proves no tunnel.
+pub(crate) fn icon_for(
+    snapshot: Option<&Snapshot>,
+    error: bool,
+    dismissed: &HashMap<String, Dismissed>,
+) -> Icon {
     if error {
         return Icon::Warning;
     }
@@ -106,6 +116,9 @@ pub(crate) fn icon_for(snapshot: Option<&Snapshot>, error: bool) -> Icon {
     }
     let mut kinds = 0_u8;
     for view in &snapshot.vpns {
+        if dismissed::closed(dismissed, view) {
+            continue;
+        }
         match view.state {
             // Only a connected state is a verified tunnel.
             ConnectionState::Connected => {
@@ -182,8 +195,13 @@ impl Controller {
     }
 
     /// Applies the icon the reply proves. An error reply shows attention.
-    pub(crate) fn show(&mut self, snapshot: Option<&Snapshot>, error: bool) -> Result<(), Error> {
-        self.apply(icon_for(snapshot, error))
+    pub(crate) fn show(
+        &mut self,
+        snapshot: Option<&Snapshot>,
+        error: bool,
+        dismissed: &HashMap<String, Dismissed>,
+    ) -> Result<(), Error> {
+        self.apply(icon_for(snapshot, error, dismissed))
     }
 
     fn apply(&mut self, next: Icon) -> Result<(), Error> {

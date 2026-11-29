@@ -3,11 +3,17 @@
 //! here. The AppKit test resolves the symbols creation preloads; it creates no
 //! status item, launches no app and captures no screen.
 
+use super::dismissed::{Dismissed, is_dismissible};
 use super::{Icon, icon_for};
 use crate::model::{Profile, Snapshot, VpnKind, VpnView};
 use crate::preferences::Preferences;
 use crate::session::ConnectionState;
 use objc2_foundation::NSSize;
+use std::collections::HashMap;
+
+fn icon_without_dismissals(snapshot: Option<&Snapshot>, error: bool) -> Icon {
+    icon_for(snapshot, error, &HashMap::new())
+}
 
 const INSTALLED: &str = "installed";
 
@@ -30,6 +36,15 @@ fn profile(id: &str, kind: VpnKind) -> Profile {
 }
 
 fn view(id: &str, kind: VpnKind, state: ConnectionState) -> VpnView {
+    view_with_log(id, kind, state, Vec::new())
+}
+
+fn view_with_log(
+    id: &str,
+    kind: VpnKind,
+    state: ConnectionState,
+    log: Vec<(u64, ConnectionState)>,
+) -> VpnView {
     VpnView {
         cleaning: false,
         cleanup_verifying: false,
@@ -38,7 +53,14 @@ fn view(id: &str, kind: VpnKind, state: ConnectionState) -> VpnView {
         failure: None,
         has_password: true,
         has_psk: kind == VpnKind::Ipsec,
-        log: Vec::new(),
+        log: log
+            .into_iter()
+            .map(|(timestamp, state)| crate::model::LogEntry {
+                timestamp,
+                state,
+                failure: None,
+            })
+            .collect(),
     }
 }
 
@@ -63,7 +85,7 @@ const SSL: VpnKind = VpnKind::Ssl;
 
 #[test]
 fn no_snapshot_yet_is_the_open_lock() {
-    assert_eq!(icon_for(None, false), Icon::Open);
+    assert_eq!(icon_without_dismissals(None, false), Icon::Open);
 }
 
 #[test]
@@ -71,8 +93,11 @@ fn a_failed_reply_never_keeps_a_closed_lock() {
     // A reply that carries an error must show attention even if it also carries
     // a snapshot that says "connected": a failed request proves nothing.
     let connected = ready(vec![view("a", IPSEC, ConnectionState::Connected)]);
-    assert_eq!(icon_for(Some(&connected), true), Icon::Warning);
-    assert_eq!(icon_for(None, true), Icon::Warning);
+    assert_eq!(
+        icon_without_dismissals(Some(&connected), true),
+        Icon::Warning
+    );
+    assert_eq!(icon_without_dismissals(None, true), Icon::Warning);
 }
 
 #[test]
@@ -98,7 +123,7 @@ fn every_connection_state_has_one_expected_icon() {
     for (state, expected) in table {
         let snapshot = ready(vec![view("a", IPSEC, state)]);
         assert_eq!(
-            icon_for(Some(&snapshot), false),
+            icon_without_dismissals(Some(&snapshot), false),
             expected,
             "state {state:?} must read as {expected:?}"
         );
@@ -108,9 +133,9 @@ fn every_connection_state_has_one_expected_icon() {
 #[test]
 fn each_kind_alone_keeps_its_own_symbol() {
     let ipsec = ready(vec![view("a", IPSEC, ConnectionState::Connected)]);
-    assert_eq!(icon_for(Some(&ipsec), false), Icon::Ipsec);
+    assert_eq!(icon_without_dismissals(Some(&ipsec), false), Icon::Ipsec);
     let ssl = ready(vec![view("b", SSL, ConnectionState::Connected)]);
-    assert_eq!(icon_for(Some(&ssl), false), Icon::Ssl);
+    assert_eq!(icon_without_dismissals(Some(&ssl), false), Icon::Ssl);
 }
 
 #[test]
@@ -119,31 +144,34 @@ fn several_profiles_of_one_kind_keep_that_kind_symbol() {
         view("a", IPSEC, ConnectionState::Connected),
         view("b", IPSEC, ConnectionState::Connected),
     ]);
-    assert_eq!(icon_for(Some(&ipsec), false), Icon::Ipsec);
+    assert_eq!(icon_without_dismissals(Some(&ipsec), false), Icon::Ipsec);
     let ssl = ready(vec![
         view("a", SSL, ConnectionState::Connected),
         view("b", SSL, ConnectionState::Connected),
     ]);
-    assert_eq!(icon_for(Some(&ssl), false), Icon::Ssl);
+    assert_eq!(icon_without_dismissals(Some(&ssl), false), Icon::Ssl);
 }
 
 #[test]
 fn a_connected_openvpn_is_a_verified_tls_tunnel() {
     use ConnectionState::{Connected, Off};
     let alone = ready(vec![view("ovpn", VpnKind::Ovpn, Connected)]);
-    assert_eq!(icon_for(Some(&alone), false), Icon::Ssl);
+    assert_eq!(icon_without_dismissals(Some(&alone), false), Icon::Ssl);
     let with_ssl = ready(vec![
         view("ovpn", VpnKind::Ovpn, Connected),
         view("ssl", VpnKind::Ssl, Connected),
     ]);
-    assert_eq!(icon_for(Some(&with_ssl), false), Icon::Ssl);
+    assert_eq!(icon_without_dismissals(Some(&with_ssl), false), Icon::Ssl);
     let with_ipsec = ready(vec![
         view("ovpn", VpnKind::Ovpn, Connected),
         view("ipsec", VpnKind::Ipsec, Connected),
     ]);
-    assert_eq!(icon_for(Some(&with_ipsec), false), Icon::Both);
+    assert_eq!(
+        icon_without_dismissals(Some(&with_ipsec), false),
+        Icon::Both
+    );
     let off = ready(vec![view("ovpn", VpnKind::Ovpn, Off)]);
-    assert_eq!(icon_for(Some(&off), false), Icon::Open);
+    assert_eq!(icon_without_dismissals(Some(&off), false), Icon::Open);
 }
 
 #[test]
@@ -152,8 +180,11 @@ fn all_profiles_off_is_the_open_lock() {
         view("a", IPSEC, ConnectionState::Off),
         view("b", SSL, ConnectionState::Off),
     ]);
-    assert_eq!(icon_for(Some(&snapshot), false), Icon::Open);
-    assert_eq!(icon_for(Some(&ready(Vec::new())), false), Icon::Open);
+    assert_eq!(icon_without_dismissals(Some(&snapshot), false), Icon::Open);
+    assert_eq!(
+        icon_without_dismissals(Some(&ready(Vec::new())), false),
+        Icon::Open
+    );
 }
 
 #[test]
@@ -162,7 +193,7 @@ fn both_kinds_connected_use_the_stack() {
         view("a", IPSEC, ConnectionState::Connected),
         view("b", SSL, ConnectionState::Connected),
     ]);
-    assert_eq!(icon_for(Some(&snapshot), false), Icon::Both);
+    assert_eq!(icon_without_dismissals(Some(&snapshot), false), Icon::Both);
 }
 
 #[test]
@@ -171,20 +202,26 @@ fn attention_outranks_a_connected_profile() {
         view("a", IPSEC, ConnectionState::Connected),
         view("b", SSL, ConnectionState::Unresponsive),
     ]);
-    assert_eq!(icon_for(Some(&mixed), false), Icon::Warning);
+    assert_eq!(icon_without_dismissals(Some(&mixed), false), Icon::Warning);
     // Even the kind that is still up does not get a closed lock.
     let connected_first = ready(vec![
         view("a", SSL, ConnectionState::Connected),
         view("b", IPSEC, ConnectionState::Dropped),
     ]);
-    assert_eq!(icon_for(Some(&connected_first), false), Icon::Warning);
+    assert_eq!(
+        icon_without_dismissals(Some(&connected_first), false),
+        Icon::Warning
+    );
     // Work in progress on another profile is not attention: the verified kind
     // keeps its lock and the one still connecting adds nothing.
     let in_progress = ready(vec![
         view("a", SSL, ConnectionState::Connected),
         view("b", IPSEC, ConnectionState::Connecting),
     ]);
-    assert_eq!(icon_for(Some(&in_progress), false), Icon::Ssl);
+    assert_eq!(
+        icon_without_dismissals(Some(&in_progress), false),
+        Icon::Ssl
+    );
 }
 
 #[test]
@@ -196,20 +233,26 @@ fn only_the_installed_helper_marker_closes_the_lock() {
             vec![view("a", IPSEC, ConnectionState::Connected)],
         );
         assert_eq!(
-            icon_for(Some(&snapshot), false),
+            icon_without_dismissals(Some(&snapshot), false),
             Icon::Warning,
             "helper marker {marker:?} is not proof of an installed helper"
         );
     }
     let installed = ready(vec![view("a", IPSEC, ConnectionState::Connected)]);
-    assert_eq!(icon_for(Some(&installed), false), Icon::Ipsec);
+    assert_eq!(
+        icon_without_dismissals(Some(&installed), false),
+        Icon::Ipsec
+    );
 }
 
 #[test]
 fn a_component_operation_requires_attention() {
     let mut snapshot = ready(vec![view("a", IPSEC, ConnectionState::Connected)]);
     snapshot.component_operation = Some("install");
-    assert_eq!(icon_for(Some(&snapshot), false), Icon::Warning);
+    assert_eq!(
+        icon_without_dismissals(Some(&snapshot), false),
+        Icon::Warning
+    );
 }
 
 #[test]
@@ -228,7 +271,7 @@ fn a_demonstration_always_shows_the_open_lock() {
             ],
         );
         assert_eq!(
-            icon_for(Some(&snapshot), false),
+            icon_without_dismissals(Some(&snapshot), false),
             Icon::Open,
             "demo state {state:?} must never look like a real tunnel"
         );
@@ -240,7 +283,7 @@ fn a_demonstration_always_shows_the_open_lock() {
         "missing",
         vec![view("a", IPSEC, ConnectionState::Connected)],
     );
-    assert_eq!(icon_for(Some(&demo), false), Icon::Open);
+    assert_eq!(icon_without_dismissals(Some(&demo), false), Icon::Open);
 }
 
 #[test]
@@ -269,6 +312,88 @@ fn every_icon_names_a_distinct_symbol() {
     assert_eq!(Icon::Ssl.symbol(), "lock.fill");
     assert_eq!(Icon::Both.symbol(), "lock.square.stack.fill");
     assert_eq!(Icon::Warning.symbol(), "exclamationmark.triangle.fill");
+}
+
+fn dismissed_entry(state: ConnectionState, log_len: u32, last_timestamp: Option<u64>) -> Dismissed {
+    Dismissed {
+        state,
+        log_len,
+        last_timestamp,
+    }
+}
+
+#[test]
+fn a_matching_close_masks_the_dropped_profile() {
+    // A closed dropped notice reads as Off: no triangle, no tunnel.
+    let snapshot = ready(vec![view("a", IPSEC, ConnectionState::Dropped)]);
+    let mut entries = HashMap::new();
+    entries.insert(
+        "a".to_owned(),
+        dismissed_entry(ConnectionState::Dropped, 0, None),
+    );
+    assert_eq!(icon_for(Some(&snapshot), false, &entries), Icon::Open);
+}
+
+#[test]
+fn a_close_with_a_stale_identity_is_ignored() {
+    // The stored close names a shorter log: it does not match this view.
+    let snapshot = ready(vec![view_with_log(
+        "a",
+        IPSEC,
+        ConnectionState::Dropped,
+        vec![(1, ConnectionState::Dropped), (2, ConnectionState::Dropped)],
+    )]);
+    let mut entries = HashMap::new();
+    entries.insert(
+        "a".to_owned(),
+        dismissed_entry(ConnectionState::Dropped, 1, Some(1)),
+    );
+    assert_eq!(icon_for(Some(&snapshot), false, &entries), Icon::Warning);
+
+    // The matching entry masks it instead.
+    entries.insert(
+        "a".to_owned(),
+        dismissed_entry(ConnectionState::Dropped, 2, Some(2)),
+    );
+    assert_eq!(icon_for(Some(&snapshot), false, &entries), Icon::Open);
+}
+
+#[test]
+fn a_dismissed_profile_does_not_count_as_a_tunnel() {
+    // A connected IPsec profile and a closed SSL notice: only the connected
+    // one may close the lock.
+    let snapshot = ready(vec![
+        view("a", IPSEC, ConnectionState::Connected),
+        view("b", SSL, ConnectionState::Dropped),
+    ]);
+    let mut entries = HashMap::new();
+    entries.insert(
+        "b".to_owned(),
+        dismissed_entry(ConnectionState::Dropped, 0, None),
+    );
+    assert_eq!(icon_for(Some(&snapshot), false, &entries), Icon::Ipsec);
+}
+
+#[test]
+fn only_dismissible_states_are_closed_by_a_notice() {
+    // The same set the card may dismiss: dropped, credentials_rejected,
+    // gateway_timeout and missing_program, no other state.
+    for state in [
+        ConnectionState::Dropped,
+        ConnectionState::CredentialsRejected,
+        ConnectionState::GatewayTimeout,
+        ConnectionState::MissingProgram,
+    ] {
+        assert!(is_dismissible(state), "{state:?} is dismissible");
+    }
+    for state in [
+        ConnectionState::Unresponsive,
+        ConnectionState::CleanupUnconfirmed,
+        ConnectionState::Off,
+        ConnectionState::Connected,
+    ] {
+        assert!(!is_dismissible(state), "{state:?} is not dismissible");
+    }
 }
 
 /// Resolves every symbol the selector can produce through the production
