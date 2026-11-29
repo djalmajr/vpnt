@@ -1,5 +1,5 @@
 use crate::{
-    model::{Profile, Snapshot},
+    model::{Profile, Snapshot, valid_profile_id},
     preferences::Preferences,
     secrets::Secret,
     session::ConnectionState,
@@ -74,6 +74,13 @@ pub enum Command {
     Hide {},
     OpenProject {},
     Quit {},
+    /// The typed quit contract: the absence of `confirmed_ids` asks the app
+    /// for the current selection, the presence returns the exact ids of the
+    /// dialog. The broker owns the selection and duplicate comparison.
+    RequestQuit {
+        #[serde(default)]
+        confirmed_ids: Option<Vec<String>>,
+    },
     Resize {
         height: u32,
     },
@@ -83,6 +90,25 @@ pub enum Command {
         log_len: u32,
         last_timestamp: Option<u64>,
     },
+}
+
+/// The typed quit outcome carried by a confirmation or finalization reply.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuitResult {
+    /// The selection must be confirmed before any change is requested.
+    Confirm { targets: Vec<QuitTargetView> },
+    /// The teardown finished: the app is finalizing.
+    Exit {},
+}
+
+/// One session the quit would disconnect — the same id and name the broker
+/// reports, as the dialog shows them.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuitTargetView {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -98,6 +124,8 @@ pub struct Reply {
     pub certificates: Option<Vec<CertificateView>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quit: Option<QuitResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -140,6 +168,43 @@ impl Reply {
             Err(error) => Self::error(id, error),
         }
     }
+
+    /// The confirmation reply: the current selection, and the normal snapshot.
+    pub fn confirm_quit(id: String, snapshot: Snapshot, targets: Vec<QuitTargetView>) -> Self {
+        Self {
+            id,
+            snapshot: Some(snapshot),
+            quit: Some(QuitResult::Confirm { targets }),
+            ..Self::default()
+        }
+    }
+
+    /// The finalization reply: the normal snapshot, and the typed exit mark.
+    pub fn exit_quit(id: String, snapshot: Snapshot) -> Self {
+        Self {
+            id,
+            snapshot: Some(snapshot),
+            quit: Some(QuitResult::Exit {}),
+            ..Self::default()
+        }
+    }
+}
+
+/// The legacy close request, preserved while the WebView still calls the
+/// previous contract: its arrival ends the host immediately. The typed
+/// request never does -- the close is authorized only by the actor's reply.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
+pub(crate) fn legacy_close_requested(command: &Command) -> bool {
+    matches!(command, Command::Quit {})
+}
+
+/// The only reply-borne mark that authorizes the host to close: the typed exit,
+/// never carried with an error. Any other reply -- the common result of any
+/// action, a confirmation with targets, an error or a metadata answer --
+/// leaves the host running.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
+pub(crate) fn exit_authorized(reply: &Reply) -> bool {
+    reply.error.is_none() && matches!(reply.quit, Some(QuitResult::Exit {}))
 }
 
 pub fn parse_request(body: &str) -> Result<Request, &'static str> {
@@ -153,6 +218,13 @@ pub fn parse_request(body: &str) -> Result<Request, &'static str> {
             .id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("invalid_request");
+    }
+    if let Command::RequestQuit { confirmed_ids } = &request.command
+        && confirmed_ids
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| !valid_profile_id(id)))
     {
         return Err("invalid_request");
     }
@@ -202,6 +274,94 @@ mod explicit_intent_tests {
                 r#"{"id":"request-1","command":{"type":"connect","id":"one"},"extra":true}"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn parser_accepts_request_quit_with_and_without_confirmation() {
+        let unconfirmed =
+            parse_request(r#"{"id":"request-1","command":{"type":"request_quit"}}"#).unwrap();
+        let Command::RequestQuit { confirmed_ids } = unconfirmed.command else {
+            panic!("wrong typed command");
+        };
+        assert_eq!(confirmed_ids, None);
+        let confirmed = parse_request(
+            r#"{"id":"request-1","command":{"type":"request_quit","confirmed_ids":["one","two"]}}"#,
+        )
+        .unwrap();
+        let Command::RequestQuit {
+            confirmed_ids: Some(ids),
+        } = confirmed.command
+        else {
+            panic!("wrong typed command");
+        };
+        assert_eq!(ids, vec!["one".to_string(), "two".to_string()]);
+        // An empty confirmation list is a valid empty selection.
+        let empty = parse_request(
+            r#"{"id":"request-1","command":{"type":"request_quit","confirmed_ids":[]}}"#,
+        )
+        .unwrap();
+        let Command::RequestQuit {
+            confirmed_ids: Some(ids),
+        } = empty.command
+        else {
+            panic!("wrong typed command");
+        };
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn parser_rejects_invalid_request_quit_ids_and_extra_fields() {
+        let rejected = [
+            r#"{"type":"request_quit","confirmed_ids":["bad id"]}"#,
+            r#"{"type":"request_quit","confirmed_ids":["ok","bad id"]}"#,
+            r#"{"type":"request_quit","confirmed_ids":["ok"],"extra":true}"#,
+            r#"{"type":"request_quit","confirmedIds":["ok"]}"#,
+            r#"{"type":"request_quit","confirmed_ids":"one"}"#,
+        ];
+        for command in rejected {
+            assert!(
+                parse_request(&format!(r#"{{"id":"request-1","command":{command}}}"#)).is_err(),
+                "{command}"
+            );
+        }
+        assert!(
+            parse_request(
+                r#"{"id":"request-1","command":{"type":"request_quit","confirmed_ids":["ok"]},"extra":true}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn quit_replies_carry_typed_confirm_and_exit_with_snapshots() {
+        let snapshot = crate::app::App::demo().snapshot();
+        let targets = vec![QuitTargetView {
+            id: "one".to_string(),
+            name: "One".to_string(),
+        }];
+        let confirm = Reply::confirm_quit("request-1".to_string(), snapshot.clone(), targets);
+        let json = serde_json::to_value(&confirm).unwrap();
+        assert_eq!(json["snapshot"]["version"], snapshot.version);
+        assert_eq!(json["quit"]["type"], "confirm");
+        assert_eq!(json["quit"]["targets"][0]["id"], "one");
+        assert_eq!(json["quit"]["targets"][0]["name"], "One");
+        assert!(json["error"].is_null());
+        let exit = Reply::exit_quit("request-1".to_string(), snapshot.clone());
+        let json = serde_json::to_value(&exit).unwrap();
+        assert_eq!(json["quit"]["type"], "exit");
+        assert_eq!(json["snapshot"]["version"], snapshot.version);
+        // Legacy replies keep the same JSON shape: no quit key, no snapshot error.
+        let legacy = Reply::from_result(
+            "request-1".to_string(),
+            Ok(crate::app::App::demo().snapshot()),
+        );
+        assert!(serde_json::to_value(legacy).unwrap().get("quit").is_none());
+        assert!(
+            serde_json::to_value(Reply::error("request-1".to_string(), "backend_unavailable"))
+                .unwrap()
+                .get("quit")
+                .is_none()
         );
     }
 }
