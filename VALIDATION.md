@@ -12,6 +12,21 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 
+## PRs de release
+
+Para um PR de issue com base `release/*`, o workflow `Checks` registra no
+job `release-scope` os checks selecionados pelo diff. A seleção distingue
+a instância IPsec do Linux, a UI e o cliente OpenFortiVPN. Dependências
+compartilhadas ou caminhos fora desses escopos acionam a matriz completa
+de verificações automatizadas. O empacotamento Arch conserva os gatilhos
+dos arquivos que consome.
+
+Na revisão de um PR de release para `main`, reúna o CI completo no head
+do PR e o resultado da validação E2E manual do app instalado. Execute
+o roteiro de VPN real em um ambiente autorizado e registre o resultado
+junto do PR antes do merge. Se a validação encontrar uma falha, integre
+a correção por PR na release e valide o conjunto atualizado.
+
 ## Código do app
 
 Na raiz do repositório, após instalar as dependências da UI:
