@@ -301,6 +301,9 @@ fn run_with_exit<F: Factory>(
         return Err(ErrorCode::UntrustedConfiguration);
     }
     let profiles = metadata::map(profiles)?;
+    // Prime the diagnostic sink after uid and configuration validation,
+    // before the engine serves requests.
+    crate::diagnostic_sink::ENGINE.prepare(std::io::stderr);
     // The controller-wide preference; each slot starts from it and `Connect`
     // may set that generation's clock. `SetProbeInterval` updates the default
     // and every existing slot clock, so queued and live generations follow it.

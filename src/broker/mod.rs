@@ -123,6 +123,9 @@ impl<S: SecretStore> Broker<S> {
         Self::new(Some(client), secrets)
     }
     pub fn runtime(secrets: S) -> Self {
+        // Prepare the diagnostic sink before the broker fires the retry/resume
+        // path; record never spawns or allocates the queue.
+        diagnostic_sink::BROKER.prepare(std::io::stderr);
         Self::reconnecting(retry::Retry::runtime(), secrets)
     }
     pub fn with_preferences_host(mut self, host: Box<dyn crate::preferences::host::Host>) -> Self {

@@ -43,9 +43,14 @@ impl StderrSink {
         }
     }
 
-    fn record_with<W: Write>(&self, text: String, writer: impl FnOnce() -> W + Send + 'static) {
-        let Ok(mut queue) = self.queue.try_lock() else {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+    /// Create the queue and its writer during startup, before handling requests.
+    /// Serialize preparation with producers without waiting for the writer.
+    /// A spawn failure disables the sink.
+    pub(crate) fn prepare<W: Write + Send + 'static>(
+        &self,
+        writer: impl FnOnce() -> W + Send + 'static,
+    ) {
+        let Ok(mut queue) = self.queue.lock() else {
             return;
         };
         if matches!(*queue, Queue::Pending) {
@@ -61,6 +66,17 @@ impl StderrSink {
                 Queue::Disabled
             };
         }
+    }
+
+    /// Offers one line to the prepared sink. Never blocks the caller and
+    /// never creates anything: no queue allocation, no thread spawn, no join.
+    /// A line that cannot be admitted is lost; when a prepare is still
+    /// possible the loss is counted so a later admitted line reports it.
+    fn record_line(&self, text: String) {
+        let Ok(mut queue) = self.queue.try_lock() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         if let Queue::Active(sender) = &*queue {
             // Attach the count to the next admitted line, behind older entries.
             let dropped = self.dropped.swap(0, Ordering::Relaxed);
@@ -72,13 +88,15 @@ impl StderrSink {
                 }
                 Err(TrySendError::Disconnected(_)) => *queue = Queue::Disabled,
             }
+        } else if matches!(*queue, Queue::Pending) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
 impl Sink for &StderrSink {
     fn record(&mut self, line: String) {
-        self.record_with(line, io::stderr);
+        self.record_line(line);
     }
 }
 
@@ -144,17 +162,16 @@ mod tests {
         let (entered, started) = mpsc::channel();
         let (unblock, release) = mpsc::channel();
         let (output, lines) = mpsc::channel();
-        sink.record_with("first".into(), || BlockedWriter {
+        sink.prepare(|| BlockedWriter {
             entered: Some(entered),
             release,
             output,
         });
+        sink.record_line("first".into());
         started.recv_timeout(DEADLINE).unwrap();
 
         let enqueue = |line| {
-            sink.record_with(line, || -> BlockedWriter {
-                panic!("a second writer was started")
-            });
+            sink.record_line(line);
         };
         thread::scope(|scope| {
             let (done, completion) = mpsc::channel();
@@ -179,7 +196,7 @@ mod tests {
                 format!("{index}\n").as_bytes()
             );
         }
-        enqueue("after".into());
+        sink.record_line("after".into());
         assert_eq!(
             lines.recv_timeout(DEADLINE).unwrap(),
             format!("vpnt-helper: diagnostics: dropped={}\n", EVENTS - CAPACITY).as_bytes()
@@ -190,5 +207,36 @@ mod tests {
             lines.recv_timeout(DEADLINE),
             Err(RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn record_before_prepare_does_not_initialize_and_only_the_prepared_event_reaches() {
+        const DEADLINE: Duration = Duration::from_secs(1);
+        let sink = StderrSink::new("vpnt-helper");
+        sink.record_line("before".into());
+        assert!(matches!(*sink.queue.lock().unwrap(), Queue::Pending));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+
+        let (entered, started) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let (output, lines) = mpsc::channel();
+        sink.prepare(|| BlockedWriter {
+            entered: Some(entered),
+            release,
+            output,
+        });
+        // A repeated prepare must not recreate the writer.
+        sink.prepare(|| -> BlockedWriter { panic!("a second writer was started") });
+        sink.record_line("after".into());
+        started.recv_timeout(DEADLINE).unwrap();
+
+        unblock.send(()).unwrap();
+
+        assert_eq!(
+            lines.recv_timeout(DEADLINE).unwrap(),
+            b"vpnt-helper: diagnostics: dropped=1\n"
+        );
+        assert_eq!(lines.recv_timeout(DEADLINE).unwrap(), b"after\n");
+        drop(sink);
     }
 }
