@@ -528,25 +528,30 @@ fn reply_setup_statuses(
 // the v1 dialogue keeps stopping the session first and still answering a
 // queued command with the state obtained, and "quiet" (no event, including a
 // 0 ms probe with nothing pending) is distinct from a backend that ended.
-enum PollResult {
-    ClientReady,
-    BackendEnded { client_ready: bool },
-    Quiet,
+// A passive observer wake and a proof-completion wake ride along in the same
+// poll and never change the class of the outcome.
+struct PollOutcome {
+    client_ready: bool,
+    ended: bool,
+    observer_ready: bool,
+    observer_bad: bool,
+    completion_ready: bool,
 }
 
-impl PollResult {
+impl PollOutcome {
     fn ended(&self) -> bool {
-        matches!(self, PollResult::BackendEnded { .. })
+        self.ended
     }
 }
 
-fn classify_poll(client_ready: bool, ended: bool) -> PollResult {
-    if ended {
-        PollResult::BackendEnded { client_ready }
-    } else if client_ready {
-        PollResult::ClientReady
-    } else {
-        PollResult::Quiet
+fn classify_poll(client_ready: bool, ended: bool, observer: i16, completion: bool) -> PollOutcome {
+    let observer_bad = observer & (libc::POLLNVAL | libc::POLLERR | libc::POLLHUP) != 0;
+    PollOutcome {
+        client_ready,
+        ended,
+        observer_ready: !observer_bad && observer != 0,
+        observer_bad,
+        completion_ready: completion,
     }
 }
 
@@ -557,7 +562,7 @@ fn poll_session(
     session: &dyn Running,
     timeout: libc::c_int,
     retry_until: Option<Instant>,
-) -> io::Result<PollResult> {
+) -> io::Result<PollOutcome> {
     let mut fds = [
         libc::pollfd {
             fd: client.map_or(-1, AsRawFd::as_raw_fd),
@@ -576,13 +581,28 @@ fn poll_session(
             events: libc::POLLRDHUP,
             revents: 0,
         },
+        libc::pollfd {
+            fd: session
+                .watch_fd()
+                .map_or(-1, |observer| observer.as_raw_fd()),
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: session.completion_fd().map_or(-1, |c| c.as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
     loop {
         // SAFETY: poll updates the initialized array of live or ignored descriptors.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } >= 0 {
+            let observer = fds[3].revents;
             return Ok(classify_poll(
                 fds[0].revents != 0,
                 fds[1].revents != 0 || fds[2].revents != 0,
+                observer,
+                fds[4].revents != 0,
             ));
         }
         let error = io::Error::last_os_error();
@@ -597,35 +617,170 @@ pub(super) fn probe_session_ended(session: &dyn Running, deadline: Instant) -> i
     poll_session(None, session, 0, Some(deadline)).map(|result| result.ended())
 }
 
+/// The bound for the next poll: the idle window is absolute (private signals
+/// never renew it), and the fallback tick is absolute too — 8 s without a
+/// proof round, a plain 2 s re-check while a round is in flight. A poll that
+/// returns early never moves either deadline.
+fn poll_timeout(proof_pending: bool, idle_left: Duration, fallback_left: Duration) -> libc::c_int {
+    let timeout = if proof_pending {
+        idle_left.min(super::observer::PEND_RECHECK)
+    } else {
+        idle_left.min(fallback_left)
+    };
+    timeout.as_millis().min(i32::MAX as u128) as i32
+}
+
+/// Whether a fallback round may be launched now: only on the due tick, never
+/// on a wake carrying observation or completion work, never while a round is
+/// in flight, and never in the wake that processed a completion.
+fn fallback_launch_due(
+    tick_left: Duration,
+    proof_pending: bool,
+    completion_wake: bool,
+    observer_wake: bool,
+) -> bool {
+    tick_left.is_zero() && !proof_pending && !completion_wake && !observer_wake
+}
+
 /// Answer the client's commands for one admitted session. A stop, a closed
 /// client, a malformed command or a failed reply all end in the same teardown,
 /// which dropping the session runs when no stop already did.
 fn dialogue(
     stream: &UnixStream,
+    decoder: ServerDecoder,
+    session: Box<dyn Running + '_>,
+) -> Result<(), FrameError> {
+    dialogue_with_budget(
+        stream,
+        decoder,
+        session,
+        Duration::from_millis(SESSION_IDLE_MS as u64),
+        super::observer::QUIET_FALLBACK,
+    )
+}
+
+/// The v1 dialogue, with the idle budget explicit so tests can control it.
+/// The idle deadline is re-armed only by real, valid commands; ticks, watcher
+/// and worker wakes never extend it. Observation-driven requests are read
+/// after the client is serviced; a teardown after a wake or a failure writes
+/// no unsolicited final frame — the completion contract is the teardown
+/// itself, and the response contract is the reply to each command.
+fn dialogue_with_budget(
+    stream: &UnixStream,
     mut decoder: ServerDecoder,
     mut session: Box<dyn Running + '_>,
+    budget: Duration,
+    fallback_tick: Duration,
 ) -> Result<(), FrameError> {
+    let mut idle_deadline = Instant::now() + budget;
+    // The fallback tick is absolute: it is anchored when the dialogue starts
+    // and re-anchored only when a fallback round is launched or a completion
+    // is processed. Commands, polls and private wakes never move it.
+    let mut fallback_due = Instant::now() + fallback_tick;
+    let mut ended = matches!(
+        session.state(),
+        State::Stopped | State::CleanupPending | State::Stopping
+    );
     loop {
-        let result = poll_session(Some(stream), &*session, SESSION_IDLE_MS, None)?;
-        match result {
-            PollResult::ClientReady => {}
-            PollResult::BackendEnded { client_ready } => {
+        // Refresh the clock: the window, the idle deadline and the fallback
+        // tick are read from the freshest instant, even under heavy client
+        // traffic.
+        let now = Instant::now();
+        if now >= idle_deadline {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        if !ended && session.proof_window_expired(now) {
+            // Teardown without authorization and without an unsolicited frame.
+            session.stop();
+            return Ok(());
+        }
+        let idle_left = idle_deadline.saturating_duration_since(now);
+        let fallback_left = fallback_due.saturating_duration_since(now);
+        let timeout = if ended {
+            // After a stop, only the client keeps the dialogue alive.
+            idle_left.as_millis().min(i32::MAX as u128) as i32
+        } else {
+            poll_timeout(session.proof_pending(), idle_left, fallback_left)
+        };
+        let result = poll_session(Some(stream), &*session, timeout, None)?;
+        // The clock is taken after the poll: the tick's absolute bound and the
+        // idle deadline are measured from the freshest instant, even under
+        // heavy client traffic.
+        let now = Instant::now();
+        // A backend end takes priority: stop the session before anything else.
+        if result.ended || ended {
+            if !ended {
+                ended = true;
                 session.stop();
-                if !client_ready {
-                    continue;
-                }
             }
-            PollResult::Quiet => {
-                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            if !result.client_ready {
+                // v1 keeps waiting on the client with a stopped session.
+                continue;
             }
         }
-        let state = match decoder.command(Instant::now() + FRAME_TIMEOUT) {
-            Ok(Command::Status) => session.state(),
-            Ok(Command::Stop) => session.stop(),
-            Ok(Command::Confirm(_)) => return Err(ErrorCode::BadRequest.into()),
-            Err(error) => return Err(error),
-        };
-        decoder.reply_status(state, Instant::now() + FRAME_TIMEOUT)?;
+        // Client readiness has priority over more observation reading.
+        if result.client_ready {
+            let state = match decoder.command(Instant::now() + FRAME_TIMEOUT) {
+                Ok(Command::Status) => {
+                    idle_deadline = Instant::now() + budget;
+                    session.state()
+                }
+                Ok(Command::Stop) => {
+                    // v1 cancels and reaps the in-flight round without waiting
+                    // for the rest of the round before teardown.
+                    idle_deadline = Instant::now() + budget;
+                    session.stop()
+                }
+                Ok(Command::Confirm(_)) => return Err(ErrorCode::BadRequest.into()),
+                Err(error) => return Err(error),
+            };
+            decoder.reply_status(state, Instant::now() + FRAME_TIMEOUT)?;
+            if matches!(
+                session.state(),
+                State::Stopped | State::CleanupPending | State::Stopping
+            ) {
+                ended = true;
+            }
+            if ended {
+                // After a stop, only the client keeps the dialogue alive.
+                continue;
+            }
+        }
+        // The command was serviced first; the observation below runs in the
+        // same wake, and the tick is never re-anchored by the command.
+        if result.observer_ready || result.observer_bad {
+            if session.process_observer_wake(now, result.observer_bad) {
+                session.stop();
+                return Ok(());
+            }
+        }
+        if result.completion_ready {
+            if session.process_completion_wake(now) {
+                session.stop();
+                return Ok(());
+            }
+            // A completed round is judged here, not re-launched; the tick
+            // re-anchors from now and no periodic proof is launched on this
+            // wake.
+            fallback_due = now + fallback_tick;
+        }
+        // Only the due tick launches a fallback round: a command wake, a
+        // still-pending wake or a wake that just judged a completion never
+        // starts a new round. A spawn or pipe failure is explicit and takes
+        // the same conservative no-authorization path as a completed teardown.
+        let tick_left = fallback_due.saturating_duration_since(now);
+        if fallback_launch_due(
+            tick_left,
+            session.proof_pending(),
+            result.completion_ready,
+            result.observer_ready || result.observer_bad,
+        ) {
+            if session.launch_proof(now).is_err() {
+                session.stop();
+                return Ok(());
+            }
+            fallback_due = now + fallback_tick;
+        }
     }
 }
 
@@ -643,67 +798,170 @@ fn finish_v2(mut session: Box<dyn Running + '_>, record: &Reservation<'_>) {
 
 fn dialogue_v2(
     stream: &UnixStream,
-    mut decoder: ServerDecoder,
+    decoder: ServerDecoder,
     session: Box<dyn Running + '_>,
     record: &Reservation<'_>,
 ) -> Result<(), FrameError> {
+    dialogue_v2_with_budget(
+        stream,
+        decoder,
+        session,
+        record,
+        Duration::from_millis(SESSION_IDLE_MS as u64),
+        super::observer::QUIET_FALLBACK,
+    )
+}
+
+fn dialogue_v2_with_budget(
+    stream: &UnixStream,
+    mut decoder: ServerDecoder,
+    mut session: Box<dyn Running + '_>,
+    record: &Reservation<'_>,
+    budget: Duration,
+    fallback_tick: Duration,
+) -> Result<(), FrameError> {
+    let mut idle_deadline = Instant::now() + budget;
+    // The fallback tick is absolute: it is anchored when the dialogue starts
+    // and re-anchored only when a fallback round is launched or a completion
+    // is processed. Commands, polls and private wakes never move it.
+    let mut fallback_due = Instant::now() + fallback_tick;
     let result = (|| {
         loop {
-            let result = poll_session(Some(stream), &*session, SESSION_IDLE_MS, None)?;
-            if !matches!(result, PollResult::ClientReady) {
+            // Refresh the clock: the window, the idle deadline and the
+            // fallback tick are read from the freshest instant, even under
+            // heavy client traffic.
+            let now = Instant::now();
+            if now >= idle_deadline {
+                // Idle expiry: the quiet contract of v2 is unchanged.
                 return Ok(());
             }
-            let deadline = Instant::now() + FRAME_TIMEOUT;
-            match decoder.command(deadline)? {
-                Command::Confirm(expires_ms) => {
-                    let now = Instant::now();
-                    let remaining =
-                        Duration::from_millis(expires_ms.saturating_sub(monotonic_ms()?));
-                    let confirm_by = now + remaining.min(MAX_CONFIRMATION);
-                    if probe_session_ended(&*session, deadline)?
-                        || session.state() != State::NetworkReady
-                    {
-                        return decoder
-                            .reply_status(State::Stopping, Instant::now() + FRAME_TIMEOUT);
-                    }
-                    let binding = if remaining.is_zero() {
-                        Err(io::ErrorKind::TimedOut.into())
-                    } else {
-                        session.probe_binding(confirm_by)
-                    };
-                    let write_by = Instant::now() + FRAME_TIMEOUT;
-                    if probe_session_ended(&*session, write_by)? {
-                        return decoder.reply_status(State::Stopping, write_by);
-                    }
-                    match binding {
-                        Ok(binding) if binding.generation() == record.generation() => {
-                            if Instant::now() < confirm_by {
-                                decoder.reply_ready(binding, write_by)?;
-                            } else {
+            if session.proof_window_expired(now) {
+                // Teardown without authorization and without an unsolicited frame.
+                session.stop();
+                return Ok(());
+            }
+            let idle_left = idle_deadline.saturating_duration_since(now);
+            let fallback_left = fallback_due.saturating_duration_since(now);
+            let timeout = poll_timeout(session.proof_pending(), idle_left, fallback_left);
+            let result = poll_session(Some(stream), &*session, timeout, None)?;
+            let now = Instant::now();
+            // A backend end ends the session immediately, with any queued
+            // command discarded as before.
+            if result.ended {
+                session.stop();
+                return Ok(());
+            }
+            // Client readiness has priority over more observation reading.
+            if result.client_ready {
+                let deadline = Instant::now() + FRAME_TIMEOUT;
+                match decoder.command(deadline)? {
+                    Command::Confirm(expires_ms) => {
+                        // A well-formed Confirm is a real command: it renews the idle window.
+                        idle_deadline = Instant::now() + budget;
+                        // Concurrent invalidation in the same poll: answer the
+                        // existing soft form before publishing any proof, even
+                        // when client-service priority outranks draining.
+                        if session.proof_pending()
+                            || result.observer_ready
+                            || result.observer_bad
+                            || result.completion_ready
+                        {
+                            decoder.reply_unconfirmed(deadline)?;
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let remaining =
+                            Duration::from_millis(expires_ms.saturating_sub(monotonic_ms()?));
+                        let confirm_by = now + remaining.min(MAX_CONFIRMATION);
+                        if probe_session_ended(&*session, deadline)?
+                            || session.state() != State::NetworkReady
+                        {
+                            return decoder
+                                .reply_status(State::Stopping, Instant::now() + FRAME_TIMEOUT);
+                        }
+                        let binding = if remaining.is_zero() {
+                            Err(io::ErrorKind::TimedOut.into())
+                        } else {
+                            session.probe_binding(confirm_by)
+                        };
+                        let write_by = Instant::now() + FRAME_TIMEOUT;
+                        if probe_session_ended(&*session, write_by)? {
+                            return decoder.reply_status(State::Stopping, write_by);
+                        }
+                        match binding {
+                            Ok(binding) if binding.generation() == record.generation() => {
+                                if Instant::now() < confirm_by {
+                                    decoder.reply_ready(binding, write_by)?;
+                                } else {
+                                    decoder.reply_unconfirmed(write_by)?;
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                                 decoder.reply_unconfirmed(write_by)?;
                             }
+                            _ => return decoder.reject(ErrorCode::Backend, write_by),
                         }
-                        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                            decoder.reply_unconfirmed(write_by)?;
-                        }
-                        _ => return decoder.reject(ErrorCode::Backend, write_by),
                     }
-                }
-                Command::Status if session.state() == State::NetworkReady => {
-                    let binding = match session.probe_binding(deadline) {
-                        Ok(binding) if binding.generation() == record.generation() => binding,
-                        _ => {
-                            let _ = decoder.reject(ErrorCode::Backend, deadline);
-                            return Ok(());
+                    Command::Status if session.state() == State::NetworkReady => {
+                        // A well-formed Status is a real command: it renews the idle window.
+                        idle_deadline = Instant::now() + budget;
+                        let binding = match session.probe_binding(deadline) {
+                            Ok(binding) if binding.generation() == record.generation() => binding,
+                            _ => {
+                                let _ = decoder.reject(ErrorCode::Backend, deadline);
+                                return Ok(());
+                            }
+                        };
+                        if probe_session_ended(&*session, deadline)? {
+                            return decoder.reply_status(State::Stopping, deadline);
                         }
-                    };
-                    if probe_session_ended(&*session, deadline)? {
+                        decoder.reply_ready(binding, deadline)?;
+                    }
+                    Command::Status => {
+                        // A well-formed Status is a real command: it renews the idle window.
+                        idle_deadline = Instant::now() + budget;
+                        decoder.reply_status(session.state(), deadline)?
+                    }
+                    Command::Stop => {
+                        // A well-formed Stop is a real command: it renews the idle window.
+                        idle_deadline = Instant::now() + budget;
                         return decoder.reply_status(State::Stopping, deadline);
                     }
-                    decoder.reply_ready(binding, deadline)?;
                 }
-                Command::Status => decoder.reply_status(session.state(), deadline)?,
-                Command::Stop => return decoder.reply_status(State::Stopping, deadline),
+            }
+            // Only then observation: an already-pending wake keeps its queue.
+            if result.observer_ready || result.observer_bad {
+                if session.process_observer_wake(now, result.observer_bad) {
+                    session.stop();
+                    return Ok(());
+                }
+            }
+            if result.completion_ready {
+                if session.process_completion_wake(now) {
+                    session.stop();
+                    return Ok(());
+                }
+                // A completed round is judged here, not re-launched; the tick
+                // re-anchors from now and no periodic proof is launched on
+                // the same wake.
+                fallback_due = now + fallback_tick;
+            }
+            // Only the due tick launches a fallback round: a command wake, a
+            // still-pending wake or a wake that just judged a completion never
+            // starts a new round. A spawn or pipe failure is explicit and takes
+            // the same conservative no-authorization path.
+            let tick_left = fallback_due.saturating_duration_since(now);
+            if fallback_launch_due(
+                tick_left,
+                session.proof_pending(),
+                result.completion_ready,
+                result.observer_ready || result.observer_bad,
+            ) {
+                if session.launch_proof(now).is_err() {
+                    session.stop();
+                    return Ok(());
+                }
+                fallback_due = now + fallback_tick;
             }
         }
     })();
@@ -1614,29 +1872,694 @@ mod policy_dialogue_tests {
     #[test]
     fn poll_result_distinguishes_the_four_readiness_combinations() {
         // Same poll data the fds report: client ready x backend ended. The
-        // four combinations must classify as client-ready, quiet, or backend
-        // ended carrying whether the client was ready.
-        assert!(matches!(
-            classify_poll(true, false),
-            PollResult::ClientReady
-        ));
-        assert!(matches!(classify_poll(false, false), PollResult::Quiet));
-        assert!(matches!(
-            classify_poll(true, true),
-            PollResult::BackendEnded { client_ready: true }
-        ));
-        assert!(matches!(
-            classify_poll(false, true),
-            PollResult::BackendEnded {
-                client_ready: false
-            }
-        ));
+        // four combinations must classify by readiness and ending.
+        let client = classify_poll(true, false, 0, false);
+        assert!(
+            client.client_ready
+                && !client.ended
+                && !client.observer_ready
+                && !client.observer_bad
+                && !client.completion_ready
+        );
+        let quiet = classify_poll(false, false, 0, false);
+        assert!(!quiet.client_ready && !quiet.ended);
+        let ended_ready = classify_poll(true, true, 0, false);
+        assert!(ended_ready.client_ready && ended_ready.ended);
+        let ended_quiet = classify_poll(false, true, 0, false);
+        assert!(!ended_quiet.client_ready && ended_quiet.ended);
         // A 0 ms probe with nothing pending is quiet, distinct from a
         // backend that ended, and a session that ended is ended even with a
         // ready client.
-        assert!(classify_poll(false, true).ended());
-        assert!(!classify_poll(true, false).ended());
-        assert!(classify_poll(true, true).ended());
-        assert!(!classify_poll(false, false).ended());
+        assert!(classify_poll(false, true, 0, false).ended());
+        assert!(!classify_poll(true, false, 0, false).ended());
+        assert!(classify_poll(true, true, 0, false).ended());
+        assert!(!classify_poll(false, false, 0, false).ended());
+    }
+
+    #[test]
+    fn observer_wake_and_completion_wake_are_carried_along_without_changing_the_outcome() {
+        // The private signals ride in the same poll, classified separately.
+        let wake = classify_poll(false, false, libc::POLLIN, true);
+        assert!(
+            !wake.client_ready
+                && !wake.ended
+                && wake.observer_ready
+                && !wake.observer_bad
+                && wake.completion_ready
+        );
+        let bad = classify_poll(false, false, libc::POLLNVAL, false);
+        assert!(!bad.observer_ready && bad.observer_bad);
+        let both = classify_poll(true, false, libc::POLLIN, true);
+        assert!(
+            both.client_ready && both.observer_ready && !both.observer_bad && both.completion_ready
+        );
+    }
+}
+
+#[cfg(test)]
+mod cadence_fixture_tests {
+    use super::super::observer::QUIET_FALLBACK;
+    use super::super::protocol::{CidrV4, Credentials, Generation, ProbeBinding};
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsFd, unix::fs::DirBuilderExt},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    /// Synthetic local frames and fixture credentials already used by the
+    /// existing server tests (see `server_tests.rs`): HELLO + the ipsec
+    /// prepare request, and the fixture ipsec password/psk pair.
+    const HELLO_FRAME: &[u8] = b"{\"op\":\"hello\",\"version\":1}\n";
+    const HELLO_V2_FRAME: &[u8] = b"{\"op\":\"hello\",\"version\":2}\n";
+    const PREPARE_FRAME: &[u8] = b"{\"op\":\"prepare_ipsec\",\"endpoint\":{\"host\":\"vpn.example\",\"port\":500},\"username\":\"fixture\",\"networks\":[{\"network\":\"10.20.0.0\",\"prefix\":16}]}\n";
+    const STATUS_FRAME: &str = "{\"op\":\"status\"}\n";
+
+    fn fixture_credentials() -> Credentials {
+        Credentials::ipsec("fixture-password", "fixture-psk").unwrap()
+    }
+
+    /// A Running whose watch fd is a real stream and whose stop/launch are
+    /// counted: used by the v1 cadence fixtures, which drive the dialogue
+    /// directly and never touch a netlink socket.
+    struct ManualFake {
+        state: State,
+        window_expired: bool,
+        watch_fd: Option<UnixStream>,
+        stops: Arc<AtomicUsize>,
+        observer_processed: Arc<AtomicBool>,
+        launches: Arc<AtomicUsize>,
+        observer_seen_at_state: Arc<AtomicBool>,
+    }
+
+    impl Running for ManualFake {
+        fn state(&self) -> State {
+            if self.observer_processed.load(Ordering::SeqCst) {
+                // The status snapshot observed a private wake already handled.
+                self.observer_seen_at_state.store(true, Ordering::SeqCst);
+            }
+            self.state
+        }
+        fn watch_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.watch_fd.as_ref().map(|stream| stream.as_fd())
+        }
+        fn proof_window_expired(&self, _now: Instant) -> bool {
+            self.window_expired
+        }
+        fn launch_proof(&mut self, _now: Instant) -> io::Result<bool> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        fn process_observer_wake(&mut self, _now: Instant, _bad_revents: bool) -> bool {
+            self.observer_processed.store(true, Ordering::SeqCst);
+            false
+        }
+        fn stop(&mut self) -> State {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            self.state = State::Stopped;
+            self.state
+        }
+    }
+
+    fn manual_fake(
+        window_expired: bool,
+        watch_fd: Option<UnixStream>,
+    ) -> (
+        Box<dyn Running>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+    ) {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let observer_processed = Arc::new(AtomicBool::new(false));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let observer_seen_at_state = Arc::new(AtomicBool::new(false));
+        let session = Box::new(ManualFake {
+            state: State::Starting,
+            window_expired,
+            watch_fd,
+            stops: stops.clone(),
+            observer_processed: observer_processed.clone(),
+            launches: launches.clone(),
+            observer_seen_at_state: observer_seen_at_state.clone(),
+        });
+        (
+            session,
+            stops,
+            observer_processed,
+            launches,
+            observer_seen_at_state,
+        )
+    }
+
+    fn receive_response(client: &UnixStream, deadline: Instant) -> Response {
+        read_control(
+            &mut timed(client, deadline).unwrap(),
+            super::super::protocol::decode_response,
+        )
+        .unwrap()
+    }
+
+    /// The worker side of an Active-phase dialogue: the normal handshake steps
+    /// on its own clone of the server stream (hello → prepare → prepared →
+    /// credentials), then a barrier, then the dialogue. The client writes the
+    /// matching frames with `handshake_client`. The decoder never reaches the
+    /// Active phase without these steps: the test never exposes a shortcut to
+    /// build it.
+    fn spawn_active_dialogue(
+        stream: &UnixStream,
+        session: Box<dyn Running>,
+        budget: Duration,
+        queued: Option<mpsc::Receiver<()>>,
+    ) -> (mpsc::Receiver<()>, thread::JoinHandle<()>) {
+        let (active_tx, active_rx) = mpsc::channel();
+        let mut decoder = ServerDecoder::new(stream.try_clone().unwrap());
+        let worker_stream = stream.try_clone().unwrap();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + FRAME_TIMEOUT;
+            decoder.hello(deadline).unwrap();
+            decoder.prepare(deadline).unwrap();
+            decoder.prepared(deadline).unwrap();
+            decoder.credentials(deadline).unwrap();
+            if let Some(queued) = queued {
+                queued
+                    .recv_timeout(FRAME_TIMEOUT)
+                    .expect("the queued command must reach the worker before the poll");
+            }
+            let _ = active_tx.send(());
+            let _ = dialogue_with_budget(&worker_stream, decoder, session, budget, QUIET_FALLBACK);
+        });
+        (active_rx, worker)
+    }
+
+    /// The client half of the Active-phase handshake. The ack contract forbids
+    /// queued bytes between the acknowledge and the credentials, so the client
+    /// reads the Version and Prepared frames before writing the fixture
+    /// credentials, and only then may it queue a command.
+    fn handshake_client(client: &mut UnixStream, queued_command: Option<&str>) {
+        client.write_all(HELLO_FRAME).unwrap();
+        client.write_all(PREPARE_FRAME).unwrap();
+        assert!(
+            matches!(
+                receive_response(client, Instant::now() + FRAME_TIMEOUT),
+                Response::Version { .. }
+            ),
+            "expected a Version response to the hello frame"
+        );
+        assert!(
+            matches!(
+                receive_response(client, Instant::now() + FRAME_TIMEOUT),
+                Response::Prepared { generation: None }
+            ),
+            "expected a generationless Prepared ack"
+        );
+        fixture_credentials().write(client).unwrap();
+        if let Some(command) = queued_command {
+            client.write_all(command.as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_idle_deadline_renews_only_after_a_real_command() {
+        let budget = Duration::from_millis(300);
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (session, _stops, _observer_processed, _launches, _observer_seen_at_state) =
+            manual_fake(false, None);
+        let (active_rx, worker) = spawn_active_dialogue(&stream, session, budget, None);
+        handshake_client(&mut client, None);
+        // The Active barrier marks where the idle deadline is anchored. The
+        // first command lands well inside the renewed window so the second
+        // command can be sent after the initial deadline has passed.
+        let t0 = Instant::now();
+        active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        let initial_deadline = t0 + budget;
+        thread::sleep(Duration::from_millis(150));
+        writeln!(client, "{}", STATUS_FRAME.trim_end()).unwrap();
+        let first = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+        assert!(
+            matches!(
+                first,
+                Response::Status {
+                    state: State::Starting
+                }
+            ),
+            "the first command must be serviced, got {first:?}"
+        );
+        // Wait until the initial deadline has clearly passed (margin past it),
+        // then send the second command: the renewed deadline is the only
+        // thing that can keep the dialogue alive there.
+        let wait_until = initial_deadline + Duration::from_millis(20);
+        let cap = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_until {
+            assert!(Instant::now() < cap, "the initial deadline never passed");
+            thread::sleep(Duration::from_millis(1));
+        }
+        writeln!(client, "{}", STATUS_FRAME.trim_end()).unwrap();
+        let second = receive_response(&client, Instant::now() + Duration::from_secs(5));
+        assert!(
+            matches!(
+                second,
+                Response::Status {
+                    state: State::Starting
+                }
+            ),
+            "the second command after the initial deadline must be serviced when the deadline was renewed, got {second:?}"
+        );
+        drop(client);
+        worker.join().unwrap();
+
+        // Absence of a command wins even while a private observer wake keeps
+        // firing: no command arrives, the pending watch byte is pending from the
+        // start, and the dialogue must still exit at the idle deadline.
+        let budget_expiry = Duration::from_millis(120);
+        let (_client, stream_expiry) = UnixStream::pair().unwrap();
+        let (fake_read_expiry, mut fake_write_expiry) = UnixStream::pair().unwrap();
+        fake_write_expiry.write_all(b"x").unwrap();
+        let (
+            session_expiry,
+            _stops_expiry,
+            observer_processed_expiry,
+            _launches_expiry,
+            _seen_at_state,
+        ) = manual_fake(false, Some(fake_read_expiry));
+        let (done_tx_expiry, done_rx_expiry) = mpsc::channel::<Result<(), FrameError>>();
+        let worker_expiry = thread::spawn(move || {
+            let result = dialogue_with_budget(
+                &stream_expiry,
+                ServerDecoder::new(stream_expiry.try_clone().unwrap()),
+                session_expiry,
+                budget_expiry,
+                QUIET_FALLBACK,
+            );
+            let _ = done_tx_expiry.send(result);
+        });
+        let result_expiry = done_rx_expiry.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            result_expiry.is_err(),
+            "absence of a command must expire despite the pending private wake, got {result_expiry:?}"
+        );
+        assert!(
+            observer_processed_expiry.load(Ordering::SeqCst),
+            "the pending private wake must have fired while the dialogue waited"
+        );
+        worker_expiry.join().unwrap();
+    }
+
+    #[test]
+    fn an_idle_deadline_expires_without_any_command() {
+        let budget = Duration::from_millis(120);
+        let (_client, stream) = UnixStream::pair().unwrap();
+        let (session, _stops, _observer_processed, _launches, _observer_seen_at_state) =
+            manual_fake(false, None);
+        let (done_tx, done_rx) = mpsc::channel::<bool>();
+        let worker = thread::spawn(move || {
+            let result = dialogue_with_budget(
+                &stream,
+                ServerDecoder::new(stream.try_clone().unwrap()),
+                session,
+                budget,
+                QUIET_FALLBACK,
+            );
+            let _ = done_tx.send(result.is_err());
+        });
+        // No command: the dialogue exits via the idle deadline.
+        let timed_out = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(timed_out, "idle expiry must end the dialogue");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_window_expiry_tears_down_without_an_unsolicited_frame() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        // The test holds its own clone so it can close the server side once
+        // the worker has exited, delivering EOF to the client.
+        let test_side = stream.try_clone().unwrap();
+        let worker_stream = stream.try_clone().unwrap();
+        drop(stream);
+        let (session, stops, _observer_processed, _launches, _observer_seen_at_state) =
+            manual_fake(true, None);
+        let (done_tx, done_rx) = mpsc::channel::<Result<(), FrameError>>();
+        let worker = thread::spawn(move || {
+            let result = dialogue_with_budget(
+                &worker_stream,
+                ServerDecoder::new(worker_stream.try_clone().unwrap()),
+                session,
+                Duration::from_secs(1),
+                QUIET_FALLBACK,
+            );
+            let _ = done_tx.send(result);
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            result.is_ok(),
+            "window expiry must return Ok, got {result:?}"
+        );
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "the session must stop");
+        // No unsolicited final frame is written by the window-expiry path;
+        // once the worker exits, the server side is closed and EOF is delivered.
+        drop(test_side);
+        worker.join().unwrap();
+        let mut client_read = timed(&client, Instant::now() + FRAME_TIMEOUT).unwrap();
+        let mut byte = [0u8; 1];
+        let read = client_read.read(&mut byte).unwrap();
+        assert_eq!(
+            read, 0,
+            "a window-expiry teardown writes no spontaneous frame"
+        );
+    }
+
+    #[test]
+    fn a_queued_command_is_serviced_before_the_private_observer_wake() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (fake_read, mut fake_write) = UnixStream::pair().unwrap();
+        // The private wake is pending before the dialogue starts, so the
+        // first poll observes the queued command and the watch byte
+        // simultaneously, regardless of scheduling.
+        fake_write.write_all(b"x").unwrap();
+        let (session, _stops, observer_processed, _launches, observer_seen_at_state) =
+            manual_fake(false, Some(fake_read));
+        let (queued_tx, queued_rx) = mpsc::channel();
+        let (_active_rx, worker) =
+            spawn_active_dialogue(&stream, session, Duration::from_secs(1), Some(queued_rx));
+        // Release the worker only once Status and the watch byte are both queued.
+        handshake_client(&mut client, Some(STATUS_FRAME));
+        queued_tx.send(()).unwrap();
+        let response = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+        assert!(
+            matches!(
+                response,
+                Response::Status {
+                    state: State::Starting
+                }
+            ),
+            "the queued command must be serviced, got {response:?}"
+        );
+        assert!(
+            !observer_seen_at_state.load(Ordering::SeqCst),
+            "the private observer wake must not have run before the status snapshot"
+        );
+        // The private wake really fired (the dialogue keeps processing it),
+        // just after the client command was serviced.
+        let wake_deadline = Instant::now() + FRAME_TIMEOUT;
+        while !observer_processed.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < wake_deadline,
+                "the queued watch byte must fire the private observer wake"
+            );
+            thread::yield_now();
+        }
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    /// A Running that carries no netlink descriptor and counts the fallback
+    /// proof launches: the v2 dialogue drives it through the real handshake
+    /// on a local pair.
+    struct V2Fake {
+        binding: ProbeBinding,
+        watch: Option<UnixStream>,
+        launches: Arc<AtomicUsize>,
+        launched_at: Arc<Mutex<Option<Instant>>>,
+        stop_count: Arc<AtomicUsize>,
+    }
+
+    impl Running for V2Fake {
+        fn state(&self) -> State {
+            State::NetworkReady
+        }
+
+        fn probe_binding(&self, _: Instant) -> io::Result<ProbeBinding> {
+            Ok(self.binding.clone())
+        }
+
+        fn watch_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.watch.as_ref().map(|s| s.as_fd())
+        }
+
+        fn launch_proof(&mut self, now: Instant) -> io::Result<bool> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            *self.launched_at.lock().unwrap() = Some(now);
+            Ok(false)
+        }
+
+        fn process_observer_wake(&mut self, _now: Instant, _bad_revents: bool) -> bool {
+            // Mimic the real observer's drain: read the pending byte.
+            if let Some(watch) = self.watch.as_mut() {
+                let mut sink = [0u8; 256];
+                let _ = watch.read(&mut sink);
+            }
+            false
+        }
+
+        fn stop(&mut self) -> State {
+            self.stop_count.fetch_add(1, Ordering::SeqCst);
+            State::Stopped
+        }
+    }
+
+    fn v2_binding(generation: &Generation) -> ProbeBinding {
+        ProbeBinding::new(
+            generation.clone(),
+            7,
+            "10.99.0.2".parse().unwrap(),
+            vec![CidrV4::new("10.20.0.0".parse().unwrap(), 16).unwrap()],
+        )
+        .unwrap()
+    }
+
+    /// The v2 handshake for one test: hello v2, the ipsec prepare request, the
+    /// generation-carrying ack, then the fixture credentials.
+    fn v2_handshake_client(client: &mut UnixStream) {
+        client.write_all(HELLO_V2_FRAME).unwrap();
+        client.write_all(PREPARE_FRAME).unwrap();
+        assert!(
+            matches!(
+                receive_response(client, Instant::now() + FRAME_TIMEOUT),
+                Response::Version { .. }
+            ),
+            "expected a Version response to the hello frame"
+        );
+        assert!(
+            matches!(
+                receive_response(client, Instant::now() + FRAME_TIMEOUT),
+                Response::Prepared {
+                    generation: Some(_)
+                }
+            ),
+            "expected a generation-carrying Prepared ack"
+        );
+        fixture_credentials().write(client).unwrap();
+    }
+
+    macro_rules! v2_worker {
+        ($scope:ident, $stream:ident, $record_ref:ident, $session:expr, $budget:expr, $tick:expr) => {{
+            let worker_stream = $stream.try_clone().unwrap();
+            let mut decoder = ServerDecoder::new(worker_stream.try_clone().unwrap());
+            let record_generation = $record_ref.generation().clone();
+            let (active_tx, active_rx) = mpsc::channel();
+            let worker = $scope.spawn(move || {
+                let deadline = Instant::now() + FRAME_TIMEOUT;
+                decoder.hello(deadline).unwrap();
+                decoder.prepare(deadline).unwrap();
+                decoder
+                    .acknowledge(Some(record_generation), deadline)
+                    .unwrap();
+                decoder.credentials(deadline).unwrap();
+                let _ = active_tx.send(());
+                let _ = dialogue_v2_with_budget(
+                    &worker_stream,
+                    decoder,
+                    $session,
+                    $record_ref,
+                    $budget,
+                    $tick,
+                );
+            });
+            (worker, active_rx)
+        }};
+    }
+
+    #[test]
+    fn a_status_before_the_tick_launches_no_round_on_the_v2_dialogue() {
+        let tick = Duration::from_millis(300);
+        let budget = Duration::from_secs(5);
+        let root = std::env::temp_dir().join(format!("vpt44-v2-tick-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launched_at = Arc::new(Mutex::new(None));
+        let (client, server_side) = UnixStream::pair().unwrap();
+        let mut client = client;
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(V2Fake {
+                binding: v2_binding(record_ref.generation()),
+                watch: None,
+                launches: launches.clone(),
+                launched_at: launched_at.clone(),
+                stop_count: Arc::new(AtomicUsize::new(0)),
+            });
+            let (worker, active_rx) =
+                v2_worker!(scope, server_side, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+            let reply = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(reply, Response::NetworkReady { .. }),
+                "expected NetworkReady, got {reply:?}"
+            );
+            // The fallback tick is anchored at dialogue start and does not
+            // restart on the answered command: wait well past the reply
+            // point a spurious launch would fire, then assert no launch.
+            thread::sleep(Duration::from_millis(150));
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                0,
+                "a status command before the fallback tick must not launch a round"
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_command_does_not_delay_the_tick() {
+        let tick = Duration::from_millis(400);
+        let budget = Duration::from_secs(5);
+        let root = std::env::temp_dir().join(format!("vpt44-v2-repeat-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launched_at = Arc::new(Mutex::new(None));
+        let (client, server_side) = UnixStream::pair().unwrap();
+        let mut client = client;
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(V2Fake {
+                binding: v2_binding(record_ref.generation()),
+                watch: None,
+                launches: launches.clone(),
+                launched_at: launched_at.clone(),
+                stop_count: Arc::new(AtomicUsize::new(0)),
+            });
+            let (worker, active_rx) =
+                v2_worker!(scope, server_side, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let t_start = Instant::now();
+            // A burst of commands, each answered before the next is sent,
+            // spread close to the anchored tick.
+            for _ in 0..4 {
+                client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+                assert!(matches!(
+                    receive_response(&client, Instant::now() + FRAME_TIMEOUT),
+                    Response::NetworkReady { .. }
+                ));
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                0,
+                "a burst of commands before the fallback tick must not launch a round"
+            );
+            // The tick fires at its anchored deadline, not after the last
+            // command: a bounded wait, then check the launch instant.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while launches.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "the fallback tick never fired");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let launched = launched_at.lock().unwrap().unwrap();
+            assert!(
+                launched >= t_start + tick - Duration::from_millis(100)
+                    && launched <= t_start + tick + Duration::from_millis(150),
+                "the fallback fired at {launched:?}, outside [tick-100ms, tick+150ms] of {:?}",
+                t_start + tick
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_pending_private_wake_does_not_renew_the_idle_deadline() {
+        let budget = Duration::from_millis(250);
+        let tick = Duration::from_millis(5_000);
+        let root = std::env::temp_dir().join(format!("vpt44-v2-idle-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (watch_read, mut watch_write) = UnixStream::pair().unwrap();
+        // The private wake is pending before the dialogue starts.
+        watch_write.write_all(b"x").unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let (client_side, stream) = UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(V2Fake {
+                binding: v2_binding(record_ref.generation()),
+                watch: Some(watch_read),
+                launches: launches.clone(),
+                launched_at: Arc::new(Mutex::new(None)),
+                stop_count: Arc::new(AtomicUsize::new(0)),
+            });
+            let worker_stream = stream.try_clone().unwrap();
+            let (done_tx, done_rx) = mpsc::channel::<Result<(), FrameError>>();
+            let worker = scope.spawn(move || {
+                let decoder = ServerDecoder::new(worker_stream.try_clone().unwrap());
+                let result = dialogue_v2_with_budget(
+                    &worker_stream,
+                    decoder,
+                    session,
+                    record_ref,
+                    budget,
+                    tick,
+                );
+                let _ = done_tx.send(result);
+            });
+            let t0 = Instant::now();
+            let result = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let elapsed = t0.elapsed();
+            assert!(result.is_ok(), "idle expiry must return Ok, got {result:?}");
+            assert!(
+                elapsed >= budget - Duration::from_millis(50),
+                "the dialogue exited at {elapsed:?} despite the idle deadline {budget:?}"
+            );
+            assert!(
+                elapsed <= Duration::from_secs(2),
+                "the dialogue exited too late at {elapsed:?}"
+            );
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                0,
+                "a private wake must not arm a fallback round before the tick"
+            );
+            drop(client_side);
+            worker.join().unwrap();
+        });
+        drop(record);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

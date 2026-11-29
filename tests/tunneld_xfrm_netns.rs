@@ -154,11 +154,12 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
     assert!(matches!(mapping.as_slice(), ["0", _, "1"]), "{mapping:?}");
 
     let generation = "0123456789abcdef0123456789abcdef";
-    // Arm the passive observer in this validated namespace with the
-    // synthetic fixture generation, before any further action. The arm
-    // verifies the kernel assigned exactly the five documented group
-    // memberships; a pass with nothing queued since arming must report quiet.
-    let mut observer = observer::Observer::arm(generation).unwrap();
+    // Arm the passive observer in the same validated namespace with the
+    // identity measured by this guard and the synthetic fixture generation,
+    // before any further action. The arm verifies the kernel assigned exactly
+    // the five documented group memberships; a pass with nothing queued since
+    // arming must report quiet.
+    let mut observer = observer::Observer::arm(namespace_id(), generation).unwrap();
     assert_eq!(observer.generation(), generation);
     assert_eq!(observer.sequence(), 0);
     let initial = observer.drain();
