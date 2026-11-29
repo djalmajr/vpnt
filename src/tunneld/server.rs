@@ -855,20 +855,18 @@ fn dialogue_v2_with_budget(
             if result.client_ready {
                 let deadline = Instant::now() + FRAME_TIMEOUT;
                 match decoder.command(deadline)? {
-                    Command::Confirm(expires_ms) => {
-                        // A well-formed Confirm is a real command: it renews the idle window.
-                        idle_deadline = Instant::now() + budget;
-                        // Concurrent invalidation in the same poll: answer the
-                        // existing soft form before publishing any proof, even
-                        // when client-service priority outranks draining.
+                    // Reply first, then handle the observation from this poll.
+                    Command::Confirm(_)
                         if session.proof_pending()
                             || result.observer_ready
                             || result.observer_bad
-                            || result.completion_ready
-                        {
-                            decoder.reply_unconfirmed(deadline)?;
-                            continue;
-                        }
+                            || result.completion_ready =>
+                    {
+                        idle_deadline = Instant::now() + budget;
+                        decoder.reply_unconfirmed(deadline)?;
+                    }
+                    Command::Confirm(expires_ms) => {
+                        idle_deadline = Instant::now() + budget;
                         let now = Instant::now();
                         let remaining =
                             Duration::from_millis(expires_ms.saturating_sub(monotonic_ms()?));
