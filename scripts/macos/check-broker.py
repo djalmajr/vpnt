@@ -34,6 +34,16 @@ def no_resume(source):
     start=source.index("    pub fn poll(")
     return source[:start]+replace(source[start:],"            self.resume();\n","")
 
+def native_job_expiry(source):
+    return replace(source, "let result = if Instant::now() >= work.expires {", "let result = if false {")
+
+def quit_shutdown(source):
+    finalize = "    pub(crate) fn finalize_quit(&mut self) -> Snapshot {\n"
+    if finalize in source:
+        return replace(source, finalize + "        self.component.close();\n        self.retry = None;\n", finalize)
+    legacy = "            Command::Quit {} => {\n"
+    return replace(source, legacy + "                self.component.close();\n                self.retry = None;\n", legacy)
+
 def diagnostics(log,limit=80):
     """The failing tests and their panics, for the CI log: the full log stays
     in REPORTS, which a hosted runner discards when the job ends."""
@@ -102,14 +112,14 @@ def main():
         ("owned-helper-killed-during-cleanup",worker,lambda s:replace(s,"let waited = child.wait()","let _ = child.kill(); let waited = child.wait()"),cleanup,False),
         ("channel-fault-delayed-until-child-exit",worker,early_fault,"helper::client::tests::malformed_and_incompatible_replies_fail_the_channel_instead_of_becoming_snapshots",False),
         ("inherited-environment-reaches-helper",worker,lambda s:replace(s,"            .env_clear()\n",""),cleanup,False),
-        ("expired-native-job-executed","src/desktop_actor.rs",lambda s:replace(s,"if Instant::now() >= work.expires {","if false {"),actor,True),
+        ("expired-native-job-executed","src/desktop_actor.rs",native_job_expiry,actor,True),
         ("runtime-never-resumes",model,no_resume,recovery,False),
         ("runtime-replaced-before-reap","src/broker/retry.rs",lambda s:replace(s," || previous.is_some_and(|c| !c.finished())",""),recovery,False),
         ("runtime-retry-unpaced","src/broker/retry.rs",lambda s:replace(s,"Instant::now() < self.next || ",""),pacing,False),
         ("runtime-resumes-without-snapshot",model,lambda s:replace(s,"self.startup = Instant::now() + Duration::from_secs(5);\n                self.begin();","self.startup = Instant::now() + Duration::from_secs(5);"),recovery,False),
         # Either shutdown guard alone prevents restart. Remove both to test
         # the observable regression instead of an equivalent single-line edit.
-        ("quit-relaunches-runtime",commands,lambda s:replace(s,"                self.component.close();\n                self.retry = None;\n",""),recovery,False),
+        ("quit-relaunches-runtime",commands,quit_shutdown,recovery,False),
     ]
     ui="ui/src/commandFlow.ts"
     poll="a poll started before cancellation cannot restore the old snapshot or error"
