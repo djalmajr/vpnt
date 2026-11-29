@@ -23,6 +23,7 @@ mod diagnostics;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::component;
+mod quit;
 mod retry;
 mod signer;
 mod snapshot;
@@ -38,6 +39,7 @@ use crate::{
     secrets::{Credentials, SecretStore},
     session::ConnectionState as State,
 };
+pub use quit::{PendingQuit, QuitProgress, QuitTarget};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -107,6 +109,12 @@ pub struct Broker<S: SecretStore> {
     /// The helper answered `FAILURE_NOTE_PROBE_SNAPSHOT_ID` with its ack.
     failure_capable: bool,
     failure_probe: Option<BTreeMap<String, u64>>,
+    /// A quit ran (or was pending) with an active session, a pending teardown,
+    /// or a previous session the helper reported as finishing, and the helper
+    /// was lost since: a complete, compatible, accepted initial snapshot is
+    /// required before `begin_quit` may use the normal guards again. Never
+    /// cleared on loss or reconnect; only the accepted initial snapshot clears it.
+    quit_needs_snapshot: bool,
     preferences_host: Box<dyn crate::preferences::host::Host>,
 }
 impl<S: SecretStore> Broker<S> {
@@ -181,6 +189,7 @@ impl<S: SecretStore> Broker<S> {
             cleanup_verify: None,
             failure_capable: false,
             failure_probe: None,
+            quit_needs_snapshot: false,
             preferences_host: Box::new(crate::preferences::host::Coordinator::memory()),
         };
         result.begin();
@@ -228,6 +237,17 @@ impl<S: SecretStore> Broker<S> {
             && let Some(retry) = &mut self.retry
         {
             retry.defer();
+        }
+        // A quit previously had an active session, a pending teardown by the
+        // quit predicate, or a previous session the helper reported as
+        // finishing: remember it before the states are erased below, so a new
+        // attempt is refused until a complete, compatible, accepted initial
+        // snapshot is served again. Set once; never cleared on loss or reconnect.
+        let had_quit_proof = self.waiting_previous
+            || !self.pending_teardowns().is_empty()
+            || self.connections.values().any(|c| c.view.state.active());
+        if had_quit_proof {
+            self.quit_needs_snapshot = true;
         }
         self.clear_signing();
         self.dead = true;
@@ -330,10 +350,21 @@ impl<S: SecretStore> Broker<S> {
                 protocol_version,
                 version,
             } => {
-                if self.ready || protocol_version != protocol::VERSION {
+                if self.ready {
+                    return Err(());
+                }
+                if protocol_version != protocol::VERSION {
+                    // The channel carries an indication of a previous session
+                    // finishing even when the protocol diverges: the quit
+                    // proof stays missing. The incompatibility handling below
+                    // is unchanged.
+                    self.quit_needs_snapshot = true;
                     return Err(());
                 }
                 if version != env!("CARGO_PKG_VERSION") {
+                    // Same evidence on an outdated helper: the quit proof stays
+                    // missing, and the outdated-helper handling is unchanged.
+                    self.quit_needs_snapshot = true;
                     self.lost(true);
                     return Ok(());
                 }
@@ -505,7 +536,11 @@ impl<S: SecretStore> Broker<S> {
             #[cfg(target_os = "linux")]
             Message::Diagnostics { .. } => return Err(()),
             Message::Fatal { .. } => {
-                self.waiting_previous = false;
+                // The previous-session evidence must survive the terminal
+                // transition: `lost` raises the quit-proof marker from
+                // `waiting_previous` before erasing the transitory state, and
+                // labels the helper `previous_session_finishing` for the same
+                // reason. `lost` performs the clear at the end.
                 self.lost(false);
             }
             Message::AdminReady { .. } => return Err(()),
