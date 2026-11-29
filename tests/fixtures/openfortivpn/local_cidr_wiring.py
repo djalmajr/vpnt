@@ -65,6 +65,21 @@ CONFNAK_MODERN_ZERO = bytes.fromhex("8021 03 30 000a 0306 00000000")  # local 0.
 CONFNAK_LEGACY_IN = bytes.fromhex("8021 03 31 000e 010a 0a630002 a9fe0201")  # local at ciaddr1 10.99.0.2
 CONFNAK_LEGACY_OUT = bytes.fromhex("8021 03 32 000e 010a cb007109 0a630002")  # peer 10.99.0.2 in, local at ciaddr1 203.0.113.9 out
 
+# VPT-38 B state-up oracle. The fixture build (see
+# scripts/linux/check-openfortivpn-local-cidr.sh) gives the compiled client,
+# only in the two opted-in cases, a synthetic, controlled observation of a
+# ready interface (only after the client obtained an approved local address)
+# and marks the real STATE_UP transition right after the assignment, with a
+# local, address-free file in the case directory (VPNT_FAKE_PPPD_DIR). The
+# 17 pre-existing cases run in the same build without the opt-in and keep the
+# previous real interface read. The oracle waits, bounded and verifiable, for
+# that marker before scoring a nominal attempt or a scope decision during
+# renegotiation: anything else is a setup failure, never a PASS.
+STATE_UP_MARKER = "state-up"
+STATE_UP_MARKER_CONTENT = b"up\n"
+STATE_UP_WAIT = 10.0  # bound on the STATE_UP marker, in seconds
+STATE_UP_OPT_IN = {"VPNT_FIXTURE_STATE_UP": "1"}  # opt-in env for the two STATE_UP cases
+
 # (label, frames the gateway sends, frames pppd must read, the client must be
 # denied). A frame the client refuses ends the attempt: nothing after it counts.
 # Every refused case keeps the LCP frame delivered before the refused frame, so
@@ -189,7 +204,8 @@ def delivered(directory):
 class Gateway(threading.Thread):
     """A loopback TLS gateway that logs the client in and then sends frames."""
 
-    def __init__(self, cert, key, directory, frames, expected):
+    def __init__(self, cert, key, directory, frames, expected,
+                 wait_state_up=False, post_frames=()):
         super().__init__(daemon=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
@@ -197,6 +213,14 @@ class Gateway(threading.Thread):
         self.directory = directory
         self.frames = frames
         self.expected = expected
+        self.wait_state_up = wait_state_up
+        self.post_frames = post_frames
+        self.case_start = time.time()
+        # The order fact: false until the gateway has observed the valid
+        # marker on the expected path. Never set by reading the file
+        # directly — a file that exists at the end of the case is not
+        # evidence of the transition having happened.
+        self.state_up_seen = False
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", 0))
@@ -301,11 +325,49 @@ class Gateway(threading.Thread):
                 # it stops by itself; the exit status is checked by the case.
                 self.closed_by_client(conn, REFUSED_HOLD)
                 return
+        if self.wait_state_up:
+            # Bounded, verifiable wait for the client's STATE_UP marker before
+            # the case is scored and before any post-transition frame goes out.
+            # A timeout, a missing or a tampered marker is a setup failure.
+            # Marker mtime and time.time() are both wall clock (mtime comes
+            # from os.stat), so the freshness comparison is same-clock.
+            marker = os.path.join(self.directory, STATE_UP_MARKER)
+            deadline = time.monotonic() + STATE_UP_WAIT
+            observed = False
+            while time.monotonic() < deadline:
+                try:
+                    with open(marker, "rb") as f:
+                        text = f.read()
+                    fresh = os.stat(marker).st_mtime >= self.case_start
+                except OSError:
+                    text = None
+                    fresh = False
+                if text == STATE_UP_MARKER_CONTENT and fresh:
+                    observed = True
+                    break
+                time.sleep(0.05)
+            if not observed:
+                self.notes.append("STATE_UP marker never appeared (or was never fresh) after the pre-transition frames")
+                return
+            # Only after the marker is observed on this path may the
+            # renegotiation frame be sent and may the case be scored as
+            # transition-observed.
+            self.state_up_seen = True
+        # Post-transition phase: only after the transition is observed does
+        # the gateway send the renegotiation frame, so the scope decision
+        # that follows is provably post-STATE_UP.
+        for frame in self.post_frames:
+            size = len(frame)
+            conn.sendall(bytes([(size + 6) >> 8, (size + 6) & 0xff, 0x50, 0x50,
+                                size >> 8, size & 0xff]) + frame)
+            self.closed_by_client(conn, REFUSED_HOLD)
+            return
         # Everything delivered: close, so the client ends the attempt.
         time.sleep(0.2)
 
 
-def run_client(binary, as_root, directory, port, pin, scope, extra=()):
+def run_client(binary, as_root, directory, port, pin, scope, extra=(),
+               extra_env=None):
     argv = list(as_root) + [binary, "localhost:%d" % port, "-c", os.devnull,
                             "-u", "tester", "--password", "fixture-password",
                             "--trusted-cert", pin, "--no-routes", "--no-dns"]
@@ -314,6 +376,8 @@ def run_client(binary, as_root, directory, port, pin, scope, extra=()):
     argv += list(extra)
     env = {"HOME": directory, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
            "VPNT_FAKE_PPPD_DIR": directory}
+    if extra_env:
+        env.update(extra_env)
     with open(os.path.join(directory, "client.log"), "wb") as log:
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
                                  stderr=subprocess.STDOUT, env=env,
@@ -393,6 +457,82 @@ def main():
                         "argv=%s" % options)
             verdict("nodetach" in options and "noipdefault" in options,
                     "pppd argv keeps the fixed Fortinet options", "argv=%s" % options)
+
+    # VPT-38 B state-up oracle. The fixture build marks the real STATE_UP
+    # transition with a file in the case directory; this oracle waits for that
+    # marker — bounded and verifiable — before scoring a nominal attempt or a
+    # scope decision during renegotiation. A timeout, an interface that was
+    # never ready, a lost TLS connection or a failure to reach STATE_UP are
+    # setup failures, never a PASS.
+    STATE_UP_CASES = [
+        # (label, pre-transition frames the gateway sends, frames pppd must
+        # have read, post-transition frames the gateway sends once the marker
+        # appears, the client must be denied). The marker is required for
+        # both cases; a marker the case itself did not earn is not a pass.
+        ("STATE_UP: nominal attempt — the client transitions before the verdict",
+         [LCP_A, IPCP_IN, LCP_B], [LCP_A, IPCP_IN, LCP_B], (), False),
+        ("STATE_UP: renegotiation — a refused scope decision is scored after the transition",
+         [LCP_A, IPCP_IN], [LCP_A, IPCP_IN], [IPCP_OUT], True),
+    ]
+    state_up_failures = 0
+    for number, (label, frames, expected, post_frames, denied) in enumerate(STATE_UP_CASES, 1):
+        directory = os.path.join(work, "state-up%d" % number)
+        os.makedirs(directory)
+        gateway = Gateway(cert, key, directory, frames, [f.hex() for f in expected],
+                          wait_state_up=True, post_frames=post_frames)
+        gateway.start()
+        code = run_client(binary, as_root, directory, gateway.port, pin, scope,
+                          (), STATE_UP_OPT_IN)
+        gateway.stop()
+        got = delivered(directory)
+        want = [f.hex() for f in expected]
+        log = client_log(directory)
+        rejected = "IPCP rejected by the Fortinet local IPv4 policy" in log
+        marker = os.path.join(directory, STATE_UP_MARKER)
+        problems = []
+        if not gateway.state_up_seen:
+            # The gateway never observed a valid marker on the expected path:
+            # the case cannot prove that the decision happened after the
+            # transition, even if a file exists at the end. A file that exists
+            # at the end is not evidence of the order.
+            problems.append("gateway did not observe the STATE_UP marker on the expected path")
+        try:
+            with open(marker, "rb") as f:
+                marker_content = f.read()
+            marker_mtime = os.stat(marker).st_mtime
+        except OSError:
+            marker_content = None
+            marker_mtime = None
+        if marker_content is None:
+            problems.append("STATE_UP marker never appeared in the case directory")
+        else:
+            if marker_content != STATE_UP_MARKER_CONTENT:
+                problems.append("STATE_UP marker content %r, expected %r"
+                                % (marker_content, STATE_UP_MARKER_CONTENT))
+            if marker_mtime is not None and marker_mtime < gateway.case_start:
+                problems.append("STATE_UP marker predates this case (mtime %s < case start %s)"
+                                % (time.ctime(marker_mtime), time.ctime(gateway.case_start)))
+        if code is None:
+            problems.append("client timed out")
+        if got != want:
+            problems.append("pppd read %s, expected %s" % (got, want))
+        if denied and (code != DENIED_EXIT or not rejected):
+            problems.append("exit=%s rejected_logged=%s, expected exit %d and the log line"
+                            % (code, rejected, DENIED_EXIT))
+        if not denied and code != 0:
+            problems.append("the attempt ended with exit=%s, expected 0" % code)
+        if not denied and rejected:
+            problems.append("the attempt was denied (rejected logged)")
+        problems += gateway.notes
+        ok = not problems
+        verdict(ok, label, "; ".join(problems) or
+                "STATE_UP observed, pppd read %d frame(s), exit %s" % (len(got), code))
+        state_up_failures += 0 if ok else 1
+
+    if state_up_failures:
+        print("STATE_UP oracle: FAIL (%d case(s))" % state_up_failures)
+    else:
+        print("STATE_UP oracle: PASS")
 
     # No scope: the client must refuse before it starts pppd.
     directory, gateway = start("noscope", [LCP_A], [LCP_A])
