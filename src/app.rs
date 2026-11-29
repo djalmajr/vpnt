@@ -1,5 +1,5 @@
 use crate::{
-    bridge::Command,
+    bridge::{Command, QuitTargetView},
     model::{LogEntry, Profile, Snapshot, VpnKind, VpnView},
     secrets::Credentials,
     session::{Completion, ConnectionState, Session},
@@ -19,6 +19,26 @@ struct Scheduled {
     generation: u64,
     at: Instant,
     completion: Completion,
+}
+
+/// The opaque pending quit the actor carries while the demo teardown runs:
+/// the simulated disconnects it is waiting for, with the generation each was
+/// expected to reach.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DemoPendingQuit {
+    stops: Vec<(String, u64)>,
+}
+
+/// The progress of a demo quit attempt, mirroring the broker's contract over
+/// the simulation state only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DemoQuitProgress {
+    /// No active session or pending teardown: the consumer may finalize.
+    Ready,
+    /// The current selection must be confirmed before any change is requested.
+    NeedsConfirmation(Vec<QuitTargetView>),
+    /// Disconnects were sent (or teardown is already in progress); poll it.
+    Waiting(DemoPendingQuit),
 }
 
 /// Normal operation has no sample profiles. Timed fixtures require explicit demo mode.
@@ -161,7 +181,9 @@ impl App {
                     self.start(&id, false, now)?;
                 }
             }
-            Command::Disconnect { id } => self.stop(&id, now)?,
+            Command::Disconnect { id } => {
+                self.stop(&id, now)?;
+            }
             Command::Toggle { id } => {
                 let connection = self.connection(&id)?;
                 if matches!(
@@ -261,6 +283,10 @@ impl App {
             Command::InspectOvpn { .. } | Command::ListCertificates { .. } => {
                 return Err("unsupported");
             }
+            // The actor intercepts the typed contract before dispatch; the
+            // bridge must never route it here. The arm keeps the enum's
+            // exhaustiveness honest.
+            Command::RequestQuit { .. } => return Err("unsupported"),
             Command::GetSnapshot {}
             | Command::Quit {}
             | Command::Hide {}
@@ -269,6 +295,121 @@ impl App {
             | Command::Dismiss { .. } => {}
         }
         Ok(self.snapshot_at(now))
+    }
+
+    fn quit_selection(&self) -> Vec<QuitTargetView> {
+        self.connections
+            .iter()
+            .filter(|connection| connection.session.state().active())
+            .map(|connection| QuitTargetView {
+                id: connection.profile.id.clone(),
+                name: connection.profile.name.clone(),
+            })
+            .collect()
+    }
+
+    /// In-progress teardowns, without the active selection: these generations
+    /// are awaited, never re-sent.
+    fn quit_teardowns(&self) -> Vec<(String, u64)> {
+        self.connections
+            .iter()
+            .filter(|connection| {
+                matches!(
+                    connection.session.state(),
+                    ConnectionState::Disconnecting | ConnectionState::CleanupUnconfirmed
+                )
+            })
+            .map(|connection| {
+                (
+                    connection.profile.id.clone(),
+                    connection.session.generation(),
+                )
+            })
+            .collect()
+    }
+
+    /// Begins a demo quit. The demo only uses the simulation state: the
+    /// selection is recomputed from the same sessions the snapshot shows, and
+    /// only an exact confirmation requests the simulated disconnects.
+    pub fn begin_quit(
+        &mut self,
+        confirmed: Option<&[String]>,
+        now: Instant,
+        expires: Instant,
+    ) -> Result<DemoQuitProgress, &'static str> {
+        self.tick(now);
+        if Instant::now() >= expires {
+            return Err("backend_unavailable");
+        }
+        let targets = self.quit_selection();
+        let teardowns = self.quit_teardowns();
+        if targets.is_empty() && teardowns.is_empty() {
+            // The direct no-VPN path: valid deadline, no helper required.
+            return Ok(DemoQuitProgress::Ready);
+        }
+        if targets.is_empty() {
+            // A pending teardown is awaited without confirmation: an empty
+            // selection with a teardown in flight never returns an empty
+            // confirmation list.
+            return Ok(DemoQuitProgress::Waiting(DemoPendingQuit {
+                stops: teardowns,
+            }));
+        }
+        let Some(ids) = confirmed else {
+            return Ok(DemoQuitProgress::NeedsConfirmation(targets));
+        };
+        let exact = ids.len() == targets.len()
+            && targets
+                .iter()
+                .all(|target| ids.iter().any(|id| id == &target.id));
+        if !exact {
+            return Ok(DemoQuitProgress::NeedsConfirmation(targets));
+        }
+        let mut stops: Vec<(String, u64)> = Vec::with_capacity(targets.len() + teardowns.len());
+        for target in &targets {
+            if Instant::now() >= expires {
+                return Err("backend_unavailable");
+            }
+            let generation = self.stop(&target.id, now)?;
+            stops.push((target.id.clone(), generation));
+        }
+        for (id, generation) in teardowns {
+            stops.push((id, generation));
+        }
+        Ok(DemoQuitProgress::Waiting(DemoPendingQuit { stops }))
+    }
+
+    /// Reports whether the demo's pending quit has concluded: every stop
+    /// reaches Off at its recorded generation, nothing is active, and no
+    /// teardown is pending.
+    pub fn poll_quit(
+        &mut self,
+        pending: &DemoPendingQuit,
+        now: Instant,
+        expires: Instant,
+    ) -> Result<bool, &'static str> {
+        if Instant::now() >= expires {
+            return Err("backend_unavailable");
+        }
+        self.tick(now);
+        for (id, generation) in &pending.stops {
+            let Some(connection) = self.connections.iter().find(|c| c.profile.id == *id) else {
+                return Ok(false);
+            };
+            if connection.session.generation() != *generation {
+                return Ok(false);
+            }
+            if connection.session.state() != ConnectionState::Off {
+                return Ok(false);
+            }
+        }
+        if self.connections.iter().any(|c| c.session.state().active()) {
+            return Ok(false);
+        }
+        if !self.quit_teardowns().is_empty() {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn connection(&mut self, id: &str) -> Result<&mut Connection, &'static str> {
@@ -307,7 +448,7 @@ impl App {
         Ok(())
     }
 
-    fn stop(&mut self, id: &str, now: Instant) -> Result<(), &'static str> {
+    fn stop(&mut self, id: &str, now: Instant) -> Result<u64, &'static str> {
         let connection = self.connection(id)?;
         let generation = connection.session.disconnect();
         Self::log(connection);
@@ -317,7 +458,7 @@ impl App {
             at: now + Duration::from_millis(200),
             completion: Completion::Stopped,
         });
-        Ok(())
+        Ok(generation)
     }
 
     fn tick(&mut self, now: Instant) {
@@ -478,5 +619,179 @@ mod explicit_intent_tests {
                 Some("not_found")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+
+    fn connected(app: &mut App, id: &str, now: Instant) {
+        app.dispatch_at(Command::Connect { id: id.into() }, now)
+            .unwrap();
+        app.snapshot_at(now + Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn demo_quit_is_ready_when_nothing_is_active_or_tearing_down() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        assert!(matches!(
+            app.begin_quit(None, now, expires).unwrap(),
+            DemoQuitProgress::Ready
+        ));
+        // An empty confirmation is a direct finalize — nothing was requested.
+        assert!(matches!(
+            app.begin_quit(Some(&[]), now, expires).unwrap(),
+            DemoQuitProgress::Ready
+        ));
+    }
+
+    #[test]
+    fn demo_quit_asks_for_confirmation_and_waits_for_the_teardown() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        connected(&mut app, "cluster", now);
+        assert_eq!(
+            app.snapshot_at(now + Duration::from_millis(1200)).vpns[0].state,
+            ConnectionState::Connected
+        );
+        let progress = app
+            .begin_quit(None, now + Duration::from_millis(1200), expires)
+            .unwrap();
+        let DemoQuitProgress::NeedsConfirmation(targets) = progress else {
+            panic!("expected NeedsConfirmation, got {progress:?}");
+        };
+        assert_eq!(
+            targets,
+            vec![QuitTargetView {
+                id: "cluster".into(),
+                name: "Cluster".into()
+            }]
+        );
+        // A confirmation that differs from the selection is a different
+        // selection: nothing is sent, and the query re-asks.
+        let progress = app
+            .begin_quit(
+                Some(&["absent".into()]),
+                now + Duration::from_millis(1200),
+                expires,
+            )
+            .unwrap();
+        let DemoQuitProgress::NeedsConfirmation(targets) = progress else {
+            panic!("expected NeedsConfirmation, got {progress:?}");
+        };
+        assert_eq!(
+            targets,
+            vec![QuitTargetView {
+                id: "cluster".into(),
+                name: "Cluster".into()
+            }]
+        );
+        assert_eq!(
+            app.snapshot_at(now + Duration::from_millis(1200)).vpns[0].state,
+            ConnectionState::Connected
+        );
+        // The exact confirmation is the only path that disconnects.
+        let progress = app
+            .begin_quit(
+                Some(&["cluster".into()]),
+                now + Duration::from_millis(1200),
+                expires,
+            )
+            .unwrap();
+        assert!(matches!(progress, DemoQuitProgress::Waiting(_)));
+        assert_eq!(
+            app.snapshot_at(now + Duration::from_millis(1200)).vpns[0].state,
+            ConnectionState::Disconnecting
+        );
+    }
+
+    #[test]
+    fn demo_quit_concludes_after_the_simulated_teardown() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        connected(&mut app, "cluster", now);
+        let t = now + Duration::from_millis(1200);
+        let progress = app
+            .begin_quit(Some(&["cluster".into()]), t, expires)
+            .unwrap();
+        let DemoQuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        // The simulated disconnect is in flight.
+        assert_eq!(
+            app.snapshot_at(t + Duration::from_millis(100)).vpns[0].state,
+            ConnectionState::Disconnecting
+        );
+        // The stop is expected to reach Off at the generation recorded.
+        assert!(
+            !app.poll_quit(&pending, t + Duration::from_millis(100), expires)
+                .unwrap()
+        );
+        assert!(
+            app.poll_quit(&pending, t + Duration::from_millis(300), expires)
+                .unwrap()
+        );
+        assert_eq!(
+            app.snapshot_at(t + Duration::from_millis(300)).vpns[0].state,
+            ConnectionState::Off
+        );
+    }
+
+    #[test]
+    fn demo_quit_awaits_a_pre_existing_teardown_without_resending() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        app.dispatch_at(
+            Command::Disconnect {
+                id: "cluster".into(),
+            },
+            now + Duration::from_millis(100),
+        )
+        .unwrap();
+        // "cluster" is already disconnecting at the quit request.
+        let t = now + Duration::from_millis(150);
+        let progress = app.begin_quit(None, t, expires).unwrap();
+        let DemoQuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting for the pre-existing teardown, got {progress:?}");
+        };
+        // Teardown finishes at t + 150ms (scheduled +200ms from the disconnect).
+        assert!(
+            !app.poll_quit(&pending, t + Duration::from_millis(50), expires)
+                .unwrap()
+        );
+        assert!(
+            app.poll_quit(&pending, t + Duration::from_millis(150), expires)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn demo_quit_errors_after_the_deadline() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expired = now - Duration::from_secs(1);
+        assert_eq!(
+            app.begin_quit(None, now, expired).unwrap_err(),
+            "backend_unavailable"
+        );
+        // An expired deadline errors even on the no-VPN path.
+        assert_eq!(
+            app.poll_quit(&DemoPendingQuit { stops: vec![] }, now, expired)
+                .unwrap_err(),
+            "backend_unavailable"
+        );
     }
 }

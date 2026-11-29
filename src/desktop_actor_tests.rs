@@ -7,11 +7,28 @@ use std::{
     thread,
 };
 
+/// Mutable fixture state behind the runtime's quit contract. The fixture is
+/// a channel-style marker runtime: the tests drive the selection, the
+/// conclusion and the errors, and watch the call order.
+struct FixtureQuitState {
+    targets: Vec<(String, String)>,
+    error: Option<&'static str>,
+    pending: bool,
+    concluded: bool,
+    finalized: bool,
+    admin_in_progress: bool,
+    calls: Vec<&'static str>,
+}
+
+type SharedQuitState = Arc<std::sync::Mutex<FixtureQuitState>>;
+
 struct FixtureRuntime {
     polls: Arc<AtomicUsize>,
+    automatic: Arc<AtomicUsize>,
     started: Sender<(u64, Locale)>,
     completions: Receiver<(u64, ResultSnapshot)>,
     stopped: Sender<()>,
+    quit: SharedQuitState,
 }
 impl Drop for FixtureRuntime {
     fn drop(&mut self) {
@@ -21,6 +38,7 @@ impl Drop for FixtureRuntime {
 impl Runtime for FixtureRuntime {
     fn poll(&mut self) {
         self.polls.fetch_add(1, Ordering::Relaxed);
+        self.quit.lock().unwrap().calls.push("poll");
     }
 
     fn take_admin_result(&mut self) -> Option<(u64, ResultSnapshot)> {
@@ -63,7 +81,89 @@ impl Runtime for FixtureRuntime {
         Ok(snapshot())
     }
 
-    fn perform_automatic(&mut self, _: impl Fn() -> bool) {}
+    fn perform_automatic(&mut self, _: impl Fn() -> bool) {
+        self.automatic.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        self.quit.lock().unwrap().calls.push("snapshot");
+        snapshot()
+    }
+
+    fn admin_in_progress(&self) -> bool {
+        self.quit.lock().unwrap().admin_in_progress
+    }
+
+    fn begin_quit(
+        &mut self,
+        confirmed: Option<&[String]>,
+        _expires: Instant,
+    ) -> Result<QuitBeginOutcome, &'static str> {
+        let mut state = self.quit.lock().unwrap();
+        state.calls.push("begin_quit");
+        if let Some(code) = state.error {
+            return Err(code);
+        }
+        let targets = state.targets.clone();
+        if targets.is_empty() {
+            return Ok(QuitBeginOutcome::Ready);
+        }
+        let Some(ids) = confirmed else {
+            return Ok(QuitBeginOutcome::NeedsConfirmation(
+                targets
+                    .iter()
+                    .map(|(id, name)| QuitTargetView {
+                        id: id.clone(),
+                        name: name.clone(),
+                    })
+                    .collect(),
+            ));
+        };
+        let exact = ids.len() == targets.len()
+            && targets
+                .iter()
+                .all(|(id, _)| ids.iter().any(|candidate| candidate == id));
+        if !exact {
+            return Ok(QuitBeginOutcome::NeedsConfirmation(
+                targets
+                    .iter()
+                    .map(|(id, name)| QuitTargetView {
+                        id: id.clone(),
+                        name: name.clone(),
+                    })
+                    .collect(),
+            ));
+        }
+        state.pending = true;
+        state.concluded = false;
+        state.finalized = false;
+        Ok(QuitBeginOutcome::Waiting(QuitHandle::fixture()))
+    }
+
+    fn poll_quit(
+        &mut self,
+        _pending: &QuitHandle,
+        _expires: Instant,
+    ) -> Result<bool, &'static str> {
+        let mut state = self.quit.lock().unwrap();
+        state.calls.push("poll_quit");
+        if let Some(code) = state.error {
+            state.pending = false;
+            return Err(code);
+        }
+        if state.concluded {
+            state.pending = false;
+        }
+        Ok(state.concluded)
+    }
+
+    fn finalize_quit(&mut self) -> Snapshot {
+        let mut state = self.quit.lock().unwrap();
+        state.calls.push("finalize_quit");
+        state.finalized = true;
+        state.pending = false;
+        snapshot()
+    }
 }
 
 fn snapshot() -> Snapshot {
@@ -81,7 +181,10 @@ struct Fixture {
     completions: Sender<(u64, ResultSnapshot)>,
     stopped: Receiver<()>,
     polls: Arc<AtomicUsize>,
+    automatic: Arc<AtomicUsize>,
+    quit: SharedQuitState,
 }
+
 impl Fixture {
     fn new() -> Self {
         let (started, begins) = mpsc::channel();
@@ -89,11 +192,23 @@ impl Fixture {
         let (stop, stopped) = mpsc::channel();
         let (reply, replies) = mpsc::channel();
         let polls = Arc::new(AtomicUsize::new(0));
+        let automatic = Arc::new(AtomicUsize::new(0));
+        let quit = Arc::new(std::sync::Mutex::new(FixtureQuitState {
+            targets: Vec::new(),
+            error: None,
+            pending: false,
+            concluded: false,
+            finalized: false,
+            admin_in_progress: false,
+            calls: Vec::new(),
+        }));
         let runtime = FixtureRuntime {
             polls: polls.clone(),
+            automatic: automatic.clone(),
             started,
             completions,
             stopped: stop,
+            quit: quit.clone(),
         };
         let actor = Actor::spawn_with(
             move || (None, Some(runtime)),
@@ -109,7 +224,43 @@ impl Fixture {
             completions: complete,
             stopped,
             polls,
+            automatic,
+            quit,
         }
+    }
+
+    /// The current fixture selection, driving begin_quit's outcome.
+    fn set_quit_targets(&self, targets: Vec<(String, String)>) {
+        let mut state = self.quit.lock().unwrap();
+        state.targets = targets;
+    }
+
+    fn conclude_quit(&self) {
+        self.quit.lock().unwrap().concluded = true;
+    }
+
+    fn set_quit_error(&self, code: Option<&'static str>) {
+        self.quit.lock().unwrap().error = code;
+    }
+
+    fn set_admin_in_progress(&self, in_progress: bool) {
+        self.quit.lock().unwrap().admin_in_progress = in_progress;
+    }
+
+    fn quit_calls(&self) -> Vec<&'static str> {
+        self.quit.lock().unwrap().calls.clone()
+    }
+
+    fn quit_finalized(&self) -> bool {
+        self.quit.lock().unwrap().finalized
+    }
+
+    fn quit_pending(&self) -> bool {
+        self.quit.lock().unwrap().pending
+    }
+
+    fn automatic_calls(&self) -> usize {
+        self.automatic.load(Ordering::Relaxed)
     }
 
     fn send(&self, id: &str, command: Command) {
@@ -124,6 +275,10 @@ impl Fixture {
                 Instant::now(),
             )
             .unwrap();
+    }
+
+    fn quit_request(&self, id: &str, confirmed_ids: Option<Vec<String>>) {
+        self.send(id, Command::RequestQuit { confirmed_ids });
     }
 
     fn reply(&self) -> Reply {
@@ -204,11 +359,23 @@ fn blocked_certificate_listing_does_not_block_actor() {
     let (release, release_rx) = mpsc::channel();
     let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
     let polls = Arc::new(AtomicUsize::new(0));
+    let automatic = Arc::new(AtomicUsize::new(0));
+    let quit = Arc::new(std::sync::Mutex::new(FixtureQuitState {
+        targets: Vec::new(),
+        error: None,
+        pending: false,
+        concluded: false,
+        finalized: false,
+        admin_in_progress: false,
+        calls: Vec::new(),
+    }));
     let runtime = FixtureRuntime {
         polls: polls.clone(),
+        automatic: automatic.clone(),
         started,
         completions,
         stopped: stop,
+        quit: quit.clone(),
     };
     let actor = Actor::spawn_with_listing(
         move || (None, Some(runtime)),
@@ -556,4 +723,425 @@ fn an_invalid_module_is_refused_while_another_listing_holds_the_slot() {
     assert_eq!(busy.id, "busy");
     assert_eq!(busy.error.as_deref(), Some("token_unavailable"));
     drop(actor);
+}
+
+// ── Typed RequestQuit: confirm/exit/error replies through the actor ─────────
+
+fn quit_targets(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .collect()
+}
+
+/// Wait until the actor takes the request: the fixture learns it from its
+/// own pending flag, not from a reply (the confirmed request has none).
+fn wait_for_pending(fixture: &Fixture) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !fixture.quit_pending() {
+        assert!(
+            Instant::now() < deadline,
+            "the actor must accept the quit into the pending state"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_request_quit_without_vpn_exits_directly() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(vec![]);
+    fixture.quit_request("quit", None);
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert!(reply.error.is_none());
+    let quit = reply
+        .quit
+        .expect("the confirm reply must carry a quit marker");
+    assert!(matches!(quit, crate::bridge::QuitResult::Exit {}));
+    assert!(reply.snapshot.is_some());
+    let calls = fixture.quit_calls();
+    let begin = calls.iter().position(|call| *call == "begin_quit").unwrap();
+    let finalize = calls
+        .iter()
+        .position(|call| *call == "finalize_quit")
+        .unwrap();
+    assert!(
+        begin < finalize,
+        "finalization follows the begin: {calls:?}"
+    );
+    assert!(fixture.quit_finalized());
+}
+
+#[test]
+fn a_request_quit_asks_for_confirmation_and_carries_the_snapshot() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One"), ("two", "Two")]));
+    fixture.quit_request("quit", None);
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert!(reply.error.is_none());
+    let Some(crate::bridge::QuitResult::Confirm { targets }) = reply.quit else {
+        panic!("expected a confirm reply, got {:?}", reply.quit);
+    };
+    assert_eq!(
+        targets,
+        vec![
+            QuitTargetView {
+                id: "one".into(),
+                name: "One".into()
+            },
+            QuitTargetView {
+                id: "two".into(),
+                name: "Two".into()
+            }
+        ]
+    );
+    assert!(reply.snapshot.is_some());
+}
+
+#[test]
+fn a_request_quit_waits_for_the_teardown_and_serves_snapshots_during_it() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", Some(vec!["one".into()]));
+    // No reply for the confirmed request yet: the teardown is in flight.
+    assert!(fixture.replies.try_recv().is_err());
+    wait_for_pending(&fixture);
+    // Snapshots stay answerable during the wait.
+    fixture.send("snapshot", Command::GetSnapshot {});
+    let snapshot_reply = fixture.reply();
+    assert_eq!(snapshot_reply.id, "snapshot");
+    assert!(snapshot_reply.error.is_none());
+    assert!(snapshot_reply.snapshot.is_some());
+    assert!(snapshot_reply.quit.is_none());
+    // The confirmed request's first exit is the reply after conclusion.
+    fixture.conclude_quit();
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert!(reply.error.is_none());
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+    assert!(reply.snapshot.is_some());
+    assert!(fixture.quit_finalized());
+    assert!(fixture.quit_calls().contains(&"finalize_quit"));
+    // The wait settled; no second exit is emitted.
+    assert!(fixture.replies.try_recv().is_err());
+}
+
+#[test]
+fn a_mutable_request_is_refused_while_the_quit_is_pending() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", Some(vec!["one".into()]));
+    wait_for_pending(&fixture);
+    fixture.send("mutate", Command::Disconnect { id: "one".into() });
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "mutate");
+    assert_eq!(reply.error.as_deref(), Some("unavailable"));
+    assert!(reply.snapshot.is_none());
+    // The guard is about change, not intent: `SetPreferences` with either
+    // `reconnect` value, `Probe` and `SetDemoState` all refuse too.
+    fixture.send(
+        "prefs-on",
+        Command::SetPreferences {
+            preferences: crate::preferences::Preferences {
+                reconnect: true,
+                ..Default::default()
+            },
+        },
+    );
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "prefs-on");
+    assert_eq!(reply.error.as_deref(), Some("unavailable"));
+    fixture.send(
+        "prefs-off",
+        Command::SetPreferences {
+            preferences: crate::preferences::Preferences {
+                reconnect: false,
+                ..Default::default()
+            },
+        },
+    );
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "prefs-off");
+    assert_eq!(reply.error.as_deref(), Some("unavailable"));
+    fixture.send("probe", Command::Probe { id: "one".into() });
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "probe");
+    assert_eq!(reply.error.as_deref(), Some("unavailable"));
+    fixture.send(
+        "demo-state",
+        Command::SetDemoState {
+            id: "one".into(),
+            state: crate::session::ConnectionState::Connected,
+        },
+    );
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "demo-state");
+    assert_eq!(reply.error.as_deref(), Some("unavailable"));
+    // Snapshots remain served while the request is refused.
+    fixture.send("snapshot", Command::GetSnapshot {});
+    assert_eq!(fixture.reply().id, "snapshot");
+    fixture.conclude_quit();
+    let exit = fixture.reply();
+    assert_eq!(exit.id, "quit");
+    assert!(matches!(
+        exit.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+}
+
+#[test]
+fn the_exit_reply_is_sent_after_the_finalization_without_a_new_poll() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", Some(vec!["one".into()]));
+    wait_for_pending(&fixture);
+    fixture.conclude_quit();
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+    let calls = fixture.quit_calls();
+    let last_proof = calls.iter().rposition(|call| *call == "poll_quit").unwrap();
+    assert_eq!(
+        calls.get(last_proof + 1),
+        Some(&"finalize_quit"),
+        "finalization must follow the proof with no poll in between: {calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| **call == "finalize_quit")
+            .count(),
+        1,
+        "exactly one finalization must happen: {calls:?}"
+    );
+}
+
+#[test]
+fn a_request_quit_error_preserves_the_actor() {
+    let fixture = Fixture::new();
+    fixture.set_quit_error(Some("unavailable"));
+    fixture.quit_request("quit", None);
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert_eq!(reply.error.as_deref(), Some("unavailable"));
+    assert!(reply.quit.is_none());
+    // The actor is still responsive after the error.
+    fixture.set_quit_error(None);
+    fixture.set_quit_targets(vec![]);
+    fixture.send("snapshot", Command::GetSnapshot {});
+    let snapshot = fixture.reply();
+    assert_eq!(snapshot.id, "snapshot");
+    assert!(snapshot.error.is_none());
+}
+
+#[test]
+fn a_request_quit_is_refused_while_admin_is_in_progress() {
+    let fixture = Fixture::new();
+    fixture.set_admin_in_progress(true);
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", None);
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert_eq!(reply.error.as_deref(), Some("admin_busy"));
+    assert!(reply.quit.is_none());
+    assert!(!fixture.quit_pending());
+}
+
+#[test]
+fn a_request_quit_with_an_expired_deadline_is_refused() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    let actor = fixture.actor.as_ref().unwrap();
+    actor
+        .send(
+            Request {
+                id: "quit".into(),
+                command: Command::RequestQuit {
+                    confirmed_ids: None,
+                },
+                locale: None,
+            },
+            // Older than the actor's 119-second interactive budget.
+            Instant::now() - Duration::from_secs(130),
+        )
+        .unwrap();
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+    assert!(reply.quit.is_none());
+}
+
+#[test]
+fn a_confirmed_request_quit_error_preserves_the_actor() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", Some(vec!["one".into()]));
+    wait_for_pending(&fixture);
+    fixture.set_quit_error(Some("backend_unavailable"));
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+    assert!(reply.quit.is_none());
+    assert!(!fixture.quit_pending());
+    // The actor still answers after the wait was torn down.
+    fixture.send("snapshot", Command::GetSnapshot {});
+    assert_eq!(fixture.reply().id, "snapshot");
+}
+
+// ── Demo path through the actor ─────────────────────────────────────────────
+
+/// A demo-mode actor: the simulated App, driven through the real actor thread
+/// and channel replies. Only the quit replies are asserted here.
+struct DemoActor {
+    actor: Actor,
+    replies: Receiver<Reply>,
+}
+impl DemoActor {
+    fn new() -> Self {
+        let (reply, replies) = mpsc::channel();
+        let actor = Actor::spawn_with::<FixtureRuntime>(
+            move || (Some(App::demo()), None),
+            move |response| {
+                let _ = reply.send(response);
+            },
+        )
+        .unwrap();
+        Self { actor, replies }
+    }
+
+    fn send(&self, id: &str, command: Command) {
+        self.actor
+            .send(
+                Request {
+                    id: id.into(),
+                    command,
+                    locale: Some(Locale::PtBr),
+                },
+                Instant::now(),
+            )
+            .unwrap();
+    }
+
+    fn quit_request(&self, id: &str, confirmed_ids: Option<Vec<String>>) {
+        self.send(id, Command::RequestQuit { confirmed_ids });
+    }
+
+    fn reply(&self) -> Reply {
+        self.replies.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+}
+// The demo actor is dropped when the test ends: dropping the Actor drops
+// the sync channel, which retires the actor thread.
+
+#[test]
+fn the_demo_quit_exits_directly_with_no_active_session() {
+    let fixture = DemoActor::new();
+    fixture.quit_request("quit", None);
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert!(reply.error.is_none());
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+    let snapshot = reply
+        .snapshot
+        .expect("an exit reply must carry the snapshot");
+    assert!(snapshot.demo);
+}
+
+#[test]
+fn the_demo_quit_confirms_and_exits_after_the_simulated_teardown() {
+    let fixture = DemoActor::new();
+    // Fictional state: one session active in the demo.
+    fixture.send(
+        "activate",
+        Command::SetDemoState {
+            id: "cluster".into(),
+            state: crate::session::ConnectionState::Connected,
+        },
+    );
+    assert_eq!(fixture.reply().id, "activate");
+    fixture.quit_request("quit", None);
+    let confirm = fixture.reply();
+    assert_eq!(confirm.id, "quit");
+    let Some(crate::bridge::QuitResult::Confirm { targets }) = confirm.quit else {
+        panic!("expected a confirm reply, got {:?}", confirm.quit);
+    };
+    assert_eq!(
+        targets,
+        vec![QuitTargetView {
+            id: "cluster".into(),
+            name: "Cluster".into()
+        }]
+    );
+    assert!(confirm.snapshot.is_some());
+    fixture.quit_request("quit", Some(vec!["cluster".into()]));
+    // The simulated disconnect completes on its own schedule; the actor
+    // keeps serving the loop meanwhile.
+    let exit = fixture.reply();
+    assert_eq!(exit.id, "quit");
+    assert!(matches!(
+        exit.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+    let snapshot = exit
+        .snapshot
+        .expect("an exit reply must carry the snapshot");
+    assert_eq!(snapshot.vpns[0].state, crate::session::ConnectionState::Off);
+}
+
+#[test]
+fn automatic_execution_is_suspended_while_the_quit_is_pending() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", Some(vec!["one".into()]));
+    wait_for_pending(&fixture);
+    let before = fixture.automatic_calls();
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        fixture.automatic_calls(),
+        before,
+        "background work must not run while a quit pends"
+    );
+    fixture.conclude_quit();
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+}
+
+#[test]
+fn a_selection_query_without_confirmation_does_not_suspend_the_automatic() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", None);
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "quit");
+    assert!(reply.error.is_none());
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Confirm { .. })
+    ));
+    // The unconfirmed query is never a mutation: no teardown is pending, so
+    // the background automatic must keep running after the reply. Bounded
+    // wait on the counter, not a fixed sleep.
+    let before = fixture.automatic_calls();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.automatic_calls() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the automatic must keep running after the query"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
