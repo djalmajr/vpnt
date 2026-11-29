@@ -123,6 +123,12 @@ strip = true
 [profile.dev.package.sha2]
 opt-level = 3
 
+# The build identity refuses executables above 256 MiB. With full debug info
+# the library test binary crossed that limit, so the identity test saw no
+# build. Line tables keep file and line in panics and backtraces.
+[profile.test]
+debug = "line-tables-only"
+
 [[bin]]
 name = "vpnt"
 path = "src/main.rs"
