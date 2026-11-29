@@ -111,6 +111,10 @@ pub(super) trait Running: Send {
     fn observer_generation(&self) -> Option<&str> {
         None
     }
+    #[cfg(test)]
+    fn fortinet_proof_scope(&self) -> Option<&ActiveScope> {
+        None
+    }
     /// Completion pipe read end, when a proof round is in flight.
     fn completion_fd(&self) -> Option<BorrowedFd<'_>> {
         None
@@ -1775,6 +1779,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
         self.observer.as_ref().map(Observer::generation)
     }
 
+    #[cfg(test)]
+    fn fortinet_proof_scope(&self) -> Option<&ActiveScope> {
+        self.attempt.active_scope.as_ref()
+    }
+
     fn completion_fd(&self) -> Option<BorrowedFd<'_>> {
         self.current_proof
             .as_ref()
@@ -3266,8 +3275,16 @@ mod tests {
             let rig = Rig::new();
             rig.instance(Script::Ready(standard_events()));
             let launcher = rig.launcher(false);
-            let mut running = rig.launch(&launcher, &policy(&[])).unwrap();
+            let entry = policy(&[]);
+            let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+            let expected_scope = ActiveScope::from_grant(&grant).unwrap();
+            let mut running = rig.launch(&launcher, &entry).unwrap();
             assert_eq!(running.state(), State::NetworkReady);
+            assert_eq!(
+                running.fortinet_proof_scope(),
+                Some(&expected_scope),
+                "the worker's session must hold the approved local scope and route ceilings"
+            );
             let generation = generation_of(&started_unit(&rig.harness.log).unwrap());
             let guard = NetworkLock::acquire_test(
                 &rig.harness.runtime,
