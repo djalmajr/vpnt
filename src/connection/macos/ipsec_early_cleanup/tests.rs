@@ -7,12 +7,21 @@ use crate::connection::{
 use std::collections::BTreeMap;
 
 fn entry(name: &str, index: u32, addresses: &[&str]) -> (String, Interface) {
+    entry_with_flags(
+        name,
+        index,
+        libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+        addresses,
+    )
+}
+
+fn entry_with_flags(name: &str, index: u32, flags: u32, addresses: &[&str]) -> (String, Interface) {
     (
         name.to_owned(),
         Interface {
             name: name.to_owned(),
             index,
-            flags: libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+            flags,
             addresses: addresses.iter().map(|text| text.parse().unwrap()).collect(),
         },
     )
@@ -23,6 +32,15 @@ fn interfaces(entries: &[(&str, u32, &[&str])]) -> Interfaces {
         entries: entries
             .iter()
             .map(|(name, index, addresses)| entry(name, *index, addresses))
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+fn interfaces_with_flags(entries: &[(&str, u32, u32, &[&str])]) -> Interfaces {
+    Interfaces {
+        entries: entries
+            .iter()
+            .map(|&(name, index, flags, addresses)| entry_with_flags(name, index, flags, addresses))
             .collect::<BTreeMap<_, _>>(),
     }
 }
@@ -163,6 +181,47 @@ fn local_route_requires_the_same_full_interface_image() {
         interface.flags ^= libc::IFF_UP as u32;
     }
     assert!(!observed(&before, &empty(), &now, &local("192.0.2.10", 2)));
+}
+
+#[test]
+fn tolerated_foreign_vip_does_not_block_orphan_cleanup() {
+    // Retained utun gone; ppp0 UP+P2P carries the VIP: tolerated, not residue.
+    let v4: [IpAddr; 1] = ["192.0.2.10".parse().unwrap()];
+    let link = Some(("utun7", 7, v4.as_slice()));
+    let networks = ["10.20.0.0/24".into()];
+    let foreign_tunnel = interfaces_with_flags(&[
+        ("en0", 2, libc::IFF_UP as u32, &[]),
+        (
+            "ppp0",
+            9,
+            libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+            &["192.0.2.10"],
+        ),
+    ]);
+    assert!(orphan_observed(link, &networks, &foreign_tunnel, &empty()).unwrap());
+}
+
+#[test]
+fn non_tolerated_foreign_vip_blocks_orphan_cleanup() {
+    // Retained utun gone; en0 (UP, not point-to-point) carries the VIP: busy.
+    let v4: [IpAddr; 1] = ["192.0.2.10".parse().unwrap()];
+    let link = Some(("utun7", 7, v4.as_slice()));
+    let networks = ["10.20.0.0/24".into()];
+    let en0 = interfaces_with_flags(&[("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"])]);
+    assert!(!orphan_observed(link, &networks, &en0, &empty()).unwrap());
+
+    // Down foreign tunnel: busy.
+    let down = interfaces_with_flags(&[("ppp0", 9, libc::IFF_POINTOPOINT as u32, &["192.0.2.10"])]);
+    assert!(!orphan_observed(link, &networks, &down, &empty()).unwrap());
+
+    // Loopback with POINTOPOINT: busy.
+    let lo0 = interfaces_with_flags(&[(
+        "lo0",
+        1,
+        libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32 | libc::IFF_LOOPBACK as u32,
+        &["192.0.2.10"],
+    )]);
+    assert!(!orphan_observed(link, &networks, &lo0, &empty()).unwrap());
 }
 
 #[test]
