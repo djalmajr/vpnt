@@ -695,6 +695,9 @@ impl Actor {
         {
             self.intent.fetch_add(1, Ordering::AcqRel);
         }
+        // RequestQuit joins the interactive category: it awaits the actor's
+        // own reply for up to 119 seconds. The WebView gives the actor one
+        // second to deliver its reply before the 120-second client timeout.
         let seconds = if matches!(
             request.command,
             crate::bridge::Command::InstallHelper {} | crate::bridge::Command::RemoveHelper {}
@@ -709,6 +712,7 @@ impl Actor {
                 | crate::bridge::Command::SaveSecrets { .. }
                 | crate::bridge::Command::SaveProfile { .. }
                 | crate::bridge::Command::RemoveProfile { .. }
+                | crate::bridge::Command::RequestQuit { .. }
         ) {
             119
         } else {

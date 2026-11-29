@@ -184,6 +184,23 @@ impl Reply {
     }
 }
 
+/// The legacy close request, preserved while the WebView still calls the
+/// previous contract: its arrival ends the host immediately. The typed
+/// request never does -- the close is authorized only by the actor's reply.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
+pub(crate) fn legacy_close_requested(command: &Command) -> bool {
+    matches!(command, Command::Quit {})
+}
+
+/// The only reply-borne mark that authorizes the host to close: the typed exit,
+/// never carried with an error. Any other reply -- the common result of any
+/// action, a confirmation with targets, an error or a metadata answer --
+/// leaves the host running.
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
+pub(crate) fn exit_authorized(reply: &Reply) -> bool {
+    reply.error.is_none() && matches!(reply.quit, Some(QuitResult::Exit {}))
+}
+
 pub fn parse_request(body: &str) -> Result<Request, &'static str> {
     if body.len() > 128 * 1024 {
         return Err("invalid_request");
