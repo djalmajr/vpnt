@@ -702,8 +702,28 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         cancel
             .check()
             .map_err(|e| Failure::io("configure PPP network", &e))?;
-        let guard = (self.lock)(Instant::now() + self.limits.lock)
-            .map_err(|e| Failure::io("network write lock", &e))?;
+        // Validate the receipt and the namespace before anything else: the
+        // observer is armed for exactly this generation and namespace, before
+        // the apply begins. The process PPP may have emitted events before
+        // the arming; the proof reads what it finds.
+        let namespace = fortinet_network::validate_receipt(receipt, directory)
+            .map_err(|e| Failure::io("configure PPP network", &e))?;
+        // Do not arm, apply, mark the alias or start a new proof with a
+        // deadline that has already elapsed.
+        super::network::check_deadline(Some(deadline))
+            .map_err(|e| Failure::io("establish PPP network", &e))?;
+        let mut observer = Observer::arm(namespace, receipt.generation())
+            .map_err(|e| Failure::io("arm passive observer", &e))?;
+        // The write lock respects the minimum between the local ceiling and
+        // the one absolute establishment deadline: the proof may not wait
+        // past it.
+        super::network::check_deadline(Some(deadline))
+            .map_err(|e| Failure::io("configure PPP network", &e))?;
+        let lock_deadline = (Instant::now() + self.limits.lock).min(deadline);
+        let guard =
+            (self.lock)(lock_deadline).map_err(|e| Failure::io("network write lock", &e))?;
+        super::network::check_deadline(Some(deadline))
+            .map_err(|e| Failure::io("configure PPP network", &e))?;
         let scope = fortinet_network::Scope {
             entry,
             grant: &setup.grant,
@@ -712,10 +732,23 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .apply(&guard, directory, receipt, &delivered, &scope, cancel)
             .map_err(|e| fortinet_failure("configure PPP network", &e))?;
         if attempt.managed_cleanup {
+            super::network::check_deadline(Some(deadline))
+                .map_err(|e| Failure::io("mark PPP probe link", &e))?;
             self.fortinet
                 .mark_probe_link(&guard, directory, receipt, cancel)
                 .map_err(|e| Failure::io("mark PPP probe link", &e))?;
         }
+        // The initial confirmation, sharing the one establishment deadline and
+        // the aggregate attempt limit. The watcher is discarded here: no
+        // descriptor escapes the establishment path, and B2c.2b wires the
+        // session worker.
+        self.fortinet
+            .confirm_setup(receipt, &setup.grant, &mut observer, cancel, Some(deadline))
+            .map_err(|e| fortinet_failure("configure PPP network", &e))?;
+        cancel
+            .check()
+            .and_then(|()| super::network::check_deadline(Some(deadline)))
+            .map_err(|e| Failure::io("configure PPP network", &e))?;
         let report = receipt.report();
         // Counts only: nothing the gateway printed is logged.
         eprintln!(

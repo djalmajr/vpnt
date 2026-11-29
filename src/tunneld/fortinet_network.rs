@@ -12,10 +12,11 @@
 use super::{
     fortinet_instance::{Event, Failure},
     network::{
-        PolicyInventory, RouteRefusal, SetupCancellation, check_deadline, check_ipv4_rules,
-        check_shadow, cidr_text, collision, fib_destination, holder, is_connected_network,
-        overlaps, prefix, probe_addresses, refusal_error, rollback_error, route_key,
-        valid_generation, verify_tunnel_routes,
+        ConfirmationQueue, MAX_CONFIRMATION_ATTEMPTS, PolicyInventory, RouteRefusal,
+        SetupCancellation, bounded_confirmation, check_deadline, check_ipv4_rules, check_shadow,
+        cidr_text, collision, fib_destination, holder, is_connected_network, overlaps, prefix,
+        probe_addresses, refusal_error, rollback_error, route_key, valid_generation,
+        verify_tunnel_routes,
     },
     policy::Entry,
     protocol::{CidrV4, Generation, ProbeBinding},
@@ -199,6 +200,11 @@ impl Receipt {
         (&self.egress.dev, self.egress.ifindex, self.remote)
     }
 
+    /// The generation the receipt was validated against.
+    pub(super) fn generation(&self) -> &str {
+        &self.generation
+    }
+
     fn marker(&self) -> String {
         format!("vpnt:{}", self.generation)
     }
@@ -376,6 +382,15 @@ impl Delivered {
             self.dns_count.is_some() || self.dns_invalid,
         ]
     }
+}
+
+/// Validate the receipt against the current namespace and the receipt's
+/// generation directory. Returns the validated namespace identity for arming
+/// the passive observer before the apply.
+pub(super) fn validate_receipt(receipt: &Receipt, directory: &Path) -> io::Result<(u64, u64)> {
+    let namespace = Namespace::current()?;
+    receipt.validate(directory, &namespace)?;
+    Ok(namespace.id)
 }
 
 /// The policy as the writer enforces it: the entry's own decisions plus the
@@ -1491,6 +1506,38 @@ impl FortinetNetwork {
         self.probe_binding(guard, receipt, None).map(|_| ())
     }
 
+    /// The initial confirmation for a freshly applied session: the same
+    /// bounded phase the IPsec establishment uses — one fresh stamp per
+    /// attempt, a bounded drain observed quiet before and after the read-only
+    /// round, no event, loss, cap or interruption crossing a round, the one
+    /// establishment deadline and the aggregate attempt limit. The round
+    /// revalidates the confirmed session against the ephemeral scope the grant
+    /// projects and the receipt's recorded DNS; the rollback is left to the
+    /// current teardown, which keeps the receipt and removes exactly what the
+    /// attempt applied.
+    pub(super) fn confirm_setup<Q: ConfirmationQueue>(
+        &self,
+        receipt: &Receipt,
+        grant: &Grant,
+        queue: &mut Q,
+        cancel: &SetupCancellation,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        let mut round = || -> io::Result<()> {
+            let scope = ActiveScope::from_grant(grant)?;
+            self.prove_active_scope(receipt, &scope, deadline, Some(cancel))
+        };
+        let rollback = |error| error;
+        bounded_confirmation(
+            queue,
+            &mut round,
+            cancel,
+            deadline,
+            MAX_CONFIRMATION_ATTEMPTS,
+            rollback,
+        )
+    }
+
     pub(super) fn probe_binding(
         &self,
         _guard: &NetworkGuard,
@@ -2026,6 +2073,7 @@ mod tests {
     use super::{fixture::*, *};
     use crate::netlease::NetworkLock;
     use crate::tunneld::network::{coexistence_tests, route_refusal};
+    use crate::tunneld::observer::{DrainLoss, DrainOutcome};
     use serde_json::{Value, json};
     use std::{
         os::unix::fs::PermissionsExt,
@@ -4479,5 +4527,367 @@ mod tests {
             "the second read must not reach the kernel"
         );
         assert!(fixture.writes_since(ops_mark).is_empty());
+    }
+
+    // The inert fixture for the initial confirmation: the whole establishment
+    // composition is driven with scripted drains — the same bounded-queue
+    // contract the IPsec establishment uses — while every kernel and resolver
+    // operation stays fixture-answered. The reads are recorded with their
+    // mode, so the alias write and the phase reads are ordered in one stream.
+
+    fn quiet_outcome() -> DrainOutcome {
+        DrainOutcome {
+            frames: 0,
+            loss: None,
+            capped: false,
+            interrupted: false,
+        }
+    }
+
+    fn frames_outcome(frames: u32) -> DrainOutcome {
+        DrainOutcome {
+            frames,
+            ..quiet_outcome()
+        }
+    }
+
+    fn capacity_loss_outcome() -> DrainOutcome {
+        DrainOutcome {
+            loss: Some(DrainLoss::Capacity),
+            ..quiet_outcome()
+        }
+    }
+
+    /// A scripted queue: each `drain_once` replays one batch, and an
+    /// invalidated batch bumps the sequence exactly as the real observer does.
+    struct ScriptedQueue {
+        script: std::collections::VecDeque<DrainOutcome>,
+        generation: String,
+        sequence: u64,
+    }
+
+    impl ScriptedQueue {
+        fn new(script: Vec<DrainOutcome>) -> Self {
+            Self {
+                script: script.into(),
+                generation: GENERATION.into(),
+                sequence: 0,
+            }
+        }
+
+        fn batches_left(&self) -> usize {
+            self.script.len()
+        }
+    }
+
+    impl ConfirmationQueue for ScriptedQueue {
+        fn drain_once(&mut self) -> DrainOutcome {
+            let outcome = self
+                .script
+                .pop_front()
+                .expect("one explicit batch per drain");
+            if outcome.invalidated() {
+                self.sequence += 1;
+            }
+            outcome
+        }
+
+        fn generation(&self) -> &str {
+            &self.generation
+        }
+
+        fn sequence(&self) -> u64 {
+            self.sequence
+        }
+    }
+
+    /// Proof fixture with the managed alias marked, as the managed
+    /// establishment does it before the confirmation. The caller holds the
+    /// guard across the mark and the confirmation, as the writer lock does.
+    fn proof_with_alias(guard: &NetworkGuard, fixture: &Fixture, receipt: &mut Receipt) {
+        fixture
+            .network
+            .mark_probe_link(
+                guard,
+                &fixture.directory,
+                receipt,
+                &SetupCancellation::default(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_accepted_initial_confirmation_marks_the_alias_before_the_drain_and_the_proof() {
+        let (fixture, mut receipt, grant) = proof_fixture();
+        let guard = fixture.guard();
+        let reads_mark = fixture.reads.lock().unwrap().len();
+        proof_with_alias(&guard, &fixture, &mut receipt);
+        let ops_mark = fixture.ops().len();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut queue = ScriptedQueue::new(vec![quiet_outcome(), quiet_outcome()]);
+        fixture
+            .network
+            .confirm_setup(
+                &receipt,
+                &grant,
+                &mut queue,
+                &SetupCancellation::default(),
+                Some(deadline),
+            )
+            .unwrap();
+
+        // The alias is marked before the drain and the proof, and the proof
+        // round runs with the establishment deadline on every read.
+        let reads = fixture.reads_since(reads_mark);
+        let alias_pos = reads
+            .iter()
+            .position(|(command, ..)| command.contains(" alias "))
+            .expect("the managed establishment must mark the alias");
+        let first_phase_read = reads
+            .iter()
+            .position(|(_, _, mode)| *mode == RunMode::Abortable)
+            .expect("the confirmation round must issue reads");
+        assert!(
+            alias_pos < first_phase_read,
+            "the alias write must precede the drain and the proof"
+        );
+        let phase_reads: Vec<_> = reads
+            .iter()
+            .filter(|(_, _, mode)| *mode == RunMode::Abortable)
+            .collect();
+        assert!(!phase_reads.is_empty());
+        for (command, seen, _mode) in phase_reads {
+            assert_eq!(
+                *seen,
+                Some(deadline),
+                "proof read lost the deadline: {command}"
+            );
+        }
+        assert_eq!(
+            queue.batches_left(),
+            0,
+            "the accepted proof is exactly two quiet drains"
+        );
+        assert!(
+            fixture.writes_since(ops_mark).is_empty(),
+            "the confirmation issued a write"
+        );
+        assert!(receipt.probe_marked);
+    }
+
+    #[test]
+    fn an_expired_deadline_is_refused_before_the_first_drain() {
+        let (fixture, mut receipt, grant) = proof_fixture();
+        let _guard = fixture.guard();
+        proof_with_alias(&_guard, &fixture, &mut receipt);
+        let reads_mark = fixture.reads.lock().unwrap().len();
+        let ops_mark = fixture.ops().len();
+        let mut queue = ScriptedQueue::new(vec![quiet_outcome(), quiet_outcome()]);
+        let result = fixture.network.confirm_setup(
+            &receipt,
+            &grant,
+            &mut queue,
+            &SetupCancellation::default(),
+            Some(Instant::now() - Duration::from_secs(1)),
+        );
+        let error = match result {
+            Ok(_) => panic!("an expired deadline must refuse the confirmation"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "installation confirmation deadline elapsed"
+        );
+        assert_eq!(queue.batches_left(), 2, "no drain may run");
+        assert_eq!(fixture.reads.lock().unwrap().len(), reads_mark);
+        assert_eq!(fixture.ops().len(), ops_mark);
+    }
+
+    #[test]
+    fn a_capacity_loss_exhausts_the_attempts_without_starting_a_round() {
+        let (fixture, mut receipt, grant) = proof_fixture();
+        let _guard = fixture.guard();
+        proof_with_alias(&_guard, &fixture, &mut receipt);
+        let reads_mark = fixture.reads.lock().unwrap().len();
+        let mut queue = ScriptedQueue::new(vec![
+            capacity_loss_outcome(),
+            capacity_loss_outcome(),
+            capacity_loss_outcome(),
+        ]);
+        let result = fixture.network.confirm_setup(
+            &receipt,
+            &grant,
+            &mut queue,
+            &SetupCancellation::default(),
+            Some(Instant::now() + Duration::from_secs(60)),
+        );
+        let error = match result {
+            Ok(_) => panic!("an unstabilizing queue must refuse the confirmation"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "network scope confirmation did not stabilize",
+            "{error}"
+        );
+        assert_eq!(
+            queue.batches_left(),
+            0,
+            "every attempt must drain one batch"
+        );
+        assert_eq!(
+            fixture.reads.lock().unwrap().len(),
+            reads_mark,
+            "a lost queue never starts the round"
+        );
+    }
+
+    #[test]
+    fn an_already_cancelled_setup_refuses_before_the_first_drain() {
+        let (fixture, mut receipt, grant) = proof_fixture();
+        let _guard = fixture.guard();
+        proof_with_alias(&_guard, &fixture, &mut receipt);
+        let reads_mark = fixture.reads.lock().unwrap().len();
+        let cancel = SetupCancellation::default();
+        cancel.cancel();
+        let mut queue = ScriptedQueue::new(vec![quiet_outcome(), quiet_outcome()]);
+        let result = fixture.network.confirm_setup(
+            &receipt,
+            &grant,
+            &mut queue,
+            &cancel,
+            Some(Instant::now() + Duration::from_secs(60)),
+        );
+        let error = match result {
+            Ok(_) => panic!("a cancelled setup must refuse the confirmation"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted, "{error}");
+        assert_eq!(queue.batches_left(), 2, "no drain may run");
+        assert_eq!(fixture.reads.lock().unwrap().len(), reads_mark);
+    }
+
+    #[test]
+    fn a_refused_initial_proof_keeps_the_receipt_without_a_write() {
+        let (fixture, mut receipt, grant) = proof_fixture();
+        let guard = fixture.guard();
+        proof_with_alias(&guard, &fixture, &mut receipt);
+        let ops_mark = fixture.ops().len();
+        let reads_mark = fixture.reads.lock().unwrap().len();
+        // Every attempt's post-round drain carries an event: the proof never
+        // stabilizes and the receipt is kept exactly as the apply and the
+        // alias mark left it — the current teardown removes it later.
+        let mut queue = ScriptedQueue::new(vec![
+            quiet_outcome(),
+            frames_outcome(1),
+            quiet_outcome(),
+            quiet_outcome(),
+            frames_outcome(1),
+            quiet_outcome(),
+            quiet_outcome(),
+            frames_outcome(1),
+            quiet_outcome(),
+        ]);
+        let result = fixture.network.confirm_setup(
+            &receipt,
+            &grant,
+            &mut queue,
+            &SetupCancellation::default(),
+            Some(Instant::now() + Duration::from_secs(60)),
+        );
+        let error = match result {
+            Ok(_) => panic!("a proof that never stabilizes must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "network scope confirmation did not stabilize",
+            "{error}"
+        );
+        assert!(
+            fixture.reads.lock().unwrap().len() > reads_mark,
+            "a discarded attempt still runs the round"
+        );
+        assert!(
+            fixture.writes_since(ops_mark).is_empty(),
+            "a refused confirmation issued a write"
+        );
+        assert!(receipt.probe_marked, "the receipt is kept for the teardown");
+        assert!(receipt.confirmed);
+        assert!(!receipt.complete);
+        // The refused proof leaves the receipt exactly as the apply and the
+        // alias mark left it: the current teardown converges the cleanup.
+        fixture
+            .network
+            .clean(&guard, &fixture.directory, &receipt)
+            .unwrap();
+        {
+            let kernel = fixture.kernel.lock().unwrap();
+            assert!(kernel.routes.is_empty());
+            assert!(kernel.dns.is_empty() && kernel.domains.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_event_crossing_the_round_discards_the_proof_and_accepts_a_fresh_one() {
+        let (fixture, mut receipt, grant) = proof_fixture();
+        let _guard = fixture.guard();
+        proof_with_alias(&_guard, &fixture, &mut receipt);
+        let ops_mark = fixture.ops().len();
+        // Attempt 1: quiet before, the event crosses the round, the proof is
+        // discarded. Attempt 2: quiet before and after — accepted.
+        let mut queue = ScriptedQueue::new(vec![
+            quiet_outcome(),
+            frames_outcome(2),
+            quiet_outcome(),
+            quiet_outcome(),
+            quiet_outcome(),
+        ]);
+        fixture
+            .network
+            .confirm_setup(
+                &receipt,
+                &grant,
+                &mut queue,
+                &SetupCancellation::default(),
+                Some(Instant::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_eq!(
+            queue.batches_left(),
+            0,
+            "five drains: one before each attempt, two after the first round"
+        );
+        let writes = fixture.writes_since(ops_mark);
+        assert!(
+            writes.is_empty(),
+            "the confirmation issued a write: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn the_legacy_setup_without_alias_confirms_through_the_same_phase() {
+        // The unmarked path (no managed cleanup): the round proves the
+        // PPP identity without inventing a marker.
+        let (fixture, receipt, grant) = proof_fixture();
+        let _guard = fixture.guard();
+        assert!(!receipt.probe_marked, "the fixture is on the v1 path");
+        let ops_mark = fixture.ops().len();
+        let mut queue = ScriptedQueue::new(vec![quiet_outcome(), quiet_outcome()]);
+        fixture
+            .network
+            .confirm_setup(
+                &receipt,
+                &grant,
+                &mut queue,
+                &SetupCancellation::default(),
+                Some(Instant::now() + Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_eq!(queue.batches_left(), 0);
+        assert!(
+            fixture.writes_since(ops_mark).is_empty(),
+            "the confirmation issued a write"
+        );
     }
 }

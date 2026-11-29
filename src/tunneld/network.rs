@@ -39,7 +39,7 @@ const MAX_OUTPUT: usize = 1024 * 1024;
 // A positive round may be repeated at most this many times within the one
 // absolute deadline the establishment wait started: the retry does not grant
 // a fresh deadline.
-const MAX_CONFIRMATION_ATTEMPTS: usize = 3;
+pub(super) const MAX_CONFIRMATION_ATTEMPTS: usize = 3;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -980,7 +980,7 @@ fn confirmation_accepts(before: &DrainOutcome, stamp_holds: bool, after: &DrainO
 /// one drain pass, and the stamp identity. The live observer implements it;
 /// the fixture tests in this module drive the same phase with a scripted
 /// queue, with no netlink involved.
-trait ConfirmationQueue {
+pub(super) trait ConfirmationQueue {
     fn drain_once(&mut self) -> DrainOutcome;
     fn generation(&self) -> &str;
     fn sequence(&self) -> u64;
@@ -1028,6 +1028,61 @@ fn drain_bounded(
         // Frames were absorbed: keep draining until the queue is observed quiet.
     }
     Ok(outcome)
+}
+
+/// The bounded confirmation phase shared by the IPsec and Fortinet
+/// establishments: one fresh stamp per attempt, one drain bounded until the
+/// queue is observed quiet before and after the read-only round, and no
+/// event, loss, cap or interruption crossing a round — a loss or cap during
+/// a round discards the proof. Retries start from the drain and new
+/// stamps, share the establishment deadline and the aggregate attempt
+/// limit, and never reset their count on an event. Cancellation errors
+/// propagate exactly as they do on the installation path.
+///
+/// The rollback is the caller's: the IPsec rollback removes the link through
+/// the receipt domain; the Fortinet error path keeps the receipt and lets
+/// the current teardown remove exactly what the attempt applied.
+pub(super) fn bounded_confirmation<Q: ConfirmationQueue, R: FnMut(io::Error) -> io::Error>(
+    queue: &mut Q,
+    round: &mut dyn FnMut() -> io::Result<()>,
+    cancel: &SetupCancellation,
+    deadline: Option<Instant>,
+    max_attempts: usize,
+    mut rollback: R,
+) -> io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        cancel.check()?;
+        check_deadline(deadline)
+            .map_err(|_| rollback(invalid("installation confirmation deadline elapsed")))?;
+        let before = drain_bounded(queue, cancel)?;
+        if !before.quiet() {
+            attempts += 1;
+            if attempts >= max_attempts {
+                return Err(rollback(invalid(
+                    "network scope confirmation did not stabilize",
+                )));
+            }
+            continue;
+        }
+        // Record the fresh stamp only after the queue was observed quiet.
+        let stamp = ProofStamp::record(queue.generation(), queue.sequence());
+        round().map_err(&mut rollback)?;
+        let after = drain_bounded(queue, cancel)?;
+        if confirmation_accepts(
+            &before,
+            stamp.holds(queue.generation(), queue.sequence()),
+            &after,
+        ) {
+            return Ok(());
+        }
+        attempts += 1;
+        if attempts >= max_attempts {
+            return Err(rollback(invalid(
+                "network scope confirmation did not stabilize",
+            )));
+        }
+    }
 }
 
 pub(super) fn rollback_error(error: io::Error, cleanup: io::Result<()>) -> io::Error {
@@ -1717,12 +1772,6 @@ impl Network {
         Ok(Some(observer))
     }
 
-    /// The rollback shape shared by every confirmation failure: unproven
-    /// network configuration, rolled back through the same receipt domain.
-    fn confirmation_error(&self, receipt: &Receipt, message: &'static str) -> io::Error {
-        rollback_error(invalid(message), self.clean_link(receipt))
-    }
-
     /// The bounded confirmation phase for a freshly installed session.
     ///
     /// One fresh stamp per attempt, one drain bounded until the queue is
@@ -1743,40 +1792,8 @@ impl Network {
         deadline: Option<Instant>,
         max_attempts: usize,
     ) -> io::Result<()> {
-        let mut attempts = 0;
-        loop {
-            cancel.check()?;
-            check_deadline(deadline).map_err(|_| {
-                self.confirmation_error(receipt, "installation confirmation deadline elapsed")
-            })?;
-            let before = drain_bounded(queue, cancel)?;
-            if !before.quiet() {
-                attempts += 1;
-                if attempts >= max_attempts {
-                    return Err(self.confirmation_error(
-                        receipt,
-                        "network scope confirmation did not stabilize",
-                    ));
-                }
-                continue;
-            }
-            // Record the fresh stamp only after the queue was observed quiet.
-            let stamp = ProofStamp::record(queue.generation(), queue.sequence());
-            round().map_err(|error| rollback_error(error, self.clean_link(receipt)))?;
-            let after = drain_bounded(queue, cancel)?;
-            if confirmation_accepts(
-                &before,
-                stamp.holds(queue.generation(), queue.sequence()),
-                &after,
-            ) {
-                return Ok(());
-            }
-            attempts += 1;
-            if attempts >= max_attempts {
-                return Err(self
-                    .confirmation_error(receipt, "network scope confirmation did not stabilize"));
-            }
-        }
+        let rollback = |error| rollback_error(error, self.clean_link(receipt));
+        bounded_confirmation(queue, round, cancel, deadline, max_attempts, rollback)
     }
 
     fn link(&self, receipt: &Receipt) -> io::Result<Option<Link>> {
