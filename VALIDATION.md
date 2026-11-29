@@ -349,6 +349,22 @@ tudo. Exige `unshare` sem privilégio e o módulo `xfrm_interface` carregado. Se
 `VPNT_TEST_NETNS=1`, o caso sai sem tocar o kernel. A CI o roda com o opt-in
 desde este PR.
 
+Os controles `isolated_ipsec_marked_path_positive_control` e
+`isolated_ipsec_route_removal_reaction` usam a mesma fixture de namespace.
+O primeiro exige seleção IPv4 pelo enlace XFRM em duas faixas protegidas,
+com a classe zero e uma classe marcada, e revalida a saída física da classe
+marcada através de um gateway da fixture. O segundo parte de uma prova
+válida em uma saída direta, retira uma rota do próprio
+recibo, exige que o observador indique a mudança, chama a revalidação e
+comprova que a limpeza preserva a interface de transporte.
+
+O teste de retirada chama o observador, a prova e a limpeza diretamente.
+Os testes do diálogo e do worker exercitam a decisão de encerrar uma sessão
+com processos e leituras de fixture. O observador acompanha eventos de link,
+endereço e roteamento IPv4 e next hop. A verificação de rotas IPv6 no enlace
+é uma leitura pontual. Os controles nativos rodam sem enviar tráfego. O
+Fortinet e o PPP têm evidência de fixtures nas camadas abaixo.
+
 **[PASS, verificação nativa isolada, 21/11/2026]** O
 `systemd-analyze verify --instance=0123456789abcdef0123456789abcdef` passou
 nos dois templates do #53 em `fb6a66cc5003858f33c9ecb993c3f06c72f33191`.
