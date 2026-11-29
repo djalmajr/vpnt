@@ -896,7 +896,7 @@ mod cleanup_tests {
             step: Step::Tunnel,
         };
         assert_eq!(
-            serde_json::to_value(&note).unwrap(),
+            serde_json::to_value(note).unwrap(),
             serde_json::json!({"code":"approval_not_received","step":"tunnel"})
         );
         assert_eq!(
