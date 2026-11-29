@@ -87,6 +87,18 @@ pub(super) fn valid_generation(name: &str) -> bool {
 }
 
 impl Receipt {
+    /// The receipt is provably the plan that precedes the first effect: no vip,
+    /// no link creation, no link identity, no write intent and no confirmation.
+    /// Plan-calculated routes may exist; they carry no write intent.
+    pub(super) fn pre_effect_plan(&self) -> bool {
+        self.vip.is_none()
+            && !self.creating
+            && self.ifindex.is_none()
+            && self.routes_intended == 0
+            && !self.address_intended
+            && !self.confirmed
+    }
+
     pub(super) fn select_routes(&mut self, selectors: Vec<CidrV4>) -> io::Result<()> {
         if selectors.is_empty()
             || !selectors.iter().enumerate().all(|(index, selected)| {
