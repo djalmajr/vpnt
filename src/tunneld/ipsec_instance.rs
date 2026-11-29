@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{self, PipeReader, Read, Write};
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -283,11 +283,7 @@ fn run_in_directory(
     )?;
     drop(config);
 
-    let (stderr, writer) = io::pipe()?;
-    // Only the reader is nonblocking. strongSwan writes a line in multiple
-    // calls, so dropping individual writes would lose its line boundaries.
-    // SAFETY: F_SETFL takes a valid fd and integer flags.
-    checked(unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })?;
+    let (stderr, writer) = prepare_stderr()?;
     let (stop, stop_writer) = io::pipe()?;
     let mut tail = VecDeque::with_capacity(CHARON_LOG_LINES);
     let result = std::thread::scope(|scope| {
@@ -306,6 +302,24 @@ fn run_in_directory(
         with_cleanup(result, capture)
     });
     result.map_err(|error| append_charon_log(error, tail))
+}
+
+/// Prepare the private pipe that carries the child's stderr.
+///
+/// Both ends stay FD_CLOEXEC in the parent. The write end handed to the child
+/// is nonblocking too: strongSwan writes a line in multiple calls, so a full
+/// pipe drops individual writes instead of blocking the producer. Fragments
+/// are lost under pressure, line boundaries are not preserved, and the
+/// supervisor reports only the filtered, bounded tail — line-at-a-time
+/// recovery is not attempted, and no raw or partial line is ever surfaced.
+fn prepare_stderr() -> io::Result<(PipeReader, PipeWriter)> {
+    let (stderr, writer) = io::pipe()?;
+    // SAFETY: F_SETFL and F_SETFD take a valid fd and integer flags.
+    checked(unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })?;
+    checked(unsafe { libc::fcntl(stderr.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    checked(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })?;
+    checked(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    Ok((stderr, writer))
 }
 
 fn run_child(
