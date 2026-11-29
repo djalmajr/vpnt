@@ -7,10 +7,13 @@
 //! dialogue (the single owner of the socket) drains the batch, hands a plain
 //! [`DrainOutcome`] to the caller and discards the events themselves.
 
+#[cfg(test)]
+use std::collections::VecDeque;
+use std::os::fd::RawFd;
 use std::{
     fs::File,
     io,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     os::unix::fs::MetadataExt,
     time::{Duration, Instant},
 };
@@ -91,6 +94,51 @@ impl DrainOutcome {
 
 trait Reader {
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(u32, i32)>;
+}
+
+/// Scripted reader for the fixture unit tests: replays a fixed script of
+/// reads and then reports EAGAIN, implementing the same `Reader` contract as
+/// the live reader so `drain_impl` runs unchanged. The fixture keeps a
+/// throwaway pipe as its descriptor, never a netlink socket.
+#[cfg(test)]
+mod fixture_reader {
+    use super::*;
+
+    pub(super) struct ScriptedReader {
+        pub(super) fd: OwnedFd,
+        _write: OwnedFd,
+        script: VecDeque<io::Result<(u32, i32)>>,
+    }
+
+    impl ScriptedReader {
+        pub(super) fn new(script: VecDeque<io::Result<(u32, i32)>>) -> io::Result<Self> {
+            let mut fds = [-1; 2];
+            // SAFETY: fds is an initialized pair of slots; pipe2 writes both
+            // or fails with -1 and an errno set.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: both slots are valid file descriptors for this process;
+            // ownership is passed to the read descriptor and the write fd
+            // exactly once each.
+            let fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            Ok(Self {
+                fd,
+                _write: write,
+                script,
+            })
+        }
+    }
+
+    impl Reader for ScriptedReader {
+        fn recv(&mut self, _buffer: &mut [u8]) -> io::Result<(u32, i32)> {
+            match self.script.pop_front() {
+                Some(step) => step,
+                None => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+            }
+        }
+    }
 }
 
 /// A 12-byte `struct sockaddr_nl` (sa_family_t family; unsigned short nl_pad;
@@ -281,9 +329,28 @@ fn namespace_id() -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+/// The private reader type for the observer. Production uses the live
+/// netlink reader; only `Observer::for_test` creates the scripted variant,
+/// and only the reopen of that variant creates another fixture.
+enum ObserverReader {
+    Live(LiveReader),
+    #[cfg(test)]
+    Scripted(fixture_reader::ScriptedReader),
+}
+
+impl Reader for ObserverReader {
+    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(u32, i32)> {
+        match self {
+            ObserverReader::Live(reader) => reader.recv(buffer),
+            #[cfg(test)]
+            ObserverReader::Scripted(reader) => reader.recv(buffer),
+        }
+    }
+}
+
 /// A passive netlink observer of one namespace, owned by one session.
 pub(super) struct Observer {
-    reader: LiveReader,
+    reader: ObserverReader,
     generation: String,
     namespace: (u64, u64),
     /// Monotonic: one bump per batch that yields frames, a loss or a reopen.
@@ -293,10 +360,27 @@ pub(super) struct Observer {
 }
 
 impl Observer {
+    /// Build an observer with a scripted in-memory queue for the fixture
+    /// tests. The production path is `arm`, which creates a real reader.
+    #[cfg(test)]
+    pub(super) fn for_test(
+        namespace: (u64, u64),
+        generation: &str,
+        sequence: u64,
+        script: VecDeque<io::Result<(u32, i32)>>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            reader: ObserverReader::Scripted(fixture_reader::ScriptedReader::new(script)?),
+            generation: generation.to_owned(),
+            namespace,
+            sequence,
+        })
+    }
+
     /// Arm the socket for the generation. The namespace passed in is the one
     /// the caller already validated against the receipt.
     pub(super) fn arm(namespace: (u64, u64), generation: &str) -> io::Result<Self> {
-        let reader = create_reader()?;
+        let reader = ObserverReader::Live(create_reader()?);
         Ok(Self {
             reader,
             generation: generation.to_owned(),
@@ -311,7 +395,11 @@ impl Observer {
 
     /// The socket descriptor, used in the dialogue's poll set.
     pub(super) fn watch_fd(&self) -> BorrowedFd<'_> {
-        self.reader.fd.as_fd()
+        match &self.reader {
+            ObserverReader::Live(reader) => reader.fd.as_fd(),
+            #[cfg(test)]
+            ObserverReader::Scripted(reader) => reader.fd.as_fd(),
+        }
     }
 
     pub(super) fn sequence(&self) -> u64 {
@@ -329,9 +417,18 @@ impl Observer {
                 "observer namespace changed",
             ));
         }
+        // The namespace guard ran before the reader choice: a mismatch never
+        // re-creates a reader. The live variant recreates a live reader; only
+        // the scripted fixture variant creates another scripted fixture.
         // Re-bind before dropping the old socket. The old fd is dropped only
         // after the new one is bound, so the namespace is never unwatched.
-        let reader = create_reader()?;
+        let reader = match &self.reader {
+            ObserverReader::Live(_) => ObserverReader::Live(create_reader()?),
+            #[cfg(test)]
+            ObserverReader::Scripted(_) => {
+                ObserverReader::Scripted(fixture_reader::ScriptedReader::new(VecDeque::new())?)
+            }
+        };
         self.reader = reader;
         self.sequence += 1;
         Ok(())
@@ -771,5 +868,24 @@ mod tests {
         assert!(deadline > now);
         assert!(deadline - now <= ROUND_TIMEOUT);
         assert!(deadline - now >= ROUND_TIMEOUT - Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_reopen_refuses_a_changed_namespace() {
+        let live = namespace_id().unwrap();
+        let mut observer = Observer::for_test(
+            (live.0, live.1.wrapping_add(1)),
+            "generation",
+            0,
+            VecDeque::new(),
+        )
+        .unwrap();
+        let error = observer.reopen().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            observer.sequence(),
+            0,
+            "a refused reopen leaves the sequence unchanged"
+        );
     }
 }
