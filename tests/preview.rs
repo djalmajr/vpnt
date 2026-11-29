@@ -80,9 +80,8 @@ impl DemoServer {
             }
         };
         self.require_alive("preview exited after printing the banner");
-        let port = parse_banner(&line)
-            .unwrap_or_else(|| self.fail_startup(format!("malformed ready banner: {line:?}")));
-        port
+        parse_banner(&line)
+            .unwrap_or_else(|| self.fail_startup(format!("malformed ready banner: {line:?}")))
     }
 
     /// Asserts the child is still running, failing with its status and stderr.
