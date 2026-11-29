@@ -190,8 +190,20 @@ fn unsupported_unreadable_or_oversized_requests_leave_without_asking_the_user() 
         openvpn.say(&request);
         assert_eq!(openvpn.hear(), "signal SIGTERM\n", "{request}");
         assert!(token.requests.lock().unwrap().is_empty());
+        // After the first refusal the session stays closed to the signer: a
+        // valid request and an unreadable one must neither reach the token,
+        // announce an approval nor publish another refusal.
+        openvpn.say(&pss_request(32));
+        assert_eq!(openvpn.hear(), "signal SIGTERM\n", "{request}");
+        openvpn.say(">PK_SIGN:%%%,RSA_PKCS1_PADDING\n");
+        assert_eq!(openvpn.hear(), "signal SIGTERM\n", "{request}");
+        assert!(token.requests.lock().unwrap().is_empty(), "{request}");
         let (_, progress) = openvpn.hang_up();
-        assert_eq!(progress, [Progress::Refused(SignError::Unsupported)]);
+        assert_eq!(
+            progress,
+            [Progress::Refused(SignError::Unsupported)],
+            "{request}"
+        );
     }
 }
 
@@ -212,6 +224,92 @@ fn a_declined_approval_stops_openvpn_and_says_why() {
             Progress::Refused(SignError::Canceled)
         ]
     );
+}
+
+#[test]
+fn a_second_signature_request_after_a_refusal_is_not_signed_again() {
+    // The peer delivers a second request after the refusal, before the
+    // stream closes, and proves the signer is called exactly once. The same
+    // arm is reached by a cancelled approval and by a generic terminal
+    // refusal, so both are covered.
+    for refusal in [SignError::Canceled, SignError::Unavailable] {
+        let token = FakeToken {
+            refusal: Some(refusal),
+            ..FakeToken::default()
+        };
+        let mut openvpn = Openvpn::connect(token.clone());
+        openvpn.say(&pss_request(32));
+        assert_eq!(openvpn.hear(), "signal SIGTERM\n", "{refusal:?}");
+        assert_eq!(
+            token.requests.lock().unwrap().len(),
+            1,
+            "{refusal:?}: the first request already reached the token"
+        );
+        // A second valid request and an unreadable message after the refusal:
+        // neither the signer nor the approval may be asked again, and the
+        // reply keeps the same idempotent refusal so openvpn closes the
+        // connection. The peer waits for each reply it gets, so nothing is
+        // left to pass by timing out.
+        openvpn.say(&pss_request(32));
+        assert_eq!(openvpn.hear(), "signal SIGTERM\n", "{refusal:?}");
+        openvpn.say(">PK_SIGN:%%%,RSA_PKCS1_PADDING\n");
+        assert_eq!(openvpn.hear(), "signal SIGTERM\n", "{refusal:?}");
+        // Events after the refusal are still read: the connection closes and
+        // the exit cause is kept.
+        openvpn.say(">UPDOWN:DOWN\n");
+        openvpn.say(">STATE:5,EXITING,auth-failure,,,,,\n");
+        let (reason, progress) = openvpn.hang_up();
+        assert_eq!(
+            token.requests.lock().unwrap().len(),
+            1,
+            "{refusal:?}: the signer was called again for the second request"
+        );
+        assert_eq!(
+            reason,
+            Some(Reason::AuthFailure),
+            "{refusal:?}: the exit cause was not kept"
+        );
+        assert_eq!(
+            progress,
+            [
+                Progress::AwaitingApproval,
+                Progress::Refused(refusal),
+                Progress::Down,
+                Progress::State(State {
+                    phase: management::Phase::Exiting,
+                    reason: Some(Reason::AuthFailure),
+                    tunnel_ipv4: None,
+                }),
+            ],
+            "{refusal:?}: cleanup events were not read after the refusal"
+        );
+    }
+}
+
+#[test]
+fn a_new_connection_starts_with_no_refusal_of_the_previous_session() {
+    // The refused flag is local to the one driver loop of a session: a
+    // refusal in the first connection never reaches a fresh connection,
+    // whose requests are answered normally.
+    let refusing = FakeToken {
+        refusal: Some(SignError::Canceled),
+        ..FakeToken::default()
+    };
+    let mut first = Openvpn::connect(refusing);
+    first.say(&pss_request(32));
+    assert_eq!(first.hear(), "signal SIGTERM\n");
+    let (_, _) = first.hang_up();
+
+    let accepting = FakeToken::default();
+    let mut second = Openvpn::connect(accepting.clone());
+    second.say(&pss_request(32));
+    assert_eq!(second.hear_block(), "pk-sig\nCQkJCQ==\nEND\n");
+    assert_eq!(
+        *accepting.requests.lock().unwrap(),
+        [(Padding::Pss(Hash::Sha256), 32)]
+    );
+    let (_, progress) = second.hang_up();
+    assert_eq!(progress, [Progress::AwaitingApproval]);
 }
 
 #[test]
@@ -1143,9 +1241,13 @@ fn restart_policy_caller_or_stop_preserves_the_failed_timeout_stop() {
 }
 
 #[test]
-fn signature_waits_for_withdrawal_after_request_validation() {
+fn signature_waits_for_withdrawal_after_validation() {
     // Validation, then withdrawal, then the signer: each boundary has its own
-    // assertion so a mutant that moves any of them is caught.
+    // assertion so a mutant that moves any of them is caught. The request is
+    // valid: after a refused request the signer stays out of the session, so
+    // the invalid-request boundary is covered by
+    // invalid_signature_is_refused_while_a_restart_waits and by the
+    // second-request refusal test.
     let (release, gate) = mpsc::channel();
     let token = FakeToken {
         gate: Some(Arc::new(Mutex::new(gate))),
@@ -1153,16 +1255,6 @@ fn signature_waits_for_withdrawal_after_request_validation() {
     };
     let mut peer = RestartPeer::start_with(token, RestartPolicy::Caller);
     let epoch = peer.reconnect();
-
-    peer.say(">PK_SIGN:AAEC,unknown-algorithm\n");
-    assert_eq!(
-        peer.reply(Duration::from_secs(2)).unwrap(),
-        management::TERMINATE
-    );
-    assert_eq!(
-        peer.session.progress().recv_timeout(Duration::from_secs(2)),
-        Ok(Progress::Refused(SignError::Unsupported))
-    );
 
     peer.say(&pss_request(32));
     assert!(
