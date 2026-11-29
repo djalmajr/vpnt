@@ -418,7 +418,7 @@ fn isolated_ipsec_marked_path_positive_control() {
     }
 
     let generation = "0123456789abcdef0123456789abcdef";
-    let remote = "192.0.2.1".parse().unwrap();
+    let remote = "203.0.113.1".parse().unwrap();
     let vip = "10.99.0.2".parse().unwrap();
     let routes = ["10.20.0.0/15", "172.16.0.0/12"]
         .into_iter()
@@ -429,6 +429,16 @@ fn isolated_ipsec_marked_path_positive_control() {
     ip(&["link", "add", "dummy0", "type", "dummy"]);
     ip(&["link", "set", "dev", "dummy0", "up"]);
     ip(&["addr", "add", "192.0.2.2/24", "dev", "dummy0"]);
+    // Benchmark-only link and gateway. The fixture never sends packets.
+    ip(&[
+        "route",
+        "add",
+        "203.0.113.1/32",
+        "via",
+        "192.0.2.1",
+        "dev",
+        "dummy0",
+    ]);
     // The one admitted marked rule of selection in the same (main) table as
     // the protected routes. Everything else in the namespace stays standard:
     // the three standard rules and no auxiliary table.
@@ -483,7 +493,7 @@ fn isolated_ipsec_marked_path_positive_control() {
             &interface,
             "dummy0",
             Ipv4Addr::new(192, 0, 2, 2),
-            None,
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
             |args| {
                 observed.push(args.iter().map(|arg| arg.to_string()).collect());
                 ip_bytes(args)
@@ -528,8 +538,7 @@ fn isolated_ipsec_marked_path_positive_control() {
     assert!(
         observed
             .iter()
-            .any(|args| args.contains(&"192.0.2.1".to_string())
-                && args.contains(&"524288".to_string())),
+            .any(|args| args.contains(&remote.to_string()) && args.contains(&"524288".to_string())),
         "the marked egress query must reach the proof: {observed:?}"
     );
 }
