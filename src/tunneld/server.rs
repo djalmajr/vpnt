@@ -2944,6 +2944,142 @@ mod cadence_fixture_tests {
         cleanup_root(&root);
     }
 
+    /// A reservation whose generation differs from the session's binding is
+    /// the deep defense behind the session/receipt link: `Confirm` must
+    /// answer the typed Backend error, not `NetworkReady`, and the dialogue
+    /// ends on the rejection — so no `NetworkReady` frame is published at
+    /// any point. The same fixture with the reserved generation answers
+    /// `NetworkReady` in the neighboring in-flight test, pinning the
+    /// generation as the only difference.
+    #[test]
+    fn a_confirm_with_another_generation_rejects_with_backend() {
+        let budget = Duration::from_secs(5);
+        let tick = Duration::from_secs(10);
+        let root = test_root("v2-confirm-gen");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let foreign =
+                Generation::parse("0123456789abcdef0123456789abcdef".to_string()).unwrap();
+            assert_ne!(
+                &foreign,
+                record_ref.generation(),
+                "the fixture generation must differ from the reserved one"
+            );
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(&foreign)),
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(DialogueCounters::new()),
+                event_tx,
+                false,
+                false,
+            ));
+            let (worker, active_rx, done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            write_control(
+                &mut client,
+                &Request::Confirm {
+                    expires_ms: monotonic_ms().unwrap() + 60_000,
+                },
+            )
+            .unwrap();
+            let reply = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(
+                    reply,
+                    Response::Error {
+                        code: ErrorCode::Backend
+                    }
+                ),
+                "a Confirm with another generation must answer the typed Backend error, got {reply:?}"
+            );
+            drop(client);
+            let done = done_rx
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect("the dialogue ends on the rejection");
+            assert!(
+                done.is_ok(),
+                "the rejection must end the dialogue cleanly, got {done:?}"
+            );
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// The same generation guard on `Status`: a binding from another
+    /// reservation rejects with the typed Backend error and the dialogue
+    /// returns without ever answering `NetworkReady`. Only the generation
+    /// diverges; the binding keeps the shape the neighboring v2 fixtures
+    /// answer with `NetworkReady`.
+    #[test]
+    fn a_status_with_another_generation_rejects_with_backend() {
+        let budget = Duration::from_secs(5);
+        let tick = Duration::from_secs(10);
+        let root = test_root("v2-status-gen");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let foreign =
+                Generation::parse("0123456789abcdef0123456789abcdef".to_string()).unwrap();
+            assert_ne!(
+                &foreign,
+                record_ref.generation(),
+                "the fixture generation must differ from the reserved one"
+            );
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(&foreign)),
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(DialogueCounters::new()),
+                event_tx,
+                false,
+                false,
+            ));
+            let (worker, active_rx, done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+            let reply = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(
+                    reply,
+                    Response::Error {
+                        code: ErrorCode::Backend
+                    }
+                ),
+                "a Status with another generation must answer the typed Backend error, got {reply:?}"
+            );
+            drop(client);
+            let done = done_rx
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect("the dialogue ends on the rejection");
+            assert!(
+                done.is_ok(),
+                "the rejection must end the dialogue cleanly, got {done:?}"
+            );
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
     /// The real re-anchoring proof: start with a pending proof, let the
     /// original tick pass, and only then enqueue the completion. The next
     /// launch must wait the full interval from the completion — not the
