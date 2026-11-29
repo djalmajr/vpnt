@@ -954,8 +954,12 @@ impl FortinetNetwork {
         Ok(Dns { servers, domains })
     }
 
-    fn dns_default_route_disabled(&self, name: &str) -> io::Result<bool> {
-        let output = self.resolvectl(&["default-route", name], None)?;
+    fn dns_default_route_disabled(
+        &self,
+        name: &str,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<bool> {
+        let output = self.resolvectl(&["default-route", name], cancel)?;
         let text = std::str::from_utf8(&output).map_err(|_| invalid("invalid resolver output"))?;
         Ok(text
             .split_once(':')
@@ -1087,6 +1091,13 @@ impl FortinetNetwork {
             let domains: Vec<String> = dns.domains.iter().map(|d| format!("~{d}")).collect();
             args.extend(domains.iter().map(String::as_str));
             self.resolvectl(&args, Some(cancel))?;
+            // Before publishing any servers, prove the routing restriction took
+            // effect: the resolver must affirmatively report the default route
+            // as disabled. An affirmative, ambiguous, invalid or unreadable
+            // answer stops here, keeping the intent receipt for the rollback.
+            if !self.dns_default_route_disabled(&link.ifname, Some(cancel))? {
+                return Err(invalid("DNS default route is not disabled"));
+            }
             let mut args = vec!["dns", link.ifname.as_str()];
             let servers: Vec<String> = dns.servers.iter().map(ToString::to_string).collect();
             args.extend(servers.iter().map(String::as_str));
@@ -1115,7 +1126,7 @@ impl FortinetNetwork {
         }
         if let Some(dns) = &dns
             && (self.dns_state(&current.ifname)? != *dns
-                || !self.dns_default_route_disabled(&current.ifname)?)
+                || !self.dns_default_route_disabled(&current.ifname, None)?)
         {
             return Err(invalid("DNS confirmation failed"));
         }
@@ -1371,6 +1382,9 @@ pub(super) mod fixture {
         pub domains: Vec<String>,
         pub dns_default_route: bool,
         pub ignore_dns_default_route: bool,
+        pub default_route_read_fails: bool,
+        /// Overrides the resolver's `default-route` read with this text.
+        pub default_route_output: Option<String>,
         pub egress_dev: &'static str,
         pub egress_index: u32,
         pub refuse_delete: bool,
@@ -1409,6 +1423,8 @@ pub(super) mod fixture {
                 domains: Vec::new(),
                 dns_default_route: true,
                 ignore_dns_default_route: false,
+                default_route_read_fails: false,
+                default_route_output: None,
                 egress_dev: "eth-fixture",
                 egress_index: 2,
                 refuse_delete: false,
@@ -1482,6 +1498,12 @@ pub(super) mod fixture {
                         Ok(vec![])
                     }
                     ["default-route", n] if *n == name => {
+                        if k.default_route_read_fails {
+                            return Err(io::Error::other("fixture default route read failure"));
+                        }
+                        if let Some(output) = &k.default_route_output {
+                            return Ok(output.clone().into_bytes());
+                        }
                         let value = if k.dns_default_route { "yes" } else { "no" };
                         Ok(format!("Link {} ({name}): {value}\n", k.ifindex).into_bytes())
                     }
@@ -2035,6 +2057,27 @@ mod tests {
                 &format!("{RESOLVECTL} dns {NAME} 10.20.1.53"),
             ]
         );
+        // The resolver is queried after the domain is published and before
+        // any server is published; the post-publication check then still reads
+        // the resolver.
+        let resolvectl_ops: Vec<String> = fixture
+            .ops()
+            .into_iter()
+            .filter(|op| op.starts_with(RESOLVECTL))
+            .collect();
+        assert_eq!(
+            resolvectl_ops,
+            [
+                format!("{RESOLVECTL} revert {NAME}"),
+                format!("{RESOLVECTL} default-route {NAME} false"),
+                format!("{RESOLVECTL} domain {NAME} ~corp.example"),
+                format!("{RESOLVECTL} default-route {NAME}"),
+                format!("{RESOLVECTL} dns {NAME} 10.20.1.53"),
+                format!("{RESOLVECTL} dns {NAME}"),
+                format!("{RESOLVECTL} domain {NAME}"),
+                format!("{RESOLVECTL} default-route {NAME}"),
+            ]
+        );
     }
 
     #[test]
@@ -2046,7 +2089,90 @@ mod tests {
         let entry = entry(&["10.20.0.0/16"], &[], &["corp.example"]);
         let delivered = ready(&[("10.20.0.0", 16)], &["10.20.1.53"]);
         let error = apply(&fixture, &mut receipt, &delivered, &entry).unwrap_err();
-        assert_eq!(error.to_string(), "DNS confirmation failed");
+
+        // The routing restrictions were published, the resolver was queried,
+        // and no server-write was sent before the refusal.
+        let resolvectl_ops: Vec<String> = fixture
+            .ops()
+            .into_iter()
+            .filter(|op| op.starts_with(RESOLVECTL))
+            .collect();
+        assert!(
+            !resolvectl_ops
+                .iter()
+                .any(|op| op.starts_with(&format!("{RESOLVECTL} dns {NAME} "))),
+            "published DNS servers without proof: {resolvectl_ops:?}"
+        );
+        assert_eq!(error.to_string(), "DNS default route is not disabled");
+        assert_eq!(
+            resolvectl_ops,
+            [
+                format!("{RESOLVECTL} revert {NAME}"),
+                format!("{RESOLVECTL} default-route {NAME} false"),
+                format!("{RESOLVECTL} domain {NAME} ~corp.example"),
+                format!("{RESOLVECTL} default-route {NAME}"),
+            ]
+        );
+        // The intent receipt survives the refusal, unconfirmed.
+        let guard = fixture.guard();
+        let saved = Receipt::load(&fixture.directory, &guard).unwrap();
+        assert!(saved.dns_intended && !saved.confirmed);
+
+        // Cleanup recovers the configuration.
+        fixture
+            .network
+            .clean(&guard, &fixture.directory, &saved)
+            .unwrap();
+        let kernel = fixture.kernel.lock().unwrap();
+        assert!(kernel.dns.is_empty() && kernel.domains.is_empty());
+    }
+
+    #[test]
+    fn a_default_route_answer_that_proves_nothing_stops_before_any_server_write() {
+        for output in ["Link 9 (vpntp1): perhaps\n", "garbage\n"] {
+            let fixture = Fixture::new();
+            let mut receipt = fixture.plan();
+            up(&fixture);
+            fixture.kernel.lock().unwrap().default_route_output = Some(output.to_owned());
+            let entry = entry(&["10.20.0.0/16"], &[], &["corp.example"]);
+            let delivered = ready(&[("10.20.0.0", 16)], &["10.20.1.53"]);
+            let error = apply(&fixture, &mut receipt, &delivered, &entry).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "DNS default route is not disabled",
+                "{output:?}"
+            );
+            assert!(
+                !fixture
+                    .ops()
+                    .iter()
+                    .any(|op| op.starts_with(&format!("{RESOLVECTL} dns {NAME} "))),
+                "{output:?}"
+            );
+            let saved = Receipt::load(&fixture.directory, &fixture.guard()).unwrap();
+            assert!(saved.dns_intended && !saved.confirmed, "{output:?}");
+            let kernel = fixture.kernel.lock().unwrap();
+            assert!(kernel.dns.is_empty(), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_default_route_read_error_stops_before_dns_publication() {
+        let fixture = Fixture::new();
+        let mut receipt = fixture.plan();
+        up(&fixture);
+        fixture.kernel.lock().unwrap().default_route_read_fails = true;
+        let entry = entry(&["10.20.0.0/16"], &[], &["corp.example"]);
+        let delivered = ready(&[("10.20.0.0", 16)], &["10.20.1.53"]);
+        let error = apply(&fixture, &mut receipt, &delivered, &entry).unwrap_err();
+        assert_eq!(error.to_string(), "fixture default route read failure");
+        assert!(
+            !fixture
+                .ops()
+                .iter()
+                .any(|op| op.starts_with(&format!("{RESOLVECTL} dns {NAME} "))),
+            "published DNS servers despite read failure"
+        );
 
         let guard = fixture.guard();
         let saved = Receipt::load(&fixture.directory, &guard).unwrap();
