@@ -27,14 +27,30 @@ impl Api for Fake {
     }
 }
 pub(super) fn interfaces(entries: &[(&str, u32, bool, &[&str])]) -> Interfaces {
+    interfaces_with_flags(
+        &entries
+            .iter()
+            .map(|(name, index, up, addresses)| {
+                (
+                    *name,
+                    *index,
+                    (libc::IFF_UP as u32 * *up as u32) | libc::IFF_POINTOPOINT as u32,
+                    *addresses,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(super) fn interfaces_with_flags(entries: &[(&str, u32, u32, &[&str])]) -> Interfaces {
     let mut map = BTreeMap::new();
-    for (name, index, up, addresses) in entries {
+    for (name, index, flags, addresses) in entries {
         map.insert(
             (*name).to_owned(),
             Interface {
                 name: (*name).to_owned(),
                 index: *index,
-                flags: (libc::IFF_UP as u32 * *up as u32) | libc::IFF_POINTOPOINT as u32,
+                flags: *flags,
                 addresses: addresses.iter().map(|t| t.parse().unwrap()).collect(),
             },
         );
@@ -87,7 +103,15 @@ fn both_families_are_written_in_order_and_verified_after_each() {
 fn existing_vip_anywhere_including_owned_index_is_denied_with_zero_writes() {
     for entry in [
         interfaces(&[("utun6", 6, true, &["192.0.2.10"])]),
-        interfaces(&[("utun6", 6, true, &[]), ("ppp0", 9, true, &["192.0.2.10"])]),
+        interfaces_with_flags(&[
+            (
+                "utun6",
+                6,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &[],
+            ),
+            ("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"]),
+        ]),
     ] {
         let mut fake = fake(vec![entry]);
         let v4 = "192.0.2.10".parse().unwrap();
@@ -104,6 +128,30 @@ fn existing_vip_anywhere_including_owned_index_is_denied_with_zero_writes() {
         );
         assert!(fake.calls.is_empty());
     }
+}
+
+#[test]
+fn existing_vip_on_tolerated_foreign_is_assigned_with_one_write() {
+    let mut fake = fake(vec![
+        interfaces(&[("utun6", 6, true, &[]), ("ppp0", 9, true, &["192.0.2.10"])]),
+        interfaces(&[
+            ("utun6", 6, true, &["192.0.2.10"]),
+            ("ppp0", 9, true, &["192.0.2.10"]),
+        ]),
+    ]);
+    let v4 = "192.0.2.10".parse().unwrap();
+    assert_eq!(
+        assign(
+            &mut fake,
+            &target(),
+            &[v4],
+            expires(),
+            &AtomicBool::new(false),
+            &mut ok()
+        ),
+        Ok(())
+    );
+    assert_eq!(fake.calls.len(), 1);
 }
 
 #[test]

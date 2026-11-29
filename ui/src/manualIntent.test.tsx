@@ -91,6 +91,7 @@ function card(
   state: ConnectionState,
   cleaning = false,
   locale: "pt-BR" | "en-US" = "pt-BR",
+  dismissed = false,
 ) {
   const commands: Command[] = [];
   const routes: unknown[] = [];
@@ -101,6 +102,8 @@ function card(
   };
   const tree = VpnCard({
     vpn: { ...view(state), cleaning },
+    dismissed,
+    dismiss: () => {},
     t: (key, values) => translate(locale, key, values),
     run,
     navigate: (route) => {
@@ -281,6 +284,27 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       click(reconnect);
       expect(s.commands).toEqual([{ type: "reconnect", id: profile.id }]);
       expect(s.routes).toEqual([]);
+    });
+    test("aviso fechado renderiza como off neutro", () => {
+      for (const state of [
+        "dropped",
+        "credentials_rejected",
+        "gateway_timeout",
+        "missing_program",
+      ] as const) {
+        const s = card(state, false, locale, true);
+        const line = statusLine(s.tree);
+        expect(textOf(line)).toContain(translate(locale, "state.off"));
+        const muted: ReactElement[] = [];
+        walk(line, (element) => {
+          if (
+            element.type === "span" &&
+            classOf(element).split(" ").includes("muted")
+          )
+            muted.push(element);
+        });
+        expect(muted).toHaveLength(1);
+      }
     });
     test("senha pendente só oferece o switch e detalhes, sem aviso extra", () => {
       const s = card("missing_secret", false, locale);

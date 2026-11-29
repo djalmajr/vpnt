@@ -307,7 +307,9 @@ O estado do interruptor vem do snapshot autoritativo, sem atualização otimista
 
 Os avisos de `dropped`, `credentials_rejected`, `gateway_timeout` e
 `missing_program`, e o erro de comando no topo, têm botão X. Após fechar, o
-estado continua no card e o log fica em Opções → Ver log. Avisos de
+card lê como desligado (`state.off`, ponto `muted`) e deixa de contar como
+alerta no ícone da bandeja, até o estado ou o log mudar; o histórico real fica
+em Opções → Ver log. Avisos de
 `cleanup_unconfirmed`, `unresponsive`, helper, componente e diálogos
 permanecem visíveis.
 

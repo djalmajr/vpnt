@@ -8,7 +8,8 @@ import { defaultPreferences } from "./settings";
 /* Mounts the real App to prove the two sides of the Linux notices: that the
    panel computes the one other IPsec/SSL VPN that provably proves identity,
    and that the card renders the specific notice. Locale is pt-BR and en-US,
-   identity cases are absent, ambiguous, transitioning and OVPN. */
+   identity cases are absent, ambiguous, transitioning and OVPN. A dismissed
+   notice hides, reads off, and comes back when the failure identity changes. */
 
 const scope = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean;
@@ -25,6 +26,7 @@ let App: typeof import("./App").App;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 let currentSnapshot: Snapshot;
+let commands: Command[] = [];
 const originalFetch = globalThis.fetch;
 
 const dropped: VpnView = {
@@ -119,6 +121,7 @@ async function mount(
     container?.remove();
     container = undefined;
   }
+  commands = [];
   currentSnapshot = snapshotWith(vpns);
   localStorage.setItem(
     "vpnt.preferences.v1",
@@ -129,6 +132,7 @@ async function mount(
       id: string;
       command: Command;
     };
+    commands.push(request.command);
     return Response.json({ id: request.id, snapshot: currentSnapshot });
   }) as typeof fetch;
   container = document.createElement("div");
@@ -202,4 +206,72 @@ test("the dropped card keeps its notice with a new snapshot while cleaning", asy
   ]);
   expect(noticeText()).toContain("Alpha VPN is connected");
   expect(noticeText()).toContain("Cleaning up the previous attempt");
+});
+
+test("en-US: dismissing a typed notice hides it and the card reads off", async () => {
+  await mount("en-US", [dropped, other("other-1", "Alpha VPN", "connected")]);
+  const close = document.querySelector<HTMLButtonElement>(
+    ".vpn-card .notice-dismiss",
+  );
+  expect(close).not.toBeNull();
+  expect(noticeText()).toContain("Alpha VPN is connected");
+  await act(async () => close?.click());
+  // The Notice stays hidden; only the switch and the chevron remain.
+  expect(document.querySelector(".vpn-card .notice")).toBeNull();
+  expect(document.querySelector(".vpn-card .notice-dismiss")).toBeNull();
+  const switchButton =
+    document.querySelector<HTMLButtonElement>(".vpn-card .switch");
+  if (!switchButton) throw new Error("switch missing");
+  expect(document.activeElement).toBe(switchButton);
+  // The visible line and the accessible name of the switch agree: off, muted.
+  const line = document.querySelector(".vpn-card .card-state");
+  expect(line?.textContent).toContain("Disconnected");
+  expect(line?.textContent).not.toContain("Connection dropped");
+  expect(
+    document.querySelector(".vpn-card .card-state .dot")?.parentElement
+      ?.className,
+  ).toBe("muted");
+  expect(switchButton.getAttribute("aria-label")).toBe(
+    `${dropped.profile.name}: Disconnected`,
+  );
+  expect(switchButton.getAttribute("aria-pressed")).toBe("false");
+  // The app keeps the close, carrying the identity of the dismissed notice.
+  const dismiss = commands.find((command) => command.type === "dismiss");
+  expect(dismiss).toEqual({
+    type: "dismiss",
+    id: dropped.profile.id,
+    state: "dropped",
+    log_len: 0,
+    last_timestamp: null,
+  });
+});
+
+test("en-US: the dismissed typed notice reappears when the failure identity changes", async () => {
+  await mount("en-US", [
+    { ...dropped, log: [{ state: "dropped", timestamp: 1 }] },
+    other("other-1", "Alpha VPN", "connected"),
+  ]);
+  const close = document.querySelector<HTMLButtonElement>(
+    ".vpn-card .notice-dismiss",
+  );
+  expect(close).not.toBeNull();
+  await act(async () => close?.click());
+  expect(document.querySelector(".vpn-card .notice")).toBeNull();
+  // A new log entry is a real transition: the dismissed notice returns with
+  // the current identity, not a stale copy of the dismissed one.
+  currentSnapshot = snapshotWith([
+    {
+      ...dropped,
+      log: [
+        { state: "dropped", timestamp: 1 },
+        { state: "dropped", timestamp: 2 },
+      ],
+    },
+    other("other-1", "Alpha VPN", "connected"),
+  ]);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  });
+  expect(noticeText()).toContain("Alpha VPN is connected");
+  expect(document.querySelector(".vpn-card .notice-dismiss")).not.toBeNull();
 });

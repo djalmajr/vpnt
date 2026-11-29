@@ -208,7 +208,8 @@ impl<'a> ConfiguredUtun<'a> {
     }
 
     /// Read-only health: the pin still validates and every intended address is
-    /// present only on the owned index.
+    /// present on the owned index, plus any active point-to-point foreign
+    /// tunnel (UP + POINTOPOINT, not loopback) carrying it.
     pub fn validate(&self) -> Result<(), Error> {
         self.retained.validate().map_err(|_| Error::Changed)?;
         self.controller.validate().map_err(|_| Error::Changed)?;

@@ -85,6 +85,10 @@ export function VpnCard({
     "gateway_timeout",
     "missing_program",
   ].includes(state);
+  // A closed notice reads as off: neutral text and color, the Notice stays
+  // hidden and the log is untouched.
+  const neutralized = dismissible && dismissed;
+  const statusState = neutralized ? "off" : state;
   const cleanupId = `cleanup-${profile.id}`;
   // While cleaning, the Notice action stays focusable (aria-disabled, inert
   // click) so the keyboard reaches it and hears why it is unavailable.
@@ -121,17 +125,19 @@ export function VpnCard({
     "cleanup_unconfirmed",
   ].includes(state);
   const danger = ["credentials_rejected", "gateway_timeout"].includes(state);
-  const color = danger
-    ? "danger-text"
-    : warning
-      ? "warning-text"
-      : state === "connected" || state === "verifying"
-        ? "success-text"
-        : state === "connecting" ||
-            state === "awaiting_approval" ||
-            state === "reconnecting"
-          ? "primary-text"
-          : "muted";
+  const color = neutralized
+    ? "muted"
+    : danger
+      ? "danger-text"
+      : warning
+        ? "warning-text"
+        : state === "connected" || state === "verifying"
+          ? "success-text"
+          : state === "connecting" ||
+              state === "awaiting_approval" ||
+              state === "reconnecting"
+            ? "primary-text"
+            : "muted";
   const linuxCode =
     state === "dropped" &&
     vpn.failure &&
@@ -209,7 +215,7 @@ export function VpnCard({
               aria-disabled={
                 dismissed && dismissible && disabled ? true : undefined
               }
-              aria-label={`${profile.name}: ${t(`state.${state}`)}`}
+              aria-label={`${profile.name}: ${t(`state.${statusState}`)}`}
               aria-pressed={on}
               className={`switch ${on ? "on" : ""} ${busy || disabled ? "dim" : ""}`}
             >
@@ -234,7 +240,7 @@ export function VpnCard({
               <span className={color}>
                 <span className="dot" />
               </span>
-              <span>{t(`state.${state}`)}</span>
+              <span>{t(`state.${statusState}`)}</span>
             </span>
             {cancelable && (
               <button

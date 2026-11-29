@@ -91,11 +91,7 @@ impl OvpnUtun {
         if !self.matches(&snapshot) {
             return Err(Error::Changed);
         }
-        if snapshot
-            .entries
-            .values()
-            .any(|interface| interface.addresses.contains(&address.into()))
-        {
+        if address_refused(&snapshot, &self.name, address.into()) {
             return Err(Error::Busy);
         }
         // A new OpenVPN utun may still be down before its first address.
@@ -210,6 +206,18 @@ pub(crate) fn capture_mtu_writes(run: impl FnOnce()) -> Vec<i32> {
     MTU_WRITES.take().unwrap()
 }
 
+/// Decision for `assign_address`: refuse an address already present on the
+/// owned interface or on a foreign interface that is not an active
+/// point-to-point tunnel (UP + POINTOPOINT, not loopback). A tolerated
+/// foreign tunnel carrying the address is allowed; the owned interface is
+/// always refused.
+pub(crate) fn address_refused(snapshot: &Interfaces, owner: &str, address: IpAddr) -> bool {
+    snapshot.entries.values().any(|interface| {
+        interface.addresses.contains(&address)
+            && (interface.name == owner || !interface.tolerated_foreign())
+    })
+}
+
 pub(super) fn assign_ipv4_alias(name: &str, address: IpAddr, prefix: u8) -> io::Result<()> {
     let fd = root_dgram()?;
     let mut bytes = ipv4_alias(name, address, prefix)?;
@@ -269,6 +277,29 @@ fn root_dgram() -> io::Result<OwnedFd> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_interfaces_with_addresses(
+    entries: &[(&str, u32, u32, &[&str])],
+) -> Interfaces {
+    use crate::connection::macos::interfaces::Interface;
+    Interfaces {
+        entries: entries
+            .iter()
+            .map(|&(name, index, flags, addresses)| {
+                (
+                    name.into(),
+                    Interface {
+                        name: name.into(),
+                        index,
+                        flags,
+                        addresses: addresses.iter().map(|t| t.parse().unwrap()).collect(),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_interfaces(entries: &[(&str, u32)]) -> Interfaces {
     use crate::connection::macos::interfaces::Interface;
     Interfaces {
@@ -306,6 +337,79 @@ mod tests {
             assert!(mtu_request(invalid, 1500).is_err());
         }
         assert!(mtu_request("utun42", 575).is_err());
+    }
+
+    #[test]
+    fn address_refused_refuses_owned_and_non_tolerated_foreign() {
+        let address = "192.0.2.2".parse().unwrap();
+        let owned = fixture_interfaces_with_addresses(&[(
+            "utun42",
+            42,
+            libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+            &["192.0.2.2"],
+        )]);
+        assert!(address_refused(&owned, "utun42", address));
+
+        // UP, non point-to-point foreign (en0) is refused.
+        let en0 = fixture_interfaces_with_addresses(&[
+            (
+                "utun42",
+                42,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &[],
+            ),
+            ("en0", 2, libc::IFF_UP as u32, &["192.0.2.2"]),
+        ]);
+        assert!(address_refused(&en0, "utun42", address));
+
+        // Down foreign tunnel is refused.
+        let down = fixture_interfaces_with_addresses(&[
+            (
+                "utun42",
+                42,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &[],
+            ),
+            ("ppp0", 9, libc::IFF_POINTOPOINT as u32, &["192.0.2.2"]),
+        ]);
+        assert!(address_refused(&down, "utun42", address));
+
+        // Loopback with POINTOPOINT is refused.
+        let lo0 = fixture_interfaces_with_addresses(&[
+            (
+                "utun42",
+                42,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &[],
+            ),
+            (
+                "lo0",
+                1,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32 | libc::IFF_LOOPBACK as u32,
+                &["192.0.2.2"],
+            ),
+        ]);
+        assert!(address_refused(&lo0, "utun42", address));
+    }
+
+    #[test]
+    fn address_refused_allows_tolerated_foreign_tunnel() {
+        let address = "192.0.2.2".parse().unwrap();
+        let tolerated = fixture_interfaces_with_addresses(&[
+            (
+                "utun42",
+                42,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &[],
+            ),
+            (
+                "ppp0",
+                9,
+                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                &["192.0.2.2"],
+            ),
+        ]);
+        assert!(!address_refused(&tolerated, "utun42", address));
     }
 
     #[test]

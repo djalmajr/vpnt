@@ -30,6 +30,7 @@ impl<S: SecretStore> Broker<S> {
                 command,
                 Command::GetSnapshot {}
                     | Command::Resize { .. }
+                    | Command::Dismiss { .. }
                     | Command::Hide {}
                     | Command::OpenProject {}
                     | Command::Quit {}
@@ -40,6 +41,7 @@ impl<S: SecretStore> Broker<S> {
         match command {
             Command::GetSnapshot {}
             | Command::Resize { .. }
+            | Command::Dismiss { .. }
             | Command::Hide {}
             | Command::OpenProject {} => {}
             Command::Quit {} => {
