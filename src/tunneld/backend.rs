@@ -223,6 +223,9 @@ struct Attempt {
     approved: Vec<Ipv4Addr>,
     /// Passive netlink observer transferred from setup to the dialogue.
     observer: Option<Observer>,
+    /// The minimal in-memory ActiveScope derived from the grant, transferred
+    /// to the session for the Fortinet proof. Never read back from disk.
+    active_scope: Option<fortinet_network::ActiveScope>,
 }
 
 impl Attempt {
@@ -247,6 +250,7 @@ impl Attempt {
             fortinet: None,
             approved: Vec::new(),
             observer: None,
+            active_scope: None,
         }
     }
 }
@@ -739,9 +743,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 .map_err(|e| Failure::io("mark PPP probe link", &e))?;
         }
         // The initial confirmation, sharing the one establishment deadline and
-        // the aggregate attempt limit. The watcher is discarded here: no
-        // descriptor escapes the establishment path, and B2c.2b wires the
-        // session worker.
+        // the aggregate attempt limit. Only after a successful confirmation and
+        // with the establishment deadline still valid: the session inherits the
+        // observer descriptor, the generation identity, the in-memory receipt
+        // and the minimal ActiveScope derived from the grant.
         self.fortinet
             .confirm_setup(receipt, &setup.grant, &mut observer, cancel, Some(deadline))
             .map_err(|e| fortinet_failure("configure PPP network", &e))?;
@@ -749,6 +754,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .check()
             .and_then(|()| super::network::check_deadline(Some(deadline)))
             .map_err(|e| Failure::io("configure PPP network", &e))?;
+        let active_scope = fortinet_network::ActiveScope::from_grant(&setup.grant)
+            .map_err(|e| Failure::io("configure PPP network", &e))?;
+        attempt.observer = Some(observer);
+        attempt.active_scope = Some(active_scope);
         let report = receipt.report();
         // Counts only: nothing the gateway printed is logged.
         eprintln!(
@@ -1213,6 +1222,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                     observer,
                     proof_tracker,
                     current_proof: None,
+                    test_runner: None,
                 }))
             }
             Err(failure) => {
@@ -1234,6 +1244,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                         observer,
                         proof_tracker,
                         current_proof: None,
+                        test_runner: None,
                     };
                     if !managed_cleanup {
                         session.stop();
@@ -1521,14 +1532,22 @@ struct CurrentProof {
     generation: String,
 }
 
+/// The runner of the in-flight proof worker, inert in tests. Production
+/// leaves the session on `None`: the read-only production proof runs. The
+/// inert runner is asked to discriminate the backend that selected it and to
+/// return what the fixture scripts.
+type TestRunner =
+    Arc<dyn Fn(Backend, Option<Instant>, Arc<SetupCancellation>) -> io::Result<()> + Send + Sync>;
+
 struct Session<'a, N: NetworkBackend, A: UnitAttestor + Send + Sync> {
     launcher: &'a Launcher<N, A>,
     attempt: Attempt,
     channel: Option<AuthenticatedChannel>,
     peer: Option<OwnedFd>,
     state: State,
-    /// In-memory proof scope retained for the session lifetime: never read
-    /// back from the receipt and never persisted.
+    /// IPsec in-memory proof scope retained for the session lifetime: never
+    /// read back from the receipt and never persisted. The Fortinet session
+    /// keeps its minimal ActiveScope in the attempt instead.
     approved: Vec<Ipv4Addr>,
     /// The passive observer transferred from setup to the dialogue.
     observer: Option<Observer>,
@@ -1536,6 +1555,20 @@ struct Session<'a, N: NetworkBackend, A: UnitAttestor + Send + Sync> {
     proof_tracker: Option<ProofTracker>,
     /// The round currently in flight, if any.
     current_proof: Option<CurrentProof>,
+    /// Inert worker runner for tests; `None` in production.
+    test_runner: Option<TestRunner>,
+}
+
+/// Write the one-byte verdict for one round: proven, cancelled or failed.
+/// Never logs anything the proof produced.
+fn write_round_verdict(mut write: File, outcome: io::Result<()>) {
+    let verdict = match outcome {
+        Ok(_) => 1u8,
+        Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => 2u8,
+        Err(_) => 0u8,
+    };
+    use std::io::Write as _;
+    let _ = write.write_all(&[verdict]);
 }
 
 fn completion_pipe() -> io::Result<(OwnedFd, File)> {
@@ -1551,6 +1584,132 @@ fn completion_pipe() -> io::Result<(OwnedFd, File)> {
     Ok((unsafe { OwnedFd::from_raw_fd(fds[0]) }, unsafe {
         File::from_raw_fd(fds[1])
     }))
+}
+
+impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
+    /// Spawn the read-only proof worker for the generation this round serves.
+    /// The thread receives only the proof input and the completion port: the
+    /// in-memory receipt and the minimal in-memory scope (never the client
+    /// socket, a secret, a PPP process, the write lock or a disk receipt).
+    /// The backend selection is the outer match below: the same round cadence
+    /// and deadline run for both.
+    fn spawn_proof(
+        &mut self,
+        generation: String,
+        sequence_at_spawn: u64,
+        now: Instant,
+    ) -> io::Result<bool> {
+        if self.current_proof.is_some() {
+            return Ok(false);
+        }
+        // The production preconditions run before the pipe is created,
+        // exactly as they did before this was split.
+        if self.test_runner.is_none() {
+            match self.attempt.backend {
+                Backend::Ipsec => {
+                    let Some(receipt) = self.attempt.receipt.as_ref() else {
+                        return Ok(false);
+                    };
+                    if receipt.vip().is_none() {
+                        return Ok(false);
+                    }
+                }
+                Backend::Fortinet => {
+                    if self.attempt.fortinet.is_none() || self.attempt.active_scope.is_none() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let (read, write) = completion_pipe()?;
+        let cancel = Arc::new(SetupCancellation::default());
+        let deadline = round_deadline(now);
+        let cancel_for_worker = cancel.clone();
+        // The backend selection is the outer match: the same cadence and
+        // deadline run for both.
+        let run: Box<dyn FnOnce() + Send + 'static> = match self.attempt.backend {
+            Backend::Ipsec => {
+                match &self.test_runner {
+                    Some(runner) => {
+                        let runner = runner.clone();
+                        // The inert runner records the backend the branch selected.
+                        Box::new(move || {
+                            let outcome =
+                                runner(Backend::Ipsec, Some(deadline), cancel_for_worker.clone());
+                            write_round_verdict(write, outcome);
+                        })
+                    }
+                    None => {
+                        // Retained in memory only, never read back from the receipt.
+                        let Some(receipt) = self.attempt.receipt.clone() else {
+                            return Ok(false);
+                        };
+                        let Some(vip) = receipt.vip() else {
+                            return Ok(false);
+                        };
+                        let approved = self.approved.clone();
+                        Box::new(move || {
+                            let network = Network::default();
+                            let outcome = network.prove_active_scope(
+                                &receipt,
+                                vip,
+                                &approved,
+                                Some(deadline),
+                                Some(cancel_for_worker.as_ref()),
+                            );
+                            write_round_verdict(write, outcome);
+                        })
+                    }
+                }
+            }
+            Backend::Fortinet => {
+                match &self.test_runner {
+                    Some(runner) => {
+                        let runner = runner.clone();
+                        // The inert runner records the backend the branch selected.
+                        Box::new(move || {
+                            let outcome = runner(
+                                Backend::Fortinet,
+                                Some(deadline),
+                                cancel_for_worker.clone(),
+                            );
+                            write_round_verdict(write, outcome);
+                        })
+                    }
+                    None => {
+                        let Some(receipt) = self.attempt.fortinet.clone() else {
+                            return Ok(false);
+                        };
+                        let Some(scope) = self.attempt.active_scope.clone() else {
+                            return Ok(false);
+                        };
+                        Box::new(move || {
+                            let network = FortinetNetwork::default();
+                            let outcome = network.prove_active_scope(
+                                &receipt,
+                                &scope,
+                                Some(deadline),
+                                Some(cancel_for_worker.as_ref()),
+                            );
+                            write_round_verdict(write, outcome);
+                        })
+                    }
+                }
+            }
+        };
+        let join = thread::Builder::new()
+            .name("vpnt-tunneld-proof".into())
+            .spawn(run)
+            .map_err(|error| io::Error::other(format!("proof worker spawn: {error}")))?;
+        self.current_proof = Some(CurrentProof {
+            cancel,
+            reader: read,
+            join: Some(join),
+            sequence_at_spawn,
+            generation,
+        });
+        Ok(true)
+    }
 }
 
 impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N, A> {
@@ -1623,52 +1782,9 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
         let Some(observer) = self.observer.as_ref() else {
             return Ok(false);
         };
-        if self.current_proof.is_some() {
-            return Ok(false);
-        }
         let generation = observer.generation().to_owned();
         let sequence_at_spawn = observer.sequence();
-        // Retained in memory only, never read back from the receipt.
-        let Some(receipt) = self.attempt.receipt.clone() else {
-            return Ok(false);
-        };
-        let Some(vip) = receipt.vip() else {
-            return Ok(false);
-        };
-        let approved = self.approved.clone();
-        let (read, write) = completion_pipe()?;
-        let cancel = Arc::new(SetupCancellation::default());
-        let deadline = round_deadline(now);
-        let cancel_for_worker = cancel.clone();
-        let join = thread::Builder::new()
-            .name("vpnt-tunneld-proof".into())
-            .spawn(move || {
-                let network = Network::default();
-                let outcome = network.prove_active_scope(
-                    &receipt,
-                    vip,
-                    &approved,
-                    Some(deadline),
-                    Some(cancel_for_worker.as_ref()),
-                );
-                let verdict = match outcome {
-                    Ok(_) => 1u8,
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => 2u8,
-                    Err(_) => 0u8,
-                };
-                let mut write = write;
-                use std::io::Write as _;
-                let _ = write.write_all(&[verdict]);
-            })
-            .map_err(|error| io::Error::other(format!("proof worker spawn: {error}")))?;
-        self.current_proof = Some(CurrentProof {
-            cancel,
-            reader: read,
-            join: Some(join),
-            sequence_at_spawn,
-            generation,
-        });
-        Ok(true)
+        self.spawn_proof(generation, sequence_at_spawn, now)
     }
 
     fn process_observer_wake(&mut self, now: Instant, bad_revents: bool) -> bool {
@@ -5867,6 +5983,7 @@ printf '%s\n' "$*" >> '{log}'
                     sequence_at_spawn: 0,
                     generation: "test-generation".to_owned(),
                 }),
+                test_runner: None,
             };
             let state = session.stop();
             assert!(
@@ -5921,6 +6038,7 @@ printf '%s\n' "$*" >> '{log}'
                     sequence_at_spawn: 7,
                     generation: "test-generation".to_owned(),
                 }),
+                test_runner: None,
             };
             // The spawned round recorded sequence 7; the (absent) observer
             // reports 0, so the verdict is stale. No verdict is applied.
@@ -5984,6 +6102,7 @@ printf '%s\n' "$*" >> '{log}'
                     sequence_at_spawn: 0,
                     generation: "test-generation".to_owned(),
                 }),
+                test_runner: None,
             };
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
@@ -5994,6 +6113,259 @@ printf '%s\n' "$*" >> '{log}'
                 "a fresh proof anchors the window at now"
             );
             assert!(session.current_proof.is_none());
+        }
+
+        // The strictly inert fixture for the Fortinet session proof: no
+        // netlink, no iproute2, no resolver, no process. The injected runner
+        // records the backend that selected it and the round deadline the
+        // worker received, then returns what the fixture scripts; the verdict
+        // and the wake stay the production path.
+        fn inert_session<'a>(
+            launcher: &'a Launcher<FakeNetwork, FakeAttestor>,
+            backend: Backend,
+            runner: Option<TestRunner>,
+        ) -> Session<'a, FakeNetwork, FakeAttestor> {
+            Session {
+                launcher,
+                attempt: Attempt::new(backend, "test-generation".to_owned()),
+                channel: None,
+                peer: None,
+                state: State::NetworkReady,
+                approved: Vec::new(),
+                observer: None,
+                proof_tracker: Some(ProofTracker::new("test-generation", Instant::now())),
+                current_proof: None,
+                test_runner: runner,
+            }
+        }
+
+        fn inert_launcher(root: PathBuf) -> Launcher<FakeNetwork, FakeAttestor> {
+            Launcher::for_test(
+                root.join("run"),
+                root.join("systemctl"),
+                FakeNetwork::default(),
+                FakeAttestor {
+                    log: root.join("systemctl.log"),
+                    fail: false,
+                },
+                Box::new(move |_deadline| NetworkLock::acquire_test(&root.join("run"), _deadline)),
+                Limits::default(),
+            )
+        }
+
+        #[test]
+        fn a_session_without_an_observer_refuses_to_launch_a_proof() {
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-fortinet-gate-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root.clone());
+            let runner = Arc::new(|_backend, _deadline, _cancel| Ok(()));
+            let mut session = inert_session(&launcher, Backend::Fortinet, Some(runner));
+            assert!(
+                !session.launch_proof(Instant::now()).unwrap(),
+                "a session without an observer must not launch a proof round"
+            );
+        }
+
+        #[test]
+        fn a_fortinet_proof_session_launches_the_fortinet_worker_and_keeps_the_session() {
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-fortinet-selection-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root.clone());
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let calls_for_worker = calls.clone();
+            let runner = Arc::new(move |backend, deadline, _cancel| {
+                calls_for_worker.lock().unwrap().push((backend, deadline));
+                Ok(())
+            });
+            let mut session = inert_session(&launcher, Backend::Fortinet, Some(runner));
+            let now = Instant::now();
+            assert!(
+                session
+                    .spawn_proof("test-generation".to_owned(), 0, now)
+                    .unwrap(),
+                "the Fortinet session must launch a proof round"
+            );
+            assert!(session.proof_pending(), "the round must be in flight");
+            assert!(
+                !session.process_completion_wake(Instant::now()),
+                "a positive round must not stop the session"
+            );
+
+            let calls = calls.lock().unwrap().clone();
+            assert_eq!(
+                calls.len(),
+                1,
+                "the inert runner must have run exactly once: {calls:?}"
+            );
+            assert_eq!(
+                calls[0].0,
+                Backend::Fortinet,
+                "the Fortinet session must select the Fortinet worker"
+            );
+            let deadline = calls[0]
+                .1
+                .expect("the round deadline must be passed to the worker");
+            assert!(
+                deadline > now,
+                "the round deadline must be in the future: {deadline:?}"
+            );
+            assert_eq!(
+                deadline,
+                round_deadline(now),
+                "the worker must carry the bounded round deadline"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(tracker.capacity_losses(), 0);
+            assert!(
+                !tracker.window_expired(Instant::now()),
+                "a positive round anchors the window at now"
+            );
+            assert!(
+                !session.proof_pending(),
+                "the completed round must be retired and reaped"
+            );
+            assert!(
+                !session.proof_window_expired(Instant::now()),
+                "the session must be kept, not torn down, after a positive proof"
+            );
+        }
+
+        #[test]
+        fn a_ipsec_proof_session_launches_the_ipsec_worker() {
+            // The control for the selection: the same fixture must pick the
+            // IPsec worker for the IPsec session.
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-ipsec-selection-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root.clone());
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let calls_for_worker = calls.clone();
+            let runner = Arc::new(move |backend, deadline, _cancel| {
+                calls_for_worker.lock().unwrap().push((backend, deadline));
+                Ok(())
+            });
+            let mut session = inert_session(&launcher, Backend::Ipsec, Some(runner));
+            let now = Instant::now();
+            assert!(
+                session
+                    .spawn_proof("test-generation".to_owned(), 0, now)
+                    .unwrap(),
+                "the IPsec session must launch a proof round"
+            );
+            assert!(!session.process_completion_wake(Instant::now()));
+            let calls = calls.lock().unwrap().clone();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].0,
+                Backend::Ipsec,
+                "the IPsec session must select the IPsec worker"
+            );
+        }
+
+        #[test]
+        fn a_fortinet_negative_proof_is_refused_and_counts_toward_nonconvergence() {
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-fortinet-negative-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root.clone());
+            let runner = Arc::new(move |_backend, _deadline, _cancel| {
+                Err(io::Error::other("divergent PPP fixture"))
+            });
+            let mut session = inert_session(&launcher, Backend::Fortinet, Some(runner));
+            assert!(
+                session
+                    .spawn_proof("test-generation".to_owned(), 0, Instant::now())
+                    .unwrap()
+            );
+            assert!(
+                !session.process_completion_wake(Instant::now()),
+                "a negative round must not stop the session by itself"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "a failed round must count toward non-convergence"
+            );
+            assert!(
+                !tracker.window_expired(Instant::now()),
+                "a failed round must not reset the window"
+            );
+            assert!(session.current_proof.is_none());
+        }
+
+        #[test]
+        fn a_fortinet_stop_cancels_and_reaps_the_proof_worker_before_teardown() {
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-fortinet-cancel-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root.clone());
+            let worker_saw_cancel = Arc::new(AtomicBool::new(false));
+            let flag_for_runner = worker_saw_cancel.clone();
+            let runner: TestRunner = Arc::new(move |_backend, _deadline, cancel| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !cancel.is_cancelled() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if !cancel.is_cancelled() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                flag_for_runner.store(true, Ordering::SeqCst);
+                Err(io::ErrorKind::ConnectionAborted.into())
+            });
+            let mut session = inert_session(&launcher, Backend::Fortinet, Some(runner));
+            assert!(
+                session
+                    .spawn_proof("test-generation".to_owned(), 0, Instant::now())
+                    .unwrap()
+            );
+            let state = session.stop();
+            assert!(
+                worker_saw_cancel.load(Ordering::SeqCst),
+                "stop must cancel the in-flight proof worker"
+            );
+            assert_eq!(state, State::Stopped);
+            assert!(
+                session.current_proof.is_none(),
+                "stop must retire and reap the finished round"
+            );
+        }
+
+        #[test]
+        fn a_fortinet_stop_cleans_only_this_generation_directory() {
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-fortinet-clean-{}",
+                &generation().unwrap()[..8]
+            ));
+            let runtime = root.join("run");
+            let instance_dir = runtime.join(INSTANCE_DIRECTORY);
+            let generation_dir = instance_dir.join("test-generation");
+            let sibling_dir = instance_dir.join("other-generation");
+            fs::create_dir_all(&generation_dir).unwrap();
+            fs::create_dir_all(&sibling_dir).unwrap();
+            let sibling_probe = sibling_dir.join("keep-me");
+            fs::write(&sibling_probe, b"kept").unwrap();
+            let launcher = inert_launcher(root.clone());
+            let mut session = inert_session(&launcher, Backend::Fortinet, None);
+            session.attempt.directory = true;
+            let state = session.stop();
+            assert_eq!(state, State::Stopped);
+            assert!(
+                !generation_dir.exists(),
+                "teardown must remove only this generation's directory"
+            );
+            assert!(
+                sibling_probe.is_file(),
+                "teardown must not touch another generation's directory"
+            );
         }
     }
 }
