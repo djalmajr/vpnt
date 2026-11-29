@@ -4603,8 +4603,8 @@ mod tests {
         let (fixture, mut receipt, grant) = proof_fixture();
         let guard = fixture.guard();
         let reads_mark = fixture.reads.lock().unwrap().len();
-        let ops_mark = fixture.ops().len();
         proof_with_alias(&guard, &fixture, &mut receipt);
+        let ops_mark = fixture.ops().len();
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut queue = ScriptedQueue::new(vec![quiet_outcome(), quiet_outcome()]);
         fixture
