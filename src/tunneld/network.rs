@@ -1095,6 +1095,51 @@ pub(super) fn rollback_error(error: io::Error, cleanup: io::Result<()>) -> io::E
     }
 }
 
+/// A validated marked route proof based on a caller's one admitted FIB dump.
+/// Callers prove the unmarked transport before executing the plan.
+pub(super) struct MarkedRouteProof {
+    dump: Vec<Route>,
+    plan: route_proof_plan::RouteProofPlan,
+}
+
+impl MarkedRouteProof {
+    pub(super) fn from_dump(
+        dump: &[u8],
+        requested: &[(u32, u8)],
+        inventory: &PolicyInventory,
+        remote: Ipv4Addr,
+    ) -> io::Result<Self> {
+        let dump: Vec<Route> = decode(dump)?;
+        let projection = route_proof_inventory::route_proof_inventory(&dump)?;
+        let plan = route_proof_plan::RouteProofPlan::new(
+            requested,
+            &projection,
+            inventory.marked_rules(),
+            Some(remote),
+        )?;
+        Ok(Self { dump, plan })
+    }
+
+    pub(super) fn run(
+        &self,
+        tunnel_interface: &str,
+        egress_interface: &str,
+        egress_prefsrc: Ipv4Addr,
+        egress_gateway: Option<Ipv4Addr>,
+        read: impl FnMut(&[&str]) -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        marked_route_proof::run_marked_plan(
+            &self.plan,
+            &self.dump,
+            tunnel_interface,
+            egress_interface,
+            egress_prefsrc,
+            egress_gateway,
+            read,
+        )
+    }
+}
+
 impl Network {
     #[cfg(test)]
     pub(super) fn fake(

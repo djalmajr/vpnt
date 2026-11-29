@@ -12,11 +12,11 @@
 use super::{
     fortinet_instance::{Event, Failure},
     network::{
-        ConfirmationQueue, MAX_CONFIRMATION_ATTEMPTS, PolicyInventory, RouteRefusal,
-        SetupCancellation, bounded_confirmation, check_deadline, check_ipv4_rules, check_shadow,
-        cidr_text, collision, fib_destination, holder, is_connected_network, overlaps, prefix,
-        probe_addresses, refusal_error, rollback_error, route_key, valid_generation,
-        verify_tunnel_routes,
+        ConfirmationQueue, MAX_CONFIRMATION_ATTEMPTS, MarkedRouteProof, PolicyInventory,
+        RouteRefusal, SetupCancellation, bounded_confirmation, check_deadline, check_ipv4_rules,
+        check_shadow, cidr_text, collision, fib_destination, holder, is_connected_network,
+        overlaps, prefix, probe_addresses, refusal_error, rollback_error, route_key,
+        valid_generation, verify_tunnel_routes,
     },
     policy::Entry,
     protocol::{CidrV4, Generation, ProbeBinding},
@@ -933,18 +933,29 @@ impl FortinetNetwork {
         self.routes_until(None, None, RunMode::Protected)
     }
 
+    /// The one byte-level read of the FIB dump; every projection reuses the
+    /// same bytes instead of issuing a second kernel call.
+    fn routes_bytes_until(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+        mode: RunMode,
+    ) -> io::Result<Vec<u8>> {
+        self.ip_until(
+            &["-4", "-j", "-d", "route", "show", "table", "all"],
+            deadline,
+            cancel,
+            mode,
+        )
+    }
+
     fn routes_until(
         &self,
         deadline: Option<Instant>,
         cancel: Option<&SetupCancellation>,
         mode: RunMode,
     ) -> io::Result<Vec<Route>> {
-        self.json_until(
-            &["-4", "-j", "-d", "route", "show", "table", "all"],
-            deadline,
-            cancel,
-            mode,
-        )
+        decode(&self.routes_bytes_until(deadline, cancel, mode)?)
     }
 
     /// Prove each route on the identified PPP link against the saved intent.
@@ -981,9 +992,15 @@ impl FortinetNetwork {
     }
 
     fn fib_clear(&self, receipt: &Receipt, scope: &ActiveScope) -> io::Result<PolicyInventory> {
-        self.fib_clear_until(receipt, scope, None, None, RunMode::Protected)
+        let (inventory, _) =
+            self.fib_clear_until(receipt, scope, None, None, RunMode::Protected)?;
+        Ok(inventory)
     }
 
+    /// Prove the protected scope unchanged and return the inventory with the
+    /// same FIB bytes so the caller can build
+    /// the marked route proof from one read: the Fortinet parser and the
+    /// shared projection decode the same admitted bytes.
     fn fib_clear_until(
         &self,
         receipt: &Receipt,
@@ -991,7 +1008,7 @@ impl FortinetNetwork {
         deadline: Option<Instant>,
         cancel: Option<&SetupCancellation>,
         mode: RunMode,
-    ) -> io::Result<PolicyInventory> {
+    ) -> io::Result<(PolicyInventory, Vec<u8>)> {
         let local_scope = scope.local_cidr;
         let mut policy_scope = Vec::with_capacity(scope.route_cidrs.len() + 3);
         policy_scope.extend_from_slice(&scope.route_cidrs);
@@ -1005,7 +1022,8 @@ impl FortinetNetwork {
             |args| self.ip_until(args, deadline, cancel, mode),
             &policy_scope,
         )?;
-        let routes = self.routes_until(deadline, cancel, mode)?;
+        let bytes = self.routes_bytes_until(deadline, cancel, mode)?;
+        let routes: Vec<Route> = decode(&bytes)?;
         // Planning has no PPP link. Once identified, the technical peer
         // and all intended routes must be present in this same snapshot.
         let applied = Self::applied(receipt, &routes)?;
@@ -1107,7 +1125,7 @@ impl FortinetNetwork {
             return Err(invalid("default routes do not match the proved egress"));
         }
         probe_addresses(receipt.routes.iter().map(route_key), &others)?;
-        Ok(inventory)
+        Ok((inventory, bytes))
     }
 
     fn dns_state(&self, name: &str) -> io::Result<Dns> {
@@ -1226,8 +1244,9 @@ impl FortinetNetwork {
 
     /// Read-only proof that the protected scope still proves the session: the
     /// route inventory, the approved local scope, the technical peer and the
-    /// applied routes. Returns the fresh inventory; the caller keeps the
-    /// comparison with the setup inventory and any rollback decision.
+    /// applied routes. Returns the inventory and the bytes used to prove it;
+    /// the caller keeps the comparison with
+    /// the setup inventory and any rollback decision.
     fn prove_inventory(
         &self,
         receipt: &Receipt,
@@ -1235,7 +1254,7 @@ impl FortinetNetwork {
         deadline: Option<Instant>,
         cancel: Option<&SetupCancellation>,
         mode: RunMode,
-    ) -> io::Result<PolicyInventory> {
+    ) -> io::Result<(PolicyInventory, Vec<u8>)> {
         self.fib_clear_until(receipt, scope, deadline, cancel, mode)
     }
 
@@ -1251,10 +1270,12 @@ impl FortinetNetwork {
     /// boot id) is proven before the first query, the link is re-proven
     /// under its recorded name and index with the exact alias of the
     /// generation when the marker was saved (the v1 unmarked path stays
-    /// acceptable), then the egress, the effective tunnel route, the
-    /// protected scope and the authorized DNS (the recorded receipt DNS) are
-    /// proven. Without recorded DNS (the policy with no DNS) the DNS leg
-    /// is skipped; recorded DNS intent without recorded DNS is refused.
+    /// acceptable), then the inventory, the plan and the zero-class egress
+    /// are proven in one order, the marked selection is executed by the
+    /// shared runner and the authorized DNS (the recorded receipt DNS) is
+    /// proven afterwards. Without recorded DNS (the policy with no DNS) the
+    /// DNS leg is skipped; recorded DNS intent without recorded DNS is
+    /// refused.
     pub(super) fn prove_active_scope(
         &self,
         receipt: &Receipt,
@@ -1278,13 +1299,24 @@ impl FortinetNetwork {
         if receipt.probe_marked && link.ifalias.as_deref() != Some(&receipt.marker()) {
             return Err(invalid("PPP probe ownership is unproven"));
         }
+        // The FIB admission is the only read the marked proof reuses: the
+        // inventory and the same dump come
+        // from it, and the plan is validated against the budget before any
+        // selection query — tunnel or egress, marked or zero class.
+        let (inventory, dump) =
+            self.prove_inventory(receipt, scope, deadline, cancel, RunMode::Abortable)?;
+        let requested: Vec<(u32, u8)> = receipt.routes.iter().map(route_key).collect();
+        let proof = MarkedRouteProof::from_dump(&dump, &requested, &inventory, receipt.remote)?;
+        // The zero-class egress proof is the one unmarked read; the shared
+        // runner covers the marked selection and skips that class of egress.
         self.prove_egress(receipt, deadline, cancel, RunMode::Abortable)?;
-        verify_tunnel_routes(
-            |args| self.ip_until(args, deadline, cancel, RunMode::Abortable),
-            &receipt.routes,
+        proof.run(
             &receipt.ifname,
+            &receipt.egress.dev,
+            receipt.egress.prefsrc,
+            receipt.egress.gateway,
+            |args| self.ip_until(args, deadline, cancel, RunMode::Abortable),
         )?;
-        self.prove_inventory(receipt, scope, deadline, cancel, RunMode::Abortable)?;
         if receipt.dns_intended {
             let dns = receipt
                 .dns
@@ -1443,7 +1475,7 @@ impl FortinetNetwork {
         }
         let confirmation = self
             .prove_inventory(receipt, &active_scope, None, None, RunMode::Protected)
-            .and_then(|current_inventory| inventory.require_unchanged(&current_inventory));
+            .and_then(|(current_inventory, _)| inventory.require_unchanged(&current_inventory));
         if let Err(error) = confirmation {
             return Err(rollback_error(error, self.clean(guard, directory, receipt)));
         }
@@ -1753,6 +1785,10 @@ pub(super) mod fixture {
         pub egress_index: u32,
         pub refuse_delete: bool,
         pub ignore_revert: bool,
+        /// Answer the marked tunnel query with the egress device.
+        pub wrong_marked_tunnel_path: bool,
+        /// Answer the marked egress query with this device.
+        pub wrong_marked_egress_dev: Option<String>,
         /// Fail the n-th (1-based) route add.
         pub fail_add: Option<usize>,
         pub adds: usize,
@@ -1794,6 +1830,8 @@ pub(super) mod fixture {
                 egress_index: 2,
                 refuse_delete: false,
                 ignore_revert: false,
+                wrong_marked_tunnel_path: false,
+                wrong_marked_egress_dev: None,
                 fail_add: None,
                 adds: 0,
                 resolver_fails: false,
@@ -1824,6 +1862,39 @@ pub(super) mod fixture {
         reads: Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>,
     ) -> FortinetNetwork {
         network_with(kernel, runtime, Some(reads))
+    }
+
+    /// The fixture's FIB dump, as the kernel lists it: the default route,
+    /// every foreign row and, once the PPP link is up, the peer, local and
+    /// tunnel routes.
+    fn dump_rows(k: &Kernel) -> Vec<serde_json::Value> {
+        let mut routes = k.default_override.clone().unwrap_or_else(|| {
+            vec![json!({
+                "dst": "default", "dev": k.egress_dev, "type": "unicast",
+                "table": "main", "protocol": "dhcp", "scope": "global",
+                "gateway": "192.0.2.1", "metric": 100, "flags": []
+            })]
+        });
+        routes.extend(k.foreign.iter().cloned());
+        if k.ppp {
+            if let Some(peer_route) = k.peer_route {
+                routes.push(json!({
+                    "dst": peer_route, "dev": NAME, "type": "unicast", "table": "main",
+                    "protocol": "kernel", "scope": "link", "prefsrc": LOCAL, "flags": []
+                }));
+            }
+            routes.push(json!({
+                "dst": LOCAL, "dev": NAME, "type": "local", "table": "local",
+                "protocol": "kernel", "scope": "host", "prefsrc": LOCAL, "flags": []
+            }));
+            routes.extend(k.routes.iter().map(|dst| {
+                json!({
+                    "dst": dst, "dev": NAME, "type": "unicast", "table": "main",
+                    "protocol": "boot", "scope": "link", "flags": []
+                })
+            }));
+        }
+        routes
     }
 
     pub(in crate::tunneld) fn kernel_mock(
@@ -1929,6 +2000,68 @@ pub(super) mod fixture {
                     ])),
                 }
             }
+            // Marked simple queries (the marked tunnel and marked egress):
+            // the same selection as the unmarked lookup, carrying the same
+            // identity the receipt recorded; divergent answers are refused by
+            // the runner exactly as the unmarked one is.
+            ["-4", "-j", "route", "get", dst, "mark", _mark] => {
+                let address = (dst.parse::<Ipv4Addr>().unwrap().to_bits(), 32);
+                let length = |text: &str| {
+                    prefix(text)
+                        .ok()
+                        .filter(|&key| overlaps(key, address))
+                        .map(|key| key.1)
+                };
+                let tunnel = k.routes.iter().filter_map(|route| length(route)).max();
+                let other = k
+                    .foreign
+                    .iter()
+                    .filter(|route| route["table"] == "main" || route["table"] == "local")
+                    .filter_map(|route| Some((length(route["dst"].as_str()?)?, route)))
+                    .max_by_key(|(length, _)| *length);
+                match (tunnel, other) {
+                    (Some(tunnel), Some((length, route))) if length >= tunnel => {
+                        say(json!([{"dev": route["dev"]}]))
+                    }
+                    (Some(_), _) => say(json!([
+                        {"dev": if k.wrong_marked_tunnel_path { k.egress_dev } else { NAME }}
+                    ])),
+                    (None, _) => say(json!([{
+                        "type": "unicast",
+                        "dev": k.wrong_marked_egress_dev.as_deref().map(str::to_owned).unwrap_or_else(|| k.egress_dev.into()),
+                        "prefsrc": "192.0.2.2",
+                        "gateway": k.egress_gateway.as_deref().unwrap_or("192.0.2.1")
+                    }])),
+                }
+            }
+            // Marked and unmarked fibmatch queries: the raw dump row for the
+            // most specific route covering the address, as the kernel lists it.
+            ["-4", "-j", "-d", "route", "get", "fibmatch", dst, ..] => {
+                let address = dst.parse::<Ipv4Addr>().unwrap().to_bits();
+                let dumped = dump_rows(&k);
+                let mut best: Option<(u8, &serde_json::Value)> = None;
+                for row in &dumped {
+                    let Some(text) = row["dst"].as_str() else {
+                        continue;
+                    };
+                    let key = if text == "default" || text == "0.0.0.0/0" {
+                        (0, 0)
+                    } else {
+                        let Ok(key) = prefix(text) else { continue };
+                        if !overlaps(key, (address, 32)) {
+                            continue;
+                        }
+                        key
+                    };
+                    if best.is_none_or(|(length, _)| key.1 > length) {
+                        best = Some((key.1, row));
+                    }
+                }
+                let Some((_, row)) = best else {
+                    panic!("no fibmatch row covers {dst}")
+                };
+                say(json!([row.clone()]))
+            }
             ["-j", "-d", "link", "show"] => {
                 let mut links = vec![json!({
                     "ifname": k.egress_dev, "ifindex": k.egress_index,
@@ -1961,35 +2094,7 @@ pub(super) mod fixture {
                     .filter(|route| route["table"] == *table)
                     .collect::<Vec<_>>()
             )),
-            ["-4", "-j", "-d", "route", "show", "table", "all"] => {
-                let mut routes = k.default_override.clone().unwrap_or_else(|| {
-                    vec![json!({
-                        "dst": "default", "dev": k.egress_dev, "type": "unicast",
-                        "table": "main", "protocol": "dhcp", "scope": "global",
-                        "gateway": "192.0.2.1", "metric": 100, "flags": []
-                    })]
-                });
-                routes.extend(k.foreign.iter().cloned());
-                if k.ppp {
-                    if let Some(peer_route) = k.peer_route {
-                        routes.push(json!({
-                            "dst": peer_route, "dev": NAME, "type": "unicast", "table": "main",
-                            "protocol": "kernel", "scope": "link", "prefsrc": LOCAL, "flags": []
-                        }));
-                    }
-                    routes.push(json!({
-                        "dst": LOCAL, "dev": NAME, "type": "local", "table": "local",
-                        "protocol": "kernel", "scope": "host", "prefsrc": LOCAL, "flags": []
-                    }));
-                    routes.extend(k.routes.iter().map(|dst| {
-                        json!({
-                            "dst": dst, "dev": NAME, "type": "unicast", "table": "main",
-                            "protocol": "boot", "scope": "link", "flags": []
-                        })
-                    }));
-                }
-                say(json!(routes))
-            }
+            ["-4", "-j", "-d", "route", "show", "table", "all"] => say(json!(dump_rows(&k))),
             [
                 "-4",
                 "route",
@@ -4526,6 +4631,206 @@ mod tests {
             ops_mark + 1,
             "the second read must not reach the kernel"
         );
+        assert!(fixture.writes_since(ops_mark).is_empty());
+    }
+
+    /// The marked-proof fixture: one canonical mark predicate (admitted by
+    /// the same gate as the standard rules) plus a connected row inside the
+    /// accepted scope, so the marked proof walks both a Simple candidate
+    /// (the tunnel) and a fibmatch candidate (the connected network).
+    fn marked_fixture_rules() -> Vec<serde_json::Value> {
+        vec![
+            json!({"priority": 0, "src": "all", "table": "local"}),
+            json!({"priority": 5210, "src": "all", "fwmark": "0x80000", "fwmask": "0xff0000", "table": "main"}),
+            json!({"priority": 5230, "src": "all", "fwmark": "0x80000", "fwmask": "0xff0000", "action": "unreachable"}),
+            json!({"priority": 32766, "src": "all", "table": "main"}),
+            json!({"priority": 32767, "src": "all", "table": "default"}),
+        ]
+    }
+
+    /// Two classes (zero and 0x80000) and three witnesses: 10.20.0.0 and
+    /// 10.20.9.0 (Simple) and 10.20.8.0 (fibmatch, the connected row).
+    fn marked_fixture() -> (Fixture, Receipt, Grant) {
+        let (fixture, receipt, grant) = proof_fixture();
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.rules = marked_fixture_rules();
+            kernel.foreign.push(json!({
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "table": "main", "protocol": "kernel", "scope": "link", "flags": []
+            }));
+        }
+        (fixture, receipt, grant)
+    }
+
+    #[test]
+    fn marked_proof_queries_ppp_and_transport_per_class() {
+        let (fixture, receipt, grant) = marked_fixture();
+        let reads_mark = fixture.reads.lock().unwrap().len();
+        let ops_mark = fixture.kernel.lock().unwrap().ops.len();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, Some(deadline)).unwrap();
+
+        let spawned = fixture.ops_since(ops_mark);
+        let has = |op: &str| spawned.iter().any(|seen| seen.ends_with(op));
+        // Zero class: the tunnel witnesses, with no mark argument.
+        assert!(has("route get 10.20.0.0"), "{spawned:?}");
+        assert!(has("route get fibmatch 10.20.8.0"), "{spawned:?}");
+        assert!(has("route get 10.20.9.0"), "{spawned:?}");
+        // Marked class: the same witnesses with the mark argument.
+        assert!(has("route get 10.20.0.0 mark 524288"), "{spawned:?}");
+        assert!(
+            has("route get fibmatch 10.20.8.0 mark 524288"),
+            "{spawned:?}"
+        );
+        assert!(has("route get 10.20.9.0 mark 524288"), "{spawned:?}");
+        // The egress is read once unmarked (the zero-class admission check)
+        // and once per marked class.
+        let unmarked_egress = spawned
+            .iter()
+            .filter(|op| op.ends_with("route get 192.0.2.20"))
+            .count();
+        assert_eq!(unmarked_egress, 1, "{spawned:?}");
+        assert!(has("route get 192.0.2.20 mark 524288"), "{spawned:?}");
+        let reads = fixture.reads_since(reads_mark);
+        assert!(!reads.is_empty(), "the proof must issue reads");
+        for (args, seen, _mode) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+        assert!(
+            fixture.writes_since(ops_mark).is_empty(),
+            "the proof issued a write: {spawned:?}"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_divergent_marked_tunnel_response() {
+        let (fixture, receipt, grant) = marked_fixture();
+        fixture.kernel.lock().unwrap().wrong_marked_tunnel_path = true;
+        let _guard = fixture.guard();
+        let result = active_proof(&fixture, &receipt, &grant, None);
+        let error = match result {
+            Ok(_) => panic!("a divergent marked tunnel must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "tunnel route lookup selected a different interface",
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_divergent_marked_egress_response() {
+        let (fixture, receipt, grant) = marked_fixture();
+        fixture.kernel.lock().unwrap().wrong_marked_egress_dev = Some("eth-other".into());
+        let _guard = fixture.guard();
+        let result = active_proof(&fixture, &receipt, &grant, None);
+        let error = match result {
+            Ok(_) => panic!("a divergent marked egress must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked egress lost the receipt interface",
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn marked_proof_validates_the_plan_before_any_selection_query() {
+        let (fixture, receipt, grant) = marked_fixture();
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            // Keep these cuts clear of the fixture's already resolved DNS.
+            for k in 32..=96 {
+                kernel.foreign.push(json!({
+                    "dst": format!("10.20.{k}.0/24"),
+                    "dev": "ens3-fixture", "type": "unicast",
+                    "table": "main", "protocol": "kernel", "scope": "link", "flags": []
+                }));
+            }
+        }
+        let ops_mark = fixture.kernel.lock().unwrap().ops.len();
+        let _guard = fixture.guard();
+        let result = active_proof(&fixture, &receipt, &grant, None);
+        let error = match result {
+            Ok(_) => panic!("an over-budget plan must refuse before the first query"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "route probe destinations: too many probes",
+            "{error}"
+        );
+        // The FIB admission read is the only query; no selection query —
+        // tunnel, fibmatch, zero-class or marked egress — ran before the
+        // plan refused the round.
+        let spawned = fixture.ops_since(ops_mark);
+        for op in &spawned {
+            assert!(!op.contains(" route get "), "a selection query ran: {op}");
+        }
+    }
+
+    #[test]
+    fn marked_proof_preserves_dns_without_writing() {
+        let (fixture, receipt, grant) = marked_fixture();
+        assert!(receipt.dns.is_some(), "the fixture records DNS");
+        let reads_mark = fixture.reads.lock().unwrap().len();
+        let ops_mark = fixture.kernel.lock().unwrap().ops.len();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, Some(deadline)).unwrap();
+        let reads = fixture.reads_since(reads_mark);
+        assert!(
+            reads.iter().any(|(args, ..)| args.contains("resolvectl")),
+            "the DNS leg must run: {reads:?}"
+        );
+        for (args, seen, _mode) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+        assert!(
+            fixture.writes_since(ops_mark).is_empty(),
+            "the proof issued a write: {:?}",
+            fixture.ops_since(ops_mark)
+        );
+    }
+
+    #[test]
+    fn marked_proof_accepts_a_receipt_without_accepted_routes() {
+        let fixture = Fixture::new();
+        let entry = entry(&[], &[], &[]);
+        let delivered = ready(&[], &[]);
+        let grant = Grant::from_entry(&entry).unwrap();
+        let mut receipt = fixture.plan();
+        up(&fixture);
+        apply(&fixture, &mut receipt, &delivered, &entry).unwrap();
+        assert!(
+            receipt.routes.is_empty(),
+            "the receipt carries no accepted routes"
+        );
+        fixture.kernel.lock().unwrap().rules = marked_fixture_rules();
+        let ops_mark = fixture.kernel.lock().unwrap().ops.len();
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, None).unwrap();
+
+        let spawned = fixture.ops_since(ops_mark);
+        let tunnel_queries = spawned
+            .iter()
+            .filter(|op| op.contains("route get 10.") || op.contains("route get fibmatch"))
+            .count();
+        assert_eq!(tunnel_queries, 0, "{spawned:?}");
+        let unmarked_egress = spawned
+            .iter()
+            .filter(|op| op.ends_with("route get 192.0.2.20"))
+            .count();
+        assert_eq!(unmarked_egress, 1, "{spawned:?}");
+        let marked_egress = spawned
+            .iter()
+            .filter(|op| op.ends_with("route get 192.0.2.20 mark 524288"))
+            .count();
+        assert_eq!(marked_egress, 1, "{spawned:?}");
         assert!(fixture.writes_since(ops_mark).is_empty());
     }
 
