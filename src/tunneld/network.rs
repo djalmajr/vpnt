@@ -932,16 +932,16 @@ impl Network {
         (self.0)("/usr/bin/ip", args, cancel, None)
     }
 
-    fn json<T: DeserializeOwned>(&self, args: &[&str]) -> io::Result<T> {
-        decode(&self.ip(args)?)
-    }
-
     fn json_until<T: DeserializeOwned>(
         &self,
         args: &[&str],
         deadline: Option<Instant>,
     ) -> io::Result<T> {
         decode(&(self.0)("/usr/bin/ip", args, None, deadline)?)
+    }
+
+    fn ip_until(&self, args: &[&str], deadline: Option<Instant>) -> io::Result<Vec<u8>> {
+        (self.0)("/usr/bin/ip", args, None, deadline)
     }
 
     pub(super) fn resolve(&self, hostname: &str, approved: &[Ipv4Addr]) -> io::Result<Ipv4Addr> {
@@ -999,10 +999,21 @@ impl Network {
     }
 
     fn routes(&self, family: &str) -> io::Result<Vec<Route>> {
-        self.json(&[family, "-j", "-d", "route", "show", "table", "all"])
+        self.routes_until(family, None)
+    }
+
+    fn routes_until(&self, family: &str, deadline: Option<Instant>) -> io::Result<Vec<Route>> {
+        self.json_until(
+            &[family, "-j", "-d", "route", "show", "table", "all"],
+            deadline,
+        )
     }
 
     fn egress(&self, remote: Ipv4Addr) -> io::Result<Egress> {
+        self.egress_until(remote, None)
+    }
+
+    fn egress_until(&self, remote: Ipv4Addr, deadline: Option<Instant>) -> io::Result<Egress> {
         #[derive(Deserialize)]
         struct SelectedRoute {
             dev: String,
@@ -1010,11 +1021,11 @@ impl Network {
             gateway: Option<Ipv4Addr>,
         }
         let routes: Vec<SelectedRoute> =
-            self.json(&["-4", "-j", "route", "get", &remote.to_string()])?;
+            self.json_until(&["-4", "-j", "route", "get", &remote.to_string()], deadline)?;
         let [route] = routes.as_slice() else {
             return Err(invalid("ambiguous egress lookup"));
         };
-        let links = self.links(None)?;
+        let links = self.links(deadline)?;
         let link = links
             .iter()
             .find(|link| link.ifname == route.dev && link.flags.iter().any(|flag| flag == "UP"))
@@ -1067,6 +1078,18 @@ impl Network {
         remote: Ipv4Addr,
         egress: &Egress,
     ) -> io::Result<PolicyInventory> {
+        self.policy_inventory_until(requested, vip, approved, remote, egress, None)
+    }
+
+    fn policy_inventory_until(
+        &self,
+        requested: &[(u32, u8)],
+        vip: Option<Ipv4Addr>,
+        approved: &[Ipv4Addr],
+        remote: Ipv4Addr,
+        egress: &Egress,
+        deadline: Option<Instant>,
+    ) -> io::Result<PolicyInventory> {
         let protected = approved
             .iter()
             .copied()
@@ -1080,7 +1103,7 @@ impl Network {
         }
         let mut policy_scope = requested.to_vec();
         policy_scope.extend(protected.chain(vip).map(|ip| (ip.into(), 32)));
-        check_ipv4_rules(|args| self.ip(args), &policy_scope)
+        check_ipv4_rules(|args| self.ip_until(args, deadline), &policy_scope)
     }
 
     fn fib_clear(
@@ -1163,6 +1186,54 @@ impl Network {
         }
         probe_addresses(requested.iter().copied(), &others)?;
         Ok(inventory)
+    }
+
+    /// Read-only proof that the configured session is already in place: the
+    /// link exists under the reserved name, is up and holds the exact address
+    /// and the applied routes. Plain errors, as in the original block.
+    fn prove_configured(&self, receipt: &Receipt, deadline: Option<Instant>) -> io::Result<()> {
+        let current = self
+            .owned_link_until(receipt, deadline)?
+            .ok_or_else(|| invalid("XFRM link missing after configuration"))?;
+        if !current.flags.iter().any(|flag| flag == "UP")
+            || !self.address_present_until(receipt, &current, deadline)?
+            || self.applied_routes_until(receipt, deadline)?.len() != receipt.routes.len()
+        {
+            return Err(invalid("network configuration confirmation failed"));
+        }
+        Ok(())
+    }
+
+    /// Read-only revalidation of the protected scope after the routes and the
+    /// interface exist: the initial egress, the effective unicast routes for
+    /// the approved destinations and a fresh proof of inventory. Returns the
+    /// fresh inventory; the caller keeps the admission comparison and any
+    /// rollback decision.
+    fn revalidate_scope(
+        &self,
+        receipt: &Receipt,
+        vip: Ipv4Addr,
+        approved: &[Ipv4Addr],
+        deadline: Option<Instant>,
+    ) -> io::Result<PolicyInventory> {
+        if self.egress_until(receipt.remote, deadline)? != receipt.egress {
+            return Err(invalid("network configuration confirmation failed"));
+        }
+        verify_tunnel_routes(
+            |args| self.ip_until(args, deadline),
+            &receipt.routes,
+            &receipt.name(),
+        )?;
+        // Recheck the entire protected scope after the sampled lookups.
+        let requested: Vec<_> = receipt.routes.iter().map(route_key).collect();
+        self.policy_inventory_until(
+            &requested,
+            Some(vip),
+            approved,
+            receipt.remote,
+            &receipt.egress,
+            deadline,
+        )
     }
 
     pub(super) fn plan(
@@ -1312,28 +1383,9 @@ impl Network {
             receipt.save(directory, guard)?;
             self.route_change("add", route, &name, Some(cancel))?;
         }
-        let current = self
-            .owned_link(receipt)?
-            .ok_or_else(|| invalid("XFRM link missing after configuration"))?;
-        if !current.flags.iter().any(|flag| flag == "UP")
-            || !self.address_present(receipt, &current)?
-            || self.applied_routes(receipt)?.len() != receipt.routes.len()
-        {
-            return Err(invalid("network configuration confirmation failed"));
-        }
+        self.prove_configured(receipt, None)?;
         let paths = (|| {
-            if self.egress(receipt.remote)? != receipt.egress {
-                return Err(invalid("network configuration confirmation failed"));
-            }
-            verify_tunnel_routes(|args| self.ip(args), &receipt.routes, &name)?;
-            // Recheck the entire protected scope after the sampled lookups.
-            let current_inventory = self.policy_inventory(
-                &requested,
-                Some(vip),
-                approved,
-                receipt.remote,
-                &receipt.egress,
-            )?;
+            let current_inventory = self.revalidate_scope(receipt, vip, approved, None)?;
             inventory.require_unchanged(&current_inventory)
         })();
         if let Err(error) = paths {
@@ -1447,10 +1499,18 @@ impl Network {
     }
 
     fn applied_routes(&self, receipt: &Receipt) -> io::Result<Vec<CidrV4>> {
+        self.applied_routes_until(receipt, None)
+    }
+
+    fn applied_routes_until(
+        &self,
+        receipt: &Receipt,
+        deadline: Option<Instant>,
+    ) -> io::Result<Vec<CidrV4>> {
         let name = receipt.name();
         let mut applied: Vec<CidrV4> = Vec::new();
         for existing in self
-            .routes("-4")?
+            .routes_until("-4", deadline)?
             .into_iter()
             .filter(|r| r.dev.as_deref() == Some(&name))
         {
@@ -1483,7 +1543,7 @@ impl Network {
                 .ok_or_else(|| invalid("unexpected IPv4 route on XFRM link"))?;
             applied.push(*route);
         }
-        if self.routes("-6")?.iter().any(|r| {
+        if self.routes_until("-6", deadline)?.iter().any(|r| {
             r.dev.as_deref() == Some(&name)
                 && !(r.dst == "ff00::/8"
                     && r.kind.as_deref() == Some("multicast")
@@ -2750,5 +2810,354 @@ pub(super) mod coexistence_tests {
             assert!(plan(standard_rules(), vec![], rows).is_err(), "{field}");
         }
         assert!(plan(standard_rules(), vec![], defaults("other-device")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod post_install_proof_tests {
+    use super::coexistence_tests::{defaults, tailscale_rules};
+    use super::*;
+    use crate::netlease::NetworkLock;
+    use serde_json::{Value, json};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+    const APPROVED: &[Ipv4Addr] = &[REMOTE, Ipv4Addr::new(192, 0, 2, 21)];
+    const VIP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
+
+    /// Holds the temporary root so a failed install never leaks the fixture.
+    struct FixtureRoot(PathBuf);
+
+    impl FixtureRoot {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "vpnt-post-install-proof-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for FixtureRoot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct SessionKernel {
+        alias: Option<String>,
+        link: bool,
+        address: bool,
+        route: bool,
+        egress_override: Option<Value>,
+        tunnel_dev_override: Option<String>,
+    }
+
+    /// A fully installed session and a fake runner that records every read
+    /// attempt and every command that actually ran, so the proof cannot hide a
+    /// read outside the deadline.
+    struct SessionFixture {
+        network: Network,
+        receipt: Receipt,
+        _guard: NetworkGuard,
+        _root: FixtureRoot,
+        kernel: Arc<Mutex<SessionKernel>>,
+        reads: Arc<Mutex<Vec<(String, Option<Instant>)>>>,
+        spawned: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl SessionFixture {
+        fn new() -> Self {
+            let root = FixtureRoot::new();
+            let directory = root.0.join(GENERATION);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let guard = NetworkLock::acquire_test(&root.0, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            let kernel = Arc::new(Mutex::new(SessionKernel::default()));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let spawned = Arc::new(Mutex::new(Vec::new()));
+            let state = kernel.clone();
+            let recorded = reads.clone();
+            let out = spawned.clone();
+            let network = Network(Box::new(move |_, args, cancel, deadline| {
+                recorded.lock().unwrap().push((args.join(" "), deadline));
+                check_deadline(deadline)?;
+                out.lock().unwrap().push(args.join(" "));
+                let run = || {
+                    let mut kernel = state.lock().unwrap();
+                    let data = match args {
+                        ["-4", "-j", "route", "get", "192.0.2.20"] => kernel
+                            .egress_override
+                            .clone()
+                            .unwrap_or_else(|| {
+                                json!([
+                                    {"dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
+                                ])
+                            }),
+                        ["-4", "-j", "route", "get", dst] if kernel.route && dst.starts_with("10.20.") => {
+                            let dev = kernel.tunnel_dev_override.as_deref().unwrap_or("vpnti1");
+                            json!([{"dev":dev}])
+                        }
+                        ["-j", "-d", "link", "show"] => {
+                            let mut links =
+                                vec![json!({"ifname":"eth-fixture","ifindex":2,"flags":["UP"]})];
+                            if kernel.link {
+                                links.push(json!({
+                                    "ifname":"vpnti1","ifindex":3,"flags":["UP"],"link":"eth-fixture",
+                                    "ifalias":kernel.alias,
+                                    "linkinfo":{"info_kind":"xfrm","info_data":{"if_id":"0x1"}}
+                                }));
+                            }
+                            json!(links)
+                        }
+                        ["-4", "-j", "rule", "show"] => json!(tailscale_rules()),
+                        ["-4", "-j", "route", "show", "table", "52"] => json!([]),
+                        ["-4", "-j", "-d", "route", "show", "table", "all"] => {
+                            let mut rows = defaults("eth-fixture");
+                            rows.truncate(1);
+                            if kernel.route {
+                                rows.push(json!({
+                                    "dst":"10.20.0.0/16","dev":"vpnti1","type":"unicast","table":"main",
+                                    "scope":"link","protocol":"boot"
+                                }));
+                            }
+                            json!(rows)
+                        }
+                        ["-6", "-j", "-d", "route", "show", "table", "all"] => json!([]),
+                        ["-j", "addr", "show", "dev", "vpnti1"] => {
+                            let addresses = if kernel.address {
+                                vec![json!({"family":"inet","local":"10.99.0.2","prefixlen":32})]
+                            } else {
+                                vec![]
+                            };
+                            json!([{"ifindex":3,"addr_info":addresses}])
+                        }
+                        ["xfrm", "state", "list", "nokeys"] | ["xfrm", "policy", "list"] => {
+                            return Ok(vec![]);
+                        }
+                        [
+                            "link", "add", "name", "vpnti1", "type", "xfrm", "dev", "eth-fixture",
+                            "if_id", "1",
+                        ] => {
+                            kernel.link = true;
+                            return Ok(vec![]);
+                        }
+                        ["link", "set", "dev", "vpnti1", "alias", alias] => {
+                            kernel.alias = Some((*alias).into());
+                            return Ok(vec![]);
+                        }
+                        ["link", "set", "dev", "vpnti1", "addrgenmode", "none"]
+                        | ["link", "set", "dev", "vpnti1", "up"] => return Ok(vec![]),
+                        [
+                            "-4", "addr", "add", "10.99.0.2/32", "dev", "vpnti1", "noprefixroute",
+                        ] => {
+                            kernel.address = true;
+                            return Ok(vec![]);
+                        }
+                        [
+                            "-4", "route", "add", "10.20.0.0/16", "dev", "vpnti1", "table", "main",
+                            "proto", "boot", "scope", "link",
+                        ] => {
+                            kernel.route = true;
+                            return Ok(vec![]);
+                        }
+                        ["link", "del", "dev", "vpnti1"] if !kernel.route && !kernel.address => {
+                            kernel.link = false;
+                            return Ok(vec![]);
+                        }
+                        _ => panic!("unexpected command: {args:?}"),
+                    };
+                    Ok(serde_json::to_vec(&data).unwrap())
+                };
+                match cancel {
+                    Some(cancel) => cancel.start(run),
+                    None => run(),
+                }
+            }));
+            let mut receipt = network
+                .plan(
+                    &guard,
+                    GENERATION,
+                    REMOTE,
+                    APPROVED,
+                    vec![parse_cidr("10.20.0.0/16").unwrap()],
+                )
+                .unwrap();
+            network
+                .install(&guard, &directory, &mut receipt, VIP, APPROVED)
+                .unwrap();
+            assert!(receipt.confirmed);
+            Self {
+                network,
+                receipt,
+                _guard: guard,
+                _root: root,
+                kernel,
+                reads,
+                spawned,
+            }
+        }
+
+        /// Reads the proof issued since `mark`, pairs of (command, deadline).
+        fn reads_since(&self, mark: usize) -> Vec<(String, Option<Instant>)> {
+            self.reads.lock().unwrap()[mark..].to_vec()
+        }
+
+        /// Commands that actually left the runner since `mark`.
+        fn spawned_since(&self, mark: usize) -> Vec<String> {
+            self.spawned.lock().unwrap()[mark..].to_vec()
+        }
+    }
+
+    fn mark_and_spawned(fixture: &SessionFixture) -> (usize, usize) {
+        (
+            fixture.reads.lock().unwrap().len(),
+            fixture.spawned.lock().unwrap().len(),
+        )
+    }
+
+    /// The composed read-only proof the future revalidation passes deadline.
+    fn revalidate(
+        fixture: &SessionFixture,
+        deadline: Option<Instant>,
+    ) -> io::Result<PolicyInventory> {
+        fixture
+            .network
+            .prove_configured(&fixture.receipt, deadline)?;
+        fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, deadline)
+    }
+
+    fn assert_only_reads(spawned: &[String]) {
+        for op in spawned {
+            for verb in [
+                " link add ",
+                " link del ",
+                " link set ",
+                " alias ",
+                " addr add ",
+                " addr del ",
+                " route add ",
+                " route del ",
+                " xfrm policy ",
+                " xfrm state ",
+            ] {
+                assert!(!op.contains(verb), "{op} is a write, not a read");
+            }
+        }
+    }
+
+    #[test]
+    fn post_install_proof_passes_the_same_deadline_to_every_read() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let inventory = revalidate(&fixture, Some(deadline)).unwrap();
+
+        let reads = fixture.reads_since(marks.0);
+        assert!(!reads.is_empty(), "the proof must issue reads");
+        for (args, seen) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+        let spawned = fixture.spawned_since(marks.1);
+        assert_only_reads(&spawned);
+
+        // The accepted inventory is the same one the admission compared.
+        let admission = fixture
+            .network
+            .policy_inventory(
+                &fixture
+                    .receipt
+                    .routes
+                    .iter()
+                    .map(route_key)
+                    .collect::<Vec<_>>(),
+                Some(VIP),
+                APPROVED,
+                REMOTE,
+                &fixture.receipt.egress,
+            )
+            .unwrap();
+        inventory.require_unchanged(&admission).unwrap();
+    }
+
+    #[test]
+    fn post_install_proof_stops_without_a_command_when_the_deadline_expires() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let expired = Instant::now() - Duration::from_secs(1);
+        let result = revalidate(&fixture, Some(expired));
+        let error = match result {
+            Ok(_) => panic!("an expired deadline must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+
+        // The first read is attempted and refused inside the runner contract;
+        // no command leaves the runner and no spawned command accompanies it.
+        assert_eq!(fixture.reads.lock().unwrap().len(), marks.0 + 1);
+        assert_eq!(fixture.spawned.lock().unwrap().len(), marks.1);
+        assert!(fixture.spawned_since(marks.1).is_empty());
+    }
+
+    #[test]
+    fn post_install_proof_rejects_egress_conflict_after_configuration() {
+        let fixture = SessionFixture::new();
+        fixture.kernel.lock().unwrap().egress_override = Some(json!([
+            {"dev":"eth-fixture","gateway":"192.0.2.9","prefsrc":"192.0.2.2"}
+        ]));
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None);
+        let error = match result {
+            Ok(_) => panic!("egress conflict must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "network configuration confirmation failed"
+        );
+    }
+
+    #[test]
+    fn post_install_proof_rejects_a_conflicting_effective_route() {
+        let fixture = SessionFixture::new();
+        fixture.kernel.lock().unwrap().tunnel_dev_override = Some("eth-other".into());
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None);
+        let error = match result {
+            Ok(_) => panic!("effective route conflict must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "tunnel route lookup selected a different interface"
+        );
+    }
+
+    #[test]
+    fn post_install_proof_accepts_a_legitimate_inventory_after_configuration() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let inventory = revalidate(&fixture, Some(deadline)).unwrap();
+
+        for (args, seen) in fixture.reads_since(marks.0) {
+            assert_eq!(seen, Some(deadline), "read {args} lost the deadline");
+        }
+        assert_only_reads(&fixture.spawned_since(marks.1));
+        assert!(!inventory.rules.is_empty());
+        assert!(inventory.additional_tables.contains_key("52"));
     }
 }
