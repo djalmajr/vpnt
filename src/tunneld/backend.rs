@@ -602,11 +602,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .map_err(|_| Failure::new(ErrorCode::Backend, "invalid Start order"))?;
         // Each send begins under the cancellation lock, like the IPsec ones.
         cancel
-            .start(|| channel.send(&start))
+            .start(|| channel.send_until(&start, deadline.instant))
             .map_err(|e| Failure::io("instance Start", &e))?;
         let sent = cancel.start(|| {
             super::network::check_deadline(Some(deadline.instant))?;
-            channel.send(&setup.credentials)
+            channel.send_until(&setup.credentials, deadline.instant)
         });
         zeroize::Zeroize::zeroize(&mut setup.credentials);
         sent.map_err(|e| Failure::io("instance credentials", &e))?;
