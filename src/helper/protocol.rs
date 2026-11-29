@@ -35,6 +35,12 @@ pub const CLEANUP_ACK_SNAPSHOT_ID: &str = "snapshot-cleanup-ack-v1";
 /// predates it echoes the probe ID and never sends a note.
 pub const FAILURE_NOTE_PROBE_SNAPSHOT_ID: &str = "failure-note-v1";
 pub const FAILURE_NOTE_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v1";
+/// Same probe/ack pattern, carrying the v2 note category: only an app that
+/// sends this snapshot ID receives failure notes that may carry the new
+/// category; the helper answers with the v2 ack ID. A helper that predates
+/// it echoes the probe ID and never sends a note.
+pub const FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID: &str = "failure-note-v2";
+pub const FAILURE_NOTE_V2_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v2";
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
 
@@ -161,6 +167,7 @@ pub enum ErrorCode {
     ProfileNotFound,
     ProfileBusy,
     InvalidSecret,
+    ApprovalNotReceived,
     MissingProgram,
     PermissionDenied,
     Unavailable,
@@ -192,6 +199,44 @@ pub enum Step {
 pub struct FailureNote {
     pub code: ErrorCode,
     pub step: Step,
+}
+
+/// Internal emission level for failure notes on the wire. Not serialized; it
+/// tracks a single helper connection. A successful acknowledgement can raise
+/// the level for that connection.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum FailureNoteLevel {
+    None,
+    V1,
+    V2,
+}
+
+#[cfg(unix)]
+impl FailureNoteLevel {
+    /// At frame formation, not when the note is stored: `None` omits the note,
+    /// `V1` delivers every note with the new category translated to
+    /// `BackendFailure` (step preserved), and `V2` delivers the whole value.
+    pub(crate) fn project_note(self, note: FailureNote) -> Option<FailureNote> {
+        match self {
+            FailureNoteLevel::None => None,
+            FailureNoteLevel::V1 => Some(FailureNote {
+                code: self.project_error(note.code),
+                step: note.step,
+            }),
+            FailureNoteLevel::V2 => Some(note),
+        }
+    }
+    /// The new category never leaves a peer that has not negotiated v2,
+    /// including without any note capability at all; every other code
+    /// passes through unchanged at any level.
+    pub(crate) fn project_error(self, error: ErrorCode) -> ErrorCode {
+        if self < FailureNoteLevel::V2 && error == ErrorCode::ApprovalNotReceived {
+            ErrorCode::BackendFailure
+        } else {
+            error
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -835,6 +880,34 @@ fn write_frame(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+    #[test]
+    fn approval_not_received_serializes_as_the_closed_key() {
+        assert_eq!(
+            serde_json::to_value(ErrorCode::ApprovalNotReceived).unwrap(),
+            serde_json::json!("approval_not_received")
+        );
+        assert_eq!(
+            serde_json::from_value::<ErrorCode>(serde_json::json!("approval_not_received"))
+                .unwrap(),
+            ErrorCode::ApprovalNotReceived
+        );
+        let note = FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Tunnel,
+        };
+        assert_eq!(
+            serde_json::to_value(&note).unwrap(),
+            serde_json::json!({"code":"approval_not_received","step":"tunnel"})
+        );
+        assert_eq!(
+            serde_json::from_value::<FailureNote>(serde_json::json!({
+                "code": "approval_not_received",
+                "step": "tunnel"
+            }))
+            .unwrap(),
+            note
+        );
+    }
     #[test]
     fn previous_session_finishing_requires_a_compatible_protocol_version() {
         let frame = format!(
