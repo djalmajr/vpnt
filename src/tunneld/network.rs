@@ -20,9 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-// The witness module is owned by this slice only; the cleanup integration
-// slice consumes it in a later round.
-#[allow(dead_code)]
+// The private IPsec ownership evidence for cleanup. The admission path
+// publishes it; the cleanup and recovery paths consume it under the guard.
 #[path = "network/witness.rs"]
 pub(super) mod witness;
 
@@ -413,9 +412,30 @@ struct XfrmPolicyKey<'a> {
     policy_type: Option<&'a str>,
 }
 
-fn xfrm_policy_keys<'a>(text: &'a str, receipt: &Receipt) -> io::Result<Vec<XfrmPolicyKey<'a>>> {
-    let Some(vip) = receipt.vip else {
-        return Ok(Vec::new());
+/// Keys whose selectors the plan already admitted. A validated witness may
+/// only narrow the gate, never widen it; the identity and kernel checks stay
+/// with the receipt.
+fn xfrm_policy_keys<'a>(
+    text: &'a str,
+    receipt: &Receipt,
+    evidence: Option<&witness::Witness>,
+) -> io::Result<Vec<XfrmPolicyKey<'a>>> {
+    // The gate is formed in this exact precedence:
+    //
+    // 1. The durable receipt governs alone whenever it carries effect
+    //    signals: it is the later intact record and the witness is never
+    //    consulted for it. Its routes are already the accepted selection,
+    //    so it is never widened or narrowed by the evidence.
+    // 2. A pre-effect plan without a VIP takes the VIP and the already
+    //    validated selectors from the evidence of the same generation: the
+    //    accepted selection narrows the gate, never widens it. The VIP is
+    //    never copied into the receipt from the evidence.
+    // 3. No usable proof: the early return stays. A receipt without a VIP
+    //    and without evidence is the compatible path and deletes nothing.
+    let (vip, selectors) = match (receipt.vip, evidence) {
+        (Some(vip), _) => (vip, receipt.routes.clone()),
+        (None, Some(witness)) => (witness.vip(), witness.selectors().to_vec()),
+        (None, None) => return Ok(Vec::new()),
     };
     let vip = (u32::from(vip), 32);
     let mut lines = text.lines().filter(|line| !line.is_empty()).peekable();
@@ -462,8 +482,8 @@ fn xfrm_policy_keys<'a>(text: &'a str, receipt: &Receipt) -> io::Result<Vec<Xfrm
         if mark.unwrap_or_default() != (0, 0) || templates != 1 || !owned_template {
             continue;
         }
-        let selectors: Vec<_> = header.split_ascii_whitespace().collect();
-        let (src, dst) = match selectors.as_slice() {
+        let header_fields: Vec<_> = header.split_ascii_whitespace().collect();
+        let (src, dst) = match header_fields.as_slice() {
             ["src", src, "dst", dst] => (*src, *dst),
             ["src", src, "dst", dst, "uid", uid] if uid.parse::<u32>().is_ok() => (*src, *dst),
             _ => continue,
@@ -471,8 +491,7 @@ fn xfrm_policy_keys<'a>(text: &'a str, receipt: &Receipt) -> io::Result<Vec<Xfrm
         let (Ok(src), Ok(dst)) = (prefix(src), prefix(dst)) else {
             continue;
         };
-        if !receipt
-            .routes
+        if !selectors
             .iter()
             .map(route_key)
             .any(|route| (src == vip && dst == route) || (dst == vip && src == route))
@@ -1551,9 +1570,10 @@ impl Network {
         guard: &NetworkGuard,
         directory: &Path,
         receipt: &Receipt,
+        evidence: Option<&witness::Witness>,
     ) -> io::Result<()> {
         self.clean_interface(guard, directory, receipt)?;
-        self.clean_stopped_xfrm(guard, receipt)
+        self.clean_stopped_xfrm(guard, receipt, evidence)
     }
 
     pub(super) fn clean_interface(
@@ -1635,6 +1655,7 @@ impl Network {
         &self,
         _guard: &NetworkGuard,
         receipt: &Receipt,
+        evidence: Option<&witness::Witness>,
     ) -> io::Result<()> {
         let ids = self.xfrm_ids()?;
         if !ids.0.contains(&receipt.if_id) {
@@ -1643,7 +1664,7 @@ impl Network {
         self.delete_orphaned_esp(receipt)?;
         let bytes = self.ip(&["-s", "xfrm", "policy", "list", "nosock"])?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid XFRM policy dump"))?;
-        for key in xfrm_policy_keys(text, receipt)? {
+        for key in xfrm_policy_keys(text, receipt, evidence)? {
             // The kernel matches if_id under its policy lock, even if the
             // policy disappeared or its index was reused after the dump.
             let index = key.index.to_string();
@@ -2769,6 +2790,96 @@ pub(super) mod coexistence_tests {
             assert!(plan(standard_rules(), vec![], rows).is_err(), "{field}");
         }
         assert!(plan(standard_rules(), vec![], defaults("other-device")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod evidence_gate_tests {
+    //! Pure controls for the XFRM delete gate: the pre-effect evidence
+    //! narrows the gate, the compatible path deletes nothing, and the
+    //! durable receipt governs alone once it carries effect signals.
+    use super::*;
+
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+    const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+    const VIP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
+
+    fn fixture(routes: Vec<CidrV4>) -> Receipt {
+        let namespace = Namespace::current().unwrap();
+        Receipt {
+            generation: GENERATION.into(),
+            boot: namespace.boot.clone(),
+            netns: namespace.id,
+            reqid: 1,
+            if_id: 1,
+            remote: REMOTE,
+            egress: Egress {
+                dev: "eth-fixture".into(),
+                prefsrc: LOCAL,
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                ifindex: 2,
+            },
+            routes,
+            vip: None,
+            creating: false,
+            ifindex: None,
+            routes_intended: 0,
+            address_intended: false,
+            confirmed: false,
+            complete: false,
+        }
+    }
+
+    /// The pre-effect plan is wider than the selection the instance accepted:
+    /// the receipt keeps 10.20.0.0/15, the witness narrows to 10.20.0.0/24.
+    const PLAN_ROUTE: &str = "10.20.0.0/15";
+    const ACCEPTED_ROUTE: &str = "10.20.0.0/24";
+
+    /// A synthetic XFRM policy dump: one policy for the accepted selector,
+    /// one for the wider route the receipt keeps apart from it, and one
+    /// independent policy bound to another generation's if_id.
+    const DUMP: &str = "src 10.99.0.2/32 dst 10.20.0.0/24\n\tdir out priority 1 index 11\n\ttmpl src 192.0.2.2 dst 192.0.2.20\n\t\tproto esp reqid 1 mode tunnel\n\tif_id 0x1\nsrc 10.99.0.2/32 dst 10.20.0.0/15\n\tdir out priority 1 index 15\n\ttmpl src 192.0.2.2 dst 192.0.2.20\n\t\tproto esp reqid 1 mode tunnel\n\tif_id 0x1\nsrc 10.99.0.2/32 dst 10.20.0.0/24\n\tdir out priority 1 index 99\n\ttmpl src 192.0.2.2 dst 192.0.2.20\n\t\tproto esp reqid 1 mode tunnel\n\tif_id 0x2\n";
+
+    #[test]
+    fn evidence_narrows_the_gate_and_the_receipt_governs_alone() {
+        let plan = vec![parse_cidr(PLAN_ROUTE).unwrap()];
+        let accepted = vec![parse_cidr(ACCEPTED_ROUTE).unwrap()];
+        let wide = fixture(plan);
+        let accepted_receipt = fixture(accepted);
+        let evidence = witness::build(&accepted_receipt, VIP).unwrap();
+        assert_eq!(evidence.vip(), VIP);
+        assert_eq!(
+            evidence.selectors(),
+            accepted_receipt.routes.as_slice(),
+            "the evidence carries exactly the accepted selection"
+        );
+
+        // Pre-effect receipt without VIP plus evidence: only the accepted
+        // selector is authorized. If the evidence were ignored, the wider
+        // plan route would be the gate and the accepted-selector policy
+        // would be preserved.
+        let keys = xfrm_policy_keys(DUMP, &wide, Some(&evidence)).unwrap();
+        assert_eq!(keys.len(), 1, "the evidence narrows the gate");
+        assert_eq!(keys[0].index, 11);
+        assert_eq!(keys[0].direction, "out");
+        assert_eq!(keys[0].if_id, 1);
+
+        // The same fixture without usable proof: the compatible path deletes
+        // nothing, so the wider route cannot widen the gate by itself.
+        assert!(xfrm_policy_keys(DUMP, &wide, None).unwrap().is_empty());
+
+        // The durable receipt governs alone whenever it carries effect
+        // signals: the evidence is never consulted, so the wider route is
+        // authorized and the narrow accepted-selector policy is preserved.
+        let mut durable = fixture(vec![parse_cidr(PLAN_ROUTE).unwrap()]);
+        durable.vip = Some(VIP);
+        durable.creating = true;
+        let keys = xfrm_policy_keys(DUMP, &durable, Some(&evidence)).unwrap();
+        assert_eq!(keys.len(), 1, "the receipt governs alone");
+        assert_eq!(keys[0].index, 15);
+        assert_eq!(keys[0].direction, "out");
+        assert_eq!(keys[0].if_id, 1);
     }
 }
 

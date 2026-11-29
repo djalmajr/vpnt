@@ -4,7 +4,7 @@
 //! connections or subprocesses. Everything runs in a temporary root and
 //! against the current namespace.
 use super::super::protocol::CidrV4;
-use super::witness::{WITNESS, WITNESS_TEMP, load, publish};
+use super::witness::{WITNESS, WITNESS_TEMP, build, load, publish, write};
 use super::{Egress, Namespace, Receipt, SetupCancellation, parse_cidr};
 use crate::netlease::{NetworkGuard, NetworkLock};
 use serde_json::json;
@@ -165,7 +165,9 @@ fn over_limit_selection_is_rejected() {
         .collect();
     let (_root, directory, receipt) =
         prepared(vec![parse_cidr("10.0.0.0/8").unwrap()], selected.clone());
-    let error = publish(&directory, &receipt, VIP, deadline(), &cancel()).unwrap_err();
+    let error = publish(&directory, &receipt, VIP, deadline(), &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(!directory.join(WITNESS).exists());
     assert!(!directory.join(WITNESS_TEMP).exists());
@@ -177,7 +179,9 @@ fn empty_selection_is_rejected() {
     let directory = root.directory();
     let mut receipt = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
     receipt.routes = vec![];
-    let error = publish(&directory, &receipt, VIP, deadline(), &cancel()).unwrap_err();
+    let error = publish(&directory, &receipt, VIP, deadline(), &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(!directory.join(WITNESS).exists());
 }
@@ -189,7 +193,9 @@ fn duplicate_selection_is_rejected_at_publish() {
     let first = parse_cidr("10.20.0.0/24").unwrap();
     let mut receipt = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
     receipt.routes = vec![first, first];
-    let error = publish(&directory, &receipt, VIP, deadline(), &cancel()).unwrap_err();
+    let error = publish(&directory, &receipt, VIP, deadline(), &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(!directory.join(WITNESS).exists());
 }
@@ -206,7 +212,9 @@ fn selection_outside_the_plan_is_rejected_at_load() {
     let deadline = deadline();
     publish(&directory, &receipt, VIP, deadline, &cancel()).unwrap();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -225,7 +233,9 @@ fn duplicate_selection_is_rejected_at_load() {
     fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -242,7 +252,9 @@ fn future_version_is_rejected() {
     fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -259,7 +271,9 @@ fn future_or_unknown_backend_is_rejected() {
     fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -276,7 +290,9 @@ fn divergent_identity_is_rejected() {
     fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -289,7 +305,9 @@ fn plan_with_different_generation_is_rejected() {
     let mut divergent = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
     divergent.generation = "ffffffffffffffffffffffffffffffff".into();
     let guard = root.guard();
-    let error = load(&directory, &guard, &divergent, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &divergent, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -303,7 +321,9 @@ fn plan_with_different_reqid_is_rejected() {
     divergent.reqid = 2;
     divergent.if_id = 2;
     let guard = root.guard();
-    let error = load(&directory, &guard, &divergent, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &divergent, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -316,7 +336,9 @@ fn plan_with_different_vip_is_rejected() {
     let mut divergent = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
     divergent.vip = Some(Ipv4Addr::new(10, 99, 0, 3));
     let guard = root.guard();
-    let error = load(&directory, &guard, &divergent, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &divergent, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -328,7 +350,9 @@ fn publication_never_replaces_a_colliding_destination() {
     publish(&directory, &receipt, VIP, deadline, &cancel()).unwrap();
     let path = directory.join(WITNESS);
     let before = fs::read(&path).unwrap();
-    let error = publish(&directory, &receipt, VIP, deadline, &cancel()).unwrap_err();
+    let error = publish(&directory, &receipt, VIP, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(
         fs::read(&path).unwrap(),
@@ -349,7 +373,9 @@ fn a_reserved_temp_is_rejected_and_preserved() {
     fs::write(&temp, b"junk").unwrap();
     let before = fs::read(&temp).unwrap();
     let receipt = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
-    let error = publish(&directory, &receipt, VIP, deadline(), &cancel()).unwrap_err();
+    let error = publish(&directory, &receipt, VIP, deadline(), &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(
         fs::read(&temp).unwrap(),
@@ -367,7 +393,9 @@ fn a_residual_temp_is_rejected_on_load() {
     fs::write(&temp, b"junk").unwrap();
     let durable = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
     let guard = root.guard();
-    let error = load(&directory, &guard, &durable, deadline(), &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline(), &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(
         fs::read(&temp).unwrap(),
@@ -396,7 +424,9 @@ fn non_0600_mode_is_rejected() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -410,7 +440,9 @@ fn multiply_linked_witness_is_rejected() {
     fs::hard_link(&path, directory.join("witness.alias")).unwrap();
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -423,7 +455,9 @@ fn oversize_document_is_rejected() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let durable = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
     let guard = root.guard();
-    let error = load(&directory, &guard, &durable, deadline(), &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, deadline(), &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
@@ -432,12 +466,16 @@ fn expired_deadline_is_rejected_at_publish_and_load() {
     let selected = vec![parse_cidr("10.20.0.0/24").unwrap()];
     let (root, directory, receipt) = prepared(vec![parse_cidr("10.20.0.0/16").unwrap()], selected);
     let expired = Instant::now() - Duration::from_secs(60);
-    let error = publish(&directory, &receipt, VIP, expired, &cancel()).unwrap_err();
+    let error = publish(&directory, &receipt, VIP, expired, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(!directory.join(WITNESS).exists());
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, expired, &cancel()).unwrap_err();
+    let error = load(&directory, &guard, &durable, expired, &cancel())
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
@@ -445,16 +483,20 @@ fn expired_deadline_is_rejected_at_publish_and_load() {
 fn cancellation_is_rejected_at_publish_and_load() {
     let selected = vec![parse_cidr("10.20.0.0/24").unwrap()];
     let (root, directory, receipt) = prepared(vec![parse_cidr("10.20.0.0/16").unwrap()], selected);
-    let cancel = cancel();
-    cancel.cancel();
-    let error = publish(&directory, &receipt, VIP, deadline(), &cancel).unwrap_err();
+    let publish_canceled = cancel();
+    publish_canceled.cancel();
+    let error = publish(&directory, &receipt, VIP, deadline(), &publish_canceled)
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     assert!(!directory.join(WITNESS).exists());
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let cancel = cancel();
-    cancel.cancel();
-    let error = load(&directory, &guard, &durable, deadline(), &cancel).unwrap_err();
+    let load_canceled = cancel();
+    load_canceled.cancel();
+    let error = load(&directory, &guard, &durable, deadline(), &load_canceled)
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
 }
 
@@ -470,7 +512,8 @@ fn invalid_vip_is_rejected_at_publish() {
         deadline(),
         &cancel(),
     )
-    .unwrap_err();
+    .err()
+    .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(!directory.join(WITNESS).exists());
 }
@@ -493,11 +536,11 @@ fn symlinked_directory_is_rejected() {
     let link = root.path.join("directory-link");
     std::os::unix::fs::symlink(&directory, &link).unwrap();
     let receipt = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
-    let error = publish(&link, &receipt, VIP, deadline(), &cancel()).unwrap_err();
+    let result = publish(&link, &receipt, VIP, deadline(), &cancel());
     // Opening a symlinked directory through a validated fd refuses the
     // write; the exact errno is platform-dependent, the refusal is the
     // invariant.
-    assert!(error.is_err(), "{error}");
+    assert!(result.is_err(), "a symlinked directory must be refused");
     assert!(!directory.join(WITNESS).exists());
 }
 
@@ -513,6 +556,40 @@ fn symlinked_witness_is_rejected() {
     std::os::unix::fs::symlink(&alias, &path).unwrap();
     let guard = root.guard();
     let durable = Receipt::load(&directory, &guard).unwrap();
-    let error = load(&directory, &guard, &durable, deadline, &cancel()).unwrap_err();
-    assert!(error.is_err(), "{error}");
+    let result = load(&directory, &guard, &durable, deadline, &cancel());
+    assert!(result.is_err(), "a symlinked witness must be refused");
+}
+
+#[test]
+fn publication_failure_keeps_the_validated_evidence() {
+    let root = Root::new();
+    let directory = root.directory();
+    let mut receipt = fixture(vec![parse_cidr("10.20.0.0/16").unwrap()]);
+    receipt
+        .select_routes(vec![parse_cidr("10.20.0.0/24").unwrap()])
+        .unwrap();
+    // Build and validate once, before the write, the way the owner does.
+    let deadline = deadline();
+    let evidence = build(&receipt, VIP).unwrap();
+    assert_eq!(evidence.generation(), GENERATION);
+    assert_eq!(
+        evidence.selectors(),
+        &[parse_cidr("10.20.0.0/24").unwrap()][..]
+    );
+    assert_eq!(evidence.vip(), VIP);
+    // Refuse the write: a reserved temp made by an earlier interrupted
+    // publish is never touched.
+    fs::write(directory.join(WITNESS_TEMP), b"junk").unwrap();
+    let result = write(&directory, &evidence, deadline, &cancel());
+    assert!(
+        result.is_err(),
+        "a reserved temp must abort the write instead of replacing it"
+    );
+    // The proof survives the failed write: it was retained before the
+    // write attempts, never derived from an error, and stays usable.
+    assert_eq!(evidence.generation(), GENERATION);
+    assert_eq!(
+        evidence.selectors(),
+        &[parse_cidr("10.20.0.0/24").unwrap()][..]
+    );
 }

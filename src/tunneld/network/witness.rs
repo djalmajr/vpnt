@@ -2,9 +2,13 @@
 //!
 //! A versioned, bounded record of the normalized selectors the backend
 //! accepted in `select_routes`, published next to the receipt in the same
-//! private generation directory. This slice only defines and persists the
-//! schema: nothing here creates or removes routes, leases or receipts, and
-//! the receipt remains the authority for the generation's operations.
+//! private generation directory. Publication happens once, after the
+//! acceptance and before any effect, and the validated value is retained by
+//! the owner; publication never replaces the destination. Cleanup and
+//! recovery consume the validated evidence under the guard. The receipt
+//! remains the authority for the generation's operations; the witness only
+//! narrows the XFRM cleanup keys. Nothing here creates or removes routes,
+//! leases or receipts.
 use super::super::protocol::CidrV4;
 use super::{
     MAX_IPSEC_ROUTES, MAX_REQID, Namespace, Receipt, SetupCancellation, contains, invalid,
@@ -17,7 +21,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     net::Ipv4Addr,
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::Instant,
@@ -50,14 +54,19 @@ pub struct Witness {
 }
 
 impl Witness {
+    // Generation, reqid, if_id and vip are consumed by the production
+    // write and cleanup paths (and the inert tests); boot and netns are
+    // test-only.
     pub fn generation(&self) -> &str {
         &self.generation
     }
 
+    #[allow(dead_code)]
     pub fn boot(&self) -> &str {
         &self.boot
     }
 
+    #[allow(dead_code)]
     pub fn netns(&self) -> (u64, u64) {
         self.netns
     }
@@ -215,16 +224,17 @@ fn from_file(
     })
 }
 
-/// The receipt's identity must tie the witness to the private generation
-/// directory: valid generation, name match and coherent reqid/if_id.
-fn validate_receipt_directory(directory: &Path, receipt: &Receipt) -> io::Result<()> {
-    if !valid_generation(&receipt.generation)
-        || directory.file_name().and_then(|name| name.to_str()) != Some(&receipt.generation)
-        || receipt.reqid == 0
-        || receipt.reqid > MAX_REQID
-        || receipt.if_id != u32::from(receipt.reqid)
+/// The witness's identity must tie it to the private generation directory:
+/// valid generation, name match and coherent reqid/if_id.
+fn validate_witness_directory(directory: &Path, witness: &Witness) -> io::Result<()> {
+    let generation = witness.generation();
+    if !valid_generation(generation)
+        || directory.file_name().and_then(|name| name.to_str()) != Some(generation)
+        || witness.reqid() == 0
+        || witness.reqid() > MAX_REQID
+        || witness.if_id() != u32::from(witness.reqid())
     {
-        return Err(invalid("receipt identity does not match directory"));
+        return Err(invalid("witness identity does not match directory"));
     }
     Ok(())
 }
@@ -337,23 +347,31 @@ fn rename_no_replace(directory: &File, intermediate: &str, target: &str) -> io::
     Ok(())
 }
 
-/// Publish the witness for `receipt` in the same private directory as the
-/// receipt. The write is exclusive, the content is durable and the
-/// destination is never replaced. This operation deliberately does not
-/// take the NetworkGuard: the generation owner publishes before re-acquiring
-/// the lock, and the caller re-acquires the guard for the read side. An
+/// Build and validate the evidence once, before the write. The owner retains
+/// the returned value in memory for the cleanup path after the producer
+/// stops; the write below publishes it without re-deriving or re-validating.
+/// No witness is ever derived from an error, and no witness is produced from
+/// an incomplete evidence.
+pub fn build(receipt: &Receipt, vip: Ipv4Addr) -> io::Result<Witness> {
+    Witness::from_receipt(receipt, vip)
+}
+
+/// Publish an already-validated evidence in the same private directory as the
+/// receipt. The write is exclusive, the content is durable and the destination
+/// is never replaced. The witness is not re-validated here; the caller built
+/// and validated it once already. This operation deliberately does not take
+/// the NetworkGuard: the generation owner publishes before re-acquiring the
+/// lock, and the caller re-acquires the guard for the read side. An
 /// in-progress syscall may still finish after the deadline: this function
 /// never promises to interrupt one.
-pub fn publish(
+pub fn write(
     directory: &Path,
-    receipt: &Receipt,
-    vip: Ipv4Addr,
+    witness: &Witness,
     deadline: Instant,
     cancel: &SetupCancellation,
 ) -> io::Result<()> {
     step(deadline, cancel)?;
-    let witness = Witness::from_receipt(receipt, vip)?;
-    validate_receipt_directory(directory, receipt)?;
+    validate_witness_directory(directory, witness)?;
     let dir = open_private_directory(directory, deadline, cancel)?;
     let mut file = create_exclusive_temp(&dir, WITNESS_TEMP)?;
     let mut renamed = false;
@@ -376,6 +394,21 @@ pub fn publish(
         let _ = unlink_temp(&dir);
     }
     result
+}
+
+/// Publish the evidence for `receipt` in the same private directory as the
+/// receipt: build once, write once, then hand back the validated evidence so
+/// the owner can retain it for the cleanup path after the producer stops.
+pub fn publish(
+    directory: &Path,
+    receipt: &Receipt,
+    vip: Ipv4Addr,
+    deadline: Instant,
+    cancel: &SetupCancellation,
+) -> io::Result<Witness> {
+    let witness = build(receipt, vip)?;
+    write(directory, &witness, deadline, cancel)?;
+    Ok(witness)
 }
 
 /// Read and validate the witness for `plan`'s generation. Absence is an

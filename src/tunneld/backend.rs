@@ -9,7 +9,9 @@ use super::{
         UnitIdentity, Writer,
     },
     instance_protocol::{Order, Reply, Start, encode_credentials},
-    network::{Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation},
+    network::{
+        Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation, witness,
+    },
     policy::{Entry, MAX_IPSEC_ROUTES},
     protocol::{
         self, CidrV4, Credentials, ErrorCode, FortinetRequest, Prepare, ProbeBinding, State,
@@ -147,6 +149,11 @@ pub(super) struct Launcher<N, A> {
     pending_cleanup: Mutex<Option<PendingCleanup>>,
     cleanup: Option<Arc<Store>>,
     limits: Limits,
+    /// Test-only one-shot fault planted between the build and the write of
+    /// the retained evidence, so a refused publication keeps the validated
+    /// evidence while the admission fails before the first network effect.
+    #[cfg(test)]
+    pub(super) witness_write_fault: AtomicBool,
 }
 
 struct PendingCleanup {
@@ -171,6 +178,8 @@ impl<N: NetworkBackend> Launcher<N, SystemdAttestor> {
             pending_cleanup: Mutex::default(),
             cleanup: Some(cleanup),
             limits: Limits::default(),
+            #[cfg(test)]
+            witness_write_fault: AtomicBool::new(false),
         }
     }
 }
@@ -194,6 +203,9 @@ struct Attempt {
     managed_cleanup: bool,
     receipt: Option<Receipt>,
     fortinet: Option<fortinet_network::Receipt>,
+    /// Validated evidence of the accepted selection, retained in memory by
+    /// the owner for the cleanup path. Never promoted into the receipt.
+    witness: Option<witness::Witness>,
 }
 
 impl Attempt {
@@ -216,6 +228,7 @@ impl Attempt {
             managed_cleanup: false,
             receipt: None,
             fortinet: None,
+            witness: None,
         }
     }
 }
@@ -528,6 +541,27 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         }
     }
 
+    /// Durable write of the retained evidence. In test builds only, a
+    /// one-shot fault replaces the write so the admission fails with the
+    /// validated evidence already retained for the cleanup path after Stop;
+    /// production code passes through this seam untouched.
+    fn write_witness(
+        &self,
+        directory: &Path,
+        witness: &witness::Witness,
+        deadline: Instant,
+        cancel: &SetupCancellation,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        let fault = self.witness_write_fault.swap(false, Ordering::SeqCst);
+        #[cfg(not(test))]
+        let fault = false;
+        if fault {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        witness::write(directory, witness, deadline, cancel)
+    }
+
     fn establish(
         &self,
         attempt: &mut Attempt,
@@ -573,6 +607,23 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 ));
             }
         };
+        // The accepted selection is validated once and retained before any
+        // network effect. No evidence is derived from an error, and nothing
+        // is published before select_routes accepted. The validated proof is
+        // conserved in the attempt before the write, so it survives a failed
+        // publication and is reused by the cleanup path after Stop; a write
+        // failure preserves the setup refusal and leaves the evidence alone.
+        let witness_deadline = Instant::now() + self.limits.lock;
+        let retained =
+            witness::build(receipt, vip).map_err(|e| Failure::io("witness publication", &e))?;
+        attempt.witness = Some(retained);
+        let publication = self.write_witness(
+            &directory,
+            attempt.witness.as_ref().expect("retained evidence"),
+            witness_deadline,
+            cancel,
+        );
+        publication.map_err(|e| Failure::io("witness publication", &e))?;
         let guard = (self.lock)(Instant::now() + self.limits.lock)
             .map_err(|e| Failure::io("network write lock", &e))?;
         self.xfrm
@@ -848,6 +899,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 return;
             }
         };
+        let is_ipsec = ipsec.is_some();
         let (receipt_name, complete) = match (ipsec, fortinet) {
             (Some(receipt), None) => (crate::tunneld::network::RECEIPT, receipt.complete),
             (None, Some(receipt)) => (fortinet_network::RECEIPT, receipt.complete),
@@ -889,6 +941,21 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 }
             }
         }
+        // Known witness names go before the eligible receipt. Unknown names
+        // are never touched; a failure preserves the receipt for the next
+        // prune pass.
+        if is_ipsec {
+            for name in [witness::WITNESS, witness::WITNESS_TEMP] {
+                if let Err(error) = fs::remove_file(directory.join(name)) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        eprintln!(
+                            "vpnt-tunneld: could not prune witness {name} for {generation}: {error}"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         if let Err(error) = fs::remove_file(directory.join(receipt_name)) {
             eprintln!("vpnt-tunneld: could not prune {generation}: {error}");
             return;
@@ -909,6 +976,25 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 );
             }
         }
+    }
+
+    /// Load the durable witness bound to the durable plan. The recovery
+    /// path has no in-memory evidence, so the guard is held and the stop is
+    /// confirmed by the current path before this runs.
+    fn load_witness(
+        &self,
+        directory: &Path,
+        guard: &NetworkGuard,
+        receipt: &Receipt,
+    ) -> io::Result<Option<witness::Witness>> {
+        let deadline = Instant::now() + self.limits.lock;
+        witness::load(
+            directory,
+            guard,
+            receipt,
+            deadline,
+            &SetupCancellation::default(),
+        )
     }
 
     fn recover_generation(
@@ -937,7 +1023,25 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 if !receipt.complete {
                     if !staged {
                         self.prepare_recovery(Backend::Ipsec, generation, pending.as_deref_mut())?;
-                        self.xfrm.clean(guard, directory, &receipt)?;
+                        // The producer stop is confirmed by the current path
+                        // before the evidence is consulted, and only under
+                        // the guard. The durable receipt is the authority:
+                        // a receipt that has advanced past the publication
+                        // moment (effect signals, link intent or a set VIP)
+                        // is the later intact record and governs the cleanup
+                        // alone. The witness is consulted only for a
+                        // pre-effect receipt — the generation's publication
+                        // record — so the cleanup can be restricted to the
+                        // accepted publication-time selection. Absence keeps
+                        // the compatible path; a broken read fails the proof
+                        // instead of cleaning without evidence.
+                        let evidence = if receipt.pre_effect_plan() {
+                            self.load_witness(directory, guard, &receipt)?
+                        } else {
+                            None
+                        };
+                        self.xfrm
+                            .clean(guard, directory, &receipt, evidence.as_ref())?;
                     }
                     receipt.complete = true;
                     receipt.save(directory, guard)?;
@@ -1185,7 +1289,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 .expect("IPsec cleanup has a receipt");
             if !receipt.complete {
                 if attempt.credentials_sent {
-                    self.xfrm.clean_stopped_xfrm(guard, receipt)?;
+                    // The owner retains the accepted evidence in memory: it
+                    // narrows the XFRM cleanup keys to the same generation.
+                    self.xfrm
+                        .clean_stopped_xfrm(guard, receipt, attempt.witness.as_ref())?;
                 } else {
                     self.xfrm.verify_xfrm_clear(receipt)?;
                 }
@@ -1806,6 +1913,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             pending_cleanup: Mutex::default(),
             cleanup: None,
             limits,
+            witness_write_fault: AtomicBool::new(false),
         }
     }
 }
@@ -3608,6 +3716,11 @@ mod tests {
                         let routes: Vec<CidrV4> = serde_json::from_value(intent["routes"].clone()).unwrap();
                         assert_eq!(routes, [parse_cidr("10.20.0.0/16").unwrap()]);
                     }
+                    // The durable evidence exists before the first effect.
+                    assert!(
+                        directory.join(witness::WITNESS).is_file(),
+                        "witness is not published before the first network effect"
+                    );
                     k.link = true;
                     return Ok(vec![]);
                 }
@@ -6383,6 +6496,462 @@ printf '%s\n' "$*" >> '{log}'
                 cleanup.status(1000, reservation.generation()),
                 CleanupState::Stopped,
                 "the stop proof survives the retry"
+            );
+        }
+
+        /// Publish the witness for a receipt exactly the way the admission
+        /// path does — save the durable receipt and publish without holding
+        /// the guard.
+        fn publish_witness(harness: &Harness, directory: &Path) {
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let receipt = Receipt::load(directory, &guard).unwrap();
+            let witness = witness::publish(
+                directory,
+                &receipt,
+                Ipv4Addr::new(10, 99, 0, 2),
+                Instant::now() + Duration::from_secs(2),
+                &SetupCancellation::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                witness.generation(),
+                directory.file_name().unwrap().to_str().unwrap(),
+                "the witness is bound to the generation directory"
+            );
+        }
+
+        #[test]
+        fn witness_is_conserved_after_acceptance_before_the_first_effect() {
+            let name = "witness_is_conserved_after_acceptance_before_the_first_effect";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                command(&mut client, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(client);
+                assert!(worker.join().is_ok());
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(harness.leases().is_empty());
+            // The evidence is readable back, after the stop, from the
+            // generation's private directory.
+            let generations: Vec<String> = fs::read_dir(harness.runtime.join(INSTANCE_DIRECTORY))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(generations.len(), 1, "one generation directory");
+            let directory = harness
+                .runtime
+                .join(INSTANCE_DIRECTORY)
+                .join(&generations[0]);
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let receipt = Receipt::load(&directory, &guard).unwrap();
+            let found = witness::load(
+                &directory,
+                &guard,
+                &receipt,
+                Instant::now() + Duration::from_secs(2),
+                &SetupCancellation::default(),
+            )
+            .unwrap()
+            .expect("the witness is retained after the stop");
+            let selected = [parse_cidr("10.20.0.0/16").unwrap()];
+            assert_eq!(found.selectors(), &selected[..]);
+            assert!(!directory.join(witness::WITNESS_TEMP).exists());
+        }
+
+        #[test]
+        fn witness_publication_refusal_keeps_the_evidence_for_cleanup() {
+            let name = "witness_publication_refusal_keeps_the_evidence_for_cleanup";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            // A one-shot refusal planted between the build and the write: the
+            // admission fails at the durable publication with the accepted
+            // evidence already retained.
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            launcher
+                .witness_write_fault
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Barrier: the supervisor pauses just after the Start order and
+            // before Established, so the residual objects are introduced
+            // deterministically after the receipt is planned and before the
+            // fixture's write is refused.
+            harness.flag("pause-before-established", true);
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                wait_for_file(&harness.root.join("received-start"));
+                // A residual owned ESP state and a residual policy bound to
+                // the same accepted selector: the teardown must reverse both
+                // through the retained evidence, and leave the independent
+                // residual alone.
+                {
+                    let mut k = kernel.lock().unwrap();
+                    k.leftover_policy = true;
+                    k.orphan_states = [true, false, false];
+                }
+                fs::write(harness.root.join("allow-established"), b"").unwrap();
+                // The refused publication is the setup error: the admission
+                // is not accepted as NetworkReady.
+                assert!(matches!(
+                    response(&client),
+                    Response::Error {
+                        code: ErrorCode::Backend
+                    }
+                ));
+                drop(client);
+                assert!(worker.join().is_ok());
+            });
+            assert!(process.0.wait().unwrap().success());
+            // The instance had to be stopped and its runtime drop-in reverted
+            // even though the establishment failed.
+            assert!(harness.root.join("instance-stopped").is_file());
+            let log = harness.log();
+            assert!(
+                log.iter().any(|line| line.starts_with("stop -- ")),
+                "unit stopped: {log:?}"
+            );
+            assert!(
+                log.iter().any(|line| line.starts_with("revert -- ")),
+                "runtime drop-in reverted: {log:?}"
+            );
+            // No network effect happened before the failure.
+            {
+                let k = kernel.lock().unwrap();
+                assert_no_install(&k);
+            }
+            // The refused write published nothing.
+            let generations: Vec<String> = fs::read_dir(harness.runtime.join(INSTANCE_DIRECTORY))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(generations.len(), 1, "one generation directory");
+            let directory = harness
+                .runtime
+                .join(INSTANCE_DIRECTORY)
+                .join(&generations[0]);
+            assert!(
+                !directory.join(witness::WITNESS).exists(),
+                "the refused write publishes nothing"
+            );
+            assert!(
+                !directory.join(witness::WITNESS_TEMP).exists(),
+                "the refused write leaves no temp"
+            );
+            // The retained evidence is consumed in the cleanup after Stop:
+            // the residual ESP state and the residual policy for the accepted
+            // selector are deleted, and the independent residual policy is
+            // never touched.
+            let k = kernel.lock().unwrap();
+            assert!(
+                !k.leftover_policy,
+                "the residual policy is deleted through the retained evidence"
+            );
+            assert_eq!(k.orphan_states, [false, false, false]);
+            assert!(
+                k.ops
+                    .iter()
+                    .any(|op| op.starts_with("xfrm policy delete index 17 dir out if_id 1")),
+                "the evidence narrows the cleanup: {:?}",
+                k.ops
+            );
+            assert!(
+                !k.ops.iter().any(|op| {
+                    op.starts_with("xfrm policy delete index 33")
+                        || op.starts_with("xfrm policy delete index 49")
+                }),
+                "the independent residual policy is preserved: {:?}",
+                k.ops
+            );
+            drop(k);
+            // The teardown saved the receipt as proven.
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                Receipt::load(&directory, &guard).unwrap().complete,
+                "the teardown proves the cleanup even though the write failed"
+            );
+            assert!(harness.leases().is_empty(), "the lease is withdrawn");
+        }
+
+        #[test]
+        fn recovery_uses_only_the_witness_of_the_correct_generation() {
+            let name = "recovery_uses_only_the_witness_of_the_correct_generation";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let witnessed = generation().unwrap();
+            let witnessed_directory = aged_receipt(&launcher, &harness, &witnessed, false);
+            publish_witness(&harness, &witnessed_directory);
+            let unwitnessed = generation().unwrap();
+            let unwitnessed_directory = aged_receipt(&launcher, &harness, &unwitnessed, false);
+            launcher.recover_with(None).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                Receipt::load(&witnessed_directory, &guard)
+                    .unwrap()
+                    .complete,
+                "the witnessed generation recovered"
+            );
+            assert!(
+                Receipt::load(&unwitnessed_directory, &guard)
+                    .unwrap()
+                    .complete,
+                "the unwitnessed generation used the compatible path"
+            );
+            assert!(
+                witness::load(
+                    &witnessed_directory,
+                    &guard,
+                    &Receipt::load(&witnessed_directory, &guard).unwrap(),
+                    Instant::now() + Duration::from_secs(2),
+                    &SetupCancellation::default(),
+                )
+                .unwrap()
+                .is_some(),
+                "the witnessed generation keeps its evidence"
+            );
+            assert!(!unwitnessed_directory.join(witness::WITNESS).exists());
+        }
+
+        #[test]
+        fn recovery_retains_the_lease_when_the_witness_contradicts_the_plan() {
+            let name = "recovery_retains_the_lease_when_the_witness_contradicts_the_plan";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, false);
+            publish_witness(&harness, &directory);
+            let path = directory.join(witness::WITNESS);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            document["boot"] = serde_json::json!("bogus-boot-id");
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            {
+                let guard = NetworkLock::acquire_test(
+                    &harness.runtime,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .unwrap();
+                guard.register(&generation).unwrap();
+            }
+            assert_eq!(harness.leases(), [generation.as_str()]);
+            assert!(launcher.recover_with(None).is_err());
+            assert_eq!(
+                harness.leases(),
+                [generation.as_str()],
+                "ambiguous evidence retains the lease"
+            );
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                !Receipt::load(&directory, &guard).unwrap().complete,
+                "the receipt is not complete after the failed proof"
+            );
+        }
+
+        #[test]
+        fn recovery_prefers_the_later_receipt_over_the_witness() {
+            let name = "recovery_prefers_the_later_receipt_over_the_witness";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, false);
+            publish_witness(&harness, &directory);
+            // A stale, contradictory witness: the cleanup must not be held
+            // hostage by evidence from a different publication moment. The
+            // later intact receipt governs alone in recovery.
+            let witness_path = directory.join(witness::WITNESS);
+            let mut evidence: serde_json::Value =
+                serde_json::from_slice(&fs::read(&witness_path).unwrap()).unwrap();
+            evidence["boot"] = serde_json::json!("bogus-boot-id");
+            fs::write(&witness_path, serde_json::to_vec(&evidence).unwrap()).unwrap();
+            // The disk receipt is "later": it carries effect signals and no
+            // longer precedes the publication moment — the receipt stands
+            // alone and the witness is not consulted for it.
+            let path = directory.join(crate::tunneld::network::RECEIPT);
+            let bytes = fs::read(&path).unwrap();
+            let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            document["vip"] = serde_json::json!("10.99.0.2");
+            document["creating"] = serde_json::json!(true);
+            document["routes_intended"] = serde_json::json!(2);
+            document["address_intended"] = serde_json::json!(true);
+            document["confirmed"] = serde_json::json!(true);
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            launcher.recover_with(None).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let receipt = Receipt::load(&directory, &guard).unwrap();
+            assert!(
+                receipt.complete,
+                "the later receipt stands alone through the recovery"
+            );
+            assert!(
+                directory.join(witness::WITNESS).is_file(),
+                "the stale witness is left alone for the prune to remove"
+            );
+        }
+
+        #[test]
+        fn old_receipts_without_a_witness_use_the_compatible_path() {
+            let name = "old_receipts_without_a_witness_use_the_compatible_path";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, false);
+            assert!(!directory.join(witness::WITNESS).exists());
+            launcher.recover_with(None).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                Receipt::load(&directory, &guard).unwrap().complete,
+                "an old receipt with no witness completes through the existing path"
+            );
+            assert!(!directory.join(witness::WITNESS).exists());
+        }
+
+        #[test]
+        fn prune_removes_the_known_witness_and_temp_before_the_receipt() {
+            let name = "prune_removes_the_known_witness_and_temp_before_the_receipt";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            publish_witness(&harness, &directory);
+            fs::write(directory.join(witness::WITNESS_TEMP), b"junk").unwrap();
+            fs::write(directory.join("helper.json"), b"{}").unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(
+                !directory.join(witness::WITNESS).exists(),
+                "the witness is removed before the receipt"
+            );
+            assert!(
+                !directory.join(witness::WITNESS_TEMP).exists(),
+                "the temp is removed before the receipt"
+            );
+            assert!(
+                !directory.join(crate::tunneld::network::RECEIPT).exists(),
+                "the eligible receipt is removed"
+            );
+            assert!(
+                directory.join("helper.json").is_file(),
+                "unknown names are never touched"
+            );
+        }
+
+        #[test]
+        fn prune_retries_after_the_witness_removal_fails_and_preserves_the_receipt() {
+            let name = "prune_retries_after_the_witness_removal_fails_and_preserves_the_receipt";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            publish_witness(&harness, &directory);
+            // A witness that cannot be unlinked (a directory): the removal
+            // fails and the receipt must survive for the next prune pass.
+            let witness_path = directory.join(witness::WITNESS);
+            fs::remove_file(&witness_path).unwrap();
+            fs::create_dir(&witness_path).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(
+                directory.join(crate::tunneld::network::RECEIPT).is_file(),
+                "the receipt survives the failed witness removal"
+            );
+            assert!(
+                directory.join(witness::WITNESS).is_dir(),
+                "the broken witness is preserved"
+            );
+            // Restored, the retry converges.
+            fs::remove_dir(&witness_path).unwrap();
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(
+                !directory.exists(),
+                "witness, temp and receipt are removed after the retry"
             );
         }
 
