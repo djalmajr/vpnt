@@ -1,13 +1,17 @@
-//! The C2 marked route proof: query shapes and expected responses.
+//! The C2 marked route proof: query shapes, expected responses and the
+//! shared execution of a validated plan.
 //!
-//! This module isolates the pure decisions of the IPsec marked route proof —
-//! the query form a candidate takes, the expected responses and the
-//! coverage/shadow facts — so the network consumer can compose them with the
-//! C2 plan. It never queries, interprets or changes the kernel: the caller
-//! owns the reads, the budget and the deadlines. The facts are the same ones
-//! the Fortinet consumer relies on.
+//! This module isolates the pure decisions of the marked route proof — the
+//! query form a candidate takes, the expected responses and the
+//! coverage/shadow facts — and the single shared runner both consumers
+//! (IPsec and Fortinet) compose: the iteration of a validated
+//! `route_proof_plan::RouteProofPlan` and the interpretation of its Tunnel
+//! and Egress responses. It never queries, changes or interprets the kernel
+//! itself: the caller owns the reads, the budget and the deadlines, and hands
+//! the runner a readonly callback with the separated arguments. The facts
+//! are the same ones the Fortinet consumer relies on.
 
-use super::Egress;
+use super::route_proof_plan::{PlanItem, RouteProofPlan};
 use super::{CidrV4, Route, check_shadow, fib_destination, invalid, prefix, route_key};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -340,10 +344,18 @@ pub(super) fn expect_raw(selected: &RawLookup, row: &Route, address: Ipv4Addr) -
 }
 
 /// The expected answer of the egress proof: a unicast path through the same
-/// interface, preferred source and gateway the receipt recorded, without any
+/// interface, preferred source and gateway the caller proved, without any
 /// multipath, via or encap form — and without renewing the deadline. The
 /// identity by index is established by the unmarked admission check upstream.
-pub(super) fn expect_egress(selected: &SimpleLookup, egress: &Egress) -> io::Result<()> {
+/// The expected identity is passed as minimal parameters, never as the
+/// receipt type or a persisted format, so a second consumer can reach the
+/// same expectation.
+pub(super) fn expect_egress(
+    selected: &SimpleLookup,
+    expected_interface: &str,
+    expected_prefsrc: Ipv4Addr,
+    expected_gateway: Option<Ipv4Addr>,
+) -> io::Result<()> {
     if selected.kind.as_deref() != Some("unicast") {
         return Err(invalid("marked egress is not a unicast path"));
     }
@@ -354,7 +366,7 @@ pub(super) fn expect_egress(selected: &SimpleLookup, egress: &Egress) -> io::Res
     {
         return Err(invalid("marked egress carries a forwarding form"));
     }
-    if selected.dev.as_deref() != Some(egress.dev.as_str()) {
+    if selected.dev.as_deref() != Some(expected_interface) {
         return Err(invalid("marked egress lost the receipt interface"));
     }
     let prefsrc = selected
@@ -364,7 +376,7 @@ pub(super) fn expect_egress(selected: &SimpleLookup, egress: &Egress) -> io::Res
             IpAddr::V6(_) => Err(invalid("marked egress source is not IPv4")),
         })
         .transpose()?;
-    if prefsrc != Some(egress.prefsrc) {
+    if prefsrc != Some(expected_prefsrc) {
         return Err(invalid("marked egress lost the receipt source"));
     }
     let gateway = selected
@@ -374,8 +386,75 @@ pub(super) fn expect_egress(selected: &SimpleLookup, egress: &Egress) -> io::Res
             IpAddr::V6(_) => Err(invalid("marked egress gateway is not IPv4")),
         })
         .transpose()?;
-    if gateway != egress.gateway {
+    if gateway != expected_gateway {
         return Err(invalid("marked egress lost the receipt gateway"));
+    }
+    Ok(())
+}
+
+/// The shared execution of a validated marked plan: iterate the items, choose
+/// the query form and the arguments, decode the response and interpret it.
+/// The caller owns the read — `read` is a readonly callback that performs the
+/// lookup and returns the raw response bytes, carrying the same deadline and
+/// cancellation the round carries — and the backend owns the budget, the
+/// plan construction and the unmarked zero-class egress proof. The runner
+/// passes the separated arguments through unchanged and decodes per the form;
+/// it never renews the deadline and never reads beyond the plan. The zero
+/// class of egress is the one item skipped (the caller proved it); the
+/// zero-class tunnel proof is preserved.
+pub(super) fn run_marked_plan<F>(
+    plan: &RouteProofPlan,
+    dump: &[Route],
+    tunnel_interface: &str,
+    egress_interface: &str,
+    egress_prefsrc: Ipv4Addr,
+    egress_gateway: Option<Ipv4Addr>,
+    mut read: F,
+) -> io::Result<()>
+where
+    F: FnMut(&[&str]) -> io::Result<Vec<u8>>,
+{
+    for item in plan.iter() {
+        match item {
+            PlanItem::Tunnel { address, mark } => {
+                let Some((candidate, kind)) = candidate_for(dump, address) else {
+                    return Err(invalid(
+                        "marked route proof: no candidate covers the witness",
+                    ));
+                };
+                let form = form_for(kind);
+                let args = lookup_args(form, address, mark);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                match form {
+                    QueryForm::Simple => {
+                        let selected: Vec<SimpleLookup> = super::decode(&read(args.as_slice())?)?;
+                        let [selected] = selected.as_slice() else {
+                            return Err(invalid("ambiguous tunnel route lookup"));
+                        };
+                        expect_tunnel_simple(selected, tunnel_interface)?;
+                    }
+                    QueryForm::FibMatch => {
+                        let selected: Vec<RawLookup> = super::decode(&read(args.as_slice())?)?;
+                        let [selected] = selected.as_slice() else {
+                            return Err(invalid("ambiguous tunnel route lookup"));
+                        };
+                        expect_raw(selected, candidate, address)?;
+                    }
+                }
+            }
+            PlanItem::Egress { address, mark } => {
+                if mark == 0 {
+                    continue;
+                }
+                let args = lookup_args(QueryForm::Simple, address, mark);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let selected: Vec<SimpleLookup> = super::decode(&read(args.as_slice())?)?;
+                let [selected] = selected.as_slice() else {
+                    return Err(invalid("ambiguous egress lookup"));
+                };
+                expect_egress(selected, egress_interface, egress_prefsrc, egress_gateway)?;
+            }
+        }
     }
     Ok(())
 }

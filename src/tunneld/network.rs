@@ -1508,85 +1508,22 @@ impl Network {
         if egress != receipt.egress {
             return Err(invalid("network configuration confirmation failed"));
         }
-        for item in plan.iter() {
-            match item {
-                route_proof_plan::PlanItem::Tunnel { address, mark } => {
-                    self.prove_tunnel_item(receipt, &dump, address, mark, deadline, cancel)?
-                }
-                route_proof_plan::PlanItem::Egress { address, mark } => {
-                    // The zero-class egress is the unmarked admission check
-                    // above, with the preserved link read. Marked classes are
-                    // re-checked here, without re-reading the links.
-                    if mark == 0 {
-                        continue;
-                    }
-                    self.prove_egress_item(receipt, address, mark, deadline, cancel)?;
-                }
-            }
-        }
+        // The shared execution of the plan: the caller passes the same
+        // deadline and cancellation it carried for the round and a readonly
+        // callback; the runner owns the iteration, the query shapes, the
+        // decodification and the interpretation. The unmarked egress read
+        // above already proved the zero-class egress — the runner skips only
+        // that class; the zero-class tunnel proof runs as usual.
+        marked_route_proof::run_marked_plan(
+            &plan,
+            &dump,
+            &interface,
+            &receipt.egress.dev,
+            receipt.egress.prefsrc,
+            receipt.egress.gateway,
+            |args| self.ip_until(args, deadline, cancel),
+        )?;
         Ok(inventory)
-    }
-
-    /// One tunnel item: the query form follows the nature of the candidate the
-    /// dump proves — the simple selection lookup for the tunnel candidates,
-    /// fibmatch for the connected, local-host and broadcast candidates.
-    fn prove_tunnel_item(
-        &self,
-        receipt: &Receipt,
-        dump: &[Route],
-        address: Ipv4Addr,
-        mark: u32,
-        deadline: Option<Instant>,
-        cancel: Option<&SetupCancellation>,
-    ) -> io::Result<()> {
-        let Some((candidate, kind)) = marked_route_proof::candidate_for(dump, address) else {
-            return Err(invalid(
-                "marked route proof: no candidate covers the witness",
-            ));
-        };
-        let form = marked_route_proof::form_for(kind);
-        let args = marked_route_proof::lookup_args(form, address, mark);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match form {
-            marked_route_proof::QueryForm::Simple => {
-                let selected: Vec<marked_route_proof::SimpleLookup> =
-                    self.json_until(args.as_slice(), deadline, cancel)?;
-                let [selected] = selected.as_slice() else {
-                    return Err(invalid("ambiguous tunnel route lookup"));
-                };
-                marked_route_proof::expect_tunnel_simple(selected, &receipt.name())
-            }
-            marked_route_proof::QueryForm::FibMatch => {
-                let selected: Vec<marked_route_proof::RawLookup> =
-                    self.json_until(args.as_slice(), deadline, cancel)?;
-                let [selected] = selected.as_slice() else {
-                    return Err(invalid("ambiguous tunnel route lookup"));
-                };
-                marked_route_proof::expect_raw(selected, candidate, address)
-            }
-        }
-    }
-
-    /// One egress item of a non-zero class: the remote gateway must stay on
-    /// the receipt's interface, source and gateway, without renewing the
-    /// deadline. One read, no per-class links re-read.
-    fn prove_egress_item(
-        &self,
-        receipt: &Receipt,
-        address: Ipv4Addr,
-        mark: u32,
-        deadline: Option<Instant>,
-        cancel: Option<&SetupCancellation>,
-    ) -> io::Result<()> {
-        let args =
-            marked_route_proof::lookup_args(marked_route_proof::QueryForm::Simple, address, mark);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let selected: Vec<marked_route_proof::SimpleLookup> =
-            self.json_until(args.as_slice(), deadline, cancel)?;
-        let [selected] = selected.as_slice() else {
-            return Err(invalid("ambiguous egress lookup"));
-        };
-        marked_route_proof::expect_egress(selected, &receipt.egress)
     }
 
     pub(super) fn plan(
