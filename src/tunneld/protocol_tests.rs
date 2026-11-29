@@ -197,6 +197,25 @@ fn json_frames_are_closed_and_bounded() {
 }
 
 #[test]
+fn tunnel_lease_present_is_a_fixed_category_on_the_wire() {
+    let bytes = serde_json::to_vec(&Response::Error {
+        code: ErrorCode::TunnelLeasePresent,
+    })
+    .unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(text, r#"{"op":"error","code":"tunnel_lease_present"}"#);
+    let mut line = text.into_bytes();
+    line.push(b'\n');
+    let response = decode_response(&line).unwrap();
+    assert!(matches!(
+        response,
+        Response::Error {
+            code: ErrorCode::TunnelLeasePresent
+        }
+    ));
+}
+
+#[test]
 fn fortinet_route_conflict_is_a_fixed_category_on_the_wire() {
     let bytes = serde_json::to_vec(&Response::Error {
         code: ErrorCode::FortinetRouteConflict,
