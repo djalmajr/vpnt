@@ -412,6 +412,59 @@ impl App {
         Ok(true)
     }
 
+    /// Preview-only advance of a pending demo quit: moves the simulation
+    /// clock to the last pertinent simulated stop, then re-checks the quit
+    /// proof with the same contract as the live path. The advance is
+    /// synchronous and never waits or sleeps — the scheduled time and the
+    /// generation of each pertinent stop are the only clock. `now` anchors
+    /// the demo clock for the (never-expected) empty pending; `expires` is
+    /// the same deadline the caller passed to `begin_quit` — neither is
+    /// invented here.
+    ///
+    /// Returns `Ok(false)` when the simulation has advanced past every
+    /// pertinent stop but the proof no longer concludes (a stop lost its
+    /// generation, an unrelated session is active, a teardown remains).
+    /// Returns `Err("backend_unavailable")` when a pending stop has no
+    /// scheduled `Completion::Stopped` event — the simulation has no
+    /// calendar capable of completing it, so the caller must keep the
+    /// session and refuse exit.
+    pub fn advance_preview_quit(
+        &mut self,
+        pending: &DemoPendingQuit,
+        now: Instant,
+        expires: Instant,
+    ) -> Result<bool, &'static str> {
+        if pending.stops.is_empty() {
+            // Nothing awaited: the proof needs no calendar.
+            return self.poll_quit(pending, now, expires);
+        }
+        let mut last_at: Option<Instant> = None;
+        for (id, generation) in &pending.stops {
+            let mut matched = false;
+            for scheduled in &self.scheduled {
+                if scheduled.id == *id
+                    && scheduled.generation == *generation
+                    && matches!(scheduled.completion, Completion::Stopped)
+                {
+                    matched = true;
+                    last_at = Some(match last_at {
+                        Some(at) => at.max(scheduled.at),
+                        None => scheduled.at,
+                    });
+                }
+            }
+            if !matched {
+                // No scheduled stop to advance to: the calendar cannot
+                // complete the pending stops without inventing a wait.
+                return Err("backend_unavailable");
+            }
+        }
+        // A non-empty pending quit always advances to some scheduled stop.
+        let at = last_at.expect("a non-empty pending quit always matches a scheduled stop");
+        self.tick(at);
+        self.poll_quit(pending, at, expires)
+    }
+
     fn connection(&mut self, id: &str) -> Result<&mut Connection, &'static str> {
         self.connections
             .iter_mut()
@@ -776,6 +829,140 @@ mod quit_tests {
             app.poll_quit(&pending, t + Duration::from_millis(150), expires)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn preview_advance_concludes_a_scheduled_stop() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        connected(&mut app, "cluster", now);
+        let t = now + Duration::from_millis(1200);
+        let progress = app
+            .begin_quit(Some(&["cluster".into()]), t, expires)
+            .unwrap();
+        let DemoQuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        // The simulation has not reached the stop yet.
+        assert!(
+            !app.poll_quit(&pending, t + Duration::from_millis(100), expires)
+                .unwrap()
+        );
+        // The advance moves the clock to the calendar; the same proof
+        // concludes and the exit carries a snapshot with the session Off.
+        assert!(app.advance_preview_quit(&pending, t, expires).unwrap());
+        assert_eq!(
+            app.snapshot_at(t + Duration::from_millis(300)).vpns[0].state,
+            ConnectionState::Off
+        );
+    }
+
+    #[test]
+    fn preview_advance_proves_a_pre_existing_teardown() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        app.dispatch_at(
+            Command::Disconnect {
+                id: "cluster".into(),
+            },
+            now + Duration::from_millis(100),
+        )
+        .unwrap();
+        // The teardown was scheduled before the quit was requested.
+        let t = now + Duration::from_millis(150);
+        let progress = app.begin_quit(None, t, expires).unwrap();
+        let DemoQuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        assert!(app.advance_preview_quit(&pending, t, expires).unwrap());
+        assert_eq!(
+            app.snapshot_at(t + Duration::from_millis(200)).vpns[0].state,
+            ConnectionState::Off
+        );
+    }
+
+    #[test]
+    fn preview_advance_rejects_a_pending_stop_without_a_calendar() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        // A teardown with no scheduled event (set directly, the calendar
+        // for it was dropped): the simulation has no calendar capable of
+        // completing it, and the session must be kept.
+        app.dispatch_at(
+            Command::SetDemoState {
+                id: "cluster".into(),
+                state: ConnectionState::Disconnecting,
+            },
+            now,
+        )
+        .unwrap();
+        let progress = app.begin_quit(None, now, expires).unwrap();
+        let DemoQuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        assert_eq!(
+            app.advance_preview_quit(&pending, now, expires)
+                .unwrap_err(),
+            "backend_unavailable"
+        );
+        // The session stayed as it was: the error must not silently finalize.
+        assert_eq!(
+            app.snapshot_at(now).vpns[0].state,
+            ConnectionState::Disconnecting
+        );
+    }
+
+    #[test]
+    fn preview_advance_rejects_when_any_stop_has_no_calendar() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(30);
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        app.dispatch_at(
+            Command::Connect {
+                id: "office".into(),
+            },
+            now,
+        )
+        .unwrap();
+        app.snapshot_at(now + Duration::from_millis(1200));
+        // office loses its calendar: a teardown set directly has no scheduled
+        // event. cluster's calendar survives via the direct quit path.
+        app.dispatch_at(
+            Command::SetDemoState {
+                id: "office".into(),
+                state: ConnectionState::Disconnecting,
+            },
+            now + Duration::from_millis(1200),
+        )
+        .unwrap();
+        let t = now + Duration::from_millis(1250);
+        let progress = app
+            .begin_quit(Some(&["cluster".into()]), t, expires)
+            .unwrap();
+        let DemoQuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        assert!(matches!(
+            app.advance_preview_quit(&pending, t, expires),
+            Err("backend_unavailable")
+        ));
     }
 
     #[test]

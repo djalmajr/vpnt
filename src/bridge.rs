@@ -195,10 +195,7 @@ impl Reply {
 /// automatic confirmation. Normalize it to the typed request with no
 /// confirmed ids before it reaches the actor; the broker keeps the legacy
 /// variant for its own internal paths.
-#[cfg(any(
-    test,
-    all(any(target_os = "macos", target_os = "linux"), feature = "desktop")
-))]
+#[cfg(any(test, feature = "desktop"))]
 pub(crate) fn normalize_legacy_quit(command: Command) -> Command {
     match command {
         Command::Quit {} => Command::RequestQuit {
