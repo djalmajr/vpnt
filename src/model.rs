@@ -438,6 +438,31 @@ mod failure_tests {
             noted["log"][0],
             serde_json::json!({"timestamp":7,"state":"dropped","failure":expected})
         );
+        for (code, wire) in [
+            (
+                ErrorCode::PolicyReapprovalRequired,
+                "policy_reapproval_required",
+            ),
+            (
+                ErrorCode::FortinetLocalAddressDenied,
+                "fortinet_local_address_denied",
+            ),
+            (ErrorCode::TunnelLeasePresent, "tunnel_lease_present"),
+            (ErrorCode::FortinetRouteConflict, "fortinet_route_conflict"),
+        ] {
+            let noted = serde_json::to_value(view(Some(FailureView {
+                code,
+                step: Step::Tunnel,
+            })))
+            .unwrap();
+            let expected = serde_json::json!({"code":wire,"step":"tunnel"});
+            assert_eq!(noted["failure"], expected);
+            assert_eq!(noted["log"][0]["failure"], expected);
+            assert_eq!(
+                noted["log"][0],
+                serde_json::json!({"timestamp":7,"state":"dropped","failure":expected})
+            );
+        }
         let plain = serde_json::to_value(view(None)).unwrap();
         assert!(plain.as_object().unwrap().get("failure").is_none());
         assert_eq!(

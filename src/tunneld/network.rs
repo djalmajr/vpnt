@@ -87,6 +87,18 @@ pub(super) fn valid_generation(name: &str) -> bool {
 }
 
 impl Receipt {
+    /// The receipt is provably the plan that precedes the first effect: no vip,
+    /// no link creation, no link identity, no write intent and no confirmation.
+    /// Plan-calculated routes may exist; they carry no write intent.
+    pub(super) fn pre_effect_plan(&self) -> bool {
+        self.vip.is_none()
+            && !self.creating
+            && self.ifindex.is_none()
+            && self.routes_intended == 0
+            && !self.address_intended
+            && !self.confirmed
+    }
+
     pub(super) fn select_routes(&mut self, selectors: Vec<CidrV4>) -> io::Result<()> {
         if selectors.is_empty()
             || !selectors.iter().enumerate().all(|(index, selected)| {
@@ -543,11 +555,48 @@ pub(super) fn holder(dev: Option<&str>) -> String {
     dev.map_or_else(|| "without an interface".into(), |dev| format!("on {dev}"))
 }
 
+/// The four refusals the Fortinet boundary classifies. The internal message
+/// stays as it was; only the category travels typed, so a generic error with
+/// the same text cannot be read as a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteRefusal {
+    /// An existing route holds the very destination the tunnel needs.
+    DestinationTaken,
+    /// A more specific main-table route is not a directly connected network.
+    ShadowedNonConnected,
+    /// The approved route is taken whole by the local networks.
+    TotalCoverage,
+    /// A more specific route holds a DNS server to publish.
+    DnsShadowed,
+}
+
+#[derive(Debug)]
+struct TypedRefusal(RouteRefusal, String);
+
+impl std::fmt::Display for TypedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for TypedRefusal {}
+
+pub(super) fn refusal_error(kind: RouteRefusal, message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, TypedRefusal(kind, message))
+}
+
+/// The refusal category an error carries, if it carries one.
+pub(super) fn route_refusal(error: &io::Error) -> Option<RouteRefusal> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<TypedRefusal>())
+        .map(|inner| inner.0)
+}
+
 /// An existing route holds the very destination the tunnel needs. Names the
 /// interface and the prefix length, never the address.
 pub(super) fn collision(length: u8, dev: Option<&str>) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
+    refusal_error(
+        RouteRefusal::DestinationTaken,
         format!(
             "VPN route /{length} collides with an existing route {}",
             holder(dev)
@@ -583,8 +632,8 @@ pub(super) fn check_shadow(
         .map(|route| route.1)
         .max();
     match shadowed {
-        Some(length) if !connected => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Some(length) if !connected => Err(refusal_error(
+            RouteRefusal::ShadowedNonConnected,
             format!(
                 "VPN route /{length} is shadowed by a non-connected route /{} {}",
                 destination.1,
@@ -627,8 +676,8 @@ pub(super) fn probe_addresses(
     routes
         .map(|route| {
             probe_address(route, others).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
+                refusal_error(
+                    RouteRefusal::TotalCoverage,
                     format!(
                         "VPN route /{} is entirely covered by local networks",
                         route.1

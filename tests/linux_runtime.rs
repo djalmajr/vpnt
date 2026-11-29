@@ -336,7 +336,10 @@ from pathlib import Path
 allowed={'PATH','LANG','LC_ALL','HOME','USER','LOGNAME','XDG_DATA_HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'}
 expected={'USER':'fixture-user','LOGNAME':'fixture-log','XDG_CONFIG_HOME':'/fixture/config','XDG_CACHE_HOME':'/fixture/cache','XDG_RUNTIME_DIR':'/fixture/runtime','DBUS_SESSION_BUS_ADDRESS':'unix:path=/fixture/bus'}
 ok=set(os.environ).issubset(allowed) and all(os.environ.get(k)==v for k,v in expected.items()) and os.environ.get('VPNT_MUST_NOT_REACH_HELPER') is None and os.environ.get('LANG')=='C' and os.environ.get('LC_ALL')=='C' and os.environ.get('PATH')=='/usr/bin:/bin:/usr/sbin:/sbin' and os.environ.get('HOME')==os.environ.get('XDG_DATA_HOME') and sys.argv[1] == 'helper' and sys.argv[2] in ('runtime','admin')
-Path(os.environ['XDG_DATA_HOME'], 'fake-'+sys.argv[2]).write_text('ok' if ok else 'bad')
+marker = Path(os.environ['XDG_DATA_HOME'], 'fake-'+sys.argv[2])
+pending = marker.with_suffix('.tmp')
+pending.write_text('ok' if ok else 'bad')
+pending.replace(marker)
 while os.read(0,1024): pass
 "##).unwrap();
     use std::os::unix::fs::PermissionsExt;

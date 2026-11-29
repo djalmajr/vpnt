@@ -225,6 +225,26 @@ fn wire_failure(error: FrameError, step: Step) -> Failure {
         FrameError::Protocol(WireError::Busy) => {
             (ConnectionState::Dropped, ErrorCode::ProfileBusy, step)
         }
+        FrameError::Protocol(WireError::PolicyReapprovalRequired) => (
+            ConnectionState::Dropped,
+            ErrorCode::PolicyReapprovalRequired,
+            step,
+        ),
+        FrameError::Protocol(WireError::FortinetLocalAddressDenied) => (
+            ConnectionState::Dropped,
+            ErrorCode::FortinetLocalAddressDenied,
+            step,
+        ),
+        FrameError::Protocol(WireError::TunnelLeasePresent) => (
+            ConnectionState::Dropped,
+            ErrorCode::TunnelLeasePresent,
+            step,
+        ),
+        FrameError::Protocol(WireError::FortinetRouteConflict) => (
+            ConnectionState::Dropped,
+            ErrorCode::FortinetRouteConflict,
+            step,
+        ),
         FrameError::Protocol(WireError::Timeout) | FrameError::Io(io::ErrorKind::TimedOut) => (
             ConnectionState::GatewayTimeout,
             ErrorCode::BackendFailure,

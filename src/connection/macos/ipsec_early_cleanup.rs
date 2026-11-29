@@ -63,10 +63,12 @@ pub(crate) fn orphan_observed(
     }
     if let Some((name, index, vips)) = link
         && (!vip::retired::observed(name, index, vips, interfaces, table)
-            || interfaces
-                .entries
-                .values()
-                .any(|entry| vips.iter().any(|vip| entry.addresses.contains(vip))))
+            || interfaces.entries.values().any(|entry| {
+                vips.iter().any(|vip| entry.addresses.contains(vip))
+                    // An active point-to-point foreign tunnel carrying the
+                    // VIP is tolerated: it is not residue of the retained utun.
+                    && !(entry.name != name && entry.tolerated_foreign())
+            }))
     {
         return Ok(false);
     }
