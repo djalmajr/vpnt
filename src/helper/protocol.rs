@@ -165,6 +165,10 @@ pub enum ErrorCode {
     PermissionDenied,
     Unavailable,
     BackendFailure,
+    PolicyReapprovalRequired,
+    FortinetLocalAddressDenied,
+    TunnelLeasePresent,
+    FortinetRouteConflict,
 }
 
 /// Step of a local attempt where its failure was born.
