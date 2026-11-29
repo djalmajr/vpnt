@@ -5,7 +5,11 @@
     "authConfirm": "Authorize",
     "authCancel": "Cancel",
     "unresponsiveTitle": "VPN is not responding",
-    "unresponsiveBody": "Traffic is not getting through the {profile} tunnel."
+    "unresponsiveBody": "Traffic is not getting through the {profile} tunnel.",
+    "approvalStartTitle": "Waiting for approval",
+    "approvalStartBody": "Approve the request for {profile} in your certificate app as soon as possible.",
+    "approvalTerminalTitle": "Approval not received",
+    "approvalTerminalBody": "No approval was received for {profile}. Start another attempt in VPN Tray."
   },
   "pt-BR": {
     "authTitle": "VPN Tray — Acesso de administrador",
@@ -13,6 +17,10 @@
     "authConfirm": "Autorizar",
     "authCancel": "Cancelar",
     "unresponsiveTitle": "VPN sem resposta",
-    "unresponsiveBody": "O tráfego não está passando pelo túnel de {profile}."
+    "unresponsiveBody": "O tráfego não está passando pelo túnel de {profile}.",
+    "approvalStartTitle": "Aguardando aprovação",
+    "approvalStartBody": "Aprove o pedido de {profile} no app do seu certificado assim que possível.",
+    "approvalTerminalTitle": "Aprovação não recebida",
+    "approvalTerminalBody": "Nenhuma aprovação foi recebida para {profile}. Inicie outra tentativa no VPN Tray."
   }
 }

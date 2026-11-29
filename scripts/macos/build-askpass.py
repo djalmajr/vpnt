@@ -15,9 +15,13 @@ catalogs=ROOT/'ui/src/locales/native.json'
 data=catalogs.read_bytes()
 parsed=json.loads(data)
 auth={'authTitle','authPrompt','authConfirm','authCancel'}
-expected=auth|{'unresponsiveTitle','unresponsiveBody'}
+expected=auth|{'unresponsiveTitle','unresponsiveBody','approvalStartTitle','approvalStartBody','approvalTerminalTitle','approvalTerminalBody'}
 assert set(parsed)=={'pt-BR','en-US'}
 assert all(set(c)==expected and all(isinstance(v,str) and v for v in c.values()) for c in parsed.values())
+for locale,catalog in parsed.items():
+    for key,text in catalog.items():
+        limit=128 if key.endswith('Title') else 512
+        assert len(text)<=limit,(locale,key,len(text),limit)
 # Embed only the fields this adapter consumes after validating the shared catalog.
 data=json.dumps({locale:{key:catalog[key] for key in sorted(auth)} for locale,catalog in parsed.items()},ensure_ascii=False).encode()
 output=Path(os.environ.get('CARGO_TARGET_DIR', ROOT/'target'))/'debug/vpnt-askpass'
