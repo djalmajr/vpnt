@@ -2003,11 +2003,31 @@ pub(super) mod fixture {
                     ])),
                 }
             }
-            // Marked simple queries (the marked tunnel and marked egress):
-            // the same selection as the unmarked lookup, carrying the same
-            // identity the receipt recorded; divergent answers are refused by
-            // the runner exactly as the unmarked one is.
+            // The marked egress selection is the one query that asks for
+            // detailed output, so the kernel reports the type; divergent
+            // answers are refused by the runner exactly as the unmarked one is.
+            ["-4", "-j", "-d", "route", "get", dst, "mark", _mark] => {
+                assert_eq!(
+                    *dst, "192.0.2.20",
+                    "unexpected detailed marked query: {dst}"
+                );
+                say(json!([{
+                    "type": "unicast",
+                    "dev": k.wrong_marked_egress_dev.as_deref().map(str::to_owned).unwrap_or_else(|| k.egress_dev.into()),
+                    "prefsrc": "192.0.2.2",
+                    "gateway": k.egress_gateway.as_deref().unwrap_or("192.0.2.1")
+                }]))
+            }
+            // Marked simple queries (the marked tunnel): the same selection
+            // as the unmarked lookup, carrying the same identity the receipt
+            // recorded; divergent answers are refused by the runner exactly
+            // as the unmarked one is. The marked egress is the only query
+            // that asks for detailed output, so it must not reach this arm.
             ["-4", "-j", "route", "get", dst, "mark", _mark] => {
+                assert_ne!(
+                    *dst, "192.0.2.20",
+                    "the marked egress query must ask for detailed output"
+                );
                 let address = (dst.parse::<Ipv4Addr>().unwrap().to_bits(), 32);
                 let length = |text: &str| {
                     prefix(text)
@@ -4678,24 +4698,24 @@ mod tests {
         let spawned = fixture.ops_since(ops_mark);
         let has = |op: &str| spawned.iter().any(|seen| seen.ends_with(op));
         // Zero class: the tunnel witnesses, with no mark argument.
-        assert!(has("route get 10.20.0.0"), "{spawned:?}");
-        assert!(has("route get fibmatch 10.20.8.0"), "{spawned:?}");
-        assert!(has("route get 10.20.9.0"), "{spawned:?}");
+        assert!(has("-j route get 10.20.0.0"), "{spawned:?}");
+        assert!(has("-d route get fibmatch 10.20.8.0"), "{spawned:?}");
+        assert!(has("-j route get 10.20.9.0"), "{spawned:?}");
         // Marked class: the same witnesses with the mark argument.
-        assert!(has("route get 10.20.0.0 mark 524288"), "{spawned:?}");
+        assert!(has("-j route get 10.20.0.0 mark 524288"), "{spawned:?}");
         assert!(
-            has("route get fibmatch 10.20.8.0 mark 524288"),
+            has("-d route get fibmatch 10.20.8.0 mark 524288"),
             "{spawned:?}"
         );
-        assert!(has("route get 10.20.9.0 mark 524288"), "{spawned:?}");
+        assert!(has("-j route get 10.20.9.0 mark 524288"), "{spawned:?}");
         // The egress is read once unmarked (the zero-class admission check)
-        // and once per marked class.
+        // and once per marked class, asked in the detailed form.
         let unmarked_egress = spawned
             .iter()
-            .filter(|op| op.ends_with("route get 192.0.2.20"))
+            .filter(|op| op.ends_with("-j route get 192.0.2.20"))
             .count();
         assert_eq!(unmarked_egress, 1, "{spawned:?}");
-        assert!(has("route get 192.0.2.20 mark 524288"), "{spawned:?}");
+        assert!(has("-d route get 192.0.2.20 mark 524288"), "{spawned:?}");
         let reads = fixture.reads_since(reads_mark);
         assert!(!reads.is_empty(), "the proof must issue reads");
         for (args, seen, _mode) in &reads {
@@ -4826,12 +4846,12 @@ mod tests {
         assert_eq!(tunnel_queries, 0, "{spawned:?}");
         let unmarked_egress = spawned
             .iter()
-            .filter(|op| op.ends_with("route get 192.0.2.20"))
+            .filter(|op| op.ends_with("-j route get 192.0.2.20"))
             .count();
         assert_eq!(unmarked_egress, 1, "{spawned:?}");
         let marked_egress = spawned
             .iter()
-            .filter(|op| op.ends_with("route get 192.0.2.20 mark 524288"))
+            .filter(|op| op.ends_with("-d route get 192.0.2.20 mark 524288"))
             .count();
         assert_eq!(marked_egress, 1, "{spawned:?}");
         assert!(fixture.writes_since(ops_mark).is_empty());

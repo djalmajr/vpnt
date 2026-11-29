@@ -3033,7 +3033,16 @@ pub(super) mod coexistence_tests {
                 ["-4", "-j", "route", "get", "192.0.2.20"] => json!([
                     {"dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
                 ]),
-                ["-4", "-j", "route", "get", "192.0.2.20", "mark", _mark] => json!([
+                [
+                    "-4",
+                    "-j",
+                    "-d",
+                    "route",
+                    "get",
+                    "192.0.2.20",
+                    "mark",
+                    _mark,
+                ] => json!([
                     {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
                 ]),
                 ["-4", "-j", "route", "get", dst] if state.route && dst.starts_with("10.20.") => {
@@ -3442,7 +3451,7 @@ mod post_install_proof_tests {
                                     {"dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
                                 ])
                             }),
-                        ["-4", "-j", "route", "get", "192.0.2.20", "mark", _] => kernel
+                        ["-4", "-j", "-d", "route", "get", "192.0.2.20", "mark", _] => kernel
                             .egress_override
                             .clone()
                             .unwrap_or_else(|| {
@@ -4153,7 +4162,7 @@ mod marked_route_proof_tests {
                     let kernel = state.lock().unwrap();
                     let data = match args {
                         ["-4", "-j", "route", "get", "192.0.2.20"] => kernel.egress_get.clone(),
-                        ["-4", "-j", "route", "get", "192.0.2.20", "mark", _] => {
+                        ["-4", "-j", "-d", "route", "get", "192.0.2.20", "mark", _] => {
                             kernel.egress_marked.clone()
                         }
                         ["-4", "-j", "route", "get", dst] if dst.starts_with("10.20.") => {
@@ -4329,11 +4338,12 @@ mod marked_route_proof_tests {
                 .any(|op| op == "-4 -j route get 10.20.9.0 mark 524288"),
             "{spawned:?}"
         );
-        // Marked egress: same receipt, one query per class.
+        // Marked egress: same receipt, one query per class, asked in the
+        // detailed form so the kernel reports the type.
         assert!(
             spawned
                 .iter()
-                .any(|op| op == "-4 -j route get 192.0.2.20 mark 524288"),
+                .any(|op| op == "-4 -j -d route get 192.0.2.20 mark 524288"),
             "{spawned:?}"
         );
         // Unmarked egress exactly once — the zero-class admission check.
@@ -4498,16 +4508,13 @@ mod marked_route_proof_tests {
         // the plan refused the round.
         let spawned = fixture.spawned_since(marks.1);
         for op in &spawned {
+            assert!(!op.contains("route get 10.20."), "a tunnel query ran: {op}");
             assert!(
-                !op.starts_with("-4 -j route get 10.20."),
-                "a tunnel query ran: {op}"
-            );
-            assert!(
-                !op.starts_with("-4 -j -d route get fibmatch"),
+                !op.contains("route get fibmatch"),
                 "a fibmatch query ran: {op}"
             );
             assert!(
-                !op.starts_with("-4 -j route get 192.0.2.20"),
+                !op.contains("route get 192.0.2.20"),
                 "an egress query ran: {op}"
             );
         }
@@ -4579,7 +4586,7 @@ mod marked_route_proof_tests {
         let spawned = fixture.spawned_since(marks.1);
         let egress_marked: Vec<_> = spawned
             .iter()
-            .filter(|op| op.starts_with("-4 -j route get 192.0.2.20 mark "))
+            .filter(|op| op.starts_with("-4 -j -d route get 192.0.2.20 mark "))
             .collect();
         let reads = fixture.reads_since(marks.0);
         assert!(!reads.is_empty());

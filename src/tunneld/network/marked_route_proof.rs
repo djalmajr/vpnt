@@ -138,11 +138,20 @@ fn covers(route: &Route, address: Ipv4Addr) -> bool {
 /// The separate arguments of one lookup — never a shell string — with the
 /// representative mark as its own argument for the non-zero classes, and the
 /// raw route form for the connected, local-host and broadcast candidates.
-pub(super) fn lookup_args(form: QueryForm, address: Ipv4Addr, mark: u32) -> Vec<String> {
+/// `detailed` asks iproute2 for the detailed output and is asked only for the
+/// marked egress selection query — the plain selection lookup reports no
+/// `type`, and the proof's unicast validation depends on it. Tunnel queries
+/// keep the simple form; fibmatch is always detailed.
+pub(super) fn lookup_args(
+    form: QueryForm,
+    address: Ipv4Addr,
+    mark: u32,
+    detailed: bool,
+) -> Vec<String> {
     // The simple selection lookup keeps the Fortinet consumer's exact form;
     // fibmatch keeps the dynamic fields the shapes report proved.
     let mut args = vec!["-4".into(), "-j".into()];
-    if form == QueryForm::FibMatch {
+    if form == QueryForm::FibMatch || detailed {
         args.push("-d".into());
     }
     args.push("route".into());
@@ -423,7 +432,7 @@ where
                     ));
                 };
                 let form = form_for(kind);
-                let args = lookup_args(form, address, mark);
+                let args = lookup_args(form, address, mark, false);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 match form {
                     QueryForm::Simple => {
@@ -446,7 +455,9 @@ where
                 if mark == 0 {
                     continue;
                 }
-                let args = lookup_args(QueryForm::Simple, address, mark);
+                // The marked egress selection is asked for detailed output so
+                // the kernel reports the type; the mark is its own argument.
+                let args = lookup_args(QueryForm::Simple, address, mark, true);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 let selected: Vec<SimpleLookup> = super::decode(&read(args.as_slice())?)?;
                 let [selected] = selected.as_slice() else {
