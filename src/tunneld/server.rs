@@ -617,18 +617,29 @@ pub(super) fn probe_session_ended(session: &dyn Running, deadline: Instant) -> i
     poll_session(None, session, 0, Some(deadline)).map(|result| result.ended())
 }
 
-/// How long the poll may block: the idle window is absolute (private signals
-/// never renew it), and the tick is the pending re-check (2 s while a proof
-/// round is in flight) or the quiet-session fallback (8 s otherwise).
-fn poll_timeout(session: &dyn Running, idle_deadline: Instant, now: Instant) -> libc::c_int {
-    let idle_left = idle_deadline.saturating_duration_since(now);
-    let tick = if session.proof_pending() {
-        super::observer::PEND_RECHECK
+/// The bound for the next poll: the idle window is absolute (private signals
+/// never renew it), and the fallback tick is absolute too — 8 s without a
+/// proof round, a plain 2 s re-check while a round is in flight. A poll that
+/// returns early never moves either deadline.
+fn poll_timeout(proof_pending: bool, idle_left: Duration, fallback_left: Duration) -> libc::c_int {
+    let timeout = if proof_pending {
+        idle_left.min(super::observer::PEND_RECHECK)
     } else {
-        super::observer::QUIET_FALLBACK
+        idle_left.min(fallback_left)
     };
-    let timeout = idle_left.min(tick);
     timeout.as_millis().min(i32::MAX as u128) as i32
+}
+
+/// Whether a fallback round may be launched now: only on the due tick, never
+/// on a wake carrying observation or completion work, never while a round is
+/// in flight, and never in the wake that processed a completion.
+fn fallback_launch_due(
+    tick_left: Duration,
+    proof_pending: bool,
+    completion_wake: bool,
+    observer_wake: bool,
+) -> bool {
+    tick_left.is_zero() && !proof_pending && !completion_wake && !observer_wake
 }
 
 /// Answer the client's commands for one admitted session. A stop, a closed
@@ -644,6 +655,7 @@ fn dialogue(
         decoder,
         session,
         Duration::from_millis(SESSION_IDLE_MS as u64),
+        super::observer::QUIET_FALLBACK,
     )
 }
 
@@ -658,15 +670,20 @@ fn dialogue_with_budget(
     mut decoder: ServerDecoder,
     mut session: Box<dyn Running + '_>,
     budget: Duration,
+    fallback_tick: Duration,
 ) -> Result<(), FrameError> {
     let mut idle_deadline = Instant::now() + budget;
+    // The fallback tick is absolute: it is anchored when the dialogue starts
+    // and re-anchored only when a fallback round is launched or a completion
+    // is processed. Commands, polls and private wakes never move it.
+    let mut fallback_due = Instant::now() + fallback_tick;
     let mut ended = matches!(
         session.state(),
         State::Stopped | State::CleanupPending | State::Stopping
     );
     loop {
-        // Refresh the clock: the window, the idle deadline and the next tick
-        // are anchored at the freshest instant, even under heavy client
+        // Refresh the clock: the window, the idle deadline and the fallback
+        // tick are read from the freshest instant, even under heavy client
         // traffic.
         let now = Instant::now();
         if now >= idle_deadline {
@@ -678,11 +695,12 @@ fn dialogue_with_budget(
             return Ok(());
         }
         let idle_left = idle_deadline.saturating_duration_since(now);
+        let fallback_left = fallback_due.saturating_duration_since(now);
         let timeout = if ended {
             // After a stop, only the client keeps the dialogue alive.
             idle_left.as_millis().min(i32::MAX as u128) as i32
         } else {
-            poll_timeout(&*session, idle_deadline, now)
+            poll_timeout(session.proof_pending(), idle_left, fallback_left)
         };
         let result = poll_session(Some(stream), &*session, timeout, None)?;
         // The clock is taken after the poll: the tick's absolute bound and the
@@ -723,8 +741,13 @@ fn dialogue_with_budget(
             ) {
                 ended = true;
             }
-            continue;
+            if ended {
+                // After a stop, only the client keeps the dialogue alive.
+                continue;
+            }
         }
+        // The command was serviced first; the observation below runs in the
+        // same wake, and the tick is never re-anchored by the command.
         if result.observer_ready || result.observer_bad {
             if session.process_observer_wake(now, result.observer_bad) {
                 session.stop();
@@ -736,15 +759,27 @@ fn dialogue_with_budget(
                 session.stop();
                 return Ok(());
             }
+            // A completed round is judged here, not re-launched; the tick
+            // re-anchors from now and no periodic proof is launched on this
+            // wake.
+            fallback_due = now + fallback_tick;
         }
-        // Only the due tick launches a fallback round: never a command wake or
-        // a green result's wake. A spawn or pipe failure is explicit and takes
+        // Only the due tick launches a fallback round: a command wake, a
+        // still-pending wake or a wake that just judged a completion never
+        // starts a new round. A spawn or pipe failure is explicit and takes
         // the same conservative no-authorization path as a completed teardown.
-        if !result.observer_ready && !result.observer_bad && !result.completion_ready {
+        let tick_left = fallback_due.saturating_duration_since(now);
+        if fallback_launch_due(
+            tick_left,
+            session.proof_pending(),
+            result.completion_ready,
+            result.observer_ready || result.observer_bad,
+        ) {
             if session.launch_proof(now).is_err() {
                 session.stop();
                 return Ok(());
             }
+            fallback_due = now + fallback_tick;
         }
     }
 }
@@ -773,6 +808,7 @@ fn dialogue_v2(
         session,
         record,
         Duration::from_millis(SESSION_IDLE_MS as u64),
+        super::observer::QUIET_FALLBACK,
     )
 }
 
@@ -782,13 +818,18 @@ fn dialogue_v2_with_budget(
     mut session: Box<dyn Running + '_>,
     record: &Reservation<'_>,
     budget: Duration,
+    fallback_tick: Duration,
 ) -> Result<(), FrameError> {
     let mut idle_deadline = Instant::now() + budget;
+    // The fallback tick is absolute: it is anchored when the dialogue starts
+    // and re-anchored only when a fallback round is launched or a completion
+    // is processed. Commands, polls and private wakes never move it.
+    let mut fallback_due = Instant::now() + fallback_tick;
     let result = (|| {
         loop {
-            // Refresh the clock: the window, the idle deadline and the next
-            // tick are anchored at the freshest instant, even under heavy
-            // client traffic.
+            // Refresh the clock: the window, the idle deadline and the
+            // fallback tick are read from the freshest instant, even under
+            // heavy client traffic.
             let now = Instant::now();
             if now >= idle_deadline {
                 // Idle expiry: the quiet contract of v2 is unchanged.
@@ -799,7 +840,9 @@ fn dialogue_v2_with_budget(
                 session.stop();
                 return Ok(());
             }
-            let timeout = poll_timeout(&*session, idle_deadline, now);
+            let idle_left = idle_deadline.saturating_duration_since(now);
+            let fallback_left = fallback_due.saturating_duration_since(now);
+            let timeout = poll_timeout(session.proof_pending(), idle_left, fallback_left);
             let result = poll_session(Some(stream), &*session, timeout, None)?;
             let now = Instant::now();
             // A backend end ends the session immediately, with any queued
@@ -898,15 +941,27 @@ fn dialogue_v2_with_budget(
                     session.stop();
                     return Ok(());
                 }
+                // A completed round is judged here, not re-launched; the tick
+                // re-anchors from now and no periodic proof is launched on
+                // the same wake.
+                fallback_due = now + fallback_tick;
             }
-            // Only the due tick launches the fallback round: never a command
-            // wake or a green result's wake. A spawn or pipe failure is
-            // explicit and takes the same conservative no-authorization path.
-            if !result.observer_ready && !result.observer_bad && !result.completion_ready {
+            // Only the due tick launches a fallback round: a command wake, a
+            // still-pending wake or a wake that just judged a completion never
+            // starts a new round. A spawn or pipe failure is explicit and takes
+            // the same conservative no-authorization path.
+            let tick_left = fallback_due.saturating_duration_since(now);
+            if fallback_launch_due(
+                tick_left,
+                session.proof_pending(),
+                result.completion_ready,
+                result.observer_ready || result.observer_bad,
+            ) {
                 if session.launch_proof(now).is_err() {
                     session.stop();
                     return Ok(());
                 }
+                fallback_due = now + fallback_tick;
             }
         }
     })();
@@ -1863,13 +1918,14 @@ mod policy_dialogue_tests {
 
 #[cfg(test)]
 mod cadence_fixture_tests {
-    use super::super::protocol::Credentials;
+    use super::super::observer::QUIET_FALLBACK;
+    use super::super::protocol::{CidrV4, Credentials, Generation, ProbeBinding};
     use super::*;
     use std::{
         io::{Read, Write},
-        os::fd::AsFd,
+        os::{fd::AsFd, unix::fs::DirBuilderExt},
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
@@ -1880,6 +1936,7 @@ mod cadence_fixture_tests {
     /// existing server tests (see `server_tests.rs`): HELLO + the ipsec
     /// prepare request, and the fixture ipsec password/psk pair.
     const HELLO_FRAME: &[u8] = b"{\"op\":\"hello\",\"version\":1}\n";
+    const HELLO_V2_FRAME: &[u8] = b"{\"op\":\"hello\",\"version\":2}\n";
     const PREPARE_FRAME: &[u8] = b"{\"op\":\"prepare_ipsec\",\"endpoint\":{\"host\":\"vpn.example\",\"port\":500},\"username\":\"fixture\",\"networks\":[{\"network\":\"10.20.0.0\",\"prefix\":16}]}\n";
     const STATUS_FRAME: &str = "{\"op\":\"status\"}\n";
 
@@ -1979,6 +2036,7 @@ mod cadence_fixture_tests {
         stream: &UnixStream,
         session: Box<dyn Running>,
         budget: Duration,
+        queued: Option<mpsc::Receiver<()>>,
     ) -> (mpsc::Receiver<()>, thread::JoinHandle<()>) {
         let (active_tx, active_rx) = mpsc::channel();
         let mut decoder = ServerDecoder::new(stream.try_clone().unwrap());
@@ -1989,8 +2047,13 @@ mod cadence_fixture_tests {
             decoder.prepare(deadline).unwrap();
             decoder.prepared(deadline).unwrap();
             decoder.credentials(deadline).unwrap();
+            if let Some(queued) = queued {
+                queued
+                    .recv_timeout(FRAME_TIMEOUT)
+                    .expect("the queued command must reach the worker before the poll");
+            }
             let _ = active_tx.send(());
-            let _ = dialogue_with_budget(&worker_stream, decoder, session, budget);
+            let _ = dialogue_with_budget(&worker_stream, decoder, session, budget, QUIET_FALLBACK);
         });
         (active_rx, worker)
     }
@@ -2028,7 +2091,7 @@ mod cadence_fixture_tests {
         let (mut client, stream) = UnixStream::pair().unwrap();
         let (session, _stops, _observer_processed, _launches, _observer_seen_at_state) =
             manual_fake(false, None);
-        let (active_rx, worker) = spawn_active_dialogue(&stream, session, budget);
+        let (active_rx, worker) = spawn_active_dialogue(&stream, session, budget, None);
         handshake_client(&mut client, None);
         // The Active barrier marks where the idle deadline is anchored. The
         // first command lands well inside the renewed window so the second
@@ -2092,6 +2155,7 @@ mod cadence_fixture_tests {
                 ServerDecoder::new(stream_expiry.try_clone().unwrap()),
                 session_expiry,
                 budget_expiry,
+                QUIET_FALLBACK,
             );
             let _ = done_tx_expiry.send(result);
         });
@@ -2120,6 +2184,7 @@ mod cadence_fixture_tests {
                 ServerDecoder::new(stream.try_clone().unwrap()),
                 session,
                 budget,
+                QUIET_FALLBACK,
             );
             let _ = done_tx.send(result.is_err());
         });
@@ -2146,6 +2211,7 @@ mod cadence_fixture_tests {
                 ServerDecoder::new(worker_stream.try_clone().unwrap()),
                 session,
                 Duration::from_secs(1),
+                QUIET_FALLBACK,
             );
             let _ = done_tx.send(result);
         });
@@ -2178,10 +2244,12 @@ mod cadence_fixture_tests {
         fake_write.write_all(b"x").unwrap();
         let (session, _stops, observer_processed, _launches, observer_seen_at_state) =
             manual_fake(false, Some(fake_read));
-        let (_active_rx, worker) = spawn_active_dialogue(&stream, session, Duration::from_secs(1));
-        // The command is queued together with the credentials, before the
-        // decoder can enter the Active phase and poll the watch byte.
+        let (queued_tx, queued_rx) = mpsc::channel();
+        let (_active_rx, worker) =
+            spawn_active_dialogue(&stream, session, Duration::from_secs(1), Some(queued_rx));
+        // Release the worker only once Status and the watch byte are both queued.
         handshake_client(&mut client, Some(STATUS_FRAME));
+        queued_tx.send(()).unwrap();
         let response = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
         assert!(
             matches!(
@@ -2208,5 +2276,290 @@ mod cadence_fixture_tests {
         }
         drop(client);
         worker.join().unwrap();
+    }
+
+    /// A Running that carries no netlink descriptor and counts the fallback
+    /// proof launches: the v2 dialogue drives it through the real handshake
+    /// on a local pair.
+    struct V2Fake {
+        binding: ProbeBinding,
+        watch: Option<UnixStream>,
+        launches: Arc<AtomicUsize>,
+        launched_at: Arc<Mutex<Option<Instant>>>,
+        stop_count: Arc<AtomicUsize>,
+    }
+
+    impl Running for V2Fake {
+        fn state(&self) -> State {
+            State::NetworkReady
+        }
+
+        fn probe_binding(&self, _: Instant) -> io::Result<ProbeBinding> {
+            Ok(self.binding.clone())
+        }
+
+        fn watch_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.watch.as_ref().map(|s| s.as_fd())
+        }
+
+        fn launch_proof(&mut self, now: Instant) -> io::Result<bool> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            *self.launched_at.lock().unwrap() = Some(now);
+            Ok(false)
+        }
+
+        fn process_observer_wake(&mut self, _now: Instant, _bad_revents: bool) -> bool {
+            // Mimic the real observer's drain: read the pending byte.
+            if let Some(watch) = self.watch.as_mut() {
+                let mut sink = [0u8; 256];
+                let _ = watch.read(&mut sink);
+            }
+            false
+        }
+
+        fn stop(&mut self) -> State {
+            self.stop_count.fetch_add(1, Ordering::SeqCst);
+            State::Stopped
+        }
+    }
+
+    fn v2_binding(generation: &Generation) -> ProbeBinding {
+        ProbeBinding::new(
+            generation.clone(),
+            7,
+            "10.99.0.2".parse().unwrap(),
+            vec![CidrV4::new("10.20.0.0".parse().unwrap(), 16).unwrap()],
+        )
+        .unwrap()
+    }
+
+    /// The v2 handshake for one test: hello v2, the ipsec prepare request, the
+    /// generation-carrying ack, then the fixture credentials.
+    fn v2_handshake_client(client: &mut UnixStream) {
+        client.write_all(HELLO_V2_FRAME).unwrap();
+        client.write_all(PREPARE_FRAME).unwrap();
+        assert!(
+            matches!(
+                receive_response(client, Instant::now() + FRAME_TIMEOUT),
+                Response::Version { .. }
+            ),
+            "expected a Version response to the hello frame"
+        );
+        assert!(
+            matches!(
+                receive_response(client, Instant::now() + FRAME_TIMEOUT),
+                Response::Prepared {
+                    generation: Some(_)
+                }
+            ),
+            "expected a generation-carrying Prepared ack"
+        );
+        fixture_credentials().write(client).unwrap();
+    }
+
+    macro_rules! v2_worker {
+        ($scope:ident, $stream:ident, $record_ref:ident, $session:expr, $budget:expr, $tick:expr) => {{
+            let worker_stream = $stream.try_clone().unwrap();
+            let mut decoder = ServerDecoder::new(worker_stream.try_clone().unwrap());
+            let record_generation = $record_ref.generation().clone();
+            let (active_tx, active_rx) = mpsc::channel();
+            let worker = $scope.spawn(move || {
+                let deadline = Instant::now() + FRAME_TIMEOUT;
+                decoder.hello(deadline).unwrap();
+                decoder.prepare(deadline).unwrap();
+                decoder
+                    .acknowledge(Some(record_generation), deadline)
+                    .unwrap();
+                decoder.credentials(deadline).unwrap();
+                let _ = active_tx.send(());
+                let _ = dialogue_v2_with_budget(
+                    &worker_stream,
+                    decoder,
+                    $session,
+                    $record_ref,
+                    $budget,
+                    $tick,
+                );
+            });
+            (worker, active_rx)
+        }};
+    }
+
+    #[test]
+    fn a_status_before_the_tick_launches_no_round_on_the_v2_dialogue() {
+        let tick = Duration::from_millis(300);
+        let budget = Duration::from_secs(5);
+        let root = std::env::temp_dir().join(format!("vpt44-v2-tick-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launched_at = Arc::new(Mutex::new(None));
+        let (client, server_side) = UnixStream::pair().unwrap();
+        let mut client = client;
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(V2Fake {
+                binding: v2_binding(record_ref.generation()),
+                watch: None,
+                launches: launches.clone(),
+                launched_at: launched_at.clone(),
+                stop_count: Arc::new(AtomicUsize::new(0)),
+            });
+            let (worker, active_rx) =
+                v2_worker!(scope, server_side, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+            let reply = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(reply, Response::NetworkReady { .. }),
+                "expected NetworkReady, got {reply:?}"
+            );
+            // The fallback tick is anchored at dialogue start and does not
+            // restart on the answered command: wait well past the reply
+            // point a spurious launch would fire, then assert no launch.
+            thread::sleep(Duration::from_millis(150));
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                0,
+                "a status command before the fallback tick must not launch a round"
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_command_does_not_delay_the_tick() {
+        let tick = Duration::from_millis(400);
+        let budget = Duration::from_secs(5);
+        let root = std::env::temp_dir().join(format!("vpt44-v2-repeat-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launched_at = Arc::new(Mutex::new(None));
+        let (client, server_side) = UnixStream::pair().unwrap();
+        let mut client = client;
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(V2Fake {
+                binding: v2_binding(record_ref.generation()),
+                watch: None,
+                launches: launches.clone(),
+                launched_at: launched_at.clone(),
+                stop_count: Arc::new(AtomicUsize::new(0)),
+            });
+            let (worker, active_rx) =
+                v2_worker!(scope, server_side, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let t_start = Instant::now();
+            // A burst of commands, each answered before the next is sent,
+            // spread close to the anchored tick.
+            for _ in 0..4 {
+                client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+                assert!(matches!(
+                    receive_response(&client, Instant::now() + FRAME_TIMEOUT),
+                    Response::NetworkReady { .. }
+                ));
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                0,
+                "a burst of commands before the fallback tick must not launch a round"
+            );
+            // The tick fires at its anchored deadline, not after the last
+            // command: a bounded wait, then check the launch instant.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while launches.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < deadline, "the fallback tick never fired");
+                thread::sleep(Duration::from_millis(5));
+            }
+            let launched = launched_at.lock().unwrap().unwrap();
+            assert!(
+                launched >= t_start + tick - Duration::from_millis(100)
+                    && launched <= t_start + tick + Duration::from_millis(150),
+                "the fallback fired at {launched:?}, outside [tick-100ms, tick+150ms] of {:?}",
+                t_start + tick
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_pending_private_wake_does_not_renew_the_idle_deadline() {
+        let budget = Duration::from_millis(250);
+        let tick = Duration::from_millis(5_000);
+        let root = std::env::temp_dir().join(format!("vpt44-v2-idle-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (watch_read, mut watch_write) = UnixStream::pair().unwrap();
+        // The private wake is pending before the dialogue starts.
+        watch_write.write_all(b"x").unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let (client_side, stream) = UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(V2Fake {
+                binding: v2_binding(record_ref.generation()),
+                watch: Some(watch_read),
+                launches: launches.clone(),
+                launched_at: Arc::new(Mutex::new(None)),
+                stop_count: Arc::new(AtomicUsize::new(0)),
+            });
+            let worker_stream = stream.try_clone().unwrap();
+            let (done_tx, done_rx) = mpsc::channel::<Result<(), FrameError>>();
+            let worker = scope.spawn(move || {
+                let decoder = ServerDecoder::new(worker_stream.try_clone().unwrap());
+                let result = dialogue_v2_with_budget(
+                    &worker_stream,
+                    decoder,
+                    session,
+                    record_ref,
+                    budget,
+                    tick,
+                );
+                let _ = done_tx.send(result);
+            });
+            let t0 = Instant::now();
+            let result = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let elapsed = t0.elapsed();
+            assert!(result.is_ok(), "idle expiry must return Ok, got {result:?}");
+            assert!(
+                elapsed >= budget - Duration::from_millis(50),
+                "the dialogue exited at {elapsed:?} despite the idle deadline {budget:?}"
+            );
+            assert!(
+                elapsed <= Duration::from_secs(2),
+                "the dialogue exited too late at {elapsed:?}"
+            );
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                0,
+                "a private wake must not arm a fallback round before the tick"
+            );
+            drop(client_side);
+            worker.join().unwrap();
+        });
+        drop(record);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
