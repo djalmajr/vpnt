@@ -280,6 +280,32 @@ def serve(conn):
                     reply(conn, 1, {'success': 'no', 'errmsg': "establishing IKE_SA 'vpnt' failed"})
                 else:
                     reply(conn, 1, {'success': 'yes'})
+            elif command == 'initiate' and (root / 'child-sa-scenario').exists():
+                form = (root / 'child-sa-scenario').read_text().strip()
+                child = request['child']
+                forms = {
+                    'not-found': "CHILD_SA config '%s' not found" % child,
+                    'timeout': "CHILD_SA '%s' not established after 5000ms" % child,
+                    'limited': "establishing CHILD_SA '%s' not possible at the moment due to limits" % child,
+                    'failed': "establishing CHILD_SA '%s' failed" % child,
+                    'foreign-name': "establishing CHILD_SA 'vpnt-foreign-child' failed",
+                    'ike-sa-recognized': "establishing IKE_SA 'vpnt' failed",
+                    'trailing-space': "establishing CHILD_SA '%s' failed " % child,
+                    'timeout-negative': "CHILD_SA '%s' not established after -5000ms" % child,
+                    'timeout-decimal': "CHILD_SA '%s' not established after 5.0ms" % child,
+                    'timeout-empty': "CHILD_SA '%s' not established after ms" % child,
+                    'timeout-no-suffix': "CHILD_SA '%s' not established after 5000" % child,
+                    'timeout-overflow': "CHILD_SA '%s' not established after 2147483648ms" % child,
+                }
+                if form == 'success-plain':
+                    reply(conn, 1, {'success': 'yes'})
+                elif form == 'success-junk-errmsg':
+                    reply(conn, 1, {'success': 'yes',
+                                     'errmsg': "CHILD_SA config 'vpnt-foreign-child' not found"})
+                elif form == 'no-errmsg':
+                    reply(conn, 1, {'success': 'no'})
+                else:
+                    reply(conn, 1, {'success': 'no', 'errmsg': forms[form]})
             elif command == 'initiate' and (root / 'fail-initiate').exists():
                 reply(conn, 1, {'success': 'no', 'errmsg': 'synthetic-thistle'})
             elif command == 'terminate' and (root / 'fail-terminate').exists():
@@ -862,6 +888,170 @@ fn failed_initiate_reports_only_the_bounded_safe_control_log_tail() {
     assert_eq!(&lines[2..9], &["control-log: peer supports MOBIKE"; 7]);
     assert_eq!(&lines[9..], &["control-log: no acceptable proposal found"]);
     assert_eq!(fixture.commands()[5][1]["loglevel"], "1");
+}
+
+fn child_sa_instance(form: &str) -> (Fixture, String) {
+    let mut fixture = Fixture::launch(false);
+    fs::write(fixture.root.join("child-sa-scenario"), form).unwrap();
+    fixture.begin(fixture_start("fqdn:fixture.example"));
+    assert_eq!(fixture.collect(), "error: Other", "{form}");
+    let log = fs::read_to_string(fixture.root.join("supervisor.stderr")).unwrap();
+    (fixture, log)
+}
+
+#[test]
+fn initiate_child_sa_four_forms_report_the_fixed_category() {
+    for (form, label) in [
+        ("not-found", "CHILD_SA configuration not found"),
+        ("timeout", "CHILD_SA establishment timed out"),
+        ("limited", "CHILD_SA establishment limited"),
+        ("failed", "establishing CHILD_SA failed"),
+    ] {
+        let (mut fixture, log) = child_sa_instance(form);
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(
+            lines[0], "tunnel instance: IPsec VICI initiate did not succeed",
+            "{form}"
+        );
+        assert_eq!(lines[1], format!("errmsg: {label}"), "{form}: {log}");
+        assert_eq!(lines.len(), 2, "{form}: {log}");
+        assert!(
+            !log.contains("vpnt-567-child"),
+            "{form}: child name leaked: {log}"
+        );
+        assert_eq!(
+            fixture.replies,
+            [Reply::Failed {
+                code: ErrorCode::Backend
+            }],
+            "{form}"
+        );
+        assert!(
+            names(&fixture.commands()).ends_with(&[
+                "terminate",
+                "unload-conn",
+                "unload-shared",
+                "unload-shared"
+            ]),
+            "{form}"
+        );
+        assert!(fixture.root.join("term").exists(), "{form}");
+    }
+}
+
+#[test]
+fn initiate_child_sa_without_errmsg_is_generic() {
+    let (mut fixture, log) = child_sa_instance("no-errmsg");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["tunnel instance: IPsec VICI initiate did not succeed"]
+    );
+    assert_eq!(
+        fixture.replies,
+        [Reply::Failed {
+            code: ErrorCode::Backend
+        }]
+    );
+    assert!(names(&fixture.commands()).ends_with(&[
+        "terminate",
+        "unload-conn",
+        "unload-shared",
+        "unload-shared"
+    ]));
+    assert!(fixture.root.join("term").exists());
+}
+
+#[test]
+fn initiate_child_sa_rejects_foreign_name_and_unrecognized_shapes() {
+    for form in [
+        "foreign-name",
+        "trailing-space",
+        "timeout-negative",
+        "timeout-decimal",
+        "timeout-empty",
+        "timeout-no-suffix",
+        "timeout-overflow",
+    ] {
+        let (mut fixture, log) = child_sa_instance(form);
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            ["tunnel instance: IPsec VICI initiate did not succeed"],
+            "{form}: {log}"
+        );
+        assert!(!log.contains("errmsg:"), "{form}: {log}");
+        assert!(!log.contains("vpnt-567-child"), "{form}: {log}");
+        assert!(!log.contains("2147483648"), "{form}: {log}");
+        assert_eq!(
+            fixture.replies,
+            [Reply::Failed {
+                code: ErrorCode::Backend
+            }],
+            "{form}"
+        );
+        assert!(fixture.root.join("term").exists(), "{form}");
+    }
+}
+
+#[test]
+fn initiate_child_sa_falls_back_to_the_previous_projection() {
+    let (mut fixture, log) = child_sa_instance("ike-sa-recognized");
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "tunnel instance: IPsec VICI initiate did not succeed",
+            "errmsg: establishing IKE_SA failed",
+        ],
+        "{log}"
+    );
+    assert!(!log.contains("vpnt-567-child"), "{log}");
+    assert_eq!(
+        fixture.replies,
+        [Reply::Failed {
+            code: ErrorCode::Backend
+        }]
+    );
+    assert!(fixture.root.join("term").exists());
+}
+
+#[test]
+fn initiate_child_sa_success_is_never_reclassified() {
+    for form in ["success-plain", "success-junk-errmsg"] {
+        let mut fixture = Fixture::launch(false);
+        fs::write(fixture.root.join("child-sa-scenario"), form).unwrap();
+        fixture.start();
+        assert_eq!(fixture.finish(Some(b"T")), "Stopped", "{form}");
+        assert!(
+            matches!(
+                fixture.replies.as_slice(),
+                [Reply::Established { .. }, Reply::Stopped {}]
+            ),
+            "{form}"
+        );
+        let log = fs::read_to_string(fixture.root.join("supervisor.stderr")).unwrap();
+        assert!(log.is_empty(), "{form}: {log}");
+    }
+}
+
+#[test]
+fn initiate_child_sa_synthetic_material_is_rejected_by_the_filter() {
+    let mut fixture = Fixture::launch(false);
+    fs::write(fixture.root.join("fail-initiate"), []).unwrap();
+    fixture.begin(fixture_start("fqdn:fixture.example"));
+    assert_eq!(fixture.collect(), "error: Other");
+    let log = fs::read_to_string(fixture.root.join("supervisor.stderr")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["tunnel instance: IPsec VICI initiate did not succeed"]
+    );
+    assert!(!log.contains("synthetic-thistle"));
+    assert!(names(&fixture.commands()).ends_with(&[
+        "terminate",
+        "unload-conn",
+        "unload-shared",
+        "unload-shared"
+    ]));
+    assert!(fixture.root.join("term").exists());
 }
 
 #[test]

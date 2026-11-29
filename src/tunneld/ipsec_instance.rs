@@ -880,18 +880,31 @@ impl PrivateVici<'_> {
 
     fn ack(&self, deadline: Instant, name: &'static str, request: Message) -> io::Result<()> {
         let response = self.exchange(deadline, name, request, &[])?.response;
-        self.check_ack(name, &response)
+        self.check_ack(name, &response, None)
     }
 
-    fn check_ack(&self, name: &'static str, response: &Message) -> io::Result<()> {
+    // The child name identifies the active CHILD_SA of this initiate; other
+    // ACKs pass None and keep the shared classifier. The name is only matched,
+    // never presented: the label and the ACK text never appear together. A
+    // text the CHILD_SA shapes do not recognize falls back to the shared
+    // classifier inside the same pass; it is never reclassified twice.
+    fn check_ack(
+        &self,
+        name: &'static str,
+        response: &Message,
+        child: Option<&str>,
+    ) -> io::Result<()> {
         if response.get_text("success") == Some("yes") {
             return Ok(());
         }
         let mut error = format!("IPsec VICI {name} did not succeed");
-        if let Some(detail) = response
-            .get_text("errmsg")
-            .and_then(|text| safe_diagnostic(text, self.credentials, ack_message))
-        {
+        let detail = response.get_text("errmsg").and_then(|text| match child {
+            Some(name) => safe_diagnostic(text, self.credentials, |text| {
+                child_sa_ack_message(text, name).or_else(|| ack_message(text))
+            }),
+            None => safe_diagnostic(text, self.credentials, ack_message),
+        });
+        if let Some(detail) = detail {
             error.push_str("\nerrmsg: ");
             error.push_str(&detail);
         }
@@ -922,7 +935,7 @@ impl PrivateVici<'_> {
                 Ok(())
             })
             .map_err(vici_error)
-            .and_then(|response| self.check_ack("initiate", &response));
+            .and_then(|response| self.check_ack("initiate", &response, Some(config.child_name())));
         result.map_err(|error| {
             if tail.is_empty() || cancel_induced(&error) {
                 return error;
@@ -1038,11 +1051,43 @@ fn ack_message(text: &str) -> Option<&'static str> {
     }
 }
 
-fn safe_diagnostic(
-    text: &str,
-    credentials: &Credentials,
-    known_message: fn(&str) -> Option<&'static str>,
-) -> Option<String> {
+// Project the four known strongSwan 6.1.0 CHILD_SA initiate failures onto
+// fixed labels. The local child name is matched but never presented; the
+// duration in the timeout form is shape-checked as a non-negative decimal
+// within int32, as the 6.1.0 producer writes it, and dropped. Any other text
+// keeps the generic error path.
+fn child_sa_ack_message(text: &str, child_name: &str) -> Option<&'static str> {
+    if text == format!("CHILD_SA config '{child_name}' not found") {
+        return Some("CHILD_SA configuration not found");
+    }
+    let timeout_prefix = format!("CHILD_SA '{child_name}' not established after ");
+    if let Some(rest) = text.strip_prefix(timeout_prefix.as_str()) {
+        let Some(digits) = rest.strip_suffix("ms") else {
+            return None;
+        };
+        if !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.parse::<i32>().is_ok()
+        {
+            return Some("CHILD_SA establishment timed out");
+        }
+        return None;
+    }
+    if text
+        == format!("establishing CHILD_SA '{child_name}' not possible at the moment due to limits")
+    {
+        return Some("CHILD_SA establishment limited");
+    }
+    if text == format!("establishing CHILD_SA '{child_name}' failed") {
+        return Some("establishing CHILD_SA failed");
+    }
+    None
+}
+
+fn safe_diagnostic<F>(text: &str, credentials: &Credentials, known_message: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<&'static str>,
+{
     let credentials = [credentials.password.expose(), credentials.psk.expose()];
     let contains_credential = |text: &str| {
         credentials
