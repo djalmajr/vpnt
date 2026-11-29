@@ -799,9 +799,13 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         // An unreadable cleanup record cannot establish a staged plan.
         // Still clean a valid network receipt and surface the read error
         // when publishing the cleanup result.
+        // The no-lease staged retirement is reserved to a receipt that is
+        // provably the plan itself; a partial receipt with effect signals
+        // follows the existing teardown and only gains `complete` after proof.
         let staged = (ipsec.is_some() || fortinet.is_some())
             && cleanup.is_some_and(|store| store.preparing_network(generation).unwrap_or(false))
-            && !self.recovery_lease_present(guard, generation)?;
+            && !self.recovery_lease_present(guard, generation)?
+            && pre_effect_receipt(&ipsec, &fortinet);
         match (ipsec, fortinet) {
             (Some(mut receipt), None) => {
                 if !receipt.complete {
@@ -1215,6 +1219,20 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 })
             }
         }
+    }
+}
+
+/// A loaded receipt qualifies for the no-lease staged retirement only when
+/// it is the plan that precedes the first effect, never a partial receipt
+/// with effect signals.
+fn pre_effect_receipt(
+    ipsec: &Option<Receipt>,
+    fortinet: &Option<fortinet_network::Receipt>,
+) -> bool {
+    match (ipsec, fortinet) {
+        (Some(receipt), None) => receipt.pre_effect_plan(),
+        (None, Some(receipt)) => receipt.pre_effect_plan(),
+        _ => false,
     }
 }
 
@@ -4473,6 +4491,166 @@ mod tests {
                 let bytes = fs::read(directory.join(receipt_name)).unwrap();
                 let plan: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(plan["complete"], true);
+            }
+        }
+
+        #[test]
+        fn v2_recovery_tears_down_a_receipt_that_carries_an_effect_signal() {
+            use crate::tunneld::{fortinet_network::fixture, protocol::CleanupState};
+            use serde_json::{Value, json};
+
+            // One persisted effect signal with everything else plan-shaped.
+            // Less-obvious markers exercise the predicate too, always on valid
+            // receipts.
+            type Marker = (&'static str, fn(&mut Value));
+            let markers = |backend: Backend| -> Vec<Marker> {
+                match backend {
+                    Backend::Ipsec => vec![
+                        ("vip", |plan| {
+                            plan["vip"] = json!("10.20.0.2");
+                        }),
+                        ("creating", |plan| {
+                            plan["creating"] = json!(true);
+                        }),
+                        ("ifindex", |plan| {
+                            plan["ifindex"] = json!(7);
+                        }),
+                        ("routes_intended", |plan| {
+                            let routes = plan["routes"].as_array().map(|routes| routes.len());
+                            assert!(
+                                routes.is_some_and(|len| len >= 1),
+                                "fixture plan must carry a route"
+                            );
+                            plan["routes_intended"] = json!(1);
+                        }),
+                        ("address_intended", |plan| {
+                            // Validation requires a vip with address intent.
+                            plan["vip"] = json!("10.20.0.2");
+                            plan["address_intended"] = json!(true);
+                        }),
+                        ("confirmed", |plan| {
+                            plan["confirmed"] = json!(true);
+                        }),
+                    ],
+                    Backend::Fortinet => vec![
+                        ("ifindex", |plan| {
+                            plan["ifindex"] = json!(9);
+                        }),
+                        ("local", |plan| {
+                            plan["local"] = json!("10.99.0.2");
+                        }),
+                        ("peer", |plan| {
+                            plan["peer"] = json!("169.254.2.1");
+                        }),
+                        ("routes", |plan| {
+                            plan["routes"] = json!([{"network": "10.99.1.0", "prefix": 24}]);
+                        }),
+                        ("dns", |plan| {
+                            plan["dns"] = json!({
+                                "servers": ["10.99.1.1"],
+                                "domains": ["example.test"],
+                            });
+                        }),
+                        ("refused_routes", |plan| {
+                            plan["refused_routes"] = json!(1);
+                        }),
+                        ("refused_dns", |plan| {
+                            plan["refused_dns"] = json!(1);
+                        }),
+                        ("confirmed", |plan| {
+                            plan["confirmed"] = json!(true);
+                        }),
+                        ("probe_marked", |plan| {
+                            // Validation requires confirmation and identity too.
+                            plan["ifindex"] = json!(9);
+                            plan["confirmed"] = json!(true);
+                            plan["probe_marked"] = json!(true);
+                        }),
+                    ],
+                }
+            };
+
+            for backend in [Backend::Ipsec, Backend::Fortinet] {
+                let LaunchSnapshot {
+                    id,
+                    phase: bytes,
+                    plan,
+                    ..
+                } = snapshot_launch(backend, false);
+                let mut cleanup: Value = serde_json::from_slice(&bytes).unwrap();
+                cleanup["phase"] = json!("preparing_network");
+                let plan_bytes = plan.expect("captured plan");
+                let receipt_name = network_receipt_name(backend);
+
+                for (name, marker) in markers(backend) {
+                    let mut plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+                    marker(&mut plan);
+                    let restarted = Harness::new();
+                    let reopened = Store::open(&restarted.runtime).unwrap();
+                    let mut launcher = restarted.launcher(false);
+                    launcher.xfrm = fake_network(restarted.runtime.clone(), Arc::default());
+                    launcher.fortinet =
+                        fixture::network(Arc::default(), Some(restarted.runtime.clone()));
+                    restore_receipt(
+                        &restarted.runtime.join("tunneld-cleanup").join(id.as_str()),
+                        &serde_json::to_vec(&cleanup).unwrap(),
+                    );
+                    let directory = launcher.create_directory(id.as_str()).unwrap();
+                    restore_receipt(
+                        &directory.join(receipt_name),
+                        &serde_json::to_vec(&plan).unwrap(),
+                    );
+
+                    // The teardown cannot prove cleanup: the provider's stop
+                    // fails and the unconfirmed receipt must not be promoted.
+                    restarted.flag("fail-stop", true);
+                    let error = launcher.recover_with(Some(&reopened)).unwrap_err();
+                    assert!(!error.to_string().is_empty(), "{name}: {backend:?}");
+                    assert!(
+                        restarted
+                            .log()
+                            .iter()
+                            .any(|line| line.starts_with("stop -- ")),
+                        "{name}: teardown was never attempted: {:?}",
+                        restarted.log(),
+                    );
+                    let receipt: Value =
+                        serde_json::from_slice(&fs::read(directory.join(receipt_name)).unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        receipt["complete"], false,
+                        "{name}: receipt completed despite the failed stop",
+                    );
+                    assert_eq!(
+                        reopened.status(1000, &id),
+                        CleanupState::Pending,
+                        "{name}: phase moved despite the failed stop",
+                    );
+                    assert!(restarted.leases().is_empty());
+
+                    // The proof becomes available: the same recovery completes,
+                    // and a third pass is a no-op.
+                    restarted.flag("fail-stop", false);
+                    launcher.recover_with(Some(&reopened)).unwrap();
+                    let receipt: Value =
+                        serde_json::from_slice(&fs::read(directory.join(receipt_name)).unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        receipt["complete"], true,
+                        "{name}: teardown did not complete",
+                    );
+                    assert_eq!(reopened.status(1000, &id), CleanupState::Stopped);
+                    assert!(restarted.leases().is_empty());
+                    let log_lines = restarted.log().len();
+                    assert!(
+                        log_lines >= 2,
+                        "{name}: expected a stop and a revert: {:?}",
+                        restarted.log(),
+                    );
+                    launcher.recover_with(Some(&reopened)).unwrap();
+                    assert_eq!(restarted.log().len(), log_lines, "{name}");
+                    assert_eq!(reopened.status(1000, &id), CleanupState::Stopped);
+                }
             }
         }
 
