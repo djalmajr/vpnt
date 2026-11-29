@@ -41,6 +41,7 @@ def mutations():
     invariant = prefix + 'invariants::'
     journal = prefix + 'journal::'
     persistence = prefix + 'install_repeat_and_remove_preserve_profiles_and_the_controller_lock_inode'
+    empty_runtime = prefix + 'removing_the_last_user_removes_empty_runtime_directories_and_keeps_state'
     active = invariant + 'active_controller_unknown_files_and_corrupted_receipts_refuse_mutation'
     foreign = invariant + 'observed_foreign_changes_and_a_policy_that_is_not_included_are_never_silently_adopted'
     inventory = invariant + 'installed_receipts_require_a_complete_canonical_inventory_and_matching_modes'
@@ -67,6 +68,7 @@ def mutations():
         ('missing-ipsec-tree-blocks-installation', base + '/pending.rs', lambda s: replace(s, '=> return validate(),', '=> return Err(Error::Busy),'), pending),
         ('empty-ipsec-tree-blocks-installation', base + '/pending.rs', lambda s: replace(s, '    unchanged()\n}', '    Err(Error::Busy)\n}'), pending),
         ('unchanged-policy-replaced', base + '/plan.rs', lambda s: replace(s, 'if !changed {', 'if false {'), persistence),
+        ('empty-runtime-kept', base + '.rs', lambda s: operation(s, 'remove', 'outcome.cleanup_pending |= cleanup_empty_runtime(&self.tree, old.app_version.as_str());', 'outcome.cleanup_pending |= false;'), empty_runtime),
         ('foreign-destination-adopted', base + '/plan.rs', lambda s: replace(s, 'return Err(Error::Conflict);', '{}'), active),
         ('installed-digest-not-checked', base + '/receipt.rs', lambda s: replace(s, 'if !image::same(image::snapshot(tree, &key)?.as_ref(), Some(&stamp)) {', 'if false {'), foreign),
         ('missing-adapter-in-receipt', base + '/receipt.rs', lambda s: replace(s, 'if !receipt.files.contains_key(&key) {', 'if false {'), inventory),

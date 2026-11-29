@@ -346,3 +346,91 @@ fn installer_waits_for_controller_release_and_distinguishes_timeout() {
         assert!(f.activate().is_ok());
     });
 }
+
+#[test]
+fn links_in_the_runtime_tree_are_preserved_not_removed_by_cleanup() {
+    let mut f = Fixture::new();
+    f.activate().unwrap();
+    let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
+    let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
+    let bin = version_dir.join("bin");
+    let target = f.root.join("link-target");
+    fs::write(&target, b"foreign fixture content").unwrap();
+    let link = bin.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let removed = f.executor.remove(601).unwrap();
+    assert!(removed.users.is_empty());
+    assert!(
+        !removed.cleanup_pending,
+        "a preserved symlink is not a pending cleanup error"
+    );
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    assert!(
+        target.exists(),
+        "the symlink target is preserved outside the runtime tree"
+    );
+    assert!(bin.exists(), "the branch holding the link is preserved");
+    assert!(
+        !version_dir.join("certs").exists(),
+        "empty branches outside the link are still removed"
+    );
+    assert!(
+        version_dir.exists(),
+        "the version dir survives while bin remains"
+    );
+    assert!(runtime_root.exists(), "the channel root survives");
+    assert!(
+        !version_dir.join("bin/charon").exists(),
+        "receipt-owned files are still deleted"
+    );
+}
+
+#[test]
+fn a_lib_branch_link_is_preserved_empty_siblings_are_collected_and_presence_is_identified() {
+    let mut f = Fixture::new();
+    f.activate().unwrap();
+    let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
+    let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
+    let target = f.root.join("fake-lib-target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("marker.txt"), b"preserved foreign payload").unwrap();
+    let link = version_dir.join("lib");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let removed = f.executor.remove(601).unwrap();
+    assert!(removed.users.is_empty());
+    assert!(
+        removed.cleanup_pending,
+        "an invalid lib branch records pendência"
+    );
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    assert!(
+        target.join("marker.txt").exists(),
+        "the symlink target is preserved"
+    );
+    assert!(
+        !version_dir.join("bin").exists(),
+        "empty bin branch is removed"
+    );
+    assert!(
+        !version_dir.join("certs").exists(),
+        "empty certs branch is removed"
+    );
+    assert!(
+        !version_dir.join("bin/charon").exists(),
+        "receipt-owned files are still deleted"
+    );
+    assert!(
+        version_dir.exists(),
+        "the version dir survives while the link remains"
+    );
+    assert!(
+        runtime_root.exists(),
+        "the channel root survives while the version dir remains"
+    );
+    let receipt = Receipt::load(&f.executor.tree).unwrap().unwrap();
+    assert!(receipt.users.is_empty() && receipt.files.is_empty());
+}
