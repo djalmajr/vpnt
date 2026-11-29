@@ -24,7 +24,7 @@ use super::{
 use crate::netlease::NetworkGuard;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(test)]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -36,6 +36,7 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -454,11 +455,13 @@ type Run = dyn Fn(&str, &[&str], Option<&SetupCancellation>, Option<Instant>, Ru
     + Send
     + Sync;
 
-pub(super) struct FortinetNetwork(Box<Run>);
+/// Network operations shared by setup and its read-only proof worker.
+#[derive(Clone)]
+pub(super) struct FortinetNetwork(Arc<Run>);
 
 impl Default for FortinetNetwork {
     fn default() -> Self {
-        Self(Box::new(run_command))
+        Self(Arc::new(run_command))
     }
 }
 
@@ -637,7 +640,7 @@ impl FortinetNetwork {
         run: impl Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync + 'static,
         reads: Option<Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>>,
     ) -> Self {
-        Self(Box::new(move |program, args, cancel, deadline, mode| {
+        Self(Arc::new(move |program, args, cancel, deadline, mode| {
             check_deadline(deadline)?;
             let push = |reads: &Option<Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>>| {
                 if let Some(reads) = reads {
@@ -1569,6 +1572,7 @@ impl FortinetNetwork {
             cancel,
             deadline,
             MAX_CONFIRMATION_ATTEMPTS,
+            io::ErrorKind::TimedOut,
             rollback,
         )
     }
@@ -5025,6 +5029,11 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "installation confirmation deadline elapsed"
+        );
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::TimedOut,
+            "the phase deadline must classify as TimedOut at the boundary: {error}"
         );
         assert_eq!(queue.batches_left(), 2, "no drain may run");
         assert_eq!(fixture.reads.lock().unwrap().len(), reads_mark);
