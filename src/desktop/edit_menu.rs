@@ -11,14 +11,48 @@
 //! its CSP and the IPC schema are untouched.
 //!
 //! The menu is built and updated on the UI thread only (`muda` asserts it).
+//!
+//! Besides the Edit submenu (the AppKit selectors), the application menu
+//! carries a custom `MenuItem` with a fixed id, localized text and the
+//! native Meta+Q accelerator. It is deliberately not a `PredefinedMenuItem::quit`:
+//! that ends the process directly through AppKit, bypassing the typed quit
+//! flow the footer uses. The only path out is the WebView's own quit flow —
+//! the host forwards this single id from the `MenuEvent` callback.
+//!
+//! Because an Accessory app has no menu bar of its own, that item is not
+//! reachable by click. The status item carries its own Quit `MenuItem` — a
+//! distinct instance of the same fixed id (the crate maps one item instance
+//! to one platform menu), no accelerator and disabled until the renderer is
+//! ready — as a native context menu opened by a right click. The same
+//! `MenuEvent` id rides the filter and the same WebView quit flow, so the
+//! context gesture and the main menu cannot diverge.
 
 use crate::localization::Locale;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{
+    ContextMenu, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+    accelerator::{Accelerator, Code, Modifiers},
+};
 
 /// Shared pt-BR/en-US catalog; the `Locale` codes are its keys.
 const CATALOG: &str = include_str!("../../ui/src/locales/menus.json");
+
+/// The fixed id of the custom Quit item: the only id the host forwards to
+/// the WebView quit flow. No other menu id may reach it.
+pub(super) const QUIT_MENU_ID: &str = "quit";
+
+/// Keeps the event mesh pinned to the quit item — only its id is forwarded,
+/// never a label, a payload or an argument.
+pub(super) fn is_quit_event(event_id: &MenuId) -> bool {
+    event_id.as_ref() == QUIT_MENU_ID
+}
+
+/// The native Meta+Q equivalent for the Quit item: a custom accelerator, not
+/// a predefined one, so the menu item never ends the app through AppKit.
+fn quit_accelerator() -> Accelerator {
+    Accelerator::new(Modifiers::META, Code::KeyQ)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -30,6 +64,7 @@ struct Messages {
     copy: String,
     paste: String,
     select_all: String,
+    quit: String,
 }
 
 fn messages(locale: Locale) -> Result<Messages, String> {
@@ -51,6 +86,12 @@ pub(super) struct EditMenu {
     copy: PredefinedMenuItem,
     paste: PredefinedMenuItem,
     select_all: PredefinedMenuItem,
+    quit: MenuItem,
+    /// Taken by the tray icon at install; never read back here.
+    context: Option<Menu>,
+    /// The status-item Quit item: the tray owns the menu, this handle keeps
+    /// the label and enabled state the context gesture relabels and arms.
+    context_quit: Option<MenuItem>,
     locale: Locale,
 }
 
@@ -65,6 +106,7 @@ impl EditMenu {
         let copy = PredefinedMenuItem::copy(Some(&text.copy));
         let paste = PredefinedMenuItem::paste(Some(&text.paste));
         let select_all = PredefinedMenuItem::select_all(Some(&text.select_all));
+        let quit = MenuItem::with_id(QUIT_MENU_ID, &text.quit, true, Some(quit_accelerator()));
         let separator = PredefinedMenuItem::separator();
         let edit = Submenu::with_items(
             &text.edit,
@@ -73,10 +115,26 @@ impl EditMenu {
         )
         .map_err(|error| error.to_string())?;
         // AppKit treats the first main-menu entry as the application menu. It
-        // carries no actions: Edit must not take that slot.
-        let application = Submenu::with_items(super::PRODUCT_NAME, true, &[])
+        // carries only the Quit item: Edit must not take that slot, and the
+        // Quit item never ends the process through AppKit — the WebView owns
+        // the typed quit flow.
+        let application = Submenu::with_items(super::PRODUCT_NAME, true, &[&quit])
             .map_err(|error| error.to_string())?;
         let menu = Menu::with_items(&[&application, &edit]).map_err(|error| error.to_string())?;
+        // The status-item context menu: a distinct Quit instance that starts
+        // disabled, built from the same catalog resolved above. It is built
+        // separately so its failure degrades to the main menu and the footer
+        // staying operable, never to a dead host.
+        let (context, context_quit) = {
+            let item = MenuItem::with_id(QUIT_MENU_ID, &text.quit, false, None);
+            match Menu::with_items(&[&item]) {
+                Ok(menu) => (Some(menu), Some(item)),
+                Err(error) => {
+                    eprintln!("Could not create status-item menu: {error}");
+                    (None, None)
+                }
+            }
+        };
         menu.init_for_nsapp();
         Ok(Self {
             _menu: menu,
@@ -87,8 +145,32 @@ impl EditMenu {
             copy,
             paste,
             select_all,
+            quit,
+            context,
+            context_quit,
             locale,
         })
+    }
+
+    /// The status-item context menu, taken by the tray icon. `None` when the
+    /// menu could not be built: the tray then carries no context menu and the
+    /// main menu and the footer keep working.
+    pub(super) fn take_context_menu(&mut self) -> Option<Box<dyn ContextMenu>> {
+        self.context
+            .take()
+            .map(|menu| Box::new(menu) as Box<dyn ContextMenu>)
+    }
+
+    /// Enables the status-item Quit item once. The host calls this on the
+    /// first valid snapshot request: the renderer has mounted and installed
+    /// its quit listener, so the gesture cannot be lost. The guard is the
+    /// item's own local state — re-arming is a no-op once enabled.
+    pub(super) fn arm_context_item(&self) {
+        if let Some(item) = &self.context_quit
+            && !item.is_enabled()
+        {
+            item.set_enabled(true);
+        }
     }
 
     /// Relabels the menu only when the effective language differs from the
@@ -107,6 +189,10 @@ impl EditMenu {
         self.copy.set_text(&text.copy);
         self.paste.set_text(&text.paste);
         self.select_all.set_text(&text.select_all);
+        self.quit.set_text(&text.quit);
+        if let Some(item) = &self.context_quit {
+            item.set_text(&text.quit);
+        }
         self.locale = locale;
     }
 }
@@ -135,6 +221,36 @@ mod tests {
             }
         }
         assert_ne!(english.paste, portuguese.paste);
+        assert_ne!(english.quit, portuguese.quit);
+    }
+
+    #[test]
+    fn quit_item_is_localized_and_carries_the_fixed_meta_q_equivalent() {
+        let english = messages(Locale::EnUs).unwrap();
+        let portuguese = messages(Locale::PtBr).unwrap();
+        assert_eq!(english.quit, "Quit");
+        assert_eq!(portuguese.quit, "Sair");
+        for text in [&english, &portuguese] {
+            assert!(!text.quit.trim().is_empty());
+            // `muda` reads `&` as a mnemonic marker.
+            assert!(!text.quit.contains('&'));
+        }
+        // The equivalent is the native Meta+Q, never a predefined quit.
+        assert_eq!(
+            quit_accelerator(),
+            Accelerator::new(Modifiers::META, Code::KeyQ)
+        );
+    }
+
+    #[test]
+    fn the_quit_event_filter_matches_only_the_fixed_id() {
+        assert!(is_quit_event(&MenuId::new(QUIT_MENU_ID)));
+        assert!(!is_quit_event(&MenuId::new("")));
+        assert!(!is_quit_event(&MenuId::new("quit ")));
+        assert!(!is_quit_event(&MenuId::new("quit-unconfirmed")));
+        assert!(!is_quit_event(&MenuId::new("quit-fake")));
+        assert!(!is_quit_event(&MenuId::new("edit")));
+        assert!(!is_quit_event(&MenuId::new("menu.quit")));
     }
 
     #[test]

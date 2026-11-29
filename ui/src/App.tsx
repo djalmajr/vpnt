@@ -62,6 +62,17 @@ export function App() {
     if (quit.phase === "confirm") quitCancelRef.current?.focus();
     else if (quit.phase === "error") quitCloseRef.current?.focus();
   }, [quit.phase]);
+  // O menu nativo envia este evento fixo, sem payload: dispara exatamente o
+  // mesmo requestQuit do rodapé (sem argumentos, nunca ids confirmados, nunca
+  // fechamento). O listener e o cleanup ficam aqui, no App, desmontando junto
+  // com o componente. Um layout effect instala o listener antes da primeira
+  // pintura: o host só arma o gesto do menu depois do primeiro GetSnapshot,
+  // então o gesto nunca dispara sem o listener montado.
+  useLayoutEffect(() => {
+    const onMenuQuit = () => void requestQuit();
+    window.addEventListener("vpnt:quit", onMenuQuit);
+    return () => window.removeEventListener("vpnt:quit", onMenuQuit);
+  }, [requestQuit]);
   const [dismissedNotices, setDismissedNotices] = useState<
     Record<string, { state: string; identity: string }>
   >({});

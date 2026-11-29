@@ -1,3 +1,4 @@
+import menuCatalogs from "./locales/menus.json";
 import nativeCatalogs from "./locales/native.json";
 
 export type Locale = "pt-BR" | "en-US";
@@ -171,7 +172,7 @@ const en = {
   viewLog: "View log",
   disconnectAll: "Disconnect all",
   testNow: "Test now",
-  quit: "Quit",
+  quit: menuCatalogs["en-US"].quit,
   quitConfirmOne: "1 VPN will be disconnected.",
   quitConfirmMany: "{count} VPNs will be disconnected.",
   disconnectAndQuit: "Disconnect and quit",
@@ -448,7 +449,7 @@ const pt: Record<MessageKey, string> = {
   viewLog: "Ver log",
   disconnectAll: "Desligar tudo",
   testNow: "Testar agora",
-  quit: "Sair",
+  quit: menuCatalogs["pt-BR"].quit,
   quitConfirmOne: "1 VPN será desconectada.",
   quitConfirmMany: "{count} VPNs serão desconectadas.",
   disconnectAndQuit: "Desconectar e sair",
