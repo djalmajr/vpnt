@@ -539,7 +539,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         zeroize::Zeroize::zeroize(&mut setup.credentials);
         sent.map_err(|e| Failure::io("instance credentials", &e))?;
         attempt.credentials_sent = true;
-        let reply = wait_setup_reply(channel, cancel)
+        // One absolute instant from the start of the wait, shared with the
+        // confirmation reads and retries below. No new per-attempt deadline.
+        let deadline = Instant::now() + ESTABLISHED_TIMEOUT;
+        let reply = wait_setup_reply(channel, cancel, deadline)
             .map_err(|e| Failure::io("instance setup reply", &e))?;
         let vip = match reply {
             Reply::Established {
@@ -564,8 +567,17 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         let guard = (self.lock)(Instant::now() + self.limits.lock)
             .map_err(|e| Failure::io("network write lock", &e))?;
         self.xfrm
-            .install_checked(&guard, directory, receipt, vip, &setup.approved, cancel)
-            .map_err(|e| Failure::io("configure XFRM network", &e))
+            .install_checked(
+                &guard,
+                directory,
+                receipt,
+                vip,
+                &setup.approved,
+                cancel,
+                Some(deadline),
+            )
+            .map_err(|e| Failure::io("configure XFRM network", &e))?;
+        Ok(())
     }
 
     /// Start the instance, wait until it observes the PPP link with the routes
@@ -1104,16 +1116,20 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             cancel,
             reservation,
         ) {
-            Ok(peer) => Ok(Box::new(Session {
-                launcher: self,
-                attempt,
-                channel,
-                peer: Some(peer),
-                state,
-            })),
+            Ok(peer) => {
+                let attempt = attempt;
+                Ok(Box::new(Session {
+                    launcher: self,
+                    attempt,
+                    channel,
+                    peer: Some(peer),
+                    state,
+                }))
+            }
             Err(failure) => {
                 eprintln!("vpnt-tunneld: admission ended: {}", failure.cause);
                 if cancel.is_cancelled() {
+                    let attempt = attempt;
                     let mut session = Session {
                         launcher: self,
                         attempt,
@@ -1190,8 +1206,8 @@ fn wait_event(
 fn wait_setup_reply(
     channel: &mut AuthenticatedChannel,
     cancel: &SetupCancellation,
+    deadline: Instant,
 ) -> io::Result<Reply> {
-    let deadline = Instant::now() + ESTABLISHED_TIMEOUT;
     let budget = Budget::until(deadline, Some(cancel.flag()))?;
     loop {
         let wait = budget.poll_timeout()?;
@@ -1435,6 +1451,8 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
             return self.state;
         }
         self.state = State::Stopping;
+        // Close the descriptors first, then tear down before anything touches
+        // the network.
         self.peer.take();
         self.state = if self
             .launcher
