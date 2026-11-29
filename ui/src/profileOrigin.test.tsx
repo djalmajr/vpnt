@@ -1279,9 +1279,22 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       close.focus();
       await click(close);
       expect(document.querySelector(".notice-dismiss")).toBeNull();
+      // The closed notice renders the card as off: neutral text, muted dot.
       expect(document.querySelector(".card-state")?.textContent).toContain(
-        t(locale, `state.${state}`),
+        t(locale, "state.off"),
       );
+      const dotColor =
+        document.querySelector(".card-state .dot")?.parentElement;
+      expect(dotColor?.className).toBe("muted");
+      // The close goes to the app, carrying the identity of the notice.
+      const dismiss = commands.find((command) => command.type === "dismiss");
+      expect(dismiss).toEqual({
+        type: "dismiss",
+        id: vpn.profile.id,
+        state,
+        log_len: 1,
+        last_timestamp: 1,
+      });
       expect(document.activeElement).toBe(
         document.querySelector(".vpn-card .switch"),
       );

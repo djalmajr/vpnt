@@ -1,6 +1,7 @@
 /// Product name shown in the window title and the tray tooltip.
 const PRODUCT_NAME: &str = "VPN Tray";
 
+mod dismissed;
 mod edit_menu;
 mod icon;
 mod login_item;
@@ -16,7 +17,7 @@ use crate::{
     model::Snapshot,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tao::{
@@ -123,6 +124,12 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Cursor at the last open, and the height the web UI last asked for.
     let mut anchor = None;
     let mut height = placement::DEFAULT_HEIGHT;
+    // The newest authoritative snapshot, for the dismiss path that re-applies
+    // the icon before the next reply arrives.
+    let mut last_snapshot: Option<Snapshot> = None;
+    // Notices the owner closed, keyed by profile id, each with the identity of
+    // the notice the app recorded as closed.
+    let mut dismissed_notices: HashMap<String, dismissed::Dismissed> = HashMap::new();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -201,6 +208,30 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         height = requested;
                         reposition(&window, anchor, height);
                     }
+                    if let Command::Dismiss {
+                        id,
+                        state,
+                        log_len,
+                        last_timestamp,
+                    } = &request.command
+                    {
+                        // The close is recorded here (and the command then
+                        // follows to the actor, like resize), so the tray
+                        // follows the notice the webview closed.
+                        dismissed::record(
+                            &mut dismissed_notices,
+                            id,
+                            *state,
+                            *log_len,
+                            *last_timestamp,
+                        );
+                        show_icon(
+                            &mut icons,
+                            last_snapshot.as_ref(),
+                            false,
+                            &dismissed_notices,
+                        );
+                    }
                     let id = request.id.clone();
                     let metadata = metadata_request(&request.command);
                     if metadata && let Ok(mut pending) = pending_metadata.lock() {
@@ -215,7 +246,12 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         // A failed metadata request proves nothing about the tunnel.
                         if !metadata {
                             // A failed request is never a verified tunnel.
-                            show_icon(&mut icons, reply.snapshot.as_ref(), reply.error.is_some());
+                            show_icon(
+                                &mut icons,
+                                reply.snapshot.as_ref(),
+                                reply.error.is_some(),
+                                &dismissed_notices,
+                            );
                         }
                         if let Ok(json) = serde_json::to_string(&reply) {
                             let _ =
@@ -226,8 +262,19 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // The tray follows the same reply the webview receives, before
-                // it is serialized.
-                show_icon(&mut icons, reply.snapshot.as_ref(), reply.error.is_some());
+                // it is serialized. The snapshot is kept so a dismiss can
+                // re-apply the icon before the next reply, and the closed
+                // notices are pruned against it.
+                if let Some(snapshot) = &reply.snapshot {
+                    last_snapshot = Some(snapshot.clone());
+                    dismissed::prune(&mut dismissed_notices, snapshot);
+                }
+                show_icon(
+                    &mut icons,
+                    reply.snapshot.as_ref(),
+                    reply.error.is_some(),
+                    &dismissed_notices,
+                );
                 if let Ok(json) = serde_json::to_string(&reply) {
                     let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
                 }
@@ -291,11 +338,16 @@ fn create_tray(icons: &mut Option<icon::Controller>) -> Result<(), String> {
 
 /// Applies the reply's icon, reporting a symbol AppKit cannot resolve instead of
 /// keeping a stale reading silently.
-fn show_icon(icons: &mut Option<icon::Controller>, snapshot: Option<&Snapshot>, error: bool) {
+fn show_icon(
+    icons: &mut Option<icon::Controller>,
+    snapshot: Option<&Snapshot>,
+    error: bool,
+    dismissed: &HashMap<String, dismissed::Dismissed>,
+) {
     let Some(controller) = icons else {
         return;
     };
-    if let Err(error) = controller.show(snapshot, error) {
+    if let Err(error) = controller.show(snapshot, error, dismissed) {
         eprintln!("Could not update tray icon: {error}");
     }
 }
@@ -335,7 +387,7 @@ mod tests {
         snapshot.vpns.truncate(1);
         snapshot.vpns[0].profile.kind = VpnKind::Ssl;
         snapshot.vpns[0].state = ConnectionState::Connected;
-        let prior = icon::icon_for(Some(&snapshot), false);
+        let prior = icon::icon_for(Some(&snapshot), false, &std::collections::HashMap::new());
         assert_eq!(prior, icon::Icon::Ssl);
 
         // The real actor answers a listing the webview asks for.
@@ -372,7 +424,11 @@ mod tests {
         assert!(failed.snapshot.is_none());
         // The selector this reply skips would have moved the icon.
         assert_eq!(
-            icon::icon_for(failed.snapshot.as_ref(), failed.error.is_some()),
+            icon::icon_for(
+                failed.snapshot.as_ref(),
+                failed.error.is_some(),
+                &std::collections::HashMap::new()
+            ),
             icon::Icon::Warning
         );
         assert!(matches!(
@@ -394,7 +450,11 @@ mod tests {
         };
         pending.lock().unwrap().insert("listing-ok".into());
         assert_eq!(
-            icon::icon_for(listed.snapshot.as_ref(), listed.error.is_some()),
+            icon::icon_for(
+                listed.snapshot.as_ref(),
+                listed.error.is_some(),
+                &std::collections::HashMap::new()
+            ),
             icon::Icon::Open
         );
         assert!(matches!(
@@ -411,7 +471,11 @@ mod tests {
             panic!("a snapshot reply must move the tray");
         };
         assert_eq!(
-            icon::icon_for(reply.snapshot.as_ref(), reply.error.is_some()),
+            icon::icon_for(
+                reply.snapshot.as_ref(),
+                reply.error.is_some(),
+                &std::collections::HashMap::new()
+            ),
             prior
         );
         drop(application);

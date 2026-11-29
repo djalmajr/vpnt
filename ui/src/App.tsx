@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "./bridge";
 import {
   ComponentDialog,
   ComponentStatus,
@@ -64,6 +65,19 @@ export function App() {
   const installBusy = !!installAttempt || !!snapshot?.componentOperation;
   const installBlocked = snapshot ? componentBlocked(snapshot) : false;
   const updating = installAttempt?.updating ?? snapshot?.helper === "outdated";
+  // The Linux lease notice names a single other IPsec/SSL VPN provably
+  // connected; any other shape of snapshot proves nothing and leaves the
+  // generic notice in place.
+  const otherConnectedName = (selfId: string): string | undefined => {
+    if (!snapshot) return undefined;
+    const others = snapshot.vpns.filter(
+      (vpn) =>
+        vpn.profile.id !== selfId &&
+        vpn.profile.kind !== "ovpn" &&
+        vpn.state === "connected",
+    );
+    return others.length === 1 ? others[0].profile.name : undefined;
+  };
   const [navigationGuard, registerNavigationGuard] =
     useState<NavigationGuard>();
   const navigate: Navigate = useCallback(
@@ -162,6 +176,7 @@ export function App() {
                     <VpnCard
                       key={vpn.profile.id}
                       vpn={vpn}
+                      otherConnectedName={otherConnectedName(vpn.profile.id)}
                       dismissed={
                         dismissedNotices[vpn.profile.id]?.identity ===
                         JSON.stringify([
@@ -170,7 +185,7 @@ export function App() {
                           vpn.log.length,
                         ])
                       }
-                      dismiss={() =>
+                      dismiss={() => {
                         setDismissedNotices((previous) => ({
                           ...previous,
                           [vpn.profile.id]: {
@@ -181,8 +196,17 @@ export function App() {
                               vpn.log.length,
                             ]),
                           },
-                        }))
-                      }
+                        }));
+                        // The app keeps the close so the tray stops alerting;
+                        // the panel card follows the local state either way.
+                        void invoke({
+                          type: "dismiss",
+                          id: vpn.profile.id,
+                          state: vpn.state,
+                          log_len: vpn.log.length,
+                          last_timestamp: vpn.log.at(-1)?.timestamp ?? null,
+                        }).catch(() => {});
+                      }}
                       t={t}
                       run={run}
                       navigate={navigate}

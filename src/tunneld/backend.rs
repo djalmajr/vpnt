@@ -9,7 +9,7 @@ use super::{
         UnitIdentity, Writer,
     },
     instance_protocol::{Order, Reply, Start, encode_credentials},
-    network::{Network, Receipt, SetupCancellation, parse_cidr, valid_generation},
+    network::{Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation},
     policy::{Entry, MAX_IPSEC_ROUTES},
     protocol::{
         self, CidrV4, Credentials, ErrorCode, FortinetRequest, Prepare, ProbeBinding, State,
@@ -277,6 +277,15 @@ fn setup_wait_failure(error: &io::Error, delivered: &fortinet_network::Delivered
     failure
 }
 
+/// A typed network refusal becomes the fixed category; every other error
+/// keeps the existing io projection (Timeout, otherwise Backend).
+fn fortinet_failure(step: &str, error: &io::Error) -> Failure {
+    if route_refusal(error).is_some() {
+        return Failure::new(ErrorCode::FortinetRouteConflict, format!("{step}: {error}"));
+    }
+    Failure::io(step, error)
+}
+
 /// What an attempt ended with, in the codes the writer's clients know.
 fn fatal_code(fatal: &fortinet_network::Fatal) -> ErrorCode {
     use fortinet_instance::Failure as Reported;
@@ -342,7 +351,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             Failure::new(ErrorCode::Busy, "pending generation cleanup is unproven")
         })?;
         if present && (!recovered || tunnels_present()?) {
-            return Err(Failure::new(ErrorCode::Busy, "a tunnel lease is present"));
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
         }
         cancel
             .check()
@@ -377,7 +389,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 let receipt = self
                     .fortinet
                     .plan(&guard, &attempt.generation, setup.remote, &setup.grant)
-                    .map_err(|e| Failure::io("network admission", &e))?;
+                    .map_err(|e| fortinet_failure("network admission", &e))?;
                 cancel.check().map_err(|e| Failure::io("lease setup", &e))?;
                 receipt
                     .save(&directory, &guard)
@@ -643,7 +655,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         };
         self.fortinet
             .apply(&guard, directory, receipt, &delivered, &scope, cancel)
-            .map_err(|e| Failure::io("configure PPP network", &e))?;
+            .map_err(|e| fortinet_failure("configure PPP network", &e))?;
         if attempt.managed_cleanup {
             self.fortinet
                 .mark_probe_link(&guard, directory, receipt, cancel)
@@ -732,9 +744,13 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         // An unreadable cleanup record cannot establish a staged plan.
         // Still clean a valid network receipt and surface the read error
         // when publishing the cleanup result.
+        // The no-lease staged retirement is reserved to a receipt that is
+        // provably the plan itself; a partial receipt with effect signals
+        // follows the existing teardown and only gains `complete` after proof.
         let staged = (ipsec.is_some() || fortinet.is_some())
             && cleanup.is_some_and(|store| store.preparing_network(generation).unwrap_or(false))
-            && !self.recovery_lease_present(guard, generation)?;
+            && !self.recovery_lease_present(guard, generation)?
+            && pre_effect_receipt(&ipsec, &fortinet);
         match (ipsec, fortinet) {
             (Some(mut receipt), None) => {
                 if !receipt.complete {
@@ -1126,6 +1142,20 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 })
             }
         }
+    }
+}
+
+/// A loaded receipt qualifies for the no-lease staged retirement only when
+/// it is the plan that precedes the first effect, never a partial receipt
+/// with effect signals.
+fn pre_effect_receipt(
+    ipsec: &Option<Receipt>,
+    fortinet: &Option<fortinet_network::Receipt>,
+) -> bool {
+    match (ipsec, fortinet) {
+        (Some(receipt), None) => receipt.pre_effect_plan(),
+        (None, Some(receipt)) => receipt.pre_effect_plan(),
+        _ => false,
     }
 }
 
@@ -2009,7 +2039,10 @@ mod tests {
             .register("other-tunnel")
             .unwrap();
         let launcher = harness.launcher(false);
-        assert_eq!(refused(launcher.launch(Backend::Ipsec)), ErrorCode::Busy);
+        assert_eq!(
+            refused(launcher.launch(Backend::Ipsec)),
+            ErrorCode::TunnelLeasePresent
+        );
         harness.assert_no_effect(&["other-tunnel"]);
     }
 
@@ -2151,7 +2184,10 @@ mod tests {
         );
         let generation = generation_of(&started_unit(&harness.log).unwrap());
         assert_eq!(harness.leases(), [generation.as_str()]);
-        assert_eq!(refused(launcher.launch(Backend::Ipsec)), ErrorCode::Busy);
+        assert_eq!(
+            refused(launcher.launch(Backend::Ipsec)),
+            ErrorCode::TunnelLeasePresent
+        );
     }
 
     #[test]
@@ -2850,6 +2886,61 @@ mod tests {
         }
 
         #[test]
+        fn a_typed_refusal_is_the_fixed_category_and_a_generic_error_stays_generic() {
+            use crate::tunneld::network::collision;
+            // Same text, one typed and one not: only the typed cause is classifiable.
+            let typed = collision(16, Some("wlan-fixture"));
+            let generic = io::Error::new(io::ErrorKind::InvalidData, typed.to_string());
+            assert_eq!(
+                fortinet_failure("network admission", &typed).code,
+                ErrorCode::FortinetRouteConflict
+            );
+            assert_eq!(
+                fortinet_failure("network admission", &generic).code,
+                ErrorCode::Backend
+            );
+            // A timeout outside the typed family keeps the timeout code.
+            let timeout = io::Error::new(io::ErrorKind::TimedOut, "egress changed");
+            assert_eq!(
+                fortinet_failure("configure PPP network", &timeout).code,
+                ErrorCode::Timeout
+            );
+            // The typed cause carries the effect-side message unchanged.
+            assert_eq!(
+                fortinet_failure("network admission", &typed).cause,
+                format!("network admission: {typed}")
+            );
+        }
+
+        #[test]
+        fn a_route_refusal_reaches_the_client_as_the_fixed_category() {
+            if !namespaced_in(
+                "a_route_refusal_reaches_the_client_as_the_fixed_category",
+                "tests::fortinet_tests",
+            ) {
+                return;
+            }
+            let rig = Rig::new();
+            // A non-connected main-table route overlaps the accepted route.
+            rig.kernel.lock().unwrap().foreign.push(serde_json::json!({
+                "dst": "10.20.1.0/24", "dev": "wlan-fixture", "type": "unicast",
+                "table": "main", "protocol": "dhcp", "scope": "global",
+                "gateway": "192.0.2.1"
+            }));
+            rig.instance(Script::Ready(standard_events()));
+            let launcher = rig.launcher(false);
+            assert_eq!(
+                rig.launch(&launcher, &policy(&[])).err(),
+                Some(ErrorCode::FortinetRouteConflict)
+            );
+            assert!(rig.harness.leases().is_empty());
+            assert!(rig.routes().is_empty());
+            let unit = started_unit(&rig.harness.log).unwrap();
+            assert!(rig.harness.log().contains(&format!("stop -- {unit}")));
+            assert_reverted_after_stop(&rig, &unit);
+        }
+
+        #[test]
         fn the_death_of_the_instance_is_cleaned_by_the_receipt() {
             if !namespaced_in(
                 "the_death_of_the_instance_is_cleaned_by_the_receipt",
@@ -2944,7 +3035,7 @@ mod tests {
             let launcher = rig.launcher(false);
             assert_eq!(
                 rig.launch(&launcher, &policy(&[])).err(),
-                Some(ErrorCode::Busy)
+                Some(ErrorCode::TunnelLeasePresent)
             );
             assert!(rig.harness.log().is_empty());
             assert_eq!(rig.harness.leases(), ["0123456789abcdef0123456789abcdef"]);
@@ -4060,6 +4151,166 @@ mod tests {
         }
 
         #[test]
+        fn v2_recovery_tears_down_a_receipt_that_carries_an_effect_signal() {
+            use crate::tunneld::{fortinet_network::fixture, protocol::CleanupState};
+            use serde_json::{Value, json};
+
+            // One persisted effect signal with everything else plan-shaped.
+            // Less-obvious markers exercise the predicate too, always on valid
+            // receipts.
+            type Marker = (&'static str, fn(&mut Value));
+            let markers = |backend: Backend| -> Vec<Marker> {
+                match backend {
+                    Backend::Ipsec => vec![
+                        ("vip", |plan| {
+                            plan["vip"] = json!("10.20.0.2");
+                        }),
+                        ("creating", |plan| {
+                            plan["creating"] = json!(true);
+                        }),
+                        ("ifindex", |plan| {
+                            plan["ifindex"] = json!(7);
+                        }),
+                        ("routes_intended", |plan| {
+                            let routes = plan["routes"].as_array().map(|routes| routes.len());
+                            assert!(
+                                routes.is_some_and(|len| len >= 1),
+                                "fixture plan must carry a route"
+                            );
+                            plan["routes_intended"] = json!(1);
+                        }),
+                        ("address_intended", |plan| {
+                            // Validation requires a vip with address intent.
+                            plan["vip"] = json!("10.20.0.2");
+                            plan["address_intended"] = json!(true);
+                        }),
+                        ("confirmed", |plan| {
+                            plan["confirmed"] = json!(true);
+                        }),
+                    ],
+                    Backend::Fortinet => vec![
+                        ("ifindex", |plan| {
+                            plan["ifindex"] = json!(9);
+                        }),
+                        ("local", |plan| {
+                            plan["local"] = json!("10.99.0.2");
+                        }),
+                        ("peer", |plan| {
+                            plan["peer"] = json!("169.254.2.1");
+                        }),
+                        ("routes", |plan| {
+                            plan["routes"] = json!([{"network": "10.99.1.0", "prefix": 24}]);
+                        }),
+                        ("dns", |plan| {
+                            plan["dns"] = json!({
+                                "servers": ["10.99.1.1"],
+                                "domains": ["example.test"],
+                            });
+                        }),
+                        ("refused_routes", |plan| {
+                            plan["refused_routes"] = json!(1);
+                        }),
+                        ("refused_dns", |plan| {
+                            plan["refused_dns"] = json!(1);
+                        }),
+                        ("confirmed", |plan| {
+                            plan["confirmed"] = json!(true);
+                        }),
+                        ("probe_marked", |plan| {
+                            // Validation requires confirmation and identity too.
+                            plan["ifindex"] = json!(9);
+                            plan["confirmed"] = json!(true);
+                            plan["probe_marked"] = json!(true);
+                        }),
+                    ],
+                }
+            };
+
+            for backend in [Backend::Ipsec, Backend::Fortinet] {
+                let LaunchSnapshot {
+                    id,
+                    phase: bytes,
+                    plan,
+                    ..
+                } = snapshot_launch(backend, false);
+                let mut cleanup: Value = serde_json::from_slice(&bytes).unwrap();
+                cleanup["phase"] = json!("preparing_network");
+                let plan_bytes = plan.expect("captured plan");
+                let receipt_name = network_receipt_name(backend);
+
+                for (name, marker) in markers(backend) {
+                    let mut plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
+                    marker(&mut plan);
+                    let restarted = Harness::new();
+                    let reopened = Store::open(&restarted.runtime).unwrap();
+                    let mut launcher = restarted.launcher(false);
+                    launcher.xfrm = fake_network(restarted.runtime.clone(), Arc::default());
+                    launcher.fortinet =
+                        fixture::network(Arc::default(), Some(restarted.runtime.clone()));
+                    restore_receipt(
+                        &restarted.runtime.join("tunneld-cleanup").join(id.as_str()),
+                        &serde_json::to_vec(&cleanup).unwrap(),
+                    );
+                    let directory = launcher.create_directory(id.as_str()).unwrap();
+                    restore_receipt(
+                        &directory.join(receipt_name),
+                        &serde_json::to_vec(&plan).unwrap(),
+                    );
+
+                    // The teardown cannot prove cleanup: the provider's stop
+                    // fails and the unconfirmed receipt must not be promoted.
+                    restarted.flag("fail-stop", true);
+                    let error = launcher.recover_with(Some(&reopened)).unwrap_err();
+                    assert!(!error.to_string().is_empty(), "{name}: {backend:?}");
+                    assert!(
+                        restarted
+                            .log()
+                            .iter()
+                            .any(|line| line.starts_with("stop -- ")),
+                        "{name}: teardown was never attempted: {:?}",
+                        restarted.log(),
+                    );
+                    let receipt: Value =
+                        serde_json::from_slice(&fs::read(directory.join(receipt_name)).unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        receipt["complete"], false,
+                        "{name}: receipt completed despite the failed stop",
+                    );
+                    assert_eq!(
+                        reopened.status(1000, &id),
+                        CleanupState::Pending,
+                        "{name}: phase moved despite the failed stop",
+                    );
+                    assert!(restarted.leases().is_empty());
+
+                    // The proof becomes available: the same recovery completes,
+                    // and a third pass is a no-op.
+                    restarted.flag("fail-stop", false);
+                    launcher.recover_with(Some(&reopened)).unwrap();
+                    let receipt: Value =
+                        serde_json::from_slice(&fs::read(directory.join(receipt_name)).unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        receipt["complete"], true,
+                        "{name}: teardown did not complete",
+                    );
+                    assert_eq!(reopened.status(1000, &id), CleanupState::Stopped);
+                    assert!(restarted.leases().is_empty());
+                    let log_lines = restarted.log().len();
+                    assert!(
+                        log_lines >= 2,
+                        "{name}: expected a stop and a revert: {:?}",
+                        restarted.log(),
+                    );
+                    launcher.recover_with(Some(&reopened)).unwrap();
+                    assert_eq!(restarted.log().len(), log_lines, "{name}");
+                    assert_eq!(reopened.status(1000, &id), CleanupState::Stopped);
+                }
+            }
+        }
+
+        #[test]
         fn recovery_only_confirms_an_empty_preparation_not_an_orphaned_pending() {
             use crate::tunneld::protocol::CleanupState;
             let harness = Harness::new();
@@ -4764,17 +5015,16 @@ mod tests {
             launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
             thread::scope(|scope| {
                 let connect = || UnixStream::pair().unwrap();
-                let busy = || {
+                let busy = |expected: ErrorCode| {
                     let (mut client, stream) = connect();
                     let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
                     client_prepare(&mut client);
                     client_credentials(&mut client);
-                    assert!(matches!(
-                        response(&client),
-                        Response::Error {
-                            code: ErrorCode::Busy
-                        }
-                    ));
+                    let reply = response(&client);
+                    assert!(
+                        matches!(reply, Response::Error { code } if code == expected),
+                        "{reply:?}"
+                    );
                     worker.join().unwrap().unwrap();
                 };
                 let (mut first, stream) = connect();
@@ -4784,14 +5034,14 @@ mod tests {
                 command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
                 let original = harness.leases();
                 let live_log = harness.log();
-                busy();
+                busy(ErrorCode::TunnelLeasePresent);
                 assert_eq!(harness.leases(), original);
                 assert_eq!(harness.log(), live_log);
 
                 kernel.lock().unwrap().leftover_state = true;
                 command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
                 assert!(first_process.0.wait().unwrap().success());
-                busy();
+                busy(ErrorCode::Busy);
                 assert_eq!(harness.leases(), original);
                 kernel.lock().unwrap().leftover_state = false;
 

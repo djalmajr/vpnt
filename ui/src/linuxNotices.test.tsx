@@ -1,0 +1,277 @@
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { act, createElement } from "react";
+import type { Root } from "react-dom/client";
+import type { Command, Snapshot, VpnView } from "./model";
+import { defaultPreferences } from "./settings";
+
+/* Mounts the real App to prove the two sides of the Linux notices: that the
+   panel computes the one other IPsec/SSL VPN that provably proves identity,
+   and that the card renders the specific notice. Locale is pt-BR and en-US,
+   identity cases are absent, ambiguous, transitioning and OVPN. A dismissed
+   notice hides, reads off, and comes back when the failure identity changes. */
+
+const scope = globalThis as typeof globalThis & {
+  IS_REACT_ACT_ENVIRONMENT?: boolean;
+};
+const globals = new Map(
+  Reflect.ownKeys(globalThis).map((key) => [
+    key,
+    Reflect.getOwnPropertyDescriptor(globalThis, key),
+  ]),
+);
+let createRoot: typeof import("react-dom/client").createRoot;
+// Imported after the DOM is registered so the module graph sees the document.
+let App: typeof import("./App").App;
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+let currentSnapshot: Snapshot;
+let commands: Command[] = [];
+const originalFetch = globalThis.fetch;
+
+const dropped: VpnView = {
+  profile: {
+    id: "dropped-fixture",
+    name: "Dropped VPN",
+    kind: "ipsec",
+    gateway: "vpn.example.test",
+    username: "fixture",
+    networks: [],
+    port: 500,
+    certificate: "",
+    probeHost: "192.0.2.1",
+    probePort: 8443,
+    probeMethod: "tcp",
+  },
+  state: "dropped",
+  cleaning: false,
+  cleanupVerifying: false,
+  hasPassword: true,
+  hasPsk: true,
+  log: [],
+  failure: { code: "tunnel_lease_present", step: "tunnel" },
+};
+
+function other(
+  id: string,
+  name: string,
+  state: VpnView["state"],
+  kind: VpnView["profile"]["kind"] = "ssl",
+): VpnView {
+  return {
+    profile: { ...dropped.profile, id, name, kind },
+    state,
+    cleaning: false,
+    cleanupVerifying: false,
+    hasPassword: true,
+    hasPsk: false,
+    log: [],
+  };
+}
+
+function snapshotWith(vpns: VpnView[]): Snapshot {
+  return {
+    version: "0.1.0",
+    demo: false,
+    helper: "installed",
+    preferences: defaultPreferences,
+    vpns,
+  };
+}
+
+beforeAll(async () => {
+  GlobalRegistrator.register({ url: "http://localhost/" });
+  scope.IS_REACT_ACT_ENVIRONMENT = true;
+  ({ createRoot } = await import("react-dom/client"));
+  ({ App } = await import("./App"));
+});
+
+afterEach(async () => {
+  try {
+    if (root) await act(async () => root?.unmount());
+  } finally {
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    globalThis.fetch = originalFetch;
+    localStorage.clear();
+  }
+});
+
+afterAll(async () => {
+  try {
+    await GlobalRegistrator.unregister();
+  } finally {
+    for (const key of Reflect.ownKeys(globalThis)) {
+      if (!globals.has(key)) Reflect.deleteProperty(globalThis, key);
+    }
+    for (const [key, descriptor] of globals) {
+      if (descriptor) Reflect.defineProperty(globalThis, key, descriptor);
+    }
+  }
+});
+
+async function mount(
+  locale: "pt-BR" | "en-US",
+  vpns: VpnView[],
+): Promise<void> {
+  if (root) {
+    await act(async () => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+  }
+  commands = [];
+  currentSnapshot = snapshotWith(vpns);
+  localStorage.setItem(
+    "vpnt.preferences.v1",
+    JSON.stringify({ locale, theme: "light" }),
+  );
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const request = JSON.parse(String(init?.body)) as {
+      id: string;
+      command: Command;
+    };
+    commands.push(request.command);
+    return Response.json({ id: request.id, snapshot: currentSnapshot });
+  }) as typeof fetch;
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => root?.render(createElement(App)));
+}
+
+function noticeText(): string {
+  return document.querySelector(".vpn-card .notice")?.textContent ?? "";
+}
+
+test("en-US: the one connected IPsec/SSL profile is named", async () => {
+  await mount("en-US", [dropped, other("other-1", "Alpha VPN", "connected")]);
+  expect(noticeText()).toContain("Alpha VPN is connected");
+  expect(noticeText()).not.toContain("Another tunnel holds the reservation");
+});
+
+test("en-US: two connected IPsec/SSL profiles stay generic", async () => {
+  await mount("en-US", [
+    dropped,
+    other("other-1", "Alpha VPN", "connected"),
+    other("other-2", "Beta VPN", "connected", "ipsec"),
+  ]);
+  expect(noticeText()).toContain("Another tunnel holds the reservation");
+});
+
+test("en-US: transitioning and OVPN others stay generic", async () => {
+  await mount("en-US", [dropped, other("other-1", "Alpha VPN", "connecting")]);
+  expect(noticeText()).toContain("Another tunnel holds the reservation");
+  await mount("en-US", [
+    dropped,
+    other("other-1", "Alpha VPN", "connected", "ovpn"),
+  ]);
+  expect(noticeText()).toContain("Another tunnel holds the reservation");
+});
+
+test("en-US: no other connected profile is generic", async () => {
+  await mount("en-US", [dropped]);
+  expect(noticeText()).toContain("Another tunnel holds the reservation");
+});
+
+test("pt-BR: the one connected IPsec/SSL profile is named and the generic notice is in Portuguese", async () => {
+  await mount("pt-BR", [dropped, other("other-1", "Alpha VPN", "connected")]);
+  expect(noticeText()).toContain("Alpha VPN");
+  expect(noticeText()).toContain("A VPN Alpha VPN está ligada");
+  expect(noticeText()).not.toContain("Outro túnel já ocupa a reserva");
+  await mount("pt-BR", [dropped]);
+  expect(noticeText()).toContain("Outro túnel já ocupa a reserva");
+});
+
+test("the notice identity updates when the snapshot changes", async () => {
+  await mount("en-US", [dropped]);
+  expect(noticeText()).toContain("Another tunnel holds the reservation");
+  // A fresh snapshot that adds one other connected VPN must identify it.
+  currentSnapshot = snapshotWith([
+    dropped,
+    other("other-1", "Gamma VPN", "connected"),
+  ]);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  });
+  expect(noticeText()).toContain("Gamma VPN is connected");
+  expect(noticeText()).not.toContain("Another tunnel holds the reservation");
+});
+
+test("the dropped card keeps its notice with a new snapshot while cleaning", async () => {
+  await mount("en-US", [
+    { ...dropped, cleaning: true },
+    other("other-1", "Alpha VPN", "connected"),
+  ]);
+  expect(noticeText()).toContain("Alpha VPN is connected");
+  expect(noticeText()).toContain("Cleaning up the previous attempt");
+});
+
+test("en-US: dismissing a typed notice hides it and the card reads off", async () => {
+  await mount("en-US", [dropped, other("other-1", "Alpha VPN", "connected")]);
+  const close = document.querySelector<HTMLButtonElement>(
+    ".vpn-card .notice-dismiss",
+  );
+  expect(close).not.toBeNull();
+  expect(noticeText()).toContain("Alpha VPN is connected");
+  await act(async () => close?.click());
+  // The Notice stays hidden; only the switch and the chevron remain.
+  expect(document.querySelector(".vpn-card .notice")).toBeNull();
+  expect(document.querySelector(".vpn-card .notice-dismiss")).toBeNull();
+  const switchButton =
+    document.querySelector<HTMLButtonElement>(".vpn-card .switch");
+  if (!switchButton) throw new Error("switch missing");
+  expect(document.activeElement).toBe(switchButton);
+  // The visible line and the accessible name of the switch agree: off, muted.
+  const line = document.querySelector(".vpn-card .card-state");
+  expect(line?.textContent).toContain("Disconnected");
+  expect(line?.textContent).not.toContain("Connection dropped");
+  expect(
+    document.querySelector(".vpn-card .card-state .dot")?.parentElement
+      ?.className,
+  ).toBe("muted");
+  expect(switchButton.getAttribute("aria-label")).toBe(
+    `${dropped.profile.name}: Disconnected`,
+  );
+  expect(switchButton.getAttribute("aria-pressed")).toBe("false");
+  // The app keeps the close, carrying the identity of the dismissed notice.
+  const dismiss = commands.find((command) => command.type === "dismiss");
+  expect(dismiss).toEqual({
+    type: "dismiss",
+    id: dropped.profile.id,
+    state: "dropped",
+    log_len: 0,
+    last_timestamp: null,
+  });
+});
+
+test("en-US: the dismissed typed notice reappears when the failure identity changes", async () => {
+  await mount("en-US", [
+    { ...dropped, log: [{ state: "dropped", timestamp: 1 }] },
+    other("other-1", "Alpha VPN", "connected"),
+  ]);
+  const close = document.querySelector<HTMLButtonElement>(
+    ".vpn-card .notice-dismiss",
+  );
+  expect(close).not.toBeNull();
+  await act(async () => close?.click());
+  expect(document.querySelector(".vpn-card .notice")).toBeNull();
+  // A new log entry is a real transition: the dismissed notice returns with
+  // the current identity, not a stale copy of the dismissed one.
+  currentSnapshot = snapshotWith([
+    {
+      ...dropped,
+      log: [
+        { state: "dropped", timestamp: 1 },
+        { state: "dropped", timestamp: 2 },
+      ],
+    },
+    other("other-1", "Alpha VPN", "connected"),
+  ]);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  });
+  expect(noticeText()).toContain("Alpha VPN is connected");
+  expect(document.querySelector(".vpn-card .notice-dismiss")).not.toBeNull();
+});
