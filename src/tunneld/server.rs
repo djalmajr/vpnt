@@ -844,7 +844,6 @@ fn dialogue_v2_with_budget(
             let fallback_left = fallback_due.saturating_duration_since(now);
             let timeout = poll_timeout(session.proof_pending(), idle_left, fallback_left);
             let result = poll_session(Some(stream), &*session, timeout, None)?;
-            let now = Instant::now();
             // A backend end ends the session immediately, with any queued
             // command discarded as before.
             if result.ended {
@@ -927,6 +926,11 @@ fn dialogue_v2_with_budget(
                     }
                 }
             }
+            // The private descriptors are judged from the instant the client
+            // was actually serviced, never from the pre-command snapshot: the
+            // clock is re-taken here and reused for the observation, the
+            // completion and the tick.
+            let now = Instant::now();
             // Only then observation: an already-pending wake keeps its queue.
             if result.observer_ready || result.observer_bad {
                 if session.process_observer_wake(now, result.observer_bad) {
@@ -2584,6 +2588,8 @@ mod cadence_fixture_tests {
         launches: AtomicUsize,
         launches_at_completion: AtomicUsize,
         stops: AtomicUsize,
+        state_read_at: Mutex<Option<Instant>>,
+        first_observation: Mutex<Option<(Instant, bool)>>,
     }
 
     impl DialogueCounters {
@@ -2594,6 +2600,8 @@ mod cadence_fixture_tests {
                 launches: AtomicUsize::new(0),
                 launches_at_completion: AtomicUsize::new(0),
                 stops: AtomicUsize::new(0),
+                state_read_at: Mutex::new(None),
+                first_observation: Mutex::new(None),
             }
         }
     }
@@ -2657,6 +2665,9 @@ mod cadence_fixture_tests {
 
     impl Running for DialogueFake {
         fn state(&self) -> State {
+            // The command's state read is recorded as a monotonic observation:
+            // the witness compares it against the private processing instant.
+            *self.counters.state_read_at.lock().unwrap() = Some(Instant::now());
             self.state
         }
 
@@ -2689,7 +2700,13 @@ mod cadence_fixture_tests {
             Ok(true)
         }
 
-        fn process_observer_wake(&mut self, _now: Instant, _bad_revents: bool) -> bool {
+        fn process_observer_wake(&mut self, now: Instant, _bad_revents: bool) -> bool {
+            let command_seen = self.counters.state_read_at.lock().unwrap().is_some();
+            self.counters
+                .first_observation
+                .lock()
+                .unwrap()
+                .get_or_insert((now, command_seen));
             self.counters
                 .observer_processed
                 .fetch_add(1, Ordering::SeqCst);
@@ -2859,7 +2876,10 @@ mod cadence_fixture_tests {
     #[test]
     fn a_round_in_flight_makes_confirm_answer_a_typed_timeout_instead_of_network_ready() {
         let budget = Duration::from_secs(5);
-        let tick = Duration::from_millis(400);
+        // Larger than the idle window: the tick is not what this test tests,
+        // so a host pause at/outside the interval must not launch a round
+        // and break the fresh control.
+        let tick = Duration::from_secs(10);
         let root = test_root("v2-inflight");
         let store = Store::open(&root).unwrap();
         let record = store.reserve(1000).unwrap();
@@ -3021,6 +3041,13 @@ mod cadence_fixture_tests {
     /// Watch and completion ready in the same poll: the observer must be
     /// processed before the completion. Both bytes are queued before the
     /// dialogue starts.
+    ///
+    /// The Status command is queued in the same wake as the ready private
+    /// descriptors, so the real command state read has to happen before the
+    /// private processing of this poll: the fixture's monotonic witness
+    /// (the state read vs. the first observation callback and the completion
+    /// instant) discriminates the inversion. A Confirm would not — its guard
+    /// answers the same reply from the poll result alone.
     #[test]
     fn watch_and_completion_ready_in_one_poll_process_the_observer_first_in_v2() {
         let tick = Duration::from_millis(400);
@@ -3050,19 +3077,79 @@ mod cadence_fixture_tests {
                 false,
                 false,
             ));
-            let (worker, active_rx, _done_rx) =
-                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            // The barrier: the command, the watch byte and the completion
+            // byte are all queued before the worker enters the dialogue, so
+            // the first poll carries the command and both private wakes
+            // together.
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let worker_stream = stream.try_clone().unwrap();
+            let record_generation = record_ref.generation().clone();
+            let worker = scope.spawn(move || {
+                let deadline = Instant::now() + FRAME_TIMEOUT;
+                let mut decoder = ServerDecoder::new(worker_stream.try_clone().unwrap());
+                decoder.hello(deadline).unwrap();
+                decoder.prepare(deadline).unwrap();
+                decoder
+                    .acknowledge(Some(record_generation), deadline)
+                    .unwrap();
+                decoder.credentials(deadline).unwrap();
+                go_rx
+                    .recv_timeout(FRAME_TIMEOUT)
+                    .expect("the client must release the dialogue");
+                let _ = dialogue_v2_with_budget(
+                    &worker_stream,
+                    decoder,
+                    session,
+                    record_ref,
+                    budget,
+                    tick,
+                );
+            });
             v2_handshake_client(&mut client);
-            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            // The command must be queued with the descriptors before the first
+            // poll: the state read happens in this poll's wake.
+            client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+            go_tx.send(()).unwrap();
+            // The real Status is serviced: it answers NetworkReady.
+            let reply = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(reply, Response::NetworkReady { .. }),
+                "the Status command must answer NetworkReady, got {reply:?}"
+            );
+            // The witness: the state read is registered at the service, and
+            // the private processing must be posterior to it — the first
+            // observation callback and the completion instant both.
+            let state_read_at = counters
+                .state_read_at
+                .lock()
+                .unwrap()
+                .expect("the command's state read must be registered");
             let first = event_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
-            let second = event_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
             assert!(
                 matches!(first, DialogueEvent::ObserverProcessed),
                 "the observer must be processed before the completion, got {first:?}"
             );
+            let (observer_at, command_seen) = counters
+                .first_observation
+                .lock()
+                .unwrap()
+                .expect("the first observation callback must be recorded");
             assert!(
-                matches!(second, DialogueEvent::CompletionProcessed(_)),
-                "the completion must be processed after the observer, got {second:?}"
+                command_seen,
+                "the first observation callback must see the command's state read already registered"
+            );
+            assert!(
+                observer_at >= state_read_at,
+                "the first observation callback must be posterior to the command state read: {observer_at:?} >= {state_read_at:?}"
+            );
+            let second = event_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let processed_at = match second {
+                DialogueEvent::CompletionProcessed(at) => at,
+                event => panic!("expected a completion processing event, got {event:?}"),
+            };
+            assert!(
+                processed_at >= state_read_at,
+                "the private processing instant must be posterior to the command state read: {processed_at:?} >= {state_read_at:?}"
             );
             assert_eq!(counters.observer_processed.load(Ordering::SeqCst), 1);
             assert_eq!(counters.completion_processed.load(Ordering::SeqCst), 1);
