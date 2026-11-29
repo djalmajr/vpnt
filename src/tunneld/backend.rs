@@ -351,7 +351,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             Failure::new(ErrorCode::Busy, "pending generation cleanup is unproven")
         })?;
         if present && (!recovered || tunnels_present()?) {
-            return Err(Failure::new(ErrorCode::Busy, "a tunnel lease is present"));
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
         }
         cancel
             .check()
@@ -2018,7 +2021,10 @@ mod tests {
             .register("other-tunnel")
             .unwrap();
         let launcher = harness.launcher(false);
-        assert_eq!(refused(launcher.launch(Backend::Ipsec)), ErrorCode::Busy);
+        assert_eq!(
+            refused(launcher.launch(Backend::Ipsec)),
+            ErrorCode::TunnelLeasePresent
+        );
         harness.assert_no_effect(&["other-tunnel"]);
     }
 
@@ -2160,7 +2166,10 @@ mod tests {
         );
         let generation = generation_of(&started_unit(&harness.log).unwrap());
         assert_eq!(harness.leases(), [generation.as_str()]);
-        assert_eq!(refused(launcher.launch(Backend::Ipsec)), ErrorCode::Busy);
+        assert_eq!(
+            refused(launcher.launch(Backend::Ipsec)),
+            ErrorCode::TunnelLeasePresent
+        );
     }
 
     #[test]
@@ -3008,7 +3017,7 @@ mod tests {
             let launcher = rig.launcher(false);
             assert_eq!(
                 rig.launch(&launcher, &policy(&[])).err(),
-                Some(ErrorCode::Busy)
+                Some(ErrorCode::TunnelLeasePresent)
             );
             assert!(rig.harness.log().is_empty());
             assert_eq!(rig.harness.leases(), ["0123456789abcdef0123456789abcdef"]);
@@ -4828,17 +4837,16 @@ mod tests {
             launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
             thread::scope(|scope| {
                 let connect = || UnixStream::pair().unwrap();
-                let busy = || {
+                let busy = |expected: ErrorCode| {
                     let (mut client, stream) = connect();
                     let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
                     client_prepare(&mut client);
                     client_credentials(&mut client);
-                    assert!(matches!(
-                        response(&client),
-                        Response::Error {
-                            code: ErrorCode::Busy
-                        }
-                    ));
+                    let reply = response(&client);
+                    assert!(
+                        matches!(reply, Response::Error { code } if code == expected),
+                        "{reply:?}"
+                    );
                     worker.join().unwrap().unwrap();
                 };
                 let (mut first, stream) = connect();
@@ -4848,14 +4856,14 @@ mod tests {
                 command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
                 let original = harness.leases();
                 let live_log = harness.log();
-                busy();
+                busy(ErrorCode::TunnelLeasePresent);
                 assert_eq!(harness.leases(), original);
                 assert_eq!(harness.log(), live_log);
 
                 kernel.lock().unwrap().leftover_state = true;
                 command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
                 assert!(first_process.0.wait().unwrap().success());
-                busy();
+                busy(ErrorCode::Busy);
                 assert_eq!(harness.leases(), original);
                 kernel.lock().unwrap().leftover_state = false;
 
