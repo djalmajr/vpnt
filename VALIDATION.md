@@ -371,23 +371,24 @@ cobrem conexão, sonda ligada à geração, prazo de confirmação,
 - Publicação de evidência IPsec (`witness.json`) após `select_routes` aceito e
   antes de readquirir `NetworkGuard`; a evidência é construída e validada
   uma vez, retida na tentativa antes da escrita e publicada em seguida.
-  Recusa de escrita preserva a recusa de setup; o teardown reusa a evidência
-  retida. A evidência nunca promove ou muda a fase do recibo.
-- Consumo restrito no cleanup XFRM (raiz da fase de limpeza, fechamento e
-  recuperação): só evidência válida da mesma geração restringe as chaves
-  XFRM admitidas. O recibo durável é a autoridade: recibo posterior íntegro
-  governa com evidência consultada apenas para recibos pré-efeito (a prova
-  de publicação); ausência (recibos antigos) segue o caminho compatível;
-  leitura inválida ou contraditória, quando a recuperação depende da
-  evidência, preserva a lease.
+  A recusa da escrita impede os efeitos do estabelecimento. Após a parada
+  comprovada, o teardown usa a evidência retida. A confirmação da limpeza é
+  registrada no próprio recibo.
+- Cleanup XFRM de recibo pré-efeito sem VIP usa o VIP e os seletores da
+  evidência válida da mesma geração. O recibo durável posterior governa com
+  seus próprios dados. Recibos antigos sem evidência seguem o caminho
+  compatível. Se a recuperação depender da evidência, uma leitura inválida
+  ou contraditória preserva a lease.
 - Poda: nomes conhecidos `witness.json`/`witness.tmp` são removidos antes do
   recibo elegível; falha parcial preserva o recibo; nomes desconhecidos são
   ignorados; o caminho Fortinet mantém os predicados existentes.
-- Testes inertes (sem rede real, namespace, privilégio ou binário real):
-  publicação antes do primeiro efeito, retenção da prova em falha de
-  publicação, reconciliação só da geração correta, recibo posterior íntegro
-  com precedência sobre a evidência, preservação de lease em evidência
-  ambígua, ausência antiga e retry de poda.
+- Os testes de armazenamento e do cálculo de chaves cobrem publicação,
+  identidade de geração, seleção pela evidência e precedência do recibo
+  posterior. As fixtures do backend usam kernel simulado e namespaces
+  privados de usuário e montagem. Elas verificam a recusa de publicação
+  antes da instalação de rede, a limpeza após a parada, a preservação de
+  objetos independentes, a retirada da lease após a confirmação da limpeza,
+  a retenção de lease diante de evidência ambígua e a repetição da poda.
 
 ### Evidência de fixture (cliente real em loopback)
 
