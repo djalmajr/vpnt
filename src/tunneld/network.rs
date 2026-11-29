@@ -20,7 +20,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The witness module is owned by this slice only; the cleanup integration
+// slice consumes it in a later round.
+#[allow(dead_code)]
+#[path = "network/witness.rs"]
+pub(super) mod witness;
+
 pub(super) const RECEIPT: &str = "network.json";
+pub(super) const MAX_IPSEC_ROUTES: usize = 64;
 const MAX_REQID: u16 = 0x3fff;
 // iproute2 defaults to RTPROT_BOOT for the explicit routes added by netd.
 const PROTOCOL: &str = "boot";
@@ -2764,3 +2771,7 @@ pub(super) mod coexistence_tests {
         assert!(plan(standard_rules(), vec![], defaults("other-device")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "network/witness_tests.rs"]
+mod witness_tests;
