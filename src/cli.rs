@@ -94,11 +94,10 @@ pub fn parse(args: &[String]) -> Result<Options, &'static str> {
         if args.len() != 2 {
             return Err("Provide a loopback demo server port.");
         }
+        // 0 asks for an ephemeral port; explicit ports keep their current behavior.
         let port = args[1]
             .parse::<u16>()
-            .ok()
-            .filter(|port| *port > 0)
-            .ok_or("Invalid demo server port.")?;
+            .map_err(|_| "Invalid demo server port.")?;
         return Ok(Options::DemoServer { port });
     }
     if args.len() <= 2
@@ -252,6 +251,36 @@ mod tests {
                 "--dns-server",
                 "192.0.2.5",
             ],
+        ] {
+            assert!(parse_fixture(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_ephemeral_and_explicit_demo_server_ports() {
+        let Options::DemoServer { port: ephemeral } =
+            parse_fixture(&["--demo-server", "0"]).unwrap()
+        else {
+            panic!("expected demo-server options");
+        };
+        assert_eq!(ephemeral, 0);
+        let Options::DemoServer { port: explicit } =
+            parse_fixture(&["--demo-server", "4180"]).unwrap()
+        else {
+            panic!("expected demo-server options");
+        };
+        assert_eq!(explicit, 4180);
+    }
+
+    #[test]
+    fn rejects_invalid_demo_server_ports() {
+        for args in [
+            &["--demo-server", "not-a-port"][..],
+            &["--demo-server", "-1"][..],
+            &["--demo-server", "65536"][..],
+            &["--demo-server", "1.5"][..],
+            &["--demo-server"][..],
+            &["--demo-server", "4180", "extra"][..],
         ] {
             assert!(parse_fixture(args).is_err(), "{args:?}");
         }

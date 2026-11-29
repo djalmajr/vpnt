@@ -1114,6 +1114,21 @@ rejeição de JSON ambíguo, sobrevivência a UTF-8 inválido e uma resposta pos
 válida. Os testes de sessão exercitam tokens de geração, cancelamento, reconexão
 e classificação de resultados sem subprocessos de VPN.
 
+Semântica da porta 0 (VPT-23): `--demo-server 0` pede ao SO uma porta efêmera
+loopback; o processo filho liga o socket e só então imprime, em stdout, uma linha
+`vpnt demo: http://127.0.0.1:<porta vinculada>` derivada do endereço real
+vinculado (`Server::server_addr().to_ip()`), e esse endereço decide tanto o
+banner quanto a checagem de Host/Origin. As duas provas do teste `tests/preview.rs`
+ficam separadas: (1) prontidão — o filho imprime o banner, permanece vivo e é
+exercado pela fronteira HTTP (403/400/200) sobre a porta vinculada; (2) falha de
+bind — o filho recebe uma porta explícita mantida viva pela própria fixture, não
+imprime o banner, sai com status não-zero normal e reporta o erro de bind legível
+sob `LC_ALL=C`. A prova de falha é uma prova de falha limpa, não uma reprodução do
+erro histórico da janela de escolha de porta; nenhum recibo deste commit prova a
+causa exata de uma execução anterior. Porta explícita válida segue o mesmo fluxo
+(sem mudança de comportamento); a rejeição de número negativo, fora do u16 e
+argumentos não numéricos permanece.
+
 O CI em `.github/workflows/check.yml` repete os checks de macOS e do núcleo
 portável em Linux. Preparar o workflow e executar checks locais não equivale
 a uma execução verde no GitHub; esta exige envio e execução no serviço.
