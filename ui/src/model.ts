@@ -122,7 +122,14 @@ export type Command =
   | { type: "save_secrets"; id: string; password: string; psk: string }
   | { type: "set_preferences"; preferences: NativePreferences }
   | { type: "set_demo_state"; id: string; state: ConnectionState }
-  | { type: "resize"; height: number };
+  | { type: "resize"; height: number }
+  | {
+      type: "dismiss";
+      id: string;
+      state: ConnectionState;
+      log_len: number;
+      last_timestamp: number | null;
+    };
 export type Reply = {
   id: string;
   snapshot?: Snapshot;

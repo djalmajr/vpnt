@@ -84,6 +84,12 @@ pub enum Command {
     Resize {
         height: u32,
     },
+    Dismiss {
+        id: String,
+        state: ConnectionState,
+        log_len: u32,
+        last_timestamp: Option<u64>,
+    },
 }
 
 /// The typed quit outcome carried by a confirmation or finalization reply.
