@@ -10,6 +10,7 @@ use super::{
     },
     instance_protocol::{Order, Reply, Start, encode_credentials},
     network::{Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation},
+    observer::{DrainLoss, DrainOutcome, Observer, ProofTracker, round_deadline},
     policy::{Entry, MAX_IPSEC_ROUTES},
     protocol::{
         self, CidrV4, Credentials, ErrorCode, FortinetRequest, Prepare, ProbeBinding, State,
@@ -27,7 +28,7 @@ use std::{
     io,
     net::Ipv4Addr,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
@@ -99,6 +100,39 @@ pub(super) trait Running: Send {
     }
     /// Stop and clean up. A `CleanupPending` result may be retried.
     fn stop(&mut self) -> State;
+    /// Passive netlink observer descriptor, when the session carries one.
+    fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+    /// Completion pipe read end, when a proof round is in flight.
+    fn completion_fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+    /// Whether the idle window since the last valid proof is exhausted.
+    fn proof_window_expired(&self, _now: Instant) -> bool {
+        false
+    }
+    /// Whether a proof round is in flight.
+    fn proof_pending(&self) -> bool {
+        false
+    }
+    /// Launch a fresh proof round when none is in flight. Returns true when
+    /// a round was launched.
+    fn launch_proof(&mut self, _now: Instant) -> io::Result<bool> {
+        Ok(false)
+    }
+    /// Read the round's verdict and apply it. Returns true when the session
+    /// must tear down (window or round cap elapsed).
+    fn process_completion_wake(&mut self, _now: Instant) -> bool {
+        false
+    }
+    /// Handle an observer wake: drain, count losses and reopen once per
+    /// period. Returns true when the session must tear down.
+    fn process_observer_wake(&mut self, _now: Instant, _bad_revents: bool) -> bool {
+        false
+    }
+    /// Cancel and reap the in-flight proof worker and its subprocess.
+    fn cancel_and_join_proof(&mut self) {}
 }
 
 pub(super) fn retry_cleanup(mut attempt: impl FnMut() -> bool) -> bool {
@@ -185,6 +219,10 @@ struct Attempt {
     managed_cleanup: bool,
     receipt: Option<Receipt>,
     fortinet: Option<fortinet_network::Receipt>,
+    /// Reusable proof scope: the approved transport list kept in memory only.
+    approved: Vec<Ipv4Addr>,
+    /// Passive netlink observer transferred from setup to the dialogue.
+    observer: Option<Observer>,
 }
 
 impl Attempt {
@@ -207,6 +245,8 @@ impl Attempt {
             managed_cleanup: false,
             receipt: None,
             fortinet: None,
+            approved: Vec::new(),
+            observer: None,
         }
     }
 }
@@ -539,7 +579,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         zeroize::Zeroize::zeroize(&mut setup.credentials);
         sent.map_err(|e| Failure::io("instance credentials", &e))?;
         attempt.credentials_sent = true;
-        let reply = wait_setup_reply(channel, cancel)
+        // One absolute instant from the start of the wait, shared with the
+        // confirmation reads and retries below. No new per-attempt deadline.
+        let deadline = Instant::now() + ESTABLISHED_TIMEOUT;
+        let reply = wait_setup_reply(channel, cancel, deadline)
             .map_err(|e| Failure::io("instance setup reply", &e))?;
         let vip = match reply {
             Reply::Established {
@@ -563,9 +606,21 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         };
         let guard = (self.lock)(Instant::now() + self.limits.lock)
             .map_err(|e| Failure::io("network write lock", &e))?;
-        self.xfrm
-            .install_checked(&guard, directory, receipt, vip, &setup.approved, cancel)
-            .map_err(|e| Failure::io("configure XFRM network", &e))
+        let observer = self
+            .xfrm
+            .install_checked(
+                &guard,
+                directory,
+                receipt,
+                vip,
+                &setup.approved,
+                cancel,
+                Some(deadline),
+            )
+            .map_err(|e| Failure::io("configure XFRM network", &e))?;
+        attempt.approved = setup.approved.clone();
+        attempt.observer = observer;
+        Ok(())
     }
 
     /// Start the instance, wait until it observes the PPP link with the routes
@@ -1104,22 +1159,44 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             cancel,
             reservation,
         ) {
-            Ok(peer) => Ok(Box::new(Session {
-                launcher: self,
-                attempt,
-                channel,
-                peer: Some(peer),
-                state,
-            })),
+            Ok(peer) => {
+                let mut attempt = attempt;
+                let observer = attempt.observer.take();
+                let approved = attempt.approved.clone();
+                let proof_tracker = observer
+                    .as_ref()
+                    .map(|_| ProofTracker::new(&attempt.generation, Instant::now()));
+                Ok(Box::new(Session {
+                    launcher: self,
+                    attempt,
+                    channel,
+                    peer: Some(peer),
+                    state,
+                    approved,
+                    observer,
+                    proof_tracker,
+                    current_proof: None,
+                }))
+            }
             Err(failure) => {
                 eprintln!("vpnt-tunneld: admission ended: {}", failure.cause);
                 if cancel.is_cancelled() {
+                    let mut attempt = attempt;
+                    let observer = attempt.observer.take();
+                    let approved = attempt.approved.clone();
+                    let proof_tracker = observer
+                        .as_ref()
+                        .map(|_| ProofTracker::new(&attempt.generation, Instant::now()));
                     let mut session = Session {
                         launcher: self,
                         attempt,
                         channel,
                         peer: None,
                         state,
+                        approved,
+                        observer,
+                        proof_tracker,
+                        current_proof: None,
                     };
                     if !managed_cleanup {
                         session.stop();
@@ -1190,8 +1267,8 @@ fn wait_event(
 fn wait_setup_reply(
     channel: &mut AuthenticatedChannel,
     cancel: &SetupCancellation,
+    deadline: Instant,
 ) -> io::Result<Reply> {
-    let deadline = Instant::now() + ESTABLISHED_TIMEOUT;
     let budget = Budget::until(deadline, Some(cancel.flag()))?;
     loop {
         let wait = budget.poll_timeout()?;
@@ -1376,12 +1453,53 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     }
 }
 
+/// One proof round in flight: a read-only round, spawned when the observer
+/// reports an invalidation or a fallback needs one.
+struct CurrentProof {
+    cancel: Arc<SetupCancellation>,
+    /// Read end of the private completion pipe; the write end is carried by
+    /// the worker thread and dropped when it returns.
+    reader: OwnedFd,
+    /// The worker's join handle. Reaped in `stop`, never by the dialogue.
+    join: Option<thread::JoinHandle<()>>,
+    /// Observer sequence recorded at launch; a verdict is accepted only while
+    /// the sequence still matches (a second invalidation crossing the proof
+    /// discards it).
+    sequence_at_spawn: u64,
+    /// The generation the round was launched for; a mismatch discards it.
+    generation: String,
+}
+
 struct Session<'a, N: NetworkBackend, A: UnitAttestor + Send + Sync> {
     launcher: &'a Launcher<N, A>,
     attempt: Attempt,
     channel: Option<AuthenticatedChannel>,
     peer: Option<OwnedFd>,
     state: State,
+    /// In-memory proof scope retained for the session lifetime: never read
+    /// back from the receipt and never persisted.
+    approved: Vec<Ipv4Addr>,
+    /// The passive observer transferred from setup to the dialogue.
+    observer: Option<Observer>,
+    /// Pure proof state machine anchored at the last valid proof.
+    proof_tracker: Option<ProofTracker>,
+    /// The round currently in flight, if any.
+    current_proof: Option<CurrentProof>,
+}
+
+fn completion_pipe() -> io::Result<(OwnedFd, File)> {
+    let mut fds = [-1; 2];
+    // SAFETY: fds is an initialized pair of slots; pipe2 writes both or fails
+    // with -1 and an errno set. No other reads happen on the success path.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both slots are valid file descriptors for this process; ownership
+    // is passed to the read descriptor and the write file exactly once. `fds[0]` (read) is returned
+    // first, `fds[1]` (write) second.
+    Ok((unsafe { OwnedFd::from_raw_fd(fds[0]) }, unsafe {
+        File::from_raw_fd(fds[1])
+    }))
 }
 
 impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N, A> {
@@ -1430,12 +1548,238 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
             .and_then(AuthenticatedChannel::poll_fd)
     }
 
+    fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.observer.as_ref().map(|observer| observer.watch_fd())
+    }
+
+    fn completion_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.current_proof
+            .as_ref()
+            .map(|proof| proof.reader.as_fd())
+    }
+
+    fn proof_window_expired(&self, now: Instant) -> bool {
+        self.proof_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.window_expired(now))
+    }
+
+    fn proof_pending(&self) -> bool {
+        self.current_proof.is_some()
+    }
+
+    fn launch_proof(&mut self, now: Instant) -> io::Result<bool> {
+        let Some(observer) = self.observer.as_ref() else {
+            return Ok(false);
+        };
+        if self.current_proof.is_some() {
+            return Ok(false);
+        }
+        let generation = observer.generation().to_owned();
+        let sequence_at_spawn = observer.sequence();
+        // Retained in memory only, never read back from the receipt.
+        let Some(receipt) = self.attempt.receipt.clone() else {
+            return Ok(false);
+        };
+        let Some(vip) = receipt.vip() else {
+            return Ok(false);
+        };
+        let approved = self.approved.clone();
+        let (read, write) = completion_pipe()?;
+        let cancel = Arc::new(SetupCancellation::default());
+        let deadline = round_deadline(now);
+        let cancel_for_worker = cancel.clone();
+        let join = thread::Builder::new()
+            .name("vpnt-tunneld-proof".into())
+            .spawn(move || {
+                let network = Network::default();
+                let outcome = network.prove_active_scope(
+                    &receipt,
+                    vip,
+                    &approved,
+                    Some(deadline),
+                    Some(cancel_for_worker.as_ref()),
+                );
+                let verdict = match outcome {
+                    Ok(_) => 1u8,
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => 2u8,
+                    Err(_) => 0u8,
+                };
+                let mut write = write;
+                use std::io::Write as _;
+                let _ = write.write_all(&[verdict]);
+            })
+            .map_err(|error| io::Error::other(format!("proof worker spawn: {error}")))?;
+        self.current_proof = Some(CurrentProof {
+            cancel,
+            reader: read,
+            join: Some(join),
+            sequence_at_spawn,
+            generation,
+        });
+        Ok(true)
+    }
+
+    fn process_observer_wake(&mut self, now: Instant, bad_revents: bool) -> bool {
+        let outcome = {
+            let Some(observer) = self.observer.as_mut() else {
+                return false;
+            };
+            observer.drain()
+        };
+        if outcome.capacity_loss() {
+            if let Some(tracker) = self.proof_tracker.as_mut() {
+                tracker.note_loss(true);
+            }
+        }
+        // Bad descriptor or loss: reopen once per period, then the session
+        // risks teardown. A bad descriptor (POLLNVAL/POLLERR/POLLHUP) or a
+        // second capacity loss in the same no-proof period triggers the reopen.
+        let fd_error = bad_revents || matches!(outcome.loss, Some(DrainLoss::Other));
+        let second_capacity_loss = outcome.capacity_loss()
+            && self
+                .proof_tracker
+                .as_ref()
+                .is_some_and(|tracker| tracker.capacity_losses() >= 2);
+        if fd_error || second_capacity_loss {
+            let record_reopen = self
+                .proof_tracker
+                .as_ref()
+                .is_some_and(|tracker| tracker.can_reopen(&outcome, fd_error));
+            if record_reopen {
+                // The reopen gap invalidates the in-flight proof.
+                self.cancel_and_join_proof();
+                if let Err(error) = self
+                    .observer
+                    .as_mut()
+                    .expect("observer is present")
+                    .reopen()
+                {
+                    eprintln!("vpnt-tunneld: observer reopen failed: {error}");
+                    return true;
+                }
+                if let Some(tracker) = self.proof_tracker.as_mut() {
+                    tracker.mark_reopened();
+                }
+                // The reopened observer launches the fresh round itself; a
+                // failure is explicit: the scope cannot be proven.
+                if self.launch_proof(now).is_err() {
+                    return true;
+                }
+                return false;
+            }
+            return true;
+        }
+        // A fresh round is launched when anything invalidated the scope. A
+        // spawn or pipe failure is explicit: the session cannot prove the
+        // scope, so it tears down on the conservative no-authorization path.
+        if outcome.invalidated() && !self.proof_pending() && self.launch_proof(now).is_err() {
+            return true;
+        }
+        false
+    }
+
+    fn process_completion_wake(&mut self, now: Instant) -> bool {
+        use std::os::fd::AsRawFd;
+        let Some(proof) = self.current_proof.take() else {
+            return false;
+        };
+        let generation = proof.generation.clone();
+        let sequence_at_spawn = proof.sequence_at_spawn;
+        let tracker_generation = self
+            .proof_tracker
+            .as_ref()
+            .map(|tracker| tracker.generation().to_owned());
+        // Read the one-byte verdict before anything else. The pipe was
+        // readable; EOF means the worker died silently and the round failed.
+        let mut buffer = [0u8; 1];
+        let read = unsafe {
+            libc::read(
+                proof.reader.as_raw_fd(),
+                buffer.as_mut_ptr() as *mut libc::c_void,
+                1,
+            )
+        };
+        // Reap the completed worker instead of dropping the join handle.
+        if let Some(join) = proof.join {
+            let _ = join.join();
+        }
+        // Drain before applying any result: only an exhausted queue with the
+        // recorded generation and sequence qualifies as a fresh proof. An
+        // event, loss or incomplete batch crossing the round discards the
+        // verdict and counts toward non-convergence.
+        let drain = match self.observer.as_mut() {
+            Some(observer) => observer.drain(),
+            None => DrainOutcome {
+                frames: 0,
+                loss: None,
+                capped: false,
+                interrupted: false,
+            },
+        };
+        let drained_sequence = self.observer.as_ref().map(|o| o.sequence()).unwrap_or(0);
+        if drain.capacity_loss() {
+            if let Some(tracker) = self.proof_tracker.as_mut() {
+                tracker.note_loss(true);
+            }
+        }
+        let exhausted = !drain.invalidated() && !drain.capped;
+        let tracker_current = self
+            .proof_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.verdict_current(sequence_at_spawn, drained_sequence));
+        let stale =
+            generation != tracker_generation.unwrap_or_default() || !exhausted || !tracker_current;
+        let verdict = if read >= 1 { buffer[0] } else { 0 };
+        if stale {
+            // Discard the stale verdict: it counts toward non-convergence and
+            // never resets the window.
+            if let Some(tracker) = self.proof_tracker.as_mut() {
+                return tracker.note_nonconclusive(now);
+            }
+            return false;
+        }
+        match verdict {
+            1 => {
+                if let Some(tracker) = self.proof_tracker.as_mut() {
+                    tracker.mark_valid_proof(now);
+                }
+                false
+            }
+            2 => {
+                // Cancelled: the stop path owns the verdict and the teardown.
+                false
+            }
+            _ => {
+                // Failed round, including a silently dead worker.
+                if let Some(tracker) = self.proof_tracker.as_mut() {
+                    return tracker.note_nonconclusive(now);
+                }
+                false
+            }
+        }
+    }
+
+    fn cancel_and_join_proof(&mut self) {
+        let Some(proof) = self.current_proof.take() else {
+            return;
+        };
+        proof.cancel.cancel();
+        if let Some(join) = proof.join {
+            let _ = join.join();
+        }
+    }
+
     fn stop(&mut self) -> State {
         if self.state == State::Stopped {
             return self.state;
         }
         self.state = State::Stopping;
+        // Close the descriptors first, then reap the worker and its subprocess
+        // before anything touches the network.
+        self.observer.take();
         self.peer.take();
+        self.cancel_and_join_proof();
         self.state = if self
             .launcher
             .teardown(&mut self.attempt, self.channel.take())
@@ -5265,6 +5609,180 @@ printf '%s\n' "$*" >> '{log}'
             );
             launcher.recover().unwrap();
             assert_eq!(harness.log().len(), 2);
+        }
+
+        #[test]
+        fn a_stop_cancels_and_reaps_the_proof_worker_before_teardown() {
+            // A session with a proof round in flight: stop must cancel the
+            // worker and reap it before the teardown touches the network.
+            let root = std::env::temp_dir()
+                .join(format!("vpt44-proof-stop-{}", &generation().unwrap()[..8]));
+            let launcher = Launcher::for_test(
+                root.join("run"),
+                root.join("systemctl"),
+                FakeNetwork::default(),
+                FakeAttestor {
+                    log: root.join("systemctl.log"),
+                    fail: false,
+                },
+                Box::new(move |_deadline| NetworkLock::acquire_test(&root.join("run"), _deadline)),
+                Limits::default(),
+            );
+            let cancel = Arc::new(SetupCancellation::default());
+            let observed = Arc::new(AtomicBool::new(false));
+            let flag_for_worker = observed.clone();
+            let cancel_for_worker = cancel.clone();
+            let (read, write) = completion_pipe().unwrap();
+            let handle = thread::spawn(move || {
+                while !cancel_for_worker.is_cancelled() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                flag_for_worker.store(true, Ordering::SeqCst);
+                drop(write);
+            });
+            let mut session = Session {
+                launcher: &launcher,
+                attempt: Attempt::new(Backend::Ipsec, "test-generation".to_owned()),
+                channel: None,
+                peer: None,
+                state: State::Starting,
+                approved: Vec::new(),
+                observer: None,
+                proof_tracker: Some(ProofTracker::new("test-generation", Instant::now())),
+                current_proof: Some(CurrentProof {
+                    cancel: cancel.clone(),
+                    reader: read,
+                    join: Some(handle),
+                    sequence_at_spawn: 0,
+                    generation: "test-generation".to_owned(),
+                }),
+            };
+            let state = session.stop();
+            assert!(
+                observed.load(Ordering::SeqCst),
+                "stop must cancel the proof worker"
+            );
+            assert_eq!(state, State::Stopped);
+            assert!(
+                session.current_proof.is_none(),
+                "stop must retire the finished round"
+            );
+        }
+
+        #[test]
+        fn a_stale_completion_verdict_is_discarded_and_counts_toward_nonconvergence() {
+            // A worker writes a verdict for a round that already crossed an
+            // invalidation: the stale verdict must be discarded, count toward
+            // non-convergence, reset nothing and be reaped.
+            let root = std::env::temp_dir()
+                .join(format!("vpt44-proof-stale-{}", &generation().unwrap()[..8]));
+            let launcher = Launcher::for_test(
+                root.join("run"),
+                root.join("systemctl"),
+                FakeNetwork::default(),
+                FakeAttestor {
+                    log: root.join("systemctl.log"),
+                    fail: false,
+                },
+                Box::new(move |_deadline| NetworkLock::acquire_test(&root.join("run"), _deadline)),
+                Limits::default(),
+            );
+            let cancel = Arc::new(SetupCancellation::default());
+            let (read, write) = completion_pipe().unwrap();
+            let handle = thread::spawn(move || {
+                use std::io::Write as _;
+                let mut write = write;
+                let _ = write.write_all(&[1u8]);
+            });
+            let mut session = Session {
+                launcher: &launcher,
+                attempt: Attempt::new(Backend::Ipsec, "test-generation".to_owned()),
+                channel: None,
+                peer: None,
+                state: State::NetworkReady,
+                approved: Vec::new(),
+                observer: None,
+                proof_tracker: Some(ProofTracker::new("test-generation", Instant::now())),
+                current_proof: Some(CurrentProof {
+                    cancel: cancel.clone(),
+                    reader: read,
+                    join: Some(handle),
+                    sequence_at_spawn: 7,
+                    generation: "test-generation".to_owned(),
+                }),
+            };
+            // The spawned round recorded sequence 7; the (absent) observer
+            // reports 0, so the verdict is stale. No verdict is applied.
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "a stale verdict must count toward non-convergence"
+            );
+            assert!(
+                !tracker.window_expired(Instant::now()),
+                "a stale verdict must never reset the window"
+            );
+            assert!(
+                session.current_proof.is_none(),
+                "the completed worker must be retired and reaped"
+            );
+        }
+
+        #[test]
+        fn a_current_verdict_marks_a_valid_proof() {
+            // A worker writing a verdict whose sequence still matches: the
+            // round is proven, the tracker resets the period and the verdict
+            // is not counted as non-convergence.
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-proof-current-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = Launcher::for_test(
+                root.join("run"),
+                root.join("systemctl"),
+                FakeNetwork::default(),
+                FakeAttestor {
+                    log: root.join("systemctl.log"),
+                    fail: false,
+                },
+                Box::new(move |_deadline| NetworkLock::acquire_test(&root.join("run"), _deadline)),
+                Limits::default(),
+            );
+            let cancel = Arc::new(SetupCancellation::default());
+            let (read, write) = completion_pipe().unwrap();
+            let handle = thread::spawn(move || {
+                use std::io::Write as _;
+                let mut write = write;
+                let _ = write.write_all(&[1u8]);
+            });
+            let mut session = Session {
+                launcher: &launcher,
+                attempt: Attempt::new(Backend::Ipsec, "test-generation".to_owned()),
+                channel: None,
+                peer: None,
+                state: State::NetworkReady,
+                approved: Vec::new(),
+                observer: None,
+                proof_tracker: Some(ProofTracker::new("test-generation", Instant::now())),
+                current_proof: Some(CurrentProof {
+                    cancel: cancel.clone(),
+                    reader: read,
+                    join: Some(handle),
+                    sequence_at_spawn: 0,
+                    generation: "test-generation".to_owned(),
+                }),
+            };
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(tracker.capacity_losses(), 0);
+            assert!(
+                !tracker.window_expired(Instant::now()),
+                "a fresh proof anchors the window at now"
+            );
+            assert!(session.current_proof.is_none());
         }
     }
 }
