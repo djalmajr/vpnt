@@ -437,8 +437,8 @@ fn serve(
     }
     let mut deadline = None;
     for _ in 0..statuses + usize::from(stop) {
-        let (_, ended) = poll_session(None, &*session, 0, None)?;
-        if ended {
+        let result = poll_session(None, &*session, 0, None)?;
+        if result.ended() {
             let cleanup_started = Instant::now();
             session.stop();
             // Preserve the remaining write budget if earlier statuses were sent.
@@ -523,6 +523,33 @@ fn reply_setup_statuses(
     Ok(())
 }
 
+// Internal polling outcome. "Client ready" is the only outcome that waits
+// for the client, "backend ended" carries whether the client was ready too so
+// the v1 dialogue keeps stopping the session first and still answering a
+// queued command with the state obtained, and "quiet" (no event, including a
+// 0 ms probe with nothing pending) is distinct from a backend that ended.
+enum PollResult {
+    ClientReady,
+    BackendEnded { client_ready: bool },
+    Quiet,
+}
+
+impl PollResult {
+    fn ended(&self) -> bool {
+        matches!(self, PollResult::BackendEnded { .. })
+    }
+}
+
+fn classify_poll(client_ready: bool, ended: bool) -> PollResult {
+    if ended {
+        PollResult::BackendEnded { client_ready }
+    } else if client_ready {
+        PollResult::ClientReady
+    } else {
+        PollResult::Quiet
+    }
+}
+
 // Internal data is read only by the authenticated backend. The same
 // liveness signals take precedence over queued and live client commands.
 fn poll_session(
@@ -530,7 +557,7 @@ fn poll_session(
     session: &dyn Running,
     timeout: libc::c_int,
     retry_until: Option<Instant>,
-) -> io::Result<(bool, bool)> {
+) -> io::Result<PollResult> {
     let mut fds = [
         libc::pollfd {
             fd: client.map_or(-1, AsRawFd::as_raw_fd),
@@ -553,7 +580,7 @@ fn poll_session(
     loop {
         // SAFETY: poll updates the initialized array of live or ignored descriptors.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } >= 0 {
-            return Ok((
+            return Ok(classify_poll(
                 fds[0].revents != 0,
                 fds[1].revents != 0 || fds[2].revents != 0,
             ));
@@ -567,7 +594,7 @@ fn poll_session(
 }
 
 pub(super) fn probe_session_ended(session: &dyn Running, deadline: Instant) -> io::Result<bool> {
-    poll_session(None, session, 0, Some(deadline)).map(|(_, ended)| ended)
+    poll_session(None, session, 0, Some(deadline)).map(|result| result.ended())
 }
 
 /// Answer the client's commands for one admitted session. A stop, a closed
@@ -579,15 +606,18 @@ fn dialogue(
     mut session: Box<dyn Running + '_>,
 ) -> Result<(), FrameError> {
     loop {
-        let (client_ready, ended) = poll_session(Some(stream), &*session, SESSION_IDLE_MS, None)?;
-        if ended {
-            session.stop();
-        }
-        if !client_ready {
-            if ended {
-                continue;
+        let result = poll_session(Some(stream), &*session, SESSION_IDLE_MS, None)?;
+        match result {
+            PollResult::ClientReady => {}
+            PollResult::BackendEnded { client_ready } => {
+                session.stop();
+                if !client_ready {
+                    continue;
+                }
             }
-            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            PollResult::Quiet => {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
         }
         let state = match decoder.command(Instant::now() + FRAME_TIMEOUT) {
             Ok(Command::Status) => session.state(),
@@ -619,9 +649,8 @@ fn dialogue_v2(
 ) -> Result<(), FrameError> {
     let result = (|| {
         loop {
-            let (client_ready, ended) =
-                poll_session(Some(stream), &*session, SESSION_IDLE_MS, None)?;
-            if ended || !client_ready {
+            let result = poll_session(Some(stream), &*session, SESSION_IDLE_MS, None)?;
+            if !matches!(result, PollResult::ClientReady) {
                 return Ok(());
             }
             let deadline = Instant::now() + FRAME_TIMEOUT;
@@ -1580,5 +1609,34 @@ mod policy_dialogue_tests {
         ));
         worker.join().unwrap();
         assert_eq!(counters.launches.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn poll_result_distinguishes_the_four_readiness_combinations() {
+        // Same poll data the fds report: client ready x backend ended. The
+        // four combinations must classify as client-ready, quiet, or backend
+        // ended carrying whether the client was ready.
+        assert!(matches!(
+            classify_poll(true, false),
+            PollResult::ClientReady
+        ));
+        assert!(matches!(classify_poll(false, false), PollResult::Quiet));
+        assert!(matches!(
+            classify_poll(true, true),
+            PollResult::BackendEnded { client_ready: true }
+        ));
+        assert!(matches!(
+            classify_poll(false, true),
+            PollResult::BackendEnded {
+                client_ready: false
+            }
+        ));
+        // A 0 ms probe with nothing pending is quiet, distinct from a
+        // backend that ended, and a session that ended is ended even with a
+        // ready client.
+        assert!(classify_poll(false, true).ended());
+        assert!(!classify_poll(true, false).ended());
+        assert!(classify_poll(true, true).ended());
+        assert!(!classify_poll(false, false).ended());
     }
 }
