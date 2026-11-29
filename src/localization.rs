@@ -35,4 +35,63 @@ pub struct NativeMessages {
     pub auth_cancel: String,
     pub unresponsive_title: String,
     pub unresponsive_body: String,
+    pub approval_start_title: String,
+    pub approval_start_body: String,
+    pub approval_terminal_title: String,
+    pub approval_terminal_body: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pt_br_and_en_us_load_the_approval_messages() {
+        let expected = [
+            (
+                Locale::EnUs,
+                "Waiting for approval",
+                "Approval not received",
+            ),
+            (
+                Locale::PtBr,
+                "Aguardando aprovação",
+                "Aprovação não recebida",
+            ),
+        ];
+        for (locale, start_title, terminal_title) in expected {
+            let messages = locale.native();
+            assert!(!messages.approval_start_title.is_empty());
+            assert!(!messages.approval_start_body.is_empty());
+            assert!(!messages.approval_terminal_title.is_empty());
+            assert!(!messages.approval_terminal_body.is_empty());
+            assert_eq!(messages.approval_start_title, start_title);
+            assert_eq!(messages.approval_terminal_title, terminal_title);
+        }
+    }
+
+    #[test]
+    fn approval_bodies_carry_the_profile_placeholder_once_each() {
+        for locale in [Locale::PtBr, Locale::EnUs] {
+            let messages = locale.native();
+            assert_eq!(messages.approval_start_body.matches("{profile}").count(), 1);
+            assert_eq!(
+                messages.approval_terminal_body.matches("{profile}").count(),
+                1
+            );
+            assert!(!messages.approval_start_title.contains("{profile}"));
+            assert!(!messages.approval_terminal_title.contains("{profile}"));
+        }
+    }
+
+    #[test]
+    fn approval_templates_stay_inside_the_native_limits() {
+        for locale in [Locale::PtBr, Locale::EnUs] {
+            let messages = locale.native();
+            assert!(messages.approval_start_title.chars().count() <= 128);
+            assert!(messages.approval_terminal_title.chars().count() <= 128);
+            assert!(messages.approval_start_body.chars().count() <= 512);
+            assert!(messages.approval_terminal_body.chars().count() <= 512);
+        }
+    }
 }
