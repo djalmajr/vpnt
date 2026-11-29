@@ -49,9 +49,9 @@ fn inside_domain(boundary: u64, protected: &[(u32, u8)]) -> bool {
     })
 }
 
-/// Returns ascendingly the least address of every contiguous interval within
-/// `protected` on which the member set of every inventory prefix is constant,
-/// or refuses with a fixed error before any representative is appended.
+/// Returns the least address of each elementary interval inside the protected
+/// union, in ascending order. Boundaries from protected and inventory prefixes
+/// both split intervals. Invalid input or an exceeded ceiling returns no witnesses.
 ///
 /// The witnesses are the boundaries (starts and ends, of protected and of
 /// inventory prefixes) that lie within the protected union: each such
