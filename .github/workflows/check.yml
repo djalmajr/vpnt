@@ -1,7 +1,12 @@
 name: Checks
 
+# Light focused checks on every pull request; the full heavy gate only on a
+# push to main or on a ready release PR from this repository (base main, head
+# release/*, head repo == this repository, draft false). The heavy gate is
+# never triggered by a tag push.
 on:
   pull_request:
+    types: [opened, synchronize, ready_for_review, converted_to_draft, reopened]
   push:
     branches: [main]
 
@@ -9,12 +14,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   release-scope:
-    if: github.event_name == 'pull_request' && startsWith(github.base_ref, 'release/')
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -22,9 +27,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Select issue checks from the pull request diff
+      - name: Select light checks from the pull request diff
         id: select
         shell: bash
         env:
@@ -36,19 +42,135 @@ jobs:
           if ! git diff --quiet "$BASE_SHA...$HEAD_SHA" -- scripts/ci/; then
             python3 scripts/ci/test_release_scope.py
           fi
-          echo "Issue check selection: $selection"
+          echo "Light check selection: $selection"
           printf 'selection=%s\n' "$selection" >> "$GITHUB_OUTPUT"
 
-  linux-desktop:
+  light-checks:
     needs: release-scope
-    if: >-
-      !cancelled() && (needs.release-scope.result == 'skipped' ||
-        (needs.release-scope.result == 'success' && (fromJSON(needs.release-scope.outputs.selection).full)))
+    if: ${{ !cancelled() && needs.release-scope.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Show the light selection
+        env:
+          SELECTION: ${{ needs.release-scope.outputs.selection }}
+        run: |
+          echo "selection: $SELECTION"
+      - name: Install UI toolchain
+        if: fromJSON(needs.release-scope.outputs.selection).ui || fromJSON(needs.release-scope.outputs.selection).shared_fallback
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Install Rust toolchain
+        if: >-
+          fromJSON(needs.release-scope.outputs.selection).ipsec_instance ||
+          fromJSON(needs.release-scope.outputs.selection).network ||
+          fromJSON(needs.release-scope.outputs.selection).backend ||
+          fromJSON(needs.release-scope.outputs.selection).fortinet_network ||
+          fromJSON(needs.release-scope.outputs.selection).server ||
+          fromJSON(needs.release-scope.outputs.selection).cleanup ||
+          fromJSON(needs.release-scope.outputs.selection).connection ||
+          fromJSON(needs.release-scope.outputs.selection).broker ||
+          fromJSON(needs.release-scope.outputs.selection).rust_check ||
+          fromJSON(needs.release-scope.outputs.selection).shared_fallback
+        run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
+      - name: 'UI checks: lint, typecheck and unit tests'
+        if: fromJSON(needs.release-scope.outputs.selection).ui
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run lint
+          bun run typecheck
+          bun test src
+      - name: Rust IPsec instance checks
+        if: fromJSON(needs.release-scope.outputs.selection).ipsec_instance
+        run: |
+          cargo +1.99.0 fmt --check
+          cargo +1.99.0 clippy --locked --no-default-features --lib -- -D warnings
+          cargo +1.99.0 test --locked --no-default-features --lib tunneld::ipsec_instance
+      - name: Rust network slice checks
+        if: fromJSON(needs.release-scope.outputs.selection).network
+        run: cargo +1.99.0 test --locked --no-default-features --lib tunneld::network
+      - name: Rust backend slice checks
+        if: fromJSON(needs.release-scope.outputs.selection).backend
+        run: cargo +1.99.0 test --locked --no-default-features --lib tunneld::backend
+      - name: Rust fortinet network slice checks
+        if: fromJSON(needs.release-scope.outputs.selection).fortinet_network
+        run: cargo +1.99.0 test --locked --no-default-features --lib tunneld::fortinet_network
+      - name: Rust server slice checks
+        if: fromJSON(needs.release-scope.outputs.selection).server
+        run: cargo +1.99.0 test --locked --no-default-features --lib tunneld::server
+      - name: Rust cleanup slice checks
+        if: fromJSON(needs.release-scope.outputs.selection).cleanup
+        run: cargo +1.99.0 test --locked --no-default-features --lib tunneld::cleanup
+      - name: Rust connection slice checks
+        if: fromJSON(needs.release-scope.outputs.selection).connection
+        run: cargo +1.99.0 test --locked --no-default-features --lib connection
+      - name: Rust broker slice checks
+        if: fromJSON(needs.release-scope.outputs.selection).broker
+        run: cargo +1.99.0 test --locked --no-default-features --lib broker
+      - name: 'Rust check: manifests, lock and outside-the-map changes'
+        if: fromJSON(needs.release-scope.outputs.selection).rust_check
+        run: cargo +1.99.0 check --locked --no-default-features --lib
+      - name: 'OpenFortiVPN checks: script syntax and fixture area'
+        if: fromJSON(needs.release-scope.outputs.selection).openfortivpn
+        run: |
+          set -e
+          count=0
+          for script in scripts/linux/*.sh; do
+            [ -f "$script" ] || continue
+            count=$((count + 1))
+            echo "bash -n: $script"
+            bash -n "$script"
+          done
+          echo "checked $count scripts"
+          [ "$count" -gt 0 ]
+          python3 -m py_compile tests/fixtures/openfortivpn/local_cidr_wiring.py
+          test -f tests/fixtures/openfortivpn/local_ipcp_scope.c
+          test -f tests/fixtures/openfortivpn/local_ipcp_scope_boundaries.c
+      - name: 'Shared fallback: portable lint and typecheck'
+        if: fromJSON(needs.release-scope.outputs.selection).shared_fallback
+        run: |
+          cd ui && bun install --frozen-lockfile && bun run lint && bun run typecheck
+          cargo +1.99.0 fmt --check
+      - name: Report which light checks ran
+        env:
+          SELECTION: ${{ needs.release-scope.outputs.selection }}
+        run: |
+          python3 - << 'PY'
+          import json, os
+          d = json.loads(os.environ["SELECTION"])
+          checks = []
+          if d.get("ui"):
+              checks.append("UI: lint, typecheck, unit tests")
+          if d.get("ipsec_instance"):
+              checks.append("IPsec instance: fmt, clippy, filtered test")
+          for slice_name, module in (("network", "tunneld::network"), ("backend", "tunneld::backend"), ("fortinet_network", "tunneld::fortinet_network"), ("server", "tunneld::server"), ("cleanup", "tunneld::cleanup"), ("connection", "connection"), ("broker", "broker")):
+              if d.get(slice_name):
+                  checks.append("Rust slice %s: filtered test (%s)" % (slice_name, module))
+          if d.get("rust_check"):
+              checks.append("Rust outside the map/manifests: cargo check --locked --no-default-features --lib")
+          if d.get("openfortivpn"):
+              checks.append("OpenFortiVPN: script syntax, fixture area")
+          if d.get("shared_fallback"):
+              checks.append("shared fallback: portable lint, typecheck, rustfmt")
+          print("light checks ran: " + ("; ".join(checks) if checks else "none (explicit empty selection)"))
+          PY
+
+  linux-desktop:
+    if: >-
+      !cancelled() && (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -84,10 +206,9 @@ jobs:
             tunneld::handshake::tests::private_pid_namespace_observes_writer_pid_zero -- --exact
 
   linux-openfortivpn:
-    needs: release-scope
     if: >-
-      !cancelled() && (needs.release-scope.result == 'skipped' ||
-        (needs.release-scope.result == 'success' && (fromJSON(needs.release-scope.outputs.selection).full || fromJSON(needs.release-scope.outputs.selection).openfortivpn)))
+      !cancelled() && (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
     # The Linux package ships openfortivpn built with the vpnt patches; this job
     # builds the same client and runs its behavioral checks against loopback.
     runs-on: ubuntu-24.04
@@ -98,6 +219,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Install build tools
         run: |
@@ -126,24 +248,22 @@ jobs:
         run: bash scripts/linux/check-openfortivpn-local-cidr.sh "$OPENFORTIVPN_TREE"
 
   macos:
-    needs: release-scope
     if: >-
-      !cancelled() && (needs.release-scope.result == 'skipped' ||
-        (needs.release-scope.result == 'success' && (fromJSON(needs.release-scope.outputs.selection).full || fromJSON(needs.release-scope.outputs.selection).ui)))
+      !cancelled() && (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
     runs-on: macos-15
     timeout-minutes: 180
     env:
-      UI_ONLY: ${{ needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).ui }}
       RUST_TEST_THREADS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
       - name: Install Rust toolchain
-        if: env.UI_ONLY != 'true'
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
       - name: Validate and build UI
         working-directory: ui
@@ -158,13 +278,10 @@ jobs:
           bun scripts/design/check-tokens.ts
           bun scripts/design/check-classes.ts
       - name: Test the Rust build-input helper without Cargo
-        if: env.UI_ONLY != 'true'
         run: python3 scripts/macos/tests/test_rust_build_inputs.py
       - name: Test build-runtime configure recovery without a build
-        if: env.UI_ONLY != 'true'
         run: python3 scripts/macos/tests/test_runtime_configure_recovery.py
       - name: Validate native code and demo API
-        if: env.UI_ONLY != 'true'
         run: |
           cargo +1.99.0 fmt --check
           cargo +1.99.0 clippy --locked --all-targets --all-features -- -D warnings
@@ -172,7 +289,6 @@ jobs:
           cargo +1.99.0 test --locked --all-targets --all-features
           cargo +1.99.0 build --locked
       - name: Exercise SoftHSM certificate listing
-        if: env.UI_ONLY != 'true'
         run: |
           brew install softhsm
           # The system openssl is LibreSSL, which lacks `rsa -traditional`;
@@ -199,38 +315,32 @@ jobs:
           if grep -q 'skipped:' "$output"; then exit 1; fi
           grep -q '1 passed' "$output"
       - name: Package unsigned development app
-        if: env.UI_ONLY != 'true'
         run: python3 scripts/macos/package-app.py
       - name: Validate graphical askpass adapter without elevation
-        if: env.UI_ONLY != 'true'
         run: python3 scripts/macos/check-askpass.py
       - name: Validate native pinentry password reader
-        if: env.UI_ONLY != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
         run: python3 scripts/macos/check-pinentry-consumer.py
       - name: Verify PPP subprocess supervision
-        if: env.UI_ONLY != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
         run: python3 scripts/macos/check-ppp-supervisor.py
       - name: Verify PPP supervision negative oracles
-        if: env.UI_ONLY != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
         run: python3 scripts/macos/check-ppp-supervisor-mutations.py
       - name: Verify bound SSL transport consumer
-        if: env.UI_ONLY != 'true'
         run: |
           brew install openssl@4
           python3 scripts/macos/check-transport-consumer.py
 
   macos-oracles:
-    needs: [macos, release-scope]
+    needs: [macos]
     if: >-
       !cancelled() && needs.macos.result == 'success' &&
-      (needs.release-scope.result == 'skipped' ||
-        (needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).full))
+      (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
     runs-on: macos-15
     timeout-minutes: 180
     strategy:
@@ -243,6 +353,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
@@ -340,15 +451,15 @@ jobs:
         run: python3 scripts/macos/check-pfkey-reader.py
 
   runtime-handoff:
-    needs: release-scope
     if: >-
-      !cancelled() && (needs.release-scope.result == 'skipped' ||
-        (needs.release-scope.result == 'success' && (fromJSON(needs.release-scope.outputs.selection).full)))
+      !cancelled() && (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
     runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Install runtime fixture prerequisites
         run: brew install openssl@4 m4
@@ -401,32 +512,21 @@ jobs:
         run: python3 scripts/macos/check-charon-config.py
 
   core:
-    needs: release-scope
     if: >-
-      !cancelled() && (needs.release-scope.result == 'skipped' ||
-        (needs.release-scope.result == 'success' && (fromJSON(needs.release-scope.outputs.selection).full || fromJSON(needs.release-scope.outputs.selection).ipsec_instance)))
+      !cancelled() && (github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    env:
-      IPSEC_ONLY: ${{ needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).ipsec_instance }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Install Rust toolchain
         run: rustup toolchain install 1.99.0 --profile minimal
       - name: Install openvpn for the OVPN session test
-        if: env.IPSEC_ONLY != 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openvpn
       - name: Validate portable core
-        if: env.IPSEC_ONLY != 'true'
         env:
           VPNT_TEST_OPENVPN: /usr/sbin/openvpn
         run: cargo +1.99.0 test --locked --no-default-features
-      - name: Validate the Linux IPsec instance
-        if: env.IPSEC_ONLY == 'true'
-        run: |
-          rustup component add --toolchain 1.99.0 rustfmt clippy
-          cargo +1.99.0 fmt --check
-          cargo +1.99.0 clippy --locked --no-default-features --lib -- -D warnings
-          cargo +1.99.0 test --locked --no-default-features --lib tunneld::ipsec_instance

@@ -19,18 +19,20 @@ Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
 entram na versão e autoriza explicitamente o merge e a tag. Use merge
 manual no PR da release para a `main`.
 
-Para um PR de issue com base `release/*`, o workflow `Checks` registra no
-job `release-scope` os checks selecionados pelo diff. A seleção distingue
-a instância IPsec do Linux, a UI e o cliente OpenFortiVPN. Dependências
-compartilhadas ou caminhos fora desses escopos acionam a matriz completa
-de verificações automatizadas. O empacotamento Arch conserva os gatilhos
-dos arquivos que consome.
+Os PRs usam lint, tipagem e testes focados nos caminhos alterados. A CI
+reserva a matriz completa, os oráculos nativos por host e os gates de
+runtime para o PR de release pronto para revisão e para o push na
+`main`. Cada execução valida o SHA do head correspondente. A geração
+automática do pacote Arch segue esses gatilhos quando os caminhos de
+empacotamento mudam. O workflow também gera artefatos sob demanda.
 
-Abra o PR de release para `main` em draft enquanto as issues entram.
-Execute a validação E2E manual do app instalado quando o PR ficar pronto
-para revisão e a cada head novo enquanto ele estiver aberto para revisão.
-Registre o resultado com o SHA do head e exija o CI completo e o aceite
-manual antes do merge.
+Abra o PR de release para a `main` em draft enquanto as issues entram.
+Volte para draft durante mudanças de escopo. Para retirar uma issue já
+integrada, faça um PR de revert para o branch de release. Execute o E2E
+manual do app instalado quando o PR ficar pronto e a cada head novo nessa
+fase. Registre o resultado com o SHA do head. Nos lotes pesados locais,
+registre também a árvore testada. O recibo só é reaproveitável após o
+merge se a árvore resultante for igual à que passou no lote.
 
 Depois do merge, repita o roteiro de VPN real no commit da `main` antes
 do deploy. Faça os dois aceites em ambiente autorizado. Se encontrar uma
