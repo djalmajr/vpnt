@@ -172,7 +172,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Event::UserEvent(UserEvent::Ipc(body, received)) => {
-                if let Ok(request) = parse_request(&body) {
+                if let Ok(mut request) = parse_request(&body) {
+                    // A legacy Quit from a WebView is a selection query, never
+                    // an automatic confirmation: normalize it before anything
+                    // else sees the request.
+                    request.command = crate::bridge::normalize_legacy_quit(request.command);
                     // The request carries the UI's effective language; the
                     // menu relabels only when it changes.
                     if let (Some(menu), Some(locale)) = (native_edit.as_mut(), request.locale) {
@@ -188,9 +192,6 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         // Metadata replies do not change the authoritative tray snapshot.
                         return;
-                    }
-                    if crate::bridge::legacy_close_requested(&request.command) {
-                        *control_flow = ControlFlow::Exit;
                     }
                     if matches!(request.command, Command::Hide {}) {
                         open = false;
@@ -485,7 +486,7 @@ mod tests {
     fn the_typed_exit_reply_is_the_only_reply_that_closes_the_host() {
         use crate::{
             app::App,
-            bridge::{QuitResult, QuitTargetView, exit_authorized, legacy_close_requested},
+            bridge::{QuitResult, QuitTargetView, exit_authorized, normalize_legacy_quit},
         };
         let snapshot = App::demo().snapshot();
 
@@ -540,18 +541,60 @@ mod tests {
         };
         assert!(!exit_authorized(&confirm_with_error));
 
-        // The legacy request keeps the old precondition -- its arrival exits the
-        // host -- and the typed path never does: only the reply authorizes it.
-        assert!(legacy_close_requested(&Command::Quit {}));
-        assert!(!legacy_close_requested(&Command::RequestQuit {
-            confirmed_ids: None
-        }));
-        assert!(!legacy_close_requested(&Command::RequestQuit {
-            confirmed_ids: Some(vec!["one".into()])
-        }));
-        assert!(!legacy_close_requested(&Command::GetSnapshot {}));
-        assert!(!legacy_close_requested(&Command::Hide {}));
-        assert!(!legacy_close_requested(&Command::OpenProject {}));
-        assert!(!legacy_close_requested(&Command::Resize { height: 320 }));
+        // The legacy WebView call is retired at the boundary: it normalizes to
+        // a selection query with no confirmed ids -- never an automatic
+        // confirmation -- while the typed variants pass through unchanged.
+        let normalized = normalize_legacy_quit(Command::Quit {});
+        assert!(matches!(
+            normalized,
+            Command::RequestQuit {
+                confirmed_ids: None
+            }
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::RequestQuit {
+                confirmed_ids: None,
+            }),
+            Command::RequestQuit {
+                confirmed_ids: None
+            }
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::RequestQuit {
+                confirmed_ids: Some(vec!["one".into(), "two".into()]),
+            }),
+            Command::RequestQuit {
+                confirmed_ids: Some(ids)
+            } if ids.len() == 2 && ids[0] == "one" && ids[1] == "two"
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::GetSnapshot {}),
+            Command::GetSnapshot {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::Hide {}),
+            Command::Hide {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::OpenProject {}),
+            Command::OpenProject {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::Resize { height: 320 }),
+            Command::Resize { height: 320 }
+        ));
+
+        // The typed exit remains the only close: a reply to the normalized
+        // legacy request that asks for confirmation with targets does not
+        // close the host, and neither does a typed confirmation with an error.
+        let legacy_confirm = Reply::confirm_quit(
+            "legacy-query".into(),
+            snapshot.clone(),
+            vec![QuitTargetView {
+                id: "one".into(),
+                name: "One".into(),
+            }],
+        );
+        assert!(!exit_authorized(&legacy_confirm));
     }
 }

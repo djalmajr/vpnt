@@ -190,12 +190,22 @@ impl Reply {
     }
 }
 
-/// The legacy close request, preserved while the WebView still calls the
-/// previous contract: its arrival ends the host immediately. The typed
-/// request never does -- the close is authorized only by the actor's reply.
-#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
-pub(crate) fn legacy_close_requested(command: &Command) -> bool {
-    matches!(command, Command::Quit {})
+/// The legacy WebView call for a quit, retired at the host boundary: an old
+/// client sends `Quit {}` meaning an unconfirmed selection query, never an
+/// automatic confirmation. Normalize it to the typed request with no
+/// confirmed ids before it reaches the actor; the broker keeps the legacy
+/// variant for its own internal paths.
+#[cfg(any(
+    test,
+    all(any(target_os = "macos", target_os = "linux"), feature = "desktop")
+))]
+pub(crate) fn normalize_legacy_quit(command: Command) -> Command {
+    match command {
+        Command::Quit {} => Command::RequestQuit {
+            confirmed_ids: None,
+        },
+        command => command,
+    }
 }
 
 /// The only reply-borne mark that authorizes the host to close: the typed exit,
@@ -363,5 +373,55 @@ mod explicit_intent_tests {
                 .get("quit")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn legacy_quit_normalizes_to_a_selection_query_and_preserves_typed_variants() {
+        // The legacy JSON shape is still accepted, and normalizes to the typed
+        // selection query with no confirmed ids -- never an automatic confirm.
+        let legacy = parse_request(r#"{"id":"request-1","command":{"type":"quit"}}"#).unwrap();
+        assert!(matches!(legacy.command, Command::Quit {}));
+        let Command::RequestQuit {
+            confirmed_ids: None,
+        } = normalize_legacy_quit(legacy.command)
+        else {
+            panic!("a legacy Quit must normalize to the selection query");
+        };
+        // The typed variant and every other command pass through unchanged.
+        let unconfirmed =
+            parse_request(r#"{"id":"request-1","command":{"type":"request_quit"}}"#).unwrap();
+        assert!(matches!(
+            normalize_legacy_quit(unconfirmed.command),
+            Command::RequestQuit {
+                confirmed_ids: None
+            }
+        ));
+        let confirmed = parse_request(
+            r#"{"id":"request-1","command":{"type":"request_quit","confirmed_ids":["one","two"]}}"#,
+        )
+        .unwrap();
+        let Command::RequestQuit {
+            confirmed_ids: Some(ids),
+        } = normalize_legacy_quit(confirmed.command)
+        else {
+            panic!("a confirmed request_quit must normalize to itself");
+        };
+        assert_eq!(ids, vec!["one".to_string(), "two".to_string()]);
+        assert!(matches!(
+            normalize_legacy_quit(Command::GetSnapshot {}),
+            Command::GetSnapshot {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::Hide {}),
+            Command::Hide {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::OpenProject {}),
+            Command::OpenProject {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::Resize { height: 320 }),
+            Command::Resize { height: 320 }
+        ));
     }
 }
