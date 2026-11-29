@@ -1656,6 +1656,51 @@ fn inherited_helper_channel_drives_controller_and_retains_cleanup_after_socket_e
     assert!(read_message(&mut client).unwrap().is_none());
 }
 
+struct StartupFactory(Arc<crate::diagnostic_sink::StderrSink>);
+
+impl Factory for StartupFactory {
+    type Attempt = FixtureAttempt;
+
+    fn create(
+        &self,
+        _: Profile,
+        _: u32,
+        _: u64,
+        _: Credentials,
+        _: Arc<AtomicBool>,
+    ) -> Self::Attempt {
+        panic!("the startup fixture cannot connect");
+    }
+
+    fn idle(&self) -> bool {
+        assert!(
+            self.0.is_prepared(),
+            "engine must prepare diagnostics at startup"
+        );
+        true
+    }
+}
+
+#[test]
+fn engine_prepares_the_diagnostic_sink_at_startup() {
+    let sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    let (input, requests) = mpsc::sync_channel(1);
+    let (output, _replies) = mpsc::sync_channel(1);
+    drop(input);
+
+    let mut options = RunOptions::new(Timing::default());
+    options.sink = Some(Arc::clone(&sink));
+    let result = run_with_exit(
+        StartupFactory(sink),
+        501,
+        Vec::new(),
+        requests,
+        output,
+        options,
+    );
+    assert_eq!(result, Ok(()));
+}
+
 #[path = "engine/capabilities_tests.rs"]
 mod capabilities_tests;
 
@@ -1947,6 +1992,7 @@ fn in_flight_engine(budget: Duration, margin: Duration) -> InFlightEngine {
                 deadline,
                 #[cfg(target_os = "macos")]
                 sign_replies: None,
+                sink: None,
             },
         );
         let _ = drain.join();
@@ -2173,6 +2219,7 @@ fn stuck_helper_process_fixture() {
                 },
                 deadline,
                 sign_replies: None,
+                sink: None,
             },
         )
     });

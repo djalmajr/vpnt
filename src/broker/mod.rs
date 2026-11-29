@@ -39,6 +39,12 @@ use crate::{
     secrets::{Credentials, SecretStore},
     session::ConnectionState as State,
 };
+#[cfg(test)]
+thread_local! {
+    static TEST_STARTUP: std::cell::RefCell<Option<(std::sync::Arc<diagnostic_sink::StderrSink>, retry::Retry)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub use quit::{PendingQuit, QuitProgress, QuitTarget};
 use std::{
     collections::BTreeMap,
@@ -123,10 +129,25 @@ impl<S: SecretStore> Broker<S> {
         Self::new(Some(client), secrets)
     }
     pub fn runtime(secrets: S) -> Self {
+        #[cfg(test)]
+        let startup = TEST_STARTUP.with(|startup| startup.borrow_mut().take());
+        #[cfg(test)]
+        let sink = startup
+            .as_ref()
+            .map(|(sink, _)| sink.as_ref())
+            .unwrap_or(&diagnostic_sink::BROKER);
+        #[cfg(not(test))]
+        let sink = &diagnostic_sink::BROKER;
         // Prepare the diagnostic sink before the broker fires the retry/resume
         // path; record never spawns or allocates the queue.
-        diagnostic_sink::BROKER.prepare(std::io::stderr);
-        Self::reconnecting(retry::Retry::runtime(), secrets)
+        sink.prepare(std::io::stderr);
+        #[cfg(test)]
+        let retry = startup
+            .map(|(_, retry)| retry)
+            .unwrap_or_else(retry::Retry::runtime);
+        #[cfg(not(test))]
+        let retry = retry::Retry::runtime();
+        Self::reconnecting(retry, secrets)
     }
     pub fn with_preferences_host(mut self, host: Box<dyn crate::preferences::host::Host>) -> Self {
         self.preferences = host.current();

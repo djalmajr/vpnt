@@ -35,7 +35,7 @@ struct Line {
 }
 
 impl StderrSink {
-    const fn new(label: &'static str) -> Self {
+    pub(crate) const fn new(label: &'static str) -> Self {
         Self {
             label,
             queue: Mutex::new(Queue::Pending),
@@ -94,6 +94,13 @@ impl StderrSink {
     }
 }
 
+#[cfg(test)]
+impl StderrSink {
+    pub(crate) fn is_prepared(&self) -> bool {
+        matches!(*self.queue.lock().unwrap(), Queue::Active(_))
+    }
+}
+
 impl Sink for &StderrSink {
     fn record(&mut self, line: String) {
         self.record_line(line);
@@ -124,6 +131,56 @@ impl<W: Write + Send> Sink for Memory<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// Holds the queue lock while a producer tries to record and a prepare
+    /// waits: the producer must return and count the miss, the prepare must
+    /// complete after the lock is released, and the queue must go Active.
+    /// The writer is an inert sink: nothing here reads the written line.
+    #[test]
+    fn prepare_waits_for_a_held_lock_and_keeps_the_producer_nonblocking() {
+        const DEADLINE: Duration = Duration::from_secs(3);
+        let sink = Arc::new(StderrSink::new("vpnt-helper"));
+        let guard = sink.queue.lock().unwrap();
+        let (starting, started) = mpsc::channel();
+        let (prepared, preparation) = mpsc::channel();
+        let prepare = thread::spawn({
+            let sink = Arc::clone(&sink);
+            move || {
+                starting.send(()).unwrap();
+                sink.prepare(io::sink);
+                let _ = prepared.send(());
+            }
+        });
+        started.recv_timeout(DEADLINE).unwrap();
+        let (done, completion) = mpsc::channel();
+        let producer = thread::spawn({
+            let sink = Arc::clone(&sink);
+            move || {
+                sink.record_line("event".into());
+                let _ = done.send(());
+            }
+        });
+        let result = completion.recv_timeout(DEADLINE);
+        let while_locked = preparation.recv_timeout(Duration::from_millis(250));
+        drop(guard);
+        assert!(
+            result.is_ok(),
+            "producer blocked while the queue lock was held"
+        );
+        producer.join().unwrap();
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+        assert!(
+            matches!(while_locked, Err(RecvTimeoutError::Timeout)),
+            "prepare returned while the queue lock was held"
+        );
+        preparation.recv_timeout(DEADLINE).unwrap();
+        prepare.join().unwrap();
+        assert!(
+            sink.is_prepared(),
+            "queue must be active once the lock is released"
+        );
+    }
     use std::{
         sync::mpsc::{self, RecvTimeoutError, Sender},
         time::Duration,

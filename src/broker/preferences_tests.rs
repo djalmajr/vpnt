@@ -26,6 +26,29 @@ fn broker() -> Broker<NoSecrets> {
     Broker::new(None, NoSecrets)
 }
 
+#[test]
+fn runtime_prepares_the_diagnostic_sink_before_the_retry_path() {
+    use std::sync::Arc;
+
+    let sink = Arc::new(diagnostic_sink::StderrSink::new("fixture-broker"));
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let retry = retry::Retry::fixture({
+        let sink = Arc::clone(&sink);
+        let checked = Arc::clone(&checked);
+        move || {
+            assert!(
+                sink.is_prepared(),
+                "broker must prepare diagnostics before retry"
+            );
+            checked.store(true, std::sync::atomic::Ordering::Relaxed);
+            Err(Error::Missing)
+        }
+    });
+    TEST_STARTUP.with(|startup| *startup.borrow_mut() = Some((sink, retry)));
+    let _broker = Broker::runtime(NoSecrets);
+    assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
+}
+
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
