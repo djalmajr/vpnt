@@ -1,4 +1,5 @@
 //! Journaled Linux XFRM effects serialized by the shared network writer lock.
+use super::observer::{DrainOutcome, Observer};
 use super::protocol::{CidrV4, Generation, ProbeBinding};
 use crate::netlease::NetworkGuard;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -25,12 +26,16 @@ const MAX_REQID: u16 = 0x3fff;
 // iproute2 defaults to RTPROT_BOOT for the explicit routes added by netd.
 const PROTOCOL: &str = "boot";
 const MAX_OUTPUT: usize = 1024 * 1024;
+// A positive round may be repeated at most this many times within the one
+// absolute deadline the establishment wait started: the retry does not grant
+// a fresh deadline.
+const MAX_CONFIRMATION_ATTEMPTS: usize = 3;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Egress {
     dev: String,
@@ -39,7 +44,7 @@ struct Egress {
     ifindex: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
     generation: String,
@@ -900,6 +905,91 @@ pub(super) fn verify_tunnel_routes(
     Ok(partly_covered)
 }
 
+/// The generation and sequence recorded after the queue was observed quiet.
+/// One fresh stamp per attempt: after an event, the sequence diverges in
+/// every later attempt even with a new proof, and an old stamp would never
+/// match again.
+#[derive(Debug, PartialEq, Eq)]
+struct ProofStamp {
+    generation: String,
+    sequence: u64,
+}
+
+impl ProofStamp {
+    fn record(generation: &str, sequence: u64) -> Self {
+        Self {
+            generation: generation.to_owned(),
+            sequence,
+        }
+    }
+
+    fn holds(&self, generation: &str, sequence: u64) -> bool {
+        self.generation == generation && self.sequence == sequence
+    }
+}
+
+/// The acceptance rule of one confirmation attempt. A proof authorizes only
+/// when the queue was observed quiet before and after the positive round and
+/// the fresh stamp still holds: an event, loss, cap or interruption crossing
+/// the round discards the result.
+fn confirmation_accepts(before: &DrainOutcome, stamp_holds: bool, after: &DrainOutcome) -> bool {
+    before.quiet() && stamp_holds && after.quiet()
+}
+
+/// The slice of the confirmation queue the bounded confirmation phase reads:
+/// one drain pass, and the stamp identity. The live observer implements it;
+/// the fixture tests in this module drive the same phase with a scripted
+/// queue, with no netlink involved.
+trait ConfirmationQueue {
+    fn drain_once(&mut self) -> DrainOutcome;
+    fn generation(&self) -> &str;
+    fn sequence(&self) -> u64;
+}
+
+impl ConfirmationQueue for Observer {
+    fn drain_once(&mut self) -> DrainOutcome {
+        self.drain()
+    }
+
+    fn generation(&self) -> &str {
+        self.generation()
+    }
+
+    fn sequence(&self) -> u64 {
+        self.sequence()
+    }
+}
+
+/// Maximum batches one bounded pass may absorb before the queue is declared
+/// not quiet. Sized so that absorbing a full own-write batch never exhausts
+/// the bound in practice.
+const DRAIN_MAX_BATCHES: usize = 32;
+
+/// Drain one bounded pass of the queue. Stops as soon as the queue is
+/// observed quiet, lost or interrupted — and never re-reads past that stop —
+/// and absorbs frames until one quiet batch is observed or the bound is
+/// reached. The returned outcome's quiet-ness is the pass's verdict.
+fn drain_bounded(
+    queue: &mut impl ConfirmationQueue,
+    cancel: &SetupCancellation,
+) -> io::Result<DrainOutcome> {
+    let mut outcome = DrainOutcome {
+        frames: 0,
+        loss: None,
+        capped: false,
+        interrupted: false,
+    };
+    for _ in 0..DRAIN_MAX_BATCHES {
+        cancel.check()?;
+        outcome = queue.drain_once();
+        if outcome.quiet() || outcome.loss.is_some() || outcome.capped || outcome.interrupted {
+            return Ok(outcome);
+        }
+        // Frames were absorbed: keep draining until the queue is observed quiet.
+    }
+    Ok(outcome)
+}
+
 pub(super) fn rollback_error(error: io::Error, cleanup: io::Result<()>) -> io::Error {
     match cleanup {
         Ok(()) => error,
@@ -936,12 +1026,18 @@ impl Network {
         &self,
         args: &[&str],
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<T> {
-        decode(&(self.0)("/usr/bin/ip", args, None, deadline)?)
+        decode(&(self.0)("/usr/bin/ip", args, cancel, deadline)?)
     }
 
-    fn ip_until(&self, args: &[&str], deadline: Option<Instant>) -> io::Result<Vec<u8>> {
-        (self.0)("/usr/bin/ip", args, None, deadline)
+    fn ip_until(
+        &self,
+        args: &[&str],
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Vec<u8>> {
+        (self.0)("/usr/bin/ip", args, cancel, deadline)
     }
 
     pub(super) fn resolve(&self, hostname: &str, approved: &[Ipv4Addr]) -> io::Result<Ipv4Addr> {
@@ -994,38 +1090,56 @@ impl Network {
             .ok_or_else(|| invalid("no resolved transport is authorized"))
     }
 
-    fn links(&self, deadline: Option<Instant>) -> io::Result<Vec<Link>> {
-        self.json_until(&["-j", "-d", "link", "show"], deadline)
+    fn links(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Vec<Link>> {
+        self.json_until(&["-j", "-d", "link", "show"], deadline, cancel)
     }
 
     fn routes(&self, family: &str) -> io::Result<Vec<Route>> {
-        self.routes_until(family, None)
+        self.routes_until(family, None, None)
     }
 
-    fn routes_until(&self, family: &str, deadline: Option<Instant>) -> io::Result<Vec<Route>> {
+    fn routes_until(
+        &self,
+        family: &str,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Vec<Route>> {
         self.json_until(
             &[family, "-j", "-d", "route", "show", "table", "all"],
             deadline,
+            cancel,
         )
     }
 
     fn egress(&self, remote: Ipv4Addr) -> io::Result<Egress> {
-        self.egress_until(remote, None)
+        self.egress_until(remote, None, None)
     }
 
-    fn egress_until(&self, remote: Ipv4Addr, deadline: Option<Instant>) -> io::Result<Egress> {
+    fn egress_until(
+        &self,
+        remote: Ipv4Addr,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Egress> {
         #[derive(Deserialize)]
         struct SelectedRoute {
             dev: String,
             prefsrc: Ipv4Addr,
             gateway: Option<Ipv4Addr>,
         }
-        let routes: Vec<SelectedRoute> =
-            self.json_until(&["-4", "-j", "route", "get", &remote.to_string()], deadline)?;
+        let routes: Vec<SelectedRoute> = self.json_until(
+            &["-4", "-j", "route", "get", &remote.to_string()],
+            deadline,
+            cancel,
+        )?;
         let [route] = routes.as_slice() else {
             return Err(invalid("ambiguous egress lookup"));
         };
-        let links = self.links(deadline)?;
+        let links = self.links(deadline, cancel)?;
         let link = links
             .iter()
             .find(|link| link.ifname == route.dev && link.flags.iter().any(|flag| flag == "UP"))
@@ -1078,7 +1192,7 @@ impl Network {
         remote: Ipv4Addr,
         egress: &Egress,
     ) -> io::Result<PolicyInventory> {
-        self.policy_inventory_until(requested, vip, approved, remote, egress, None)
+        self.policy_inventory_until(requested, vip, approved, remote, egress, None, None)
     }
 
     fn policy_inventory_until(
@@ -1089,6 +1203,7 @@ impl Network {
         remote: Ipv4Addr,
         egress: &Egress,
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<PolicyInventory> {
         let protected = approved
             .iter()
@@ -1103,7 +1218,7 @@ impl Network {
         }
         let mut policy_scope = requested.to_vec();
         policy_scope.extend(protected.chain(vip).map(|ip| (ip.into(), 32)));
-        check_ipv4_rules(|args| self.ip_until(args, deadline), &policy_scope)
+        check_ipv4_rules(|args| self.ip_until(args, deadline, cancel), &policy_scope)
     }
 
     fn fib_clear(
@@ -1208,19 +1323,21 @@ impl Network {
     /// interface exist: the initial egress, the effective unicast routes for
     /// the approved destinations and a fresh proof of inventory. Returns the
     /// fresh inventory; the caller keeps the admission comparison and any
-    /// rollback decision.
-    fn revalidate_scope(
+    /// rollback decision. The caller owns no writes (no guard) and passes the
+    /// same absolute deadline and cancellation as the installation round.
+    pub(super) fn revalidate_scope(
         &self,
         receipt: &Receipt,
         vip: Ipv4Addr,
         approved: &[Ipv4Addr],
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<PolicyInventory> {
-        if self.egress_until(receipt.remote, deadline)? != receipt.egress {
+        if self.egress_until(receipt.remote, deadline, cancel)? != receipt.egress {
             return Err(invalid("network configuration confirmation failed"));
         }
         verify_tunnel_routes(
-            |args| self.ip_until(args, deadline),
+            |args| self.ip_until(args, deadline, cancel),
             &receipt.routes,
             &receipt.name(),
         )?;
@@ -1233,6 +1350,7 @@ impl Network {
             receipt.remote,
             &receipt.egress,
             deadline,
+            cancel,
         )
     }
 
@@ -1248,7 +1366,7 @@ impl Network {
         let egress = self.egress(remote)?;
         let requested: Vec<_> = routes.iter().map(route_key).collect();
         self.fib_clear(&requested, None, approved, remote, &egress)?;
-        let links = self.links(None)?;
+        let links = self.links(None, None)?;
         let ids = self.xfrm_ids()?;
         let link_ids: Vec<_> = links.iter().map(Link::xfrm_id).collect::<io::Result<_>>()?;
         let reqid = (1..=MAX_REQID)
@@ -1295,6 +1413,7 @@ impl Network {
             vip,
             approved,
             &SetupCancellation::default(),
+            None,
         )
     }
 
@@ -1306,10 +1425,14 @@ impl Network {
         vip: Ipv4Addr,
         approved: &[Ipv4Addr],
         cancel: &SetupCancellation,
+        deadline: Option<Instant>,
     ) -> io::Result<()> {
         cancel.check()?;
         let namespace = Namespace::current()?;
         receipt.validate(directory, &namespace)?;
+        // Arm the passive observer for the validated namespace before the
+        // first installation read: every later write below is observed.
+        let mut observer = Observer::arm(&receipt.generation)?;
         CidrV4::new(vip, 32).map_err(|_| invalid("invalid virtual IPv4"))?;
         if self.egress(receipt.remote)? != receipt.egress {
             return Err(invalid("egress changed between start and establishment"));
@@ -1383,17 +1506,99 @@ impl Network {
             receipt.save(directory, guard)?;
             self.route_change("add", route, &name, Some(cancel))?;
         }
-        self.prove_configured(receipt, None)?;
-        let paths = (|| {
-            let current_inventory = self.revalidate_scope(receipt, vip, approved, None)?;
+        // Own writes have been observed. Drain bounded until the queue is
+        // observed quiet, and record one stamp per attempt: after an event,
+        // the sequence diverges in every later attempt even with a fresh
+        // proof, so an old stamp must never match again. Every round must be
+        // followed by a re-drain of the queue; the result authorizes only
+        // when the queue was observed quiet before and after the round, with
+        // no new invalidation crossing it. Loss, cap or interruption in any
+        // drain discards the attempt; the retry starts from the drain with a
+        // fresh stamp, sharing the one establishment deadline and the
+        // aggregate attempt limit — the count never resets on an event.
+        let mut round = || {
+            self.prove_configured(receipt, deadline)?;
+            let current_inventory =
+                self.revalidate_scope(receipt, vip, approved, deadline, Some(cancel))?;
             inventory.require_unchanged(&current_inventory)
-        })();
-        if let Err(error) = paths {
-            return Err(rollback_error(error, self.clean_link(receipt)));
-        }
+        };
+        self.confirmation_phase(
+            receipt,
+            &mut observer,
+            &mut round,
+            cancel,
+            deadline,
+            MAX_CONFIRMATION_ATTEMPTS,
+        )?;
+        // The descriptor is held only for the confirmation; it closes here,
+        // with the end of this function.
+        drop(observer);
         cancel.check()?;
         receipt.confirmed = true;
-        receipt.save(directory, guard)
+        receipt.save(directory, guard)?;
+        Ok(())
+    }
+
+    /// The rollback shape shared by every confirmation failure: unproven
+    /// network configuration, rolled back through the same receipt domain.
+    fn confirmation_error(&self, receipt: &Receipt, message: &'static str) -> io::Error {
+        rollback_error(invalid(message), self.clean_link(receipt))
+    }
+
+    /// The bounded confirmation phase for a freshly installed session.
+    ///
+    /// One fresh stamp per attempt, one drain bounded until the queue is
+    /// observed quiet before and after the read-only round, and no event,
+    /// loss, cap or interruption crossing a round — a loss or cap during a
+    /// round discards the proof. Retries start from the drain and new
+    /// stamps, share the establishment deadline and the aggregate attempt
+    /// limit, and never reset their count on an event. Cancellation errors
+    /// propagate exactly as they do on the installation path; every failure
+    /// that means the proof never stabilized rolls the receipt back through
+    /// the same receipt domain.
+    fn confirmation_phase<Q: ConfirmationQueue>(
+        &self,
+        receipt: &Receipt,
+        queue: &mut Q,
+        round: &mut dyn FnMut() -> io::Result<()>,
+        cancel: &SetupCancellation,
+        deadline: Option<Instant>,
+        max_attempts: usize,
+    ) -> io::Result<()> {
+        let mut attempts = 0;
+        loop {
+            cancel.check()?;
+            check_deadline(deadline).map_err(|_| {
+                self.confirmation_error(receipt, "installation confirmation deadline elapsed")
+            })?;
+            let before = drain_bounded(queue, cancel)?;
+            if !before.quiet() {
+                attempts += 1;
+                if attempts >= max_attempts {
+                    return Err(self.confirmation_error(
+                        receipt,
+                        "network scope confirmation did not stabilize",
+                    ));
+                }
+                continue;
+            }
+            // Record the fresh stamp only after the queue was observed quiet.
+            let stamp = ProofStamp::record(queue.generation(), queue.sequence());
+            round().map_err(|error| rollback_error(error, self.clean_link(receipt)))?;
+            let after = drain_bounded(queue, cancel)?;
+            if confirmation_accepts(
+                &before,
+                stamp.holds(queue.generation(), queue.sequence()),
+                &after,
+            ) {
+                return Ok(());
+            }
+            attempts += 1;
+            if attempts >= max_attempts {
+                return Err(self
+                    .confirmation_error(receipt, "network scope confirmation did not stabilize"));
+            }
+        }
     }
 
     fn link(&self, receipt: &Receipt) -> io::Result<Option<Link>> {
@@ -1403,7 +1608,7 @@ impl Network {
     fn link_until(&self, receipt: &Receipt, deadline: Option<Instant>) -> io::Result<Option<Link>> {
         let name = receipt.name();
         let mut owned = None;
-        for link in self.links(deadline)? {
+        for link in self.links(deadline, None)? {
             if link.ifname == name {
                 if owned.is_some()
                     || link.ifindex == 0
@@ -1510,7 +1715,7 @@ impl Network {
         let name = receipt.name();
         let mut applied: Vec<CidrV4> = Vec::new();
         for existing in self
-            .routes_until("-4", deadline)?
+            .routes_until("-4", deadline, None)?
             .into_iter()
             .filter(|r| r.dev.as_deref() == Some(&name))
         {
@@ -1543,7 +1748,7 @@ impl Network {
                 .ok_or_else(|| invalid("unexpected IPv4 route on XFRM link"))?;
             applied.push(*route);
         }
-        if self.routes_until("-6", deadline)?.iter().any(|r| {
+        if self.routes_until("-6", deadline, None)?.iter().any(|r| {
             r.dev.as_deref() == Some(&name)
                 && !(r.dst == "ff00::/8"
                     && r.kind.as_deref() == Some("multicast")
@@ -1566,7 +1771,7 @@ impl Network {
         deadline: Option<Instant>,
     ) -> io::Result<bool> {
         let result: Vec<AddressList> =
-            self.json_until(&["-j", "addr", "show", "dev", &link.ifname], deadline)?;
+            self.json_until(&["-j", "addr", "show", "dev", &link.ifname], deadline, None)?;
         let [row] = result.as_slice() else {
             return Err(invalid("ambiguous address inventory"));
         };
@@ -1819,6 +2024,7 @@ fn run_command(
         Some(cancel) => cancel.start(|| command.spawn()),
         None => command.spawn(),
     }?;
+    let cancellation_flag = cancel.map(|cancel| cancel.flag());
     let result = (|| {
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -1831,6 +2037,15 @@ fn run_command(
         let mut output = Vec::new();
         let mut diagnostics = Vec::new();
         loop {
+            if cancellation_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "client canceled setup",
+                ));
+            }
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -3035,7 +3250,7 @@ mod post_install_proof_tests {
             .prove_configured(&fixture.receipt, deadline)?;
         fixture
             .network
-            .revalidate_scope(&fixture.receipt, VIP, APPROVED, deadline)
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, deadline, None)
     }
 
     fn assert_only_reads(spawned: &[String]) {
@@ -3118,7 +3333,7 @@ mod post_install_proof_tests {
         ]));
         let result = fixture
             .network
-            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None);
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
         let error = match result {
             Ok(_) => panic!("egress conflict must refuse the proof"),
             Err(error) => error,
@@ -3135,7 +3350,7 @@ mod post_install_proof_tests {
         fixture.kernel.lock().unwrap().tunnel_dev_override = Some("eth-other".into());
         let result = fixture
             .network
-            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None);
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
         let error = match result {
             Ok(_) => panic!("effective route conflict must refuse the proof"),
             Err(error) => error,
@@ -3159,5 +3374,257 @@ mod post_install_proof_tests {
         assert_only_reads(&fixture.spawned_since(marks.1));
         assert!(!inventory.rules.is_empty());
         assert!(inventory.additional_tables.contains_key("52"));
+    }
+}
+
+#[cfg(test)]
+mod confirmation_phase_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+
+    /// A receipt that never created anything: the cleanup domain is a no-op
+    /// and the confirmation errors stay observable.
+    fn fixture_receipt() -> Receipt {
+        Receipt {
+            generation: GENERATION.into(),
+            boot: "fixture-boot".into(),
+            netns: (1, 2),
+            reqid: 1,
+            if_id: 1,
+            remote: REMOTE,
+            egress: Egress {
+                dev: "eth-fixture".into(),
+                prefsrc: Ipv4Addr::new(192, 0, 2, 2),
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                ifindex: 2,
+            },
+            routes: vec![],
+            vip: None,
+            creating: false,
+            ifindex: None,
+            routes_intended: 0,
+            address_intended: false,
+            confirmed: false,
+            complete: false,
+        }
+    }
+
+    fn quiet_outcome() -> DrainOutcome {
+        DrainOutcome {
+            frames: 0,
+            loss: None,
+            capped: false,
+            interrupted: false,
+        }
+    }
+
+    fn frames_outcome(frames: u32) -> DrainOutcome {
+        DrainOutcome {
+            frames,
+            ..quiet_outcome()
+        }
+    }
+
+    fn eintr_outcome() -> DrainOutcome {
+        DrainOutcome {
+            interrupted: true,
+            ..quiet_outcome()
+        }
+    }
+
+    /// A scripted queue: each `drain_once` replays one batch, and an
+    /// invalidated batch bumps the sequence exactly as the real observer does.
+    struct ScriptedQueue {
+        script: VecDeque<DrainOutcome>,
+        generation: String,
+        sequence: u64,
+    }
+
+    impl ScriptedQueue {
+        fn new(script: Vec<DrainOutcome>) -> Self {
+            Self {
+                script: script.into(),
+                generation: GENERATION.into(),
+                sequence: 0,
+            }
+        }
+    }
+
+    impl ConfirmationQueue for ScriptedQueue {
+        fn drain_once(&mut self) -> DrainOutcome {
+            let outcome = self
+                .script
+                .pop_front()
+                .expect("one explicit batch per drain");
+            if outcome.invalidated() {
+                self.sequence += 1;
+            }
+            outcome
+        }
+
+        fn generation(&self) -> &str {
+            &self.generation
+        }
+
+        fn sequence(&self) -> u64 {
+            self.sequence
+        }
+    }
+
+    fn fixture_network() -> Network {
+        Network::fake(|_, _| Ok(Vec::new()))
+    }
+
+    #[test]
+    fn an_event_crossing_the_first_round_allows_the_second_under_a_new_stamp() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(vec![
+            // Attempt 1: quiet before the round; the event crosses the round
+            // and the post-round drain reports frames.
+            quiet_outcome(),
+            frames_outcome(3),
+            quiet_outcome(),
+            // Attempt 2: quiet again — a fresh stamp, a fresh round, accepted.
+            quiet_outcome(),
+            quiet_outcome(),
+        ]);
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            rounds, 2,
+            "the round must run once per attempt, fresh stamp per attempt"
+        );
+    }
+
+    #[test]
+    fn a_sequence_that_never_stabilizes_fails_at_the_aggregate_cap() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        // Every round is crossed by an invalidating event, so every stamp is
+        // discarded and the sequence never stabilizes.
+        let mut queue = ScriptedQueue::new(
+            (0..3)
+                .flat_map(|_| [quiet_outcome(), frames_outcome(1), quiet_outcome()])
+                .collect(),
+        );
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "network scope confirmation did not stabilize"
+        );
+        assert_eq!(
+            rounds, 3,
+            "every discarded attempt keeps its own round before the cap"
+        );
+    }
+
+    #[test]
+    fn eintr_crosses_a_pass_and_never_becomes_quiet() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(vec![
+            // Attempt 1: the pre-round drain is interruption-crossed; the
+            // pass is invalid and never authorizes — no round may start.
+            eintr_outcome(),
+            // Attempt 2: quiet before and after, accepted.
+            quiet_outcome(),
+            quiet_outcome(),
+        ]);
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            rounds, 1,
+            "the EINTR-crossed attempt never starts its round"
+        );
+    }
+
+    #[test]
+    fn a_round_failure_is_not_retried() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(vec![quiet_outcome()]);
+        let mut rounds = 0;
+        let mut round = || -> io::Result<()> {
+            rounds += 1;
+            Err(invalid("fixture round failure"))
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "fixture round failure");
+        assert_eq!(rounds, 1, "a round failure is not retried");
+    }
+
+    #[test]
+    fn an_expired_deadline_is_refused_before_the_first_drain() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(Vec::new());
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            Some(Instant::now() - Duration::from_secs(1)),
+            3,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "installation confirmation deadline elapsed"
+        );
+        assert_eq!(rounds, 0, "an expired deadline is refused before the drain");
     }
 }

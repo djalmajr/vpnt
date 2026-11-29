@@ -3,6 +3,7 @@
 use std::{
     fs::{self, DirBuilder},
     io,
+    os::fd::{AsRawFd, RawFd},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::PathBuf,
     process::{Command, Output},
@@ -16,6 +17,9 @@ mod netlease;
 #[allow(dead_code)]
 #[path = "../src/tunneld/network.rs"]
 mod network;
+#[allow(dead_code)]
+#[path = "../src/tunneld/observer.rs"]
+mod observer;
 #[allow(dead_code)]
 mod protocol {
     use std::net::Ipv4Addr;
@@ -59,9 +63,43 @@ mod protocol {
 const OPT_IN: &str = "VPNT_TEST_NETNS";
 const PARENT_NS: &str = "VPNT_XFRM_PARENT_NETNS";
 
-fn netns() -> String {
+fn namespace_id() -> (u64, u64) {
     let status = fs::metadata("/proc/self/ns/net").unwrap();
-    format!("{}:{}", status.dev(), status.ino())
+    (status.dev(), status.ino())
+}
+
+fn netns() -> String {
+    let (dev, ino) = namespace_id();
+    format!("{dev}:{ino}")
+}
+
+/// Wait for the socket to be readable or the deadline to elapse. Reads only
+/// the readiness signal; the payload stays unread and never interpreted.
+fn await_readable(fd: RawFd, deadline: Instant) {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pollfd is live and points at a live, non-blocking socket
+        // descriptor; the timeout is bounded.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, remaining.as_millis() as i32) };
+        if ready > 0 {
+            return;
+        }
+        if ready == 0 {
+            return;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            panic!("could not poll passive observer: {error}");
+        }
+    }
 }
 
 fn ip(args: &[&str]) -> Output {
@@ -115,8 +153,43 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
     let mapping: Vec<_> = mapping.split_whitespace().collect();
     assert!(matches!(mapping.as_slice(), ["0", _, "1"]), "{mapping:?}");
 
+    let generation = "0123456789abcdef0123456789abcdef";
+    // Arm the passive observer in this validated namespace with the
+    // synthetic fixture generation, before any further action. The arm
+    // verifies the kernel assigned exactly the five documented group
+    // memberships; a pass with nothing queued since arming must report quiet.
+    let mut observer = observer::Observer::arm(generation).unwrap();
+    assert_eq!(observer.generation(), generation);
+    assert_eq!(observer.sequence(), 0);
+    let initial = observer.drain();
+    assert!(
+        initial.quiet(),
+        "initial pass must be quiet, got {initial:?}"
+    );
+
     ip(&["link", "add", "dummy0", "type", "dummy"]);
     ip(&["link", "set", "dev", "dummy0", "up"]);
+    // A normal change of the synthetic link performed by the fixture must be
+    // observed as an invalidation. Bounded by a deadline; readiness only is
+    // waited for, no payload is read or interpreted and no traffic is sent.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let observed = loop {
+        let outcome = observer.drain();
+        assert!(outcome.loss.is_none(), "lost observation: {outcome:?}");
+        if outcome.frames > 0 {
+            break outcome;
+        }
+        await_readable(observer.watch_fd().as_raw_fd(), deadline);
+        if Instant::now() >= deadline {
+            break outcome;
+        }
+    };
+    assert!(
+        observed.frames > 0 && observer.sequence() > 0,
+        "expected a datagram and invalidation after the link change, got {observed:?}"
+    );
+    drop(observer);
+
     ip(&["addr", "add", "192.0.2.2/24", "dev", "dummy0"]);
 
     let root = std::env::temp_dir().join(format!("vpnt-xfrm-netns-{}", std::process::id()));
@@ -125,7 +198,6 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
     let guard =
         netlease::NetworkLock::acquire_test(&root.0, Instant::now() + Duration::from_secs(1))
             .unwrap();
-    let generation = "0123456789abcdef0123456789abcdef";
     let directory = root.0.join(generation);
     DirBuilder::new().mode(0o700).create(&directory).unwrap();
     let backend = network::Network::default();
