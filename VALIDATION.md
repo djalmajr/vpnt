@@ -21,11 +21,15 @@ compartilhadas ou caminhos fora desses escopos acionam a matriz completa
 de verificações automatizadas. O empacotamento Arch conserva os gatilhos
 dos arquivos que consome.
 
-Na revisão de um PR de release para `main`, reúna o CI completo no head
-do PR e o resultado da validação E2E manual do app instalado. Execute
-o roteiro de VPN real em um ambiente autorizado e registre o resultado
-junto do PR antes do merge. Se a validação encontrar uma falha, integre
-a correção por PR na release e valide o conjunto atualizado.
+Abra o PR de release para `main` em draft enquanto as issues entram.
+Execute a validação E2E manual do app instalado quando o PR ficar pronto
+para revisão e a cada head novo enquanto ele estiver aberto para revisão.
+Registre o resultado com o SHA do head e exija o CI completo e o aceite
+manual antes do merge.
+
+Depois do merge, repita o roteiro de VPN real no commit da `main` antes
+do deploy. Faça os dois aceites em ambiente autorizado. Se encontrar uma
+falha, integre a correção por PR na release e valide o conjunto atualizado.
 
 ## Código do app
 
