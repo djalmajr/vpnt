@@ -6,7 +6,8 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex},
 };
 
 const RETENTION_SECONDS: u64 = 5 * 60;
@@ -50,10 +51,25 @@ pub(super) struct Store {
     fail_terminal_write: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Clone)]
 struct Publication {
     generation: Generation,
     uid: u32,
     at: u64,
+    /// Set on the retry path: the observer of this generation's confirmation.
+    /// Marked true only after the durable Stopped write succeeds.
+    confirmation: Option<Arc<AtomicBool>>,
+}
+
+/// The narrow, typed outcome of a durable cleanup publication after the network
+/// proof already closed: whether the final Stopped write succeeded or is
+/// deferred with a retry registered in the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublicationOutcome {
+    /// Stopped was written durably (or there was nothing to publish).
+    Published,
+    /// The final write is pending and the retry is registered in the queue.
+    Deferred,
 }
 
 pub(super) struct Reservation<'a> {
@@ -295,46 +311,121 @@ impl Store {
         self.save(&receipt)
     }
 
-    fn publish_deferred(&self, publication: &Publication) -> io::Result<()> {
+    /// Load the record a publication is meant to publish. The preconditions
+    /// are contract errors — a missing or identity-divergent record is never
+    /// deferred.
+    fn prepare_publication(&self, publication: &Publication) -> io::Result<Receipt> {
         let receipt = self.read(&publication.generation)?;
         if receipt.uid != publication.uid {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.publish(receipt, publication.at)
+        Ok(receipt)
     }
 
+    /// The terminal write: the only deferrable step. Only the durable Stopped
+    /// write marks the observer.
+    fn write_publication(&self, publication: &Publication, receipt: Receipt) -> io::Result<()> {
+        self.publish(receipt, publication.at)?;
+        // Only the durable Stopped write marks the observer: a deferred
+        // publication leaves it false. The caller holds the store's lock, so
+        // the mark is atomic with the phase transition.
+        if let Some(confirmation) = &publication.confirmation {
+            confirmation.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn publish_deferred(&self, publication: &Publication) -> io::Result<()> {
+        let receipt = self.prepare_publication(publication)?;
+        self.write_publication(publication, receipt)
+    }
+
+    /// The old call sites (`Reservation::stopped` and the Drop path): a failed
+    /// durable publish stays an error with the retry registered, never a
+    /// silent Deferred.
     fn stopped(&self, generation: &Generation, uid: u32) -> io::Result<()> {
         let mut deferred = self.access.lock().expect("cleanup receipt store");
-        self.publish_or_defer(&mut deferred, generation, uid)
+        self.publish_or_defer(&mut deferred, generation, uid, None, false)?;
+        Ok(())
     }
 
+    /// Publish the receipt durably. A write failure leaves the retry registered
+    /// (a fresh publication is pushed, a registered one stays in place) and —
+    /// when deferred — the caller gets `Deferred`. Precondition failures
+    /// (missing or identity-divergent record, capacity, clock) always stay
+    /// errors.
     fn publish_or_defer(
         &self,
         deferred: &mut Vec<Publication>,
         generation: &Generation,
         uid: u32,
-    ) -> io::Result<()> {
-        if let Some(index) = deferred
+        confirmation: Option<&Arc<AtomicBool>>,
+        defer_on_write_error: bool,
+    ) -> io::Result<PublicationOutcome> {
+        let (publication, registered) = if let Some(index) = deferred
             .iter()
             .position(|entry| entry.generation == *generation)
         {
-            self.publish_deferred(&deferred[index])?;
-            deferred.swap_remove(index);
-            return Ok(());
-        }
-        if deferred.len() >= MAX_RECORDS {
-            return Err(io::ErrorKind::StorageFull.into());
-        }
-        let publication = Publication {
-            generation: generation.clone(),
-            uid,
-            at: (self.clock)()?,
+            // A retry of the same generation keeps its registered observer,
+            // but only when the registered identity matches the record at hand.
+            if deferred[index].uid != uid {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if confirmation.is_some() && deferred[index].confirmation.is_none() {
+                deferred[index].confirmation = confirmation.map(Arc::clone);
+            }
+            (deferred[index].clone(), true)
+        } else {
+            if deferred.len() >= MAX_RECORDS {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            (
+                Publication {
+                    generation: generation.clone(),
+                    uid,
+                    at: (self.clock)()?,
+                    confirmation: confirmation.map(Arc::clone),
+                },
+                false,
+            )
         };
-        if let Err(error) = self.publish_deferred(&publication) {
-            deferred.push(publication);
-            return Err(error);
+        let receipt = self.prepare_publication(&publication)?;
+        if let Err(error) = self.publish(receipt, publication.at) {
+            // A fresh publication is pushed, a registered one stays in place:
+            // the retry stays known.
+            if !registered {
+                deferred.push(publication);
+            }
+            if !defer_on_write_error {
+                return Err(error);
+            }
+            return Ok(PublicationOutcome::Deferred);
         }
-        Ok(())
+        // Only the durable Stopped write marks the observer (the caller holds
+        // the store's lock, so the mark is atomic with the phase transition).
+        if let Some(confirmation) = &publication.confirmation {
+            confirmation.store(true, Ordering::Release);
+        }
+        if registered {
+            let index = deferred
+                .iter()
+                .position(|entry| entry.generation == publication.generation)
+                .expect("a registered publication is present");
+            deferred.swap_remove(index);
+        }
+        Ok(PublicationOutcome::Published)
+    }
+
+    /// Test-only observation of the pending publication queue: the observed
+    /// names only, never the entries themselves. The production `access`
+    /// field and its mutex stay private.
+    #[cfg(test)]
+    pub(super) fn pending_generations(&self) -> Vec<String> {
+        let deferred = self.access.lock().expect("cleanup receipt store");
+        deferred
+            .iter()
+            .map(|publication| publication.generation.as_str().to_owned())
+            .collect()
     }
 
     pub(super) fn republish(&self) -> io::Result<()> {
@@ -351,13 +442,27 @@ impl Store {
     }
 
     /// The backend has proved cleanup and withdrawn this specific lease.
-    pub(super) fn recovered(&self, generation: &str) -> io::Result<()> {
+    /// Returns the narrow outcome of the durable publish; a deferred retry is
+    /// registered and leaves the confirmation false. When `expect_record` is
+    /// set, a missing or invalid record is an error, never a Published
+    /// outcome: only a v1 generation — or a startup pass that cannot tell the
+    /// two apart — may publish by absence.
+    pub(super) fn recovered(
+        &self,
+        generation: &str,
+        confirmation: Option<&Arc<AtomicBool>>,
+        expect_record: bool,
+    ) -> io::Result<PublicationOutcome> {
         let mut deferred = self.access.lock().expect("cleanup receipt store");
         let generation =
             Generation::parse(generation.to_owned()).expect("validated receipt directory");
         match self.read(&generation) {
-            Ok(receipt) => self.publish_or_defer(&mut deferred, &generation, receipt.uid),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(receipt) => {
+                self.publish_or_defer(&mut deferred, &generation, receipt.uid, confirmation, true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !expect_record => {
+                Ok(PublicationOutcome::Published)
+            }
             Err(error) => Err(error),
         }
     }
@@ -624,6 +729,8 @@ mod tests {
         let staging = store.directory.join(".tmp");
         fs::create_dir(&staging).unwrap();
 
+        // The old stop path keeps the durable-proof-failure semantics: the
+        // error propagates and the retry stays registered.
         let error = record.stopped().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
         assert_eq!(store.status(1000, &generation), CleanupState::Pending);
@@ -647,13 +754,20 @@ mod tests {
         record.begin_network().unwrap();
         record.arm().unwrap();
         let generation = record.generation();
+        let confirmation = Arc::new(AtomicBool::new(false));
         store
             .fail_terminal_write
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
         assert_eq!(
-            store.recovered(generation.as_str()).unwrap_err().kind(),
-            io::ErrorKind::StorageFull
+            store
+                .recovered(generation.as_str(), Some(&confirmation), true)
+                .unwrap(),
+            PublicationOutcome::Deferred
+        );
+        assert!(
+            !confirmation.load(Ordering::Acquire),
+            "confirmation must not be marked before Stopped is durable"
         );
         assert_eq!(store.status(1000, generation), CleanupState::Pending);
         assert_eq!(
@@ -666,6 +780,10 @@ mod tests {
         store.republish().unwrap();
         assert_eq!(store.status(1000, generation), CleanupState::Stopped);
         assert!(store.access.lock().unwrap().is_empty());
+        assert!(
+            confirmation.load(Ordering::Acquire),
+            "confirmation is marked once Stopped is durable"
+        );
     }
 
     #[test]
@@ -679,10 +797,9 @@ mod tests {
             store
                 .fail_terminal_write
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(
-                record.stopped().unwrap_err().kind(),
-                io::ErrorKind::StorageFull
-            );
+            // The old stop path keeps the durable-proof-failure contract.
+            let error = record.stopped().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
             let generation = record.generation().clone();
             assert_eq!(store.status(1000, &generation), CleanupState::Pending);
             assert!(matches!(
@@ -734,6 +851,74 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_publication_marks_confirmation_only_after_durable_stopped() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let mut record = store.reserve(1000).unwrap();
+        record.begin_network().unwrap();
+        record.arm().unwrap();
+        let generation = record.generation().clone();
+        let confirmation = Arc::new(AtomicBool::new(false));
+        store
+            .fail_terminal_write
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            store
+                .recovered(generation.as_str(), Some(&confirmation), true)
+                .unwrap(),
+            PublicationOutcome::Deferred
+        );
+        assert!(
+            !confirmation.load(Ordering::Acquire),
+            "confirmation must not be marked before Stopped is durable"
+        );
+        store
+            .fail_terminal_write
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        store.republish().unwrap();
+        assert_eq!(store.status(1000, &generation), CleanupState::Stopped);
+        assert!(store.access.lock().unwrap().is_empty());
+        assert!(
+            confirmation.load(Ordering::Acquire),
+            "confirmation is marked once Stopped is durable"
+        );
+    }
+
+    #[test]
+    fn a_retry_of_a_registered_publication_marks_confirmation_once_the_write_succeeds() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let mut record = store.reserve(1000).unwrap();
+        record.begin_network().unwrap();
+        record.arm().unwrap();
+        let generation = record.generation().clone();
+        let confirmation = Arc::new(AtomicBool::new(false));
+        store
+            .fail_terminal_write
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            store
+                .recovered(generation.as_str(), Some(&confirmation), true)
+                .unwrap(),
+            PublicationOutcome::Deferred
+        );
+        assert!(!confirmation.load(Ordering::Acquire));
+        store
+            .fail_terminal_write
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // The second attempt on the same generation attaches the observer to
+        // the registered entry and completes it.
+        assert_eq!(
+            store
+                .recovered(generation.as_str(), Some(&confirmation), true)
+                .unwrap(),
+            PublicationOutcome::Published
+        );
+        assert!(confirmation.load(Ordering::Acquire));
+        assert!(store.access.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_deferred_or_persisted_proved_publication_blocks_pruning_until_stopped() {
         let fixture = Fixture::new();
         let store = fixture.store();
@@ -744,10 +929,8 @@ mod tests {
         store
             .fail_terminal_write
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            record.stopped().unwrap_err().kind(),
-            io::ErrorKind::StorageFull
-        );
+        let error = record.stopped().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         // While the publication is deferred in memory and the record is
         // persisted as Proved, the generation is not eligible for pruning.
         assert!(
