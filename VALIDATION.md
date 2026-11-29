@@ -14,6 +14,10 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 
 ## PRs de release
 
+Use `release/<X.Y.Z>` com a próxima versão SemVer. Após o merge da
+release, use a tag anotada `v<X.Y.Z>` para marcar o commit publicado na
+`main`.
+
 Para um PR de issue com base `release/*`, o workflow `Checks` registra no
 job `release-scope` os checks selecionados pelo diff. A seleção distingue
 a instância IPsec do Linux, a UI e o cliente OpenFortiVPN. Dependências
