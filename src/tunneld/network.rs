@@ -1039,7 +1039,8 @@ fn drain_bounded(
 /// limit, and never reset their count on an event. Cancellation errors
 /// propagate exactly as they do on the installation path.
 ///
-/// The rollback is the caller's: the IPsec rollback removes the link through
+/// Each consumer supplies the phase deadline's error kind. The IPsec rollback
+/// removes the link through
 /// the receipt domain; the Fortinet error path keeps the receipt and lets
 /// the current teardown remove exactly what the attempt applied.
 pub(super) fn bounded_confirmation<Q: ConfirmationQueue, R: FnMut(io::Error) -> io::Error>(
@@ -1048,13 +1049,18 @@ pub(super) fn bounded_confirmation<Q: ConfirmationQueue, R: FnMut(io::Error) -> 
     cancel: &SetupCancellation,
     deadline: Option<Instant>,
     max_attempts: usize,
+    deadline_kind: io::ErrorKind,
     mut rollback: R,
 ) -> io::Result<()> {
     let mut attempts = 0;
     loop {
         cancel.check()?;
-        check_deadline(deadline)
-            .map_err(|_| rollback(invalid("installation confirmation deadline elapsed")))?;
+        check_deadline(deadline).map_err(|_| {
+            rollback(io::Error::new(
+                deadline_kind,
+                "installation confirmation deadline elapsed",
+            ))
+        })?;
         let before = drain_bounded(queue, cancel)?;
         if !before.quiet() {
             attempts += 1;
@@ -1730,7 +1736,15 @@ impl Network {
         max_attempts: usize,
     ) -> io::Result<()> {
         let rollback = |error| rollback_error(error, self.clean_link(receipt));
-        bounded_confirmation(queue, round, cancel, deadline, max_attempts, rollback)
+        bounded_confirmation(
+            queue,
+            round,
+            cancel,
+            deadline,
+            max_attempts,
+            io::ErrorKind::InvalidData,
+            rollback,
+        )
     }
 
     fn link(&self, receipt: &Receipt) -> io::Result<Option<Link>> {
@@ -3866,6 +3880,11 @@ mod confirmation_phase_tests {
         assert_eq!(
             error.to_string(),
             "installation confirmation deadline elapsed"
+        );
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "the IPsec establishment keeps the baseline classification of the phase deadline"
         );
         assert_eq!(rounds, 0, "an expired deadline is refused before the drain");
     }

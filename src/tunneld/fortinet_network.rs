@@ -1540,6 +1540,7 @@ impl FortinetNetwork {
             cancel,
             deadline,
             MAX_CONFIRMATION_ATTEMPTS,
+            io::ErrorKind::TimedOut,
             rollback,
         )
     }
@@ -4703,6 +4704,11 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "installation confirmation deadline elapsed"
+        );
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::TimedOut,
+            "the phase deadline must classify as TimedOut at the boundary: {error}"
         );
         assert_eq!(queue.batches_left(), 2, "no drain may run");
         assert_eq!(fixture.reads.lock().unwrap().len(), reads_mark);
