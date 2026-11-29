@@ -1446,28 +1446,30 @@ impl Network {
     /// Read-only proof that the configured session is already in place: the
     /// link exists under the reserved name, is up and holds the exact address
     /// and the applied routes. Plain errors, as in the original block.
-    fn prove_configured(&self, receipt: &Receipt, deadline: Option<Instant>) -> io::Result<()> {
+    fn prove_configured(
+        &self,
+        receipt: &Receipt,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<()> {
         let current = self
-            .owned_link_until(receipt, deadline)?
+            .owned_link_until(receipt, deadline, cancel)?
             .ok_or_else(|| invalid("XFRM link missing after configuration"))?;
         if !current.flags.iter().any(|flag| flag == "UP")
-            || !self.address_present_until(receipt, &current, deadline)?
-            || self.applied_routes_until(receipt, deadline)?.len() != receipt.routes.len()
+            || !self.address_present_until(receipt, &current, deadline, cancel)?
+            || self.applied_routes_until(receipt, deadline, cancel)?.len() != receipt.routes.len()
         {
             return Err(invalid("network configuration confirmation failed"));
         }
         Ok(())
     }
 
-    /// Read-only revalidation of the protected scope after the routes and the
-    /// interface exist: the initial egress, the effective unicast routes for
-    /// the approved destinations and a fresh proof of inventory. Returns the
-    /// fresh inventory; the caller keeps the admission comparison and any
-    /// rollback decision.
-    /// Read-only active proof for one proof round: the namespace is unchanged,
-    /// the owned XFRM link is present and up with the configured address, and
-    /// the scope is unchanged. The worker passes the same absolute deadline
-    /// and cancellation as the round. The caller owns no writes (no guard).
+    /// Active proof for one proof round: the namespace is unchanged and the
+    /// owned XFRM link is present under the reserved name with the expected
+    /// index and the configured address, the exact route set the receipt
+    /// intends is applied, and the effective-scope verification passes.
+    /// Read-only: the worker passes the same absolute deadline and
+    /// cancellation as the round and the caller owns no writes (no guard).
     pub(super) fn prove_active_scope(
         &self,
         receipt: &Receipt,
@@ -1482,21 +1484,25 @@ impl Network {
             return Err(invalid("active proof namespace does not match the receipt"));
         }
         let link = self
-            .owned_link_until(receipt, deadline)?
+            .owned_link_until(receipt, deadline, cancel)?
             .ok_or_else(|| invalid("active proof link is missing"))?;
-        if !link.flags.iter().any(|flag| flag == "UP") {
-            return Err(invalid("active proof link is not up"));
-        }
         if receipt.ifindex.is_some_and(|index| index != link.ifindex) {
             return Err(invalid("active proof link index changed"));
         }
-        if !self.address_present_until(receipt, &link, deadline)? {
-            return Err(invalid("active proof address is missing"));
-        }
+        // The setup's configured proof covers the reserved link (present, up),
+        // the exact address and the exact route set, with the setup's
+        // messages; the active proof adds only the namespace and ifindex
+        // guards above.
+        self.prove_configured(receipt, deadline, cancel)?;
         self.revalidate_scope(receipt, vip, approved, deadline, cancel)
             .map(|_| ())
     }
 
+    /// Read-only revalidation of the protected scope after the routes and
+    /// the interface exist: the initial egress, the effective unicast routes
+    /// for the approved destinations and a fresh proof of inventory. Returns
+    /// the fresh inventory; the caller keeps the admission comparison and any
+    /// rollback decision.
     pub(super) fn revalidate_scope(
         &self,
         receipt: &Receipt,
@@ -1735,7 +1741,7 @@ impl Network {
         // fresh stamp, sharing the one establishment deadline and the
         // aggregate attempt limit — the count never resets on an event.
         let mut round = || {
-            self.prove_configured(receipt, deadline)?;
+            self.prove_configured(receipt, deadline, None)?;
             let current_inventory =
                 self.revalidate_scope(receipt, vip, approved, deadline, Some(cancel))?;
             inventory.require_unchanged(&current_inventory)
@@ -1779,13 +1785,18 @@ impl Network {
     }
 
     fn link(&self, receipt: &Receipt) -> io::Result<Option<Link>> {
-        self.link_until(receipt, None)
+        self.link_until(receipt, None, None)
     }
 
-    fn link_until(&self, receipt: &Receipt, deadline: Option<Instant>) -> io::Result<Option<Link>> {
+    fn link_until(
+        &self,
+        receipt: &Receipt,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Option<Link>> {
         let name = receipt.name();
         let mut owned = None;
-        for link in self.links(deadline, None)? {
+        for link in self.links(deadline, cancel)? {
             if link.ifname == name {
                 if owned.is_some()
                     || link.ifindex == 0
@@ -1806,15 +1817,16 @@ impl Network {
     }
 
     fn owned_link(&self, receipt: &Receipt) -> io::Result<Option<Link>> {
-        self.owned_link_until(receipt, None)
+        self.owned_link_until(receipt, None, None)
     }
 
     fn owned_link_until(
         &self,
         receipt: &Receipt,
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<Option<Link>> {
-        let link = self.link_until(receipt, deadline)?;
+        let link = self.link_until(receipt, deadline, cancel)?;
         if link.as_ref().is_some_and(|link| {
             link.ifalias.as_deref() != Some(&receipt.marker())
                 || receipt.ifindex.is_some_and(|index| index != link.ifindex)
@@ -1836,12 +1848,12 @@ impl Network {
             return Err(invalid("XFRM probe scope is unconfirmed"));
         }
         let link = self
-            .owned_link_until(receipt, Some(deadline))?
+            .owned_link_until(receipt, Some(deadline), None)?
             .filter(|link| {
                 receipt.ifindex == Some(link.ifindex) && link.flags.iter().any(|flag| flag == "UP")
             })
             .ok_or_else(|| invalid("XFRM probe link is unproven"))?;
-        if !self.address_present_until(receipt, &link, Some(deadline))? {
+        if !self.address_present_until(receipt, &link, Some(deadline), None)? {
             return Err(invalid("XFRM probe address is unproven"));
         }
         let generation = Generation::parse(receipt.generation.clone())
@@ -1881,18 +1893,19 @@ impl Network {
     }
 
     fn applied_routes(&self, receipt: &Receipt) -> io::Result<Vec<CidrV4>> {
-        self.applied_routes_until(receipt, None)
+        self.applied_routes_until(receipt, None, None)
     }
 
     fn applied_routes_until(
         &self,
         receipt: &Receipt,
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<Vec<CidrV4>> {
         let name = receipt.name();
         let mut applied: Vec<CidrV4> = Vec::new();
         for existing in self
-            .routes_until("-4", deadline, None)?
+            .routes_until("-4", deadline, cancel)?
             .into_iter()
             .filter(|r| r.dev.as_deref() == Some(&name))
         {
@@ -1925,7 +1938,7 @@ impl Network {
                 .ok_or_else(|| invalid("unexpected IPv4 route on XFRM link"))?;
             applied.push(*route);
         }
-        if self.routes_until("-6", deadline, None)?.iter().any(|r| {
+        if self.routes_until("-6", deadline, cancel)?.iter().any(|r| {
             r.dev.as_deref() == Some(&name)
                 && !(r.dst == "ff00::/8"
                     && r.kind.as_deref() == Some("multicast")
@@ -1938,7 +1951,7 @@ impl Network {
     }
 
     fn address_present(&self, receipt: &Receipt, link: &Link) -> io::Result<bool> {
-        self.address_present_until(receipt, link, None)
+        self.address_present_until(receipt, link, None, None)
     }
 
     fn address_present_until(
@@ -1946,9 +1959,13 @@ impl Network {
         receipt: &Receipt,
         link: &Link,
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<bool> {
-        let result: Vec<AddressList> =
-            self.json_until(&["-j", "addr", "show", "dev", &link.ifname], deadline, None)?;
+        let result: Vec<AddressList> = self.json_until(
+            &["-j", "addr", "show", "dev", &link.ifname],
+            deadline,
+            cancel,
+        )?;
         let [row] = result.as_slice() else {
             return Err(invalid("ambiguous address inventory"));
         };
@@ -3311,6 +3328,7 @@ mod post_install_proof_tests {
     use serde_json::{Value, json};
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
+    use std::sync::mpsc;
 
     const GENERATION: &str = "0123456789abcdef0123456789abcdef";
     const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
@@ -3345,6 +3363,7 @@ mod post_install_proof_tests {
         link: bool,
         address: bool,
         route: bool,
+        route_protocol: Option<&'static str>,
         egress_override: Option<Value>,
         tunnel_dev_override: Option<String>,
     }
@@ -3360,6 +3379,9 @@ mod post_install_proof_tests {
         kernel: Arc<Mutex<SessionKernel>>,
         reads: Arc<Mutex<Vec<(String, Option<Instant>)>>>,
         spawned: Arc<Mutex<Vec<String>>>,
+        cancels: Arc<Mutex<Vec<bool>>>,
+        blocked: Arc<AtomicBool>,
+        entered_rx: mpsc::Receiver<()>,
     }
 
     impl SessionFixture {
@@ -3375,13 +3397,40 @@ mod post_install_proof_tests {
             let kernel = Arc::new(Mutex::new(SessionKernel::default()));
             let reads = Arc::new(Mutex::new(Vec::new()));
             let spawned = Arc::new(Mutex::new(Vec::new()));
+            let cancels = Arc::new(Mutex::new(Vec::new()));
+            let blocked = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
             let state = kernel.clone();
             let recorded = reads.clone();
             let out = spawned.clone();
+            let recorded_cancels = cancels.clone();
+            let blocked_for_run = blocked.clone();
+            let entered_for_run = entered_tx.clone();
             let network = Network(Box::new(move |_, args, cancel, deadline| {
                 recorded.lock().unwrap().push((args.join(" "), deadline));
+                recorded_cancels.lock().unwrap().push(cancel.is_some());
                 check_deadline(deadline)?;
                 out.lock().unwrap().push(args.join(" "));
+                if blocked_for_run.load(Ordering::SeqCst)
+                    && matches!(args, ["-j", "-d", "link", "show"])
+                {
+                    // Wait in flight, the way the real `ip` command does under
+                    // a cancellation; the caller cancels from the test.
+                    let _ = entered_for_run.send(());
+                    let bound = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "client canceled setup",
+                            ));
+                        }
+                        if Instant::now() >= bound {
+                            panic!("cancel was not honored within the bound");
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 let run = || {
                     let mut kernel = state.lock().unwrap();
                     let data = match args {
@@ -3429,7 +3478,7 @@ mod post_install_proof_tests {
                             if kernel.route {
                                 rows.push(json!({
                                     "dst":"10.20.0.0/16","dev":"vpnti1","type":"unicast","table":"main",
-                                    "scope":"link","protocol":"boot"
+                                    "scope":"link","protocol":kernel.route_protocol.unwrap_or(PROTOCOL)
                                 }));
                             }
                             json!(rows)
@@ -3506,6 +3555,9 @@ mod post_install_proof_tests {
                 kernel,
                 reads,
                 spawned,
+                cancels,
+                blocked,
+                entered_rx,
             }
         }
 
@@ -3517,6 +3569,11 @@ mod post_install_proof_tests {
         /// Commands that actually left the runner since `mark`.
         fn spawned_since(&self, mark: usize) -> Vec<String> {
             self.spawned.lock().unwrap()[mark..].to_vec()
+        }
+
+        /// Whether each read issued since `mark` carried the cancellation.
+        fn cancels_since(&self, mark: usize) -> Vec<bool> {
+            self.cancels.lock().unwrap()[mark..].to_vec()
         }
     }
 
@@ -3534,7 +3591,7 @@ mod post_install_proof_tests {
     ) -> io::Result<PolicyInventory> {
         fixture
             .network
-            .prove_configured(&fixture.receipt, deadline)?;
+            .prove_configured(&fixture.receipt, deadline, None)?;
         fixture
             .network
             .revalidate_scope(&fixture.receipt, VIP, APPROVED, deadline, None)
@@ -3661,6 +3718,98 @@ mod post_install_proof_tests {
         assert_only_reads(&fixture.spawned_since(marks.1));
         assert!(!inventory.rules.is_empty());
         assert!(inventory.additional_tables.contains_key("52"));
+    }
+
+    #[test]
+    fn active_proof_threads_deadline_and_cancel_into_every_read() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let cancel = SetupCancellation::default();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        fixture
+            .network
+            .prove_active_scope(
+                &fixture.receipt,
+                VIP,
+                APPROVED,
+                Some(deadline),
+                Some(&cancel),
+            )
+            .unwrap();
+        let reads = fixture.reads_since(marks.0);
+        assert!(!reads.is_empty(), "the active proof must issue reads");
+        for (args, seen) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+        let cancels = fixture.cancels_since(marks.0);
+        assert_eq!(
+            cancels.len(),
+            reads.len(),
+            "every read must carry the cancellation"
+        );
+        for (args, cancelled) in reads.iter().zip(&cancels) {
+            assert!(*cancelled, "read {} lost the cancellation", args.0);
+        }
+        assert_only_reads(&fixture.spawned_since(marks.1));
+    }
+
+    #[test]
+    fn active_proof_aborts_promptly_when_cancel_fires_during_a_read() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        fixture.blocked.store(true, Ordering::SeqCst);
+        let cancel = Arc::new(SetupCancellation::default());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error = thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                fixture.network.prove_active_scope(
+                    &fixture.receipt,
+                    VIP,
+                    APPROVED,
+                    Some(deadline),
+                    Some(cancel.as_ref()),
+                )
+            });
+            // The first link read starts before the cancel fires.
+            fixture
+                .entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first read must start");
+            cancel.cancel();
+            handle.join().unwrap().unwrap_err()
+        });
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::ConnectionAborted,
+            "a cancel during a read must abort the proof promptly: {error}"
+        );
+        let spawned = fixture.spawned_since(marks.1);
+        assert_only_reads(&spawned);
+    }
+
+    #[test]
+    fn active_proof_refuses_a_route_with_the_wrong_installation_protocol() {
+        let fixture = SessionFixture::new();
+        // The effective lookup still selects the expected interface, but the
+        // installed row no longer has the protocol recorded by the writer.
+        fixture.kernel.lock().unwrap().route_protocol = Some("static");
+        let marks = mark_and_spawned(&fixture);
+        let error = fixture
+            .network
+            .prove_active_scope(&fixture.receipt, VIP, APPROVED, None, None)
+            .expect_err("the active proof must refuse a route outside its recorded ownership");
+        assert_eq!(error.to_string(), "unexpected IPv4 route on XFRM link");
+        // Nothing in the proof may write: the recorded runner calls are reads.
+        let spawned = fixture.spawned_since(marks.1);
+        assert!(!spawned.is_empty(), "the proof must issue reads");
+        assert_only_reads(&spawned);
+        assert!(
+            fixture
+                .spawned_since(marks.1)
+                .iter()
+                .all(|op| !op.contains("route del") && !op.contains("route add")),
+            "the proof must never touch the route table: {spawned:?}"
+        );
     }
 }
 

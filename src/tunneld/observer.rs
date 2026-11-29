@@ -148,10 +148,9 @@ fn drain_impl<R: Reader>(reader: &mut R, cap: u32) -> DrainOutcome {
             break;
         }
         match reader.recv(&mut buffer) {
-            Ok((bytes, flags)) => {
-                if bytes == 0 {
-                    break;
-                }
+            Ok((_bytes, flags)) => {
+                // Count every datagram removed from the queue, even when it
+                // carries no bytes. Only an empty EAGAIN establishes quiet.
                 if flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
                     outcome.loss = Some(DrainLoss::Truncated);
                 }
@@ -441,7 +440,9 @@ impl ProofTracker {
 
     /// A verdict produced by the given round must be rejected unless the
     /// round's initial sequence still matches the observer's current one.
-    /// Also require the tracker's generation to match.
+    /// This check is only the sequence half of the guard: the caller must
+    /// also reject the round when the tracker's generation does not match
+    /// the generation the round was launched for.
     pub(super) fn verdict_current(&self, sequence_at_spawn: u64, current_sequence: u64) -> bool {
         sequence_at_spawn == current_sequence
     }
@@ -474,7 +475,7 @@ mod tests {
     }
 
     impl Reader for FakeReader {
-        fn recv(&mut self, buffer: &mut [u8]) -> io::Result<(u32, i32)> {
+        fn recv(&mut self, _buffer: &mut [u8]) -> io::Result<(u32, i32)> {
             self.reads += 1;
             match self.script.pop_front() {
                 Some(step) => step,
@@ -710,6 +711,40 @@ mod tests {
         assert!(!torn, "one stale verdict is below the cap");
         assert_eq!(tracker.nonconclusive_rounds(), 1);
         assert!(tracker.window_expired(now + WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_zero_byte_read_is_a_consumed_frame_not_an_empty_queue() {
+        // A zero-length datagram already left the queue: it must be counted
+        // and the pass must continue past it, never reported quiet.
+        let mut reader = FakeReader {
+            script: VecDeque::from(vec![framed(0, 0), framed(4, 0)]),
+            reads: 0,
+        };
+        let outcome = drain_impl(&mut reader, FRAMES_PER_PASS);
+        assert_eq!(outcome.frames, 2);
+        assert_eq!(outcome.loss, None);
+        assert!(!outcome.quiet(), "a zero-byte read is never a clean queue");
+        assert!(outcome.invalidated());
+        assert_eq!(
+            reader.reads, 3,
+            "the pass continues past the zero-byte frame"
+        );
+    }
+
+    #[test]
+    fn a_zero_byte_read_with_truncation_flags_is_a_truncation_loss() {
+        // Existing flag semantics on a zero-length datagram: the frame counts
+        // and reports the truncation loss.
+        let mut reader = FakeReader {
+            script: VecDeque::from(vec![framed(0, libc::MSG_TRUNC)]),
+            reads: 0,
+        };
+        let outcome = drain_impl(&mut reader, FRAMES_PER_PASS);
+        assert_eq!(outcome.frames, 1);
+        assert_eq!(outcome.loss, Some(DrainLoss::Truncated));
+        assert!(outcome.capacity_loss());
+        assert!(!outcome.quiet());
     }
 
     #[test]

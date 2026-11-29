@@ -1575,7 +1575,7 @@ fn completion_pipe() -> io::Result<(OwnedFd, File)> {
     let mut fds = [-1; 2];
     // SAFETY: fds is an initialized pair of slots; pipe2 writes both or fails
     // with -1 and an errno set. No other reads happen on the success path.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: both slots are valid file descriptors for this process; ownership
@@ -1848,6 +1848,33 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
 
     fn process_completion_wake(&mut self, now: Instant) -> bool {
         use std::os::fd::AsRawFd;
+        // The pipe is non-blocking: a wake can fire before the worker has
+        // written its verdict. The round stays in flight, the tracker is not
+        // advanced and the worker is neither reaped nor joined — the dialogue
+        // keeps polling and the round completes on a later wake.
+        let Some(proof) = self.current_proof.as_ref() else {
+            return false;
+        };
+        let mut buffer = [0u8; 1];
+        let read = unsafe {
+            libc::read(
+                proof.reader.as_raw_fd(),
+                buffer.as_mut_ptr() as *mut libc::c_void,
+                1,
+            )
+        };
+        if read < 0 {
+            match io::Error::last_os_error().raw_os_error() {
+                // No byte yet or a transient interruption: the existing wait
+                // semantics apply — keep polling with the round's deadline.
+                Some(code)
+                    if code == libc::EAGAIN || code == libc::EWOULDBLOCK || code == libc::EINTR =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
         let Some(proof) = self.current_proof.take() else {
             return false;
         };
@@ -1857,16 +1884,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
             .proof_tracker
             .as_ref()
             .map(|tracker| tracker.generation().to_owned());
-        // Read the one-byte verdict before anything else. The pipe was
-        // readable; EOF means the worker died silently and the round failed.
-        let mut buffer = [0u8; 1];
-        let read = unsafe {
-            libc::read(
-                proof.reader.as_raw_fd(),
-                buffer.as_mut_ptr() as *mut libc::c_void,
-                1,
-            )
-        };
+        // EOF means the worker died silently and the round failed.
         // Reap the completed worker instead of dropping the join handle.
         if let Some(join) = proof.join {
             let _ = join.join();
@@ -5997,6 +6015,27 @@ printf '%s\n' "$*" >> '{log}'
             );
         }
 
+        /// Wait until the worker has written its verdict (or a bound passes).
+        /// The pipe is non-blocking, exactly like the real dialogue's wake.
+        fn wait_for_verdict(proof: &CurrentProof, timeout: Duration) -> bool {
+            use std::os::fd::AsRawFd;
+            let deadline = Instant::now() + timeout;
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd: proof.reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         #[test]
         fn a_stale_completion_verdict_is_discarded_and_counts_toward_nonconvergence() {
             // A worker writes a verdict for a round that already crossed an
@@ -6042,6 +6081,11 @@ printf '%s\n' "$*" >> '{log}'
             };
             // The spawned round recorded sequence 7; the (absent) observer
             // reports 0, so the verdict is stale. No verdict is applied.
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
@@ -6104,6 +6148,11 @@ printf '%s\n' "$*" >> '{log}'
                 }),
                 test_runner: None,
             };
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(tracker.nonconclusive_rounds(), 0);
@@ -6113,6 +6162,104 @@ printf '%s\n' "$*" >> '{log}'
                 "a fresh proof anchors the window at now"
             );
             assert!(session.current_proof.is_none());
+        }
+
+        #[test]
+        fn a_pending_worker_survives_a_no_data_wake_and_is_consumed_once_it_writes() {
+            // A wake carrying no byte yet must leave the round in flight: the
+            // proof is not removed, the worker keeps running and the tracker
+            // is untouched. When the verdict lands, the round is consumed.
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-proof-pending-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = Launcher::for_test(
+                root.join("run"),
+                root.join("systemctl"),
+                FakeNetwork::default(),
+                FakeAttestor {
+                    log: root.join("systemctl.log"),
+                    fail: false,
+                },
+                Box::new(move |_deadline| NetworkLock::acquire_test(&root.join("run"), _deadline)),
+                Limits::default(),
+            );
+            let cancel = Arc::new(SetupCancellation::default());
+            let (read, write) = completion_pipe().unwrap();
+            let release = Arc::new(AtomicBool::new(false));
+            let release_for_worker = release.clone();
+            let cancel_for_worker = cancel.clone();
+            let handle = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release_for_worker.load(Ordering::SeqCst)
+                    && !cancel_for_worker.is_cancelled()
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                use std::io::Write as _;
+                let mut write = write;
+                let _ = write.write_all(&[1u8]);
+            });
+            let mut session = Session {
+                launcher: &launcher,
+                attempt: Attempt::new(Backend::Ipsec, "test-generation".to_owned()),
+                channel: None,
+                peer: None,
+                state: State::NetworkReady,
+                approved: Vec::new(),
+                observer: None,
+                proof_tracker: Some(ProofTracker::new("test-generation", Instant::now())),
+                current_proof: Some(CurrentProof {
+                    cancel: cancel.clone(),
+                    reader: read,
+                    join: Some(handle),
+                    sequence_at_spawn: 0,
+                    generation: "test-generation".to_owned(),
+                }),
+                test_runner: None,
+            };
+            // A wake before the worker writes: no byte, no removal, no reap.
+            assert!(!session.process_completion_wake(Instant::now()));
+            let proof = session
+                .current_proof
+                .as_ref()
+                .expect("round must stay in flight");
+            assert!(
+                !proof.join.as_ref().expect("join").is_finished(),
+                "the worker must keep running through a no-data wake"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                0,
+                "a no-data wake must not advance the tracker"
+            );
+            // Let the worker write the verdict, wait for the byte and consume it.
+            release.store(true, Ordering::SeqCst);
+            let proof = session
+                .current_proof
+                .as_ref()
+                .expect("round must still be in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                0,
+                "a valid verdict is not counted as non-convergence"
+            );
+            assert!(
+                !tracker.window_expired(Instant::now()),
+                "a valid verdict anchors the window at now"
+            );
+            assert!(
+                session.current_proof.is_none(),
+                "the completed round must be retired and reaped"
+            );
         }
 
         // The strictly inert fixture for the Fortinet session proof: no
@@ -6190,6 +6337,11 @@ printf '%s\n' "$*" >> '{log}'
                 "the Fortinet session must launch a proof round"
             );
             assert!(session.proof_pending(), "the round must be in flight");
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
             assert!(
                 !session.process_completion_wake(Instant::now()),
                 "a positive round must not stop the session"
@@ -6258,6 +6410,11 @@ printf '%s\n' "$*" >> '{log}'
                     .unwrap(),
                 "the IPsec session must launch a proof round"
             );
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
             assert!(!session.process_completion_wake(Instant::now()));
             let calls = calls.lock().unwrap().clone();
             assert_eq!(calls.len(), 1);
@@ -6283,6 +6440,11 @@ printf '%s\n' "$*" >> '{log}'
                 session
                     .spawn_proof("test-generation".to_owned(), 0, Instant::now())
                     .unwrap()
+            );
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
             );
             assert!(
                 !session.process_completion_wake(Instant::now()),
