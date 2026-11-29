@@ -104,6 +104,13 @@ pub(super) trait Running: Send {
     fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
         None
     }
+    /// Test-only: the generation of the passive observer the session carries,
+    /// when it carries one. Production never reads this; tests use it to check
+    /// the transferred evidence against the receipt and lease generation.
+    #[cfg(test)]
+    fn observer_generation(&self) -> Option<&str> {
+        None
+    }
     /// Completion pipe read end, when a proof round is in flight.
     fn completion_fd(&self) -> Option<BorrowedFd<'_>> {
         None
@@ -1683,8 +1690,9 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                         let Some(scope) = self.attempt.active_scope.clone() else {
                             return Ok(false);
                         };
+                        // Reuse the network implementation that established this session.
+                        let network = self.launcher.fortinet.clone();
                         Box::new(move || {
-                            let network = FortinetNetwork::default();
                             let outcome = network.prove_active_scope(
                                 &receipt,
                                 &scope,
@@ -1760,6 +1768,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
 
     fn watch_fd(&self) -> Option<BorrowedFd<'_>> {
         self.observer.as_ref().map(|observer| observer.watch_fd())
+    }
+
+    #[cfg(test)]
+    fn observer_generation(&self) -> Option<&str> {
+        self.observer.as_ref().map(Observer::generation)
     }
 
     fn completion_fd(&self) -> Option<BorrowedFd<'_>> {
@@ -3203,6 +3216,15 @@ mod tests {
             assert_eq!(receipt["refused_dns"], 1);
             assert_eq!(receipt["confirmed"], true);
             assert_eq!(rig.harness.leases(), [generation.as_str()]);
+            assert!(
+                running.watch_fd().is_some(),
+                "the NetworkReady session must carry the transferred observer descriptor"
+            );
+            assert_eq!(
+                running.observer_generation(),
+                Some(generation.as_str()),
+                "the transferred observer must belong to the generation that acquired the receipt and the lease"
+            );
             // The frozen transport address, and only it, is opened before the start.
             let allow = format!("set-property --runtime {unit} IPAddressAllow=192.0.2.20/32");
             assert_eq!(
@@ -3229,6 +3251,94 @@ mod tests {
             assert_eq!(running.stop(), State::Stopped);
             assert_eq!(rig.harness.log().len(), 4);
             assert_eq!(rig.kernel.lock().unwrap().ops.len(), ops);
+        }
+
+        #[test]
+        fn a_fortinet_proof_worker_uses_the_session_receipt_and_scope() {
+            use std::os::fd::AsRawFd;
+
+            if !namespaced_in(
+                "a_fortinet_proof_worker_uses_the_session_receipt_and_scope",
+                "tests::fortinet_tests",
+            ) {
+                return;
+            }
+            let rig = Rig::new();
+            rig.instance(Script::Ready(standard_events()));
+            let launcher = rig.launcher(false);
+            let mut running = rig.launch(&launcher, &policy(&[])).unwrap();
+            assert_eq!(running.state(), State::NetworkReady);
+            let generation = generation_of(&started_unit(&rig.harness.log).unwrap());
+            let guard = NetworkLock::acquire_test(
+                &rig.harness.runtime,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+            let ops_before = rig.kernel.lock().unwrap().ops.len();
+            let now = Instant::now();
+            assert!(
+                running.launch_proof(now).unwrap(),
+                "the session with the transferred observer must launch the production proof round"
+            );
+            assert!(
+                running.proof_pending(),
+                "the launched round must be in flight"
+            );
+            let mut completion = libc::pollfd {
+                fd: running.completion_fd().unwrap().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: completion describes one pollfd and the session owns its pipe.
+            assert_eq!(unsafe { libc::poll(&mut completion, 1, 3_000) }, 1);
+            assert_ne!(completion.revents & libc::POLLIN, 0);
+
+            let initial_expiry = now + crate::tunneld::observer::WINDOW;
+            assert!(running.proof_window_expired(initial_expiry));
+            let completed_at = now + Duration::from_secs(1);
+            assert!(
+                !running.process_completion_wake(completed_at),
+                "a proven round must keep the session, never stop it"
+            );
+            assert!(
+                !running.proof_pending(),
+                "the completed round must be retired and reaped"
+            );
+            assert!(
+                !running.proof_window_expired(initial_expiry),
+                "only a proven round may renew the session past the setup proof's window"
+            );
+            let reads: Vec<String> = rig.kernel.lock().unwrap().ops[ops_before..].to_vec();
+            assert!(
+                !reads.is_empty(),
+                "the worker must have issued the proof reads"
+            );
+            assert!(
+                reads.iter().any(|op| op.contains("link show")),
+                "the proof must re-read the link: {reads:?}"
+            );
+            assert!(
+                reads.iter().any(|op| op.contains("route get 10.20.0.0")),
+                "the proof must probe the receipt's own tunnel route: {reads:?}"
+            );
+            assert!(
+                reads.iter().any(|op| op.contains("/usr/bin/resolvectl")),
+                "the proof must re-read the authorized DNS: {reads:?}"
+            );
+            assert!(
+                !reads.iter().any(|op| op.contains("route add")
+                    || op.contains("route del")
+                    || op.contains("link set")),
+                "the proof must be read-only: {reads:?}"
+            );
+            drop(guard);
+            assert_eq!(running.stop(), State::Stopped);
+            assert!(rig.harness.leases().is_empty());
+            assert_eq!(
+                rig.receipt(&generation)["complete"],
+                true,
+                "the completed session must leave a completed receipt"
+            );
         }
 
         fn start_json(rig: &Rig) -> serde_json::Value {
@@ -6365,6 +6475,31 @@ printf '%s\n' "$*" >> '{log}'
             assert!(
                 sibling_probe.is_file(),
                 "teardown must not touch another generation's directory"
+            );
+        }
+
+        // With no inert runner the production precheck applies: a session
+        // without the in-memory Fortinet receipt or the minimal ActiveScope
+        // must not launch the production round at all — no pipe, no thread,
+        // no verdict. The seam's function is untouched: the clock and
+        // cancellation tests keep their injected runner.
+        #[test]
+        fn a_fortinet_proof_without_the_in_memory_evidence_is_not_launched() {
+            let root = std::env::temp_dir().join(format!(
+                "vpt44-fortinet-no-evidence-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root.clone());
+            let mut session = inert_session(&launcher, Backend::Fortinet, None);
+            assert!(
+                !session
+                    .spawn_proof("test-generation".to_owned(), 0, Instant::now())
+                    .unwrap(),
+                "a session without the in-memory receipt and ActiveScope must not launch the production round"
+            );
+            assert!(
+                !session.proof_pending(),
+                "a refused launch must leave no round in flight"
             );
         }
     }
