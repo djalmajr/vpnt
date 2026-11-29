@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "./bridge";
+import { invoke, invokeQuit } from "./bridge";
 import { commandFlow } from "./commandFlow";
 import type { T } from "./components/common";
 import { type MessageKey, resolveLocale, translate } from "./i18n";
-import { active, type Snapshot } from "./model";
+import { active, type QuitTarget, type Snapshot } from "./model";
 import type { Route } from "./navigation";
 import { observePanelHeight } from "./panelSizing";
 import { createPreferencesFlow } from "./preferencesFlow";
@@ -299,6 +299,71 @@ export function useAppState() {
       void invoke({ type: "resize", height }).catch(() => {});
     });
   }, []);
+  // Quit dialog: the actor owns the selection and the finalization. The app
+  // shows the confirm dialog, sends exactly the ids it displayed on confirm,
+  // and never derives success from a snapshot change. `quitBusy` is the
+  // synchronous re-send guard: it blocks the click that precedes the next
+  // render, before any state can re-enable the button.
+  const [quit, setQuit] = useState<
+    | { phase: "closed" }
+    | { phase: "confirm"; targets: QuitTarget[] }
+    | { phase: "waiting"; targets: QuitTarget[] }
+    | { phase: "error" }
+  >({ phase: "closed" });
+  const quitBusy = useRef(false);
+  const receiveQuitSnapshot = useCallback(
+    (snapshot: Snapshot) => {
+      // Same mounted guard as every other reply path: never apply a pending
+      // reply after the screen unmounts.
+      if (!liveRef.current) return;
+      receive(snapshot);
+    },
+    [receive],
+  );
+  const closeQuit = useCallback(() => setQuit({ phase: "closed" }), []);
+  const requestQuit = useCallback(async () => {
+    if (quitBusy.current) return;
+    quitBusy.current = true;
+    try {
+      const { snapshot, quit: result } = await invokeQuit();
+      if (!liveRef.current) return;
+      receiveQuitSnapshot(snapshot);
+      setQuit(
+        result.type === "exit"
+          ? { phase: "closed" }
+          : { phase: "confirm", targets: result.targets },
+      );
+    } catch {
+      if (!liveRef.current) return;
+      setQuit({ phase: "error" });
+    } finally {
+      quitBusy.current = false;
+    }
+  }, [receiveQuitSnapshot]);
+  const confirmQuit = useCallback(async () => {
+    if (quitBusy.current) return;
+    const targets = quit.phase === "confirm" ? quit.targets : undefined;
+    if (!targets?.length) return;
+    quitBusy.current = true;
+    setQuit({ phase: "waiting", targets });
+    try {
+      const { snapshot, quit: result } = await invokeQuit(
+        targets.map((target) => target.id),
+      );
+      if (!liveRef.current) return;
+      receiveQuitSnapshot(snapshot);
+      setQuit(
+        result.type === "exit"
+          ? { phase: "closed" }
+          : { phase: "confirm", targets: result.targets },
+      );
+    } catch {
+      if (!liveRef.current) return;
+      setQuit({ phase: "error" });
+    } finally {
+      quitBusy.current = false;
+    }
+  }, [quit, receiveQuitSnapshot]);
   const selected = useMemo(
     () =>
       route.page === "profile"
@@ -327,5 +392,9 @@ export function useAppState() {
     installFailure,
     installComponent,
     run: flow.run,
+    quit,
+    requestQuit,
+    confirmQuit,
+    closeQuit,
   };
 }

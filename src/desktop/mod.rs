@@ -189,7 +189,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         // Metadata replies do not change the authoritative tray snapshot.
                         return;
                     }
-                    if matches!(request.command, Command::Quit {}) {
+                    if crate::bridge::legacy_close_requested(&request.command) {
                         *control_flow = ControlFlow::Exit;
                     }
                     if matches!(request.command, Command::Hide {}) {
@@ -277,6 +277,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 if let Ok(json) = serde_json::to_string(&reply) {
                     let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                }
+                // The reply is delivered first; only the typed exit mark,
+                // with no error, authorizes the close.
+                if crate::bridge::exit_authorized(&reply) {
+                    *control_flow = ControlFlow::Exit;
                 }
             }
             Event::UserEvent(UserEvent::Metadata(reply)) => {
@@ -474,5 +479,79 @@ mod tests {
             prior
         );
         drop(application);
+    }
+
+    #[test]
+    fn the_typed_exit_reply_is_the_only_reply_that_closes_the_host() {
+        use crate::{
+            app::App,
+            bridge::{QuitResult, QuitTargetView, exit_authorized, legacy_close_requested},
+        };
+        let snapshot = App::demo().snapshot();
+
+        // A valid exit, carrying the normal snapshot, authorizes the close.
+        let exit = Reply::exit_quit("exit".into(), snapshot.clone());
+        assert!(exit_authorized(&exit));
+
+        // A confirmation with fictional targets does not.
+        let confirm = Reply::confirm_quit(
+            "confirm".into(),
+            snapshot.clone(),
+            vec![
+                QuitTargetView {
+                    id: "one".into(),
+                    name: "One".into(),
+                },
+                QuitTargetView {
+                    id: "two".into(),
+                    name: "Two".into(),
+                },
+            ],
+        );
+        assert!(!exit_authorized(&confirm));
+
+        // An error never authorizes the close.
+        let error = Reply::error("error".into(), "backend_unavailable");
+        assert!(!exit_authorized(&error));
+
+        // The common result of any other action cannot close the host either.
+        let common = Reply::from_result("common".into(), Ok(snapshot.clone()));
+        assert!(!exit_authorized(&common));
+
+        // Hostile synthetic replies: the typed exit mark with an error attached,
+        // or a confirmation with an error attached, never authorize the close.
+        let exit_with_error = Reply {
+            error: Some("backend_unavailable".into()),
+            quit: Some(QuitResult::Exit {}),
+            snapshot: Some(snapshot.clone()),
+            ..Reply::default()
+        };
+        assert!(!exit_authorized(&exit_with_error));
+        let confirm_with_error = Reply {
+            error: Some("backend_unavailable".into()),
+            quit: Some(QuitResult::Confirm {
+                targets: vec![QuitTargetView {
+                    id: "one".into(),
+                    name: "One".into(),
+                }],
+            }),
+            snapshot: Some(snapshot.clone()),
+            ..Reply::default()
+        };
+        assert!(!exit_authorized(&confirm_with_error));
+
+        // The legacy request keeps the old precondition -- its arrival exits the
+        // host -- and the typed path never does: only the reply authorizes it.
+        assert!(legacy_close_requested(&Command::Quit {}));
+        assert!(!legacy_close_requested(&Command::RequestQuit {
+            confirmed_ids: None
+        }));
+        assert!(!legacy_close_requested(&Command::RequestQuit {
+            confirmed_ids: Some(vec!["one".into()])
+        }));
+        assert!(!legacy_close_requested(&Command::GetSnapshot {}));
+        assert!(!legacy_close_requested(&Command::Hide {}));
+        assert!(!legacy_close_requested(&Command::OpenProject {}));
+        assert!(!legacy_close_requested(&Command::Resize { height: 320 }));
     }
 }

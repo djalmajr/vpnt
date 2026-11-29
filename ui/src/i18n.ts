@@ -172,6 +172,12 @@ const en = {
   disconnectAll: "Disconnect all",
   testNow: "Test now",
   quit: "Quit",
+  quitConfirmOne: "1 VPN will be disconnected.",
+  quitConfirmMany: "{count} VPNs will be disconnected.",
+  disconnectAndQuit: "Disconnect and quit",
+  quitWaiting: "Waiting for disconnection",
+  quitError: "Could not confirm the disconnection. VPN Tray remains open.",
+  quitErrorClose: "Close notice",
   emptyTitle: "No VPNs configured",
   emptyHint: "Add an IPsec IKEv2 or Fortinet SSL VPN to connect here.",
   helperBanner:
@@ -443,6 +449,13 @@ const pt: Record<MessageKey, string> = {
   disconnectAll: "Desligar tudo",
   testNow: "Testar agora",
   quit: "Sair",
+  quitConfirmOne: "1 VPN será desconectada.",
+  quitConfirmMany: "{count} VPNs serão desconectadas.",
+  disconnectAndQuit: "Desconectar e sair",
+  quitWaiting: "Aguardando a desconexão",
+  quitError:
+    "Não foi possível confirmar a desconexão. O VPN Tray continua aberto.",
+  quitErrorClose: "Fechar aviso",
   emptyTitle: "Nenhuma VPN cadastrada",
   emptyHint:
     "Cadastre uma VPN IPsec IKEv2 ou SSL VPN Fortinet para ligar por aqui.",

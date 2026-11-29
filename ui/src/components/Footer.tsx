@@ -8,12 +8,14 @@ export function Footer({
   navigate,
   navigationBlocked = false,
   run,
+  quit,
   t,
 }: {
   snapshot: Snapshot;
   navigate: Navigate;
   navigationBlocked?: boolean;
   run: Run;
+  quit: () => void;
   t: T;
 }) {
   const anyActive = snapshot.vpns.some((vpn) => active(vpn.state));
@@ -64,7 +66,7 @@ export function Footer({
         <MenuItem
           icon="quit"
           disabled={navigationBlocked}
-          onSelect={() => void run({ type: "quit" })}
+          onSelect={() => void quit()}
         >
           {t("quit")}
         </MenuItem>
