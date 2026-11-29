@@ -362,6 +362,28 @@ impl Store {
         }
     }
 
+    /// Whether a network receipt of this generation may be pruned. Call while
+    /// the caller still holds the network writer lock: the decision needs the
+    /// store's existing lock, never the reverse. A durable `Stopped` record is
+    /// allowed; an absent record with no pending publication is allowed; every
+    /// other phase, a read failure, or a deferred publication is preserved.
+    pub(super) fn pruning_eligible(&self, generation: &str) -> io::Result<bool> {
+        let generation =
+            Generation::parse(generation.to_owned()).expect("validated receipt directory");
+        let deferred = self.access.lock().expect("cleanup receipt store");
+        if deferred
+            .iter()
+            .any(|publication| publication.generation == generation)
+        {
+            return Ok(false);
+        }
+        match self.read(&generation) {
+            Ok(receipt) => Ok(matches!(receipt.phase, Phase::Stopped { .. })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Called at startup while admissions are closed. An armed receipt
     /// without a completed network receipt or saved proof remains uncertain.
     pub(super) fn finish_recovery(
@@ -709,5 +731,50 @@ mod tests {
         assert!(store.reserve(1000).is_ok());
         assert!(!store.directory.join(terminal.as_str()).exists());
         assert_eq!(store.status(1000, &pending), CleanupState::Pending);
+    }
+
+    #[test]
+    fn a_deferred_or_persisted_proved_publication_blocks_pruning_until_stopped() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let mut record = store.reserve(1000).unwrap();
+        record.begin_network().unwrap();
+        record.arm().unwrap();
+        let generation = record.generation().clone();
+        store
+            .fail_terminal_write
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            record.stopped().unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        // While the publication is deferred in memory and the record is
+        // persisted as Proved, the generation is not eligible for pruning.
+        assert!(
+            !store.pruning_eligible(generation.as_str()).unwrap(),
+            "a deferred publication must block pruning"
+        );
+        assert!(matches!(
+            store.read(&generation).unwrap().phase,
+            Phase::Proved { at: 600 }
+        ));
+        // A fresh store sees the persisted Proved with no in-memory deferred
+        // publication, and it blocks pruning just the same.
+        let reopened = fixture.store();
+        assert!(
+            !reopened.pruning_eligible(generation.as_str()).unwrap(),
+            "a persisted Proved must block pruning"
+        );
+        // Publish Stopped: the deferred publication retries and the record
+        // reaches the terminal state.
+        store
+            .fail_terminal_write
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        store.republish().unwrap();
+        assert!(
+            store.pruning_eligible(generation.as_str()).unwrap(),
+            "a Stopped record must be eligible for pruning"
+        );
+        assert_eq!(store.status(1000, &generation), CleanupState::Stopped);
     }
 }

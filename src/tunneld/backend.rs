@@ -32,7 +32,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -150,6 +153,9 @@ struct PendingCleanup {
     generation: String,
     allowed: bool,
     network_recovered: bool,
+    /// Shared with the Attempt that registered this pending: set only by a
+    /// retry that proved the same generation, never by the registration.
+    confirmation: Arc<AtomicBool>,
 }
 
 impl<N: NetworkBackend> Launcher<N, SystemdAttestor> {
@@ -177,7 +183,10 @@ struct Attempt {
     registered: bool,
     directory: bool,
     started: bool,
-    cleanup_deferred: bool,
+    /// Shared with the PendingCleanup this attempt registered: presence means
+    /// cleanup deferred before start, the flag means a later admission proved
+    /// it. Absent on every other path, so no allocation is paid there.
+    confirmation: Option<Arc<AtomicBool>>,
     /// A runtime `IPAddressAllow` was requested for the unit: a failed call
     /// may still have written the drop-in, so teardown always reverts it.
     allowed: bool,
@@ -201,7 +210,7 @@ impl Attempt {
             registered: false,
             directory: false,
             started: false,
-            cleanup_deferred: false,
+            confirmation: None,
             allowed: false,
             credentials_sent: false,
             managed_cleanup: false,
@@ -359,6 +368,9 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         cancel
             .check()
             .map_err(|e| Failure::io("generation setup", &e))?;
+        // The same admission must not stall on best-effort pruning, and a
+        // cancelled admission's scan must not write anything.
+        self.prune_completed_receipts(&guard, self.cleanup.as_deref(), Some(cancel));
         let directory = self
             .create_directory(&attempt.generation)
             .map_err(|e| Failure::io("generation directory", &e))?;
@@ -708,8 +720,26 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         }
     }
 
-    pub(super) fn recover_with(&self, cleanup: Option<&Store>) -> io::Result<()> {
+    #[cfg(test)]
+    fn recover_with(&self, cleanup: Option<&Store>) -> io::Result<()> {
         let guard = (self.lock)(Instant::now() + self.limits.lock)?;
+        self.recover_with_guard(&guard, cleanup)
+    }
+
+    /// The startup production path: the same recovery proof plus the prune.
+    /// Existing proof fixtures keep `recover_with`, which never deletes a
+    /// receipt they need to re-read.
+    pub(super) fn recover_and_prune(&self, cleanup: Option<&Store>) -> io::Result<()> {
+        let guard = (self.lock)(Instant::now() + self.limits.lock)?;
+        self.recover_with_guard(&guard, cleanup)?;
+        self.prune_completed_receipts(&guard, cleanup, None);
+        Ok(())
+    }
+
+    /// The whole recovery proof, with the caller's guard held: a private
+    /// recovery that never prunes (no destructive removal), for the
+    /// startup production path and for fixtures that re-read the receipts.
+    fn recover_with_guard(&self, guard: &NetworkGuard, cleanup: Option<&Store>) -> io::Result<()> {
         let parent = self.runtime.join(INSTANCE_DIRECTORY);
         let entries = match require_private(&parent) {
             Ok(()) => Some(fs::read_dir(parent)?),
@@ -722,12 +752,163 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             let Some(generation) = filename.to_str().filter(|name| valid_generation(name)) else {
                 continue;
             };
-            self.recover_generation(&guard, &entry.path(), generation, cleanup, None)?;
+            self.recover_generation(guard, &entry.path(), generation, cleanup, None)?;
         }
         if let Some(cleanup) = cleanup {
-            cleanup.finish_recovery(|id| self.recovery_lease_present(&guard, id.as_str()))?;
+            cleanup.finish_recovery(|id| self.recovery_lease_present(guard, id.as_str()))?;
         }
         Ok(())
+    }
+
+    /// Remove completed network receipts left behind by proven cleanups.
+    ///
+    /// Best-effort: every failure is diagnosed and never changes the cleanup
+    /// result. A generation is eligible only with a valid name, a private
+    /// directory, exactly one readable and complete network receipt, an
+    /// absent lease of the same generation, no retry pending, and a store (when
+    /// present) that is not preserving it. Only the known receipt file is
+    /// removed; the directory goes away only when empty.
+    fn prune_completed_receipts(
+        &self,
+        guard: &NetworkGuard,
+        cleanup: Option<&Store>,
+        cancel: Option<&SetupCancellation>,
+    ) {
+        // A batch scan must not write for an admission that was just cancelled.
+        if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+            return;
+        }
+        let parent = self.runtime.join(INSTANCE_DIRECTORY);
+        let entries = match require_private(&parent) {
+            Ok(()) => match fs::read_dir(&parent) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    eprintln!("vpnt-tunneld: pruning skipped: {error}");
+                    return;
+                }
+            },
+            // A missing parent (first startup) is a normal state, not an error.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                eprintln!("vpnt-tunneld: pruning skipped: {error}");
+                return;
+            }
+        };
+        for entry in entries {
+            if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                return;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!("vpnt-tunneld: pruning skipped: {error}");
+                    continue;
+                }
+            };
+            let filename = entry.file_name();
+            let Some(generation) = filename.to_str().filter(|name| valid_generation(name)) else {
+                continue;
+            };
+            self.prune_completed_generation(guard, cleanup, generation, &entry.path(), cancel);
+        }
+    }
+
+    fn prune_completed_generation(
+        &self,
+        guard: &NetworkGuard,
+        cleanup: Option<&Store>,
+        generation: &str,
+        directory: &Path,
+        cancel: Option<&SetupCancellation>,
+    ) {
+        // Cooperate with the in-flight admission's cancellation.
+        if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+            return;
+        }
+        if self
+            .pending_cleanup
+            .lock()
+            .expect("pending tunnel cleanup")
+            .as_ref()
+            .is_some_and(|pending| pending.generation == generation)
+        {
+            // A generation the retry is still proving keeps its proof.
+            return;
+        }
+        if let Err(error) = require_private(directory) {
+            eprintln!("vpnt-tunneld: pruning skipped for {generation}: {error}");
+            return;
+        }
+        let ipsec = absent_receipt(Receipt::load(directory, guard));
+        let fortinet = absent_receipt(fortinet_network::Receipt::load(directory, guard));
+        let (ipsec, fortinet) = match (ipsec, fortinet) {
+            (Ok(ipsec), Ok(fortinet)) => (ipsec, fortinet),
+            (Err(error), _) | (_, Err(error)) => {
+                eprintln!("vpnt-tunneld: pruning skipped for {generation}: {error}");
+                return;
+            }
+        };
+        let (receipt_name, complete) = match (ipsec, fortinet) {
+            (Some(receipt), None) => (crate::tunneld::network::RECEIPT, receipt.complete),
+            (None, Some(receipt)) => (fortinet_network::RECEIPT, receipt.complete),
+            (None, None) => {
+                // A directory whose only content is helper files is a normal
+                // state after a prune; nothing to remove.
+                return;
+            }
+            _ => {
+                eprintln!("vpnt-tunneld: pruning skipped for {generation}: incomplete receipt set");
+                return;
+            }
+        };
+        if !complete {
+            eprintln!("vpnt-tunneld: pruning skipped for {generation}: receipt is not complete");
+            return;
+        }
+        match self.recovery_lease_present(guard, generation) {
+            Ok(false) => {}
+            Ok(true) => {
+                eprintln!("vpnt-tunneld: pruning skipped for {generation}: lease still present");
+                return;
+            }
+            Err(error) => {
+                eprintln!("vpnt-tunneld: pruning skipped for {generation}: {error}");
+                return;
+            }
+        }
+        if let Some(store) = cleanup {
+            match store.pruning_eligible(generation) {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!("vpnt-tunneld: pruning skipped for {generation}: store preserves it");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("vpnt-tunneld: pruning skipped for {generation}: {error}");
+                    return;
+                }
+            }
+        }
+        if let Err(error) = fs::remove_file(directory.join(receipt_name)) {
+            eprintln!("vpnt-tunneld: could not prune {generation}: {error}");
+            return;
+        }
+        match fs::read_dir(directory) {
+            Ok(mut entries) => {
+                if entries.next().is_none() {
+                    if let Err(error) = fs::remove_dir(directory) {
+                        eprintln!(
+                            "vpnt-tunneld: could not prune directory for {generation}: {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "vpnt-tunneld: could not inspect the pruned directory for {generation}: {error}"
+                );
+            }
+        }
     }
 
     fn recover_generation(
@@ -820,8 +1001,9 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             return Ok(false);
         };
         let generation = retry.generation.clone();
+        let confirmation = retry.confirmation.clone();
         let present = self.recovery_lease_present(guard, &generation)?;
-        if present {
+        let proven = if present {
             let parent = self.runtime.join(INSTANCE_DIRECTORY);
             require_private(&parent)?;
             self.recover_generation(
@@ -836,6 +1018,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                     "pending generation lacks a network receipt",
                 ));
             }
+            true
         } else if retry.network_recovered {
             // Retry the lease directory sync and publication without touching
             // XFRM. The completed network receipt was saved before withdrawal.
@@ -843,6 +1026,15 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             if let Some(cleanup) = &self.cleanup {
                 cleanup.recovered(&generation)?;
             }
+            true
+        } else {
+            false
+        };
+        if proven {
+            // Only complete proof of the same generation, absence of the lease
+            // and, when a Store exists, a successful publication confirms the
+            // attempt. A failed retry never promotes the confirmation.
+            confirmation.store(true, Ordering::Release);
         }
         *pending = None;
         Ok(present)
@@ -854,9 +1046,17 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         clean: impl FnOnce(&mut Attempt, &NetworkGuard) -> io::Result<()>,
     ) -> io::Result<()> {
         let guard = (self.lock)(Instant::now() + self.limits.lock)?;
-        if attempt.cleanup_deferred && !self.recovery_lease_present(&guard, &attempt.generation)? {
+        if let Some(confirmation) = &attempt.confirmation
+            && !self.recovery_lease_present(&guard, &attempt.generation)?
+        {
             // A new admission already retired this generation. Its old
             // dialogue must not touch the replacement's network objects.
+            if confirmation.load(Ordering::Acquire) {
+                // A proven retry confirms the cleanup: the old dialogue
+                // closes on the in-memory confirmation without the receipt
+                // file, never on anything else.
+                return Ok(());
+            }
             let directory = self
                 .runtime
                 .join(INSTANCE_DIRECTORY)
@@ -876,11 +1076,18 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         let result = clean(attempt, &guard);
         let mut pending = self.pending_cleanup.lock().expect("pending tunnel cleanup");
         if result.is_err() && attempt.registered && !attempt.started {
-            attempt.cleanup_deferred = true;
+            // Reuse the same confirmation when this attempt repeats the failure
+            // and registers the same pending again: the one the attempt shares
+            // with the pending stays the one the retry will mark.
+            let confirmation = attempt
+                .confirmation
+                .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .clone();
             *pending = Some(PendingCleanup {
                 generation: attempt.generation.clone(),
                 allowed: attempt.allowed,
                 network_recovered: false,
+                confirmation,
             });
         } else if pending
             .as_ref()
@@ -5079,6 +5286,395 @@ mod tests {
         }
 
         #[test]
+        fn a_proven_retry_confirms_a_deferred_attempt_without_its_receipt() {
+            if !namespaced_in(
+                "a_proven_retry_confirms_a_deferred_attempt_without_its_receipt",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            thread::scope(|scope| {
+                let connect = || UnixStream::pair().unwrap();
+                let busy = || {
+                    let (mut client, stream) = connect();
+                    let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                    client_prepare(&mut client);
+                    client_credentials(&mut client);
+                    assert!(matches!(
+                        response(&client),
+                        Response::Error {
+                            code: ErrorCode::Busy
+                        }
+                    ));
+                    worker.join().unwrap().unwrap();
+                };
+                let (mut first, stream) = connect();
+                let first_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut first);
+                client_credentials(&mut first);
+                command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                let original = harness.leases();
+                busy();
+                assert_eq!(harness.leases(), original);
+
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                assert!(first_process.0.wait().unwrap().success());
+                let generation = generation_of(&started_unit(&harness.log).unwrap());
+                busy();
+                assert_eq!(harness.leases(), original);
+                kernel.lock().unwrap().leftover_state = false;
+
+                let mut second_process = supervisor(&harness);
+                let (mut second, stream) = connect();
+                let second_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut second);
+                client_credentials(&mut second);
+                command(&mut second, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                let replacement = harness.leases();
+                assert_eq!(replacement.len(), 1);
+                assert_ne!(replacement, original);
+
+                // Remove the complete receipt the retry just saved: the
+                // in-memory confirmation, not the file, must carry the proof.
+                // The automatic prune may have already removed the file.
+                let receipt = harness
+                    .directory(&generation)
+                    .join(crate::tunneld::network::RECEIPT);
+                if receipt.exists() {
+                    fs::remove_file(receipt).unwrap();
+                }
+
+                // The old dialogue closes on the confirmation alone. It must
+                // not touch B.
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::Stopped);
+                assert_eq!(harness.leases(), replacement);
+                assert!(kernel.lock().unwrap().link);
+                command(&mut second, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(first);
+                drop(second);
+                for result in [first_worker.join().unwrap(), second_worker.join().unwrap()] {
+                    assert!(
+                        result.is_ok()
+                            || matches!(
+                                result,
+                                Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                            ),
+                        "{result:?}"
+                    );
+                }
+                assert!(second_process.0.wait().unwrap().success());
+            });
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn synthetic_receipt_removal_without_confirmation_keeps_the_error() {
+            if !namespaced_in(
+                "synthetic_receipt_removal_without_confirmation_keeps_the_error",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            thread::scope(|scope| {
+                let (mut first, stream) = UnixStream::pair().unwrap();
+                let first_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut first);
+                client_credentials(&mut first);
+                command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
+
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                assert!(first_process.0.wait().unwrap().success());
+                let generation = generation_of(&started_unit(&harness.log).unwrap());
+
+                // Withdraw the lease itself, the way a proven retry would, and
+                // remove the complete receipt, with no confirmation at all:
+                // no retry ever ran.
+                let guard = NetworkLock::acquire_test(
+                    &harness.runtime,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .unwrap();
+                guard.withdraw(&generation).unwrap();
+                drop(guard);
+                fs::remove_file(
+                    harness
+                        .directory(&generation)
+                        .join(crate::tunneld::network::RECEIPT),
+                )
+                .unwrap();
+
+                // The missing file is not evidence: the stop must fail.
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                drop(first);
+                let result = first_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "the deferred attempt must surface its error"
+                );
+            });
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn a_failed_retry_keeps_the_pending_and_never_confirms() {
+            if !namespaced_in(
+                "a_failed_retry_keeps_the_pending_and_never_confirms",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let deferred = thread::scope(|scope| {
+                let (mut first, stream) = UnixStream::pair().unwrap();
+                let first_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut first);
+                client_credentials(&mut first);
+                command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
+
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                assert!(first_process.0.wait().unwrap().success());
+                let generation = generation_of(&started_unit(&harness.log).unwrap());
+
+                // A replacement admission retries the pending generation and
+                // fails it: the pending proof must stay in the slot and the
+                // confirmation must never be promoted.
+                let (mut second, stream) = UnixStream::pair().unwrap();
+                let second_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut second);
+                client_credentials(&mut second);
+                assert!(matches!(
+                    response(&second),
+                    Response::Error {
+                        code: ErrorCode::Busy
+                    }
+                ));
+                second_worker.join().unwrap().unwrap();
+                assert_eq!(harness.leases(), [generation.as_str()]);
+                let pending = launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|pending| {
+                        (
+                            pending.generation.clone(),
+                            pending.confirmation.load(Ordering::Acquire),
+                        )
+                    });
+                assert_eq!(pending, Some((generation.clone(), false)));
+
+                // The old dialogue still errors: no confirmation, and the
+                // pending proof is kept for a later retry.
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                let pending = launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|pending| {
+                        (
+                            pending.generation.clone(),
+                            pending.confirmation.load(Ordering::Acquire),
+                        )
+                    });
+                assert_eq!(pending, Some((generation.clone(), false)));
+                drop(first);
+                let result = first_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "the deferred attempt must surface its error"
+                );
+                generation
+            });
+            assert_eq!(harness.leases(), [deferred.as_str()]);
+        }
+
+        #[test]
+        fn a_publication_failure_keeps_the_pending_and_never_confirms() {
+            if !namespaced_in(
+                "a_publication_failure_keeps_the_pending_and_never_confirms",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            use crate::tunneld::{protocol::CleanupState, server::serve_cleanup_fixture};
+
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            launcher.cleanup = Some(cleanup.clone());
+
+            let pending = |launcher: &Launcher<FakeNetwork, FakeAttestor>| {
+                launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|pending| {
+                        (
+                            pending.generation.clone(),
+                            pending.network_recovered,
+                            pending.confirmation.load(Ordering::Acquire),
+                        )
+                    })
+            };
+
+            thread::scope(|scope| {
+                // v2 first attempt: the cleanup record lives in the Store.
+                let (mut first, stream) = UnixStream::pair().unwrap();
+                let first_worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, &launcher, &cleanup)
+                });
+                let generation = v2_prepare(&mut first);
+                client_credentials(&mut first);
+                v2_ready(&mut first);
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::Stopping);
+                drop(first);
+                first_worker.join().unwrap().unwrap();
+                assert!(first_process.0.wait().unwrap().success());
+
+                // Teardown failed before the receipt was completed: the lease
+                // stays registered, the record stays Pending and the pending
+                // slot holds no proof.
+                assert_eq!(harness.leases(), [generation.as_str()]);
+                assert_eq!(
+                    v2_query(1000, &policy, &launcher, &cleanup, &generation),
+                    CleanupState::Pending
+                );
+                assert_eq!(
+                    pending(&launcher),
+                    Some((generation.as_str().to_owned(), false, false))
+                );
+                let confirmation = Arc::clone(
+                    &launcher
+                        .pending_cleanup
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .confirmation,
+                );
+
+                // The retry: the fake network confirms teardown, the lease is
+                // withdrawn, but the publication fails because the .tmp staging
+                // file is a directory. No confirmation may survive this error.
+                kernel.lock().unwrap().leftover_state = false;
+                let staging = harness.runtime.join("tunneld-cleanup").join(".tmp");
+                fs::create_dir(&staging).unwrap();
+                let (mut second, stream) = UnixStream::pair().unwrap();
+                let second_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut second);
+                client_credentials(&mut second);
+                assert!(matches!(
+                    response(&second),
+                    Response::Error {
+                        code: ErrorCode::Busy
+                    }
+                ));
+                second_worker.join().unwrap().unwrap();
+                drop(second);
+
+                assert!(harness.leases().is_empty());
+                assert_eq!(
+                    v2_query(1000, &policy, &launcher, &cleanup, &generation),
+                    CleanupState::Pending
+                );
+                assert!(
+                    !confirmation.load(Ordering::Acquire),
+                    "marked confirmation before publishing the cleanup result"
+                );
+                assert_eq!(
+                    pending(&launcher),
+                    Some((generation.as_str().to_owned(), true, false))
+                );
+                // The rejected admission created no generation directory: the old
+                // generation is alone and its proof was neither lost nor moved.
+                let directories: Vec<String> =
+                    fs::read_dir(harness.runtime.join(INSTANCE_DIRECTORY))
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                        .collect();
+                assert_eq!(directories, [generation.as_str()]);
+
+                // Restore the publication and rerun the retry with the same
+                // generation and an absent lease. The record becomes Stopped
+                // before the pending slot is cleared.
+                fs::remove_dir(&staging).unwrap();
+                let mut third_process = supervisor(&harness);
+                let (mut third, stream) = UnixStream::pair().unwrap();
+                let third_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut third);
+                client_credentials(&mut third);
+                command(&mut third, b"{\"op\":\"status\"}\n", State::NetworkReady);
+
+                assert_eq!(
+                    v2_query(1000, &policy, &launcher, &cleanup, &generation),
+                    CleanupState::Stopped
+                );
+                assert!(launcher.pending_cleanup.lock().unwrap().is_none());
+                assert!(confirmation.load(Ordering::Acquire));
+                let replacement = harness.leases();
+                assert_eq!(replacement.len(), 1);
+                assert_ne!(replacement, [generation.as_str()]);
+
+                command(&mut third, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(third);
+                let result = third_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "{result:?}"
+                );
+                assert!(third_process.0.wait().unwrap().success());
+            });
+
+            assert!(harness.leases().is_empty());
+        }
+        #[test]
         fn oversized_ipsec_grant_on_disk_is_refused_before_backend_setup() {
             use crate::tunneld::{admin::IPSEC_SNAPSHOT, policy::canonical_snapshot};
 
@@ -5443,6 +6039,538 @@ printf '%s\n' "$*" >> '{log}'
             );
             launcher.recover().unwrap();
             assert_eq!(harness.log().len(), 2);
+        }
+
+        /// Build an aged generation with a valid, saved IPsec network receipt:
+        /// private directory, valid name and — when `complete` — a receipt
+        /// that recovery would leave as proven. Returns the directory.
+        fn aged_receipt(
+            launcher: &Launcher<FakeNetwork, FakeAttestor>,
+            harness: &Harness,
+            generation: &str,
+            complete: bool,
+        ) -> PathBuf {
+            let directory = launcher.create_directory(generation).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let remote = Ipv4Addr::new(192, 0, 2, 20);
+            let routes = ["10.20.0.0/15", "172.16.0.0/12"]
+                .into_iter()
+                .map(parse_cidr)
+                .collect::<io::Result<_>>()
+                .unwrap();
+            let mut receipt = launcher
+                .xfrm
+                .plan(&guard, generation, remote, &[remote], routes)
+                .unwrap();
+            receipt.complete = complete;
+            receipt.save(&directory, &guard).unwrap();
+            directory
+        }
+
+        /// Build an aged generation with a valid, saved Fortinet PPP receipt:
+        /// private directory, valid name and — when `complete` — a receipt
+        /// that recovery would leave as proven. Returns the directory.
+        fn aged_fortinet_receipt(
+            launcher: &Launcher<FakeNetwork, FakeAttestor>,
+            harness: &Harness,
+            generation: &str,
+            complete: bool,
+        ) -> PathBuf {
+            use crate::tunneld::fortinet_network::fixture;
+            let directory = launcher.create_directory(generation).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let remote = Ipv4Addr::new(192, 0, 2, 20);
+            let grant =
+                fortinet_network::Grant::from_entry(&fixture::entry(&[], &[], &[])).unwrap();
+            let mut receipt = launcher
+                .fortinet
+                .plan(&guard, generation, remote, &grant)
+                .unwrap();
+            receipt.complete = complete;
+            receipt.save(&directory, &guard).unwrap();
+            directory
+        }
+
+        #[test]
+        fn startup_prune_removes_aged_complete_generations() {
+            if !namespaced_in(
+                "startup_prune_removes_aged_complete_generations",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let first = generation().unwrap();
+            let second = generation().unwrap();
+            let first_directory = aged_receipt(&launcher, &harness, &first, true);
+            let second_directory = aged_receipt(&launcher, &harness, &second, true);
+            // The production startup path is what server.rs calls.
+            launcher.recover_and_prune(None).unwrap();
+            assert!(!first_directory.exists(), "first aged receipt removed");
+            assert!(!second_directory.exists(), "second aged receipt removed");
+        }
+
+        #[test]
+        fn startup_prune_leaves_the_proof_for_the_fixtures_that_re_read_it() {
+            if !namespaced_in(
+                "startup_prune_leaves_the_proof_for_the_fixtures_that_re_read_it",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            // The proof-only function is the one the fixtures keep using:
+            // it must not delete a receipt they need to re-read.
+            launcher.recover_with(None).unwrap();
+            assert!(directory.exists(), "proof recovery keeps the receipt");
+            assert!(
+                directory.join(crate::tunneld::network::RECEIPT).is_file(),
+                "proof recovery keeps the receipt file"
+            );
+        }
+
+        #[test]
+        fn a_new_admission_prunes_aged_complete_generations() {
+            if !namespaced_in(
+                "a_new_admission_prunes_aged_complete_generations",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let mut harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let aged = aged_receipt(&launcher, &harness, &generation, true);
+            harness.instance(Backend::Ipsec);
+            let running = admitted(launcher.launch(Backend::Ipsec));
+            assert!(!aged.exists(), "aged receipt pruned at admission");
+            drop(running);
+        }
+
+        #[test]
+        fn prune_preserves_generations_whose_proof_is_not_complete() {
+            if !namespaced_in(
+                "prune_preserves_generations_whose_proof_is_not_complete",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            // An aged, leased generation must never be removed.
+            let leased_generation = generation().unwrap();
+            let leased_directory = aged_receipt(&launcher, &harness, &leased_generation, true);
+            // An aged receipt that is not complete must be preserved.
+            let partial_generation = generation().unwrap();
+            let partial_directory = aged_receipt(&launcher, &harness, &partial_generation, false);
+            // An aged receipt whose generation is in the retry pending must be
+            // preserved as well.
+            let pending_generation = generation().unwrap();
+            let pending_directory = aged_receipt(&launcher, &harness, &pending_generation, true);
+            // An aged receipt whose directory carries unknown content is kept,
+            // although the known receipt file is removed.
+            let unknown_generation = generation().unwrap();
+            let unknown_directory = aged_receipt(&launcher, &harness, &unknown_generation, true);
+            fs::write(unknown_directory.join("helper.json"), b"{}").unwrap();
+            // An aged, complete and otherwise eligible receipt: the control.
+            let eligible_generation = generation().unwrap();
+            let eligible_directory = aged_receipt(&launcher, &harness, &eligible_generation, true);
+            let mut slot = launcher.pending_cleanup.lock().unwrap();
+            *slot = Some(PendingCleanup {
+                generation: pending_generation.clone(),
+                allowed: false,
+                network_recovered: false,
+                confirmation: Arc::new(AtomicBool::new(false)),
+            });
+            drop(slot);
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            guard.register(&leased_generation).unwrap();
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(leased_directory.exists(), "leased generation preserved");
+            assert!(
+                leased_directory
+                    .join(crate::tunneld::network::RECEIPT)
+                    .is_file(),
+                "receipt file of a leased generation kept"
+            );
+            assert!(
+                partial_directory
+                    .join(crate::tunneld::network::RECEIPT)
+                    .is_file(),
+                "partial receipt kept"
+            );
+            assert!(
+                pending_directory
+                    .join(crate::tunneld::network::RECEIPT)
+                    .is_file(),
+                "pending generation kept"
+            );
+            assert!(
+                unknown_directory.join("helper.json").is_file(),
+                "unknown content preserved"
+            );
+            assert!(
+                !unknown_directory
+                    .join(crate::tunneld::network::RECEIPT)
+                    .exists(),
+                "known receipt of unknown-content generation removed"
+            );
+            assert!(!eligible_directory.exists(), "eligible generation removed");
+            // Re-entry is idempotent: nothing changes when the prune runs
+            // again over the same directory.
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(leased_directory.exists());
+            assert!(
+                pending_directory
+                    .join(crate::tunneld::network::RECEIPT)
+                    .is_file()
+            );
+            assert!(unknown_directory.join("helper.json").is_file());
+            assert!(
+                !eligible_directory.exists(),
+                "nothing re-enters after the removal"
+            );
+        }
+
+        #[test]
+        fn prune_retries_after_the_pre_removal_validation_fails_and_keeps_the_stop_proof() {
+            if !namespaced_in(
+                "prune_retries_after_the_pre_removal_validation_fails_and_keeps_the_stop_proof",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            use crate::tunneld::protocol::CleanupState;
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            let mut reservation = cleanup.reserve(1000).unwrap();
+            let generation = reservation.generation().clone().as_str().to_owned();
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            reservation.begin_network().unwrap();
+            reservation.arm().unwrap();
+            reservation.stopped().unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            // This is the pre-removal validation failing (a directory that is
+            // not private), not a removal syscall. The receipt and the
+            // directory survive; the proof is untouched.
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+            launcher.prune_completed_receipts(&guard, Some(cleanup.as_ref()), None);
+            assert!(directory.join(crate::tunneld::network::RECEIPT).is_file());
+            assert!(directory.exists(), "not-private directory preserved");
+            assert_eq!(
+                cleanup.status(1000, reservation.generation()),
+                CleanupState::Stopped,
+                "the stop proof survives the skipped validation"
+            );
+            // Restored, the retry removes the receipt and the empty
+            // directory; the durable stop proof is untouched.
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            launcher.prune_completed_receipts(&guard, Some(cleanup.as_ref()), None);
+            assert!(!directory.exists(), "aged complete receipt pruned");
+            assert_eq!(
+                cleanup.status(1000, reservation.generation()),
+                CleanupState::Stopped,
+                "the stop proof survives the retry"
+            );
+        }
+
+        #[test]
+        fn prune_retries_after_a_failed_remove_and_keeps_the_stop_proof() {
+            if !namespaced_in(
+                "prune_retries_after_a_failed_remove_and_keeps_the_stop_proof",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            use crate::tunneld::protocol::CleanupState;
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            let mut reservation = cleanup.reserve(1000).unwrap();
+            let generation = reservation.generation().clone().as_str().to_owned();
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            reservation.begin_network().unwrap();
+            reservation.arm().unwrap();
+            reservation.stopped().unwrap();
+            // A bind mount makes remove_file fail with EBUSY: the real removal
+            // syscall cannot delete the mounted file.
+            let source = harness.root.join("receipt-mount-source");
+            fs::write(
+                &source,
+                fs::read(directory.join(crate::tunneld::network::RECEIPT)).unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+            let target = directory.join(crate::tunneld::network::RECEIPT);
+            let cpath = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            use std::os::unix::ffi::OsStrExt;
+            // SAFETY: both paths are NUL-terminated and the other arguments are null.
+            let mounted = unsafe {
+                libc::mount(
+                    cpath(&source).as_ptr(),
+                    cpath(&target).as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            };
+            if mounted != 0 {
+                let error = io::Error::last_os_error();
+                assert!(
+                    std::env::var_os("VPNT_REQUIRE_USERNS").is_none(),
+                    "bind mounts are required here: {error}"
+                );
+                eprintln!("skipped: bind mounts are unavailable here: {error}");
+                return;
+            }
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            launcher.prune_completed_receipts(&guard, Some(cleanup.as_ref()), None);
+            assert!(
+                directory.join(crate::tunneld::network::RECEIPT).is_file(),
+                "the receipt survives the failed removal"
+            );
+            assert!(directory.exists(), "not-empty directory preserved");
+            assert_eq!(
+                cleanup.status(1000, reservation.generation()),
+                CleanupState::Stopped,
+                "the stop proof survives the failure"
+            );
+            // SAFETY: target is a NUL-terminated mount point created above.
+            assert_eq!(unsafe { libc::umount2(cpath(&target).as_ptr(), 0) }, 0);
+            launcher.prune_completed_receipts(&guard, Some(cleanup.as_ref()), None);
+            assert!(
+                !directory.exists(),
+                "aged complete receipt pruned after the retry"
+            );
+            assert_eq!(
+                cleanup.status(1000, reservation.generation()),
+                CleanupState::Stopped,
+                "the stop proof survives the retry"
+            );
+        }
+
+        #[test]
+        fn prune_observes_cancellation_and_writes_nothing() {
+            if !namespaced_in(
+                "prune_observes_cancellation_and_writes_nothing",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let first_directory = aged_receipt(&launcher, &harness, &generation().unwrap(), true);
+            let second_directory = aged_receipt(&launcher, &harness, &generation().unwrap(), true);
+            let cancel = SetupCancellation::default();
+            cancel.cancel();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            launcher.prune_completed_receipts(&guard, None, Some(&cancel));
+            assert!(
+                first_directory.exists(),
+                "cancellation stops the first iteration"
+            );
+            assert!(
+                second_directory.exists(),
+                "cancellation stops the whole batch"
+            );
+        }
+
+        #[test]
+        fn prune_keeps_pending_and_prepared_store_records_out_of_the_way() {
+            if !namespaced_in(
+                "prune_keeps_pending_and_prepared_store_records_out_of_the_way",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            let prepared_reservation = cleanup.reserve(1000).unwrap();
+            let prepared_generation = prepared_reservation
+                .generation()
+                .clone()
+                .as_str()
+                .to_owned();
+            // Preserve the prepared record untouched (drop without arming).
+            std::mem::forget(prepared_reservation);
+            let prepared_directory = aged_receipt(&launcher, &harness, &prepared_generation, true);
+            let mut pending_reservation = cleanup.reserve(1000).unwrap();
+            let pending_generation = pending_reservation.generation().clone().as_str().to_owned();
+            pending_reservation.begin_network().unwrap();
+            pending_reservation.arm().unwrap();
+            let pending_directory = aged_receipt(&launcher, &harness, &pending_generation, true);
+            // The prepared record is kept, and the pending one too: neither
+            // is a durable Stopped proof.
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            launcher.prune_completed_receipts(&guard, Some(cleanup.as_ref()), None);
+            assert!(
+                prepared_directory
+                    .join(crate::tunneld::network::RECEIPT)
+                    .is_file(),
+                "prepared record keeps the receipt"
+            );
+            assert!(
+                pending_directory
+                    .join(crate::tunneld::network::RECEIPT)
+                    .is_file(),
+                "pending record keeps the receipt"
+            );
+        }
+
+        #[test]
+        fn prune_removes_only_the_fortinet_receipt_for_a_proven_stop() {
+            if !namespaced_in(
+                "prune_removes_only_the_fortinet_receipt_for_a_proven_stop",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            use crate::tunneld::{fortinet_network::fixture, protocol::CleanupState};
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(fixture::Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.fortinet = fixture::network(kernel.clone(), Some(harness.runtime.clone()));
+            // A real store wired into the launcher, the same way
+            // `Launcher::system` sets it: the admission or recovery path
+            // hands it to the prune. Reserve, then walk the formal
+            // in-memory transitions to a durable Stopped proof.
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            let mut reservation = cleanup.reserve(1000).unwrap();
+            let generation = reservation.generation().clone().as_str().to_owned();
+            launcher.cleanup = Some(cleanup.clone());
+            let directory = aged_fortinet_receipt(&launcher, &harness, &generation, true);
+            reservation.begin_network().unwrap();
+            reservation.arm().unwrap();
+            reservation.stopped().unwrap();
+            // A neighbor in the directory must survive the prune.
+            fs::write(directory.join("helper.json"), b"{}").unwrap();
+            // The production recovery path, with the launcher's store.
+            launcher
+                .recover_and_prune(launcher.cleanup.as_deref())
+                .unwrap();
+            assert!(
+                !directory
+                    .join(crate::tunneld::fortinet_network::RECEIPT)
+                    .exists(),
+                "the prune removes only the Fortinet receipt name"
+            );
+            assert!(
+                directory.join("helper.json").is_file(),
+                "the neighbor file survives the prune"
+            );
+            assert!(
+                directory.exists(),
+                "the directory survives while it holds a neighbor"
+            );
+            assert_eq!(
+                cleanup.status(1000, reservation.generation()),
+                CleanupState::Stopped,
+                "the stop proof survives the prune"
+            );
+        }
+
+        #[test]
+        fn prune_preserves_both_receipts_when_one_directory_holds_two() {
+            if !namespaced_in(
+                "prune_preserves_both_receipts_when_one_directory_holds_two",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            use crate::tunneld::fortinet_network::fixture;
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let fortinet_kernel = Arc::new(Mutex::new(fixture::Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            launcher.fortinet =
+                fixture::network(fortinet_kernel.clone(), Some(harness.runtime.clone()));
+            let generation = generation().unwrap();
+            // The IPsec receipt, built through the fixture builder.
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            // The Fortinet receipt in the same directory: each one valid on
+            // its own, with the same directory identity.
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let grant =
+                fortinet_network::Grant::from_entry(&fixture::entry(&[], &[], &[])).unwrap();
+            let mut fortinet = launcher
+                .fortinet
+                .plan(&guard, &generation, Ipv4Addr::new(192, 0, 2, 20), &grant)
+                .unwrap();
+            fortinet.complete = true;
+            fortinet.save(&directory, &guard).unwrap();
+            // The fixture's proof: both receipts load and validate against
+            // the directory before the direct prune runs. Preservation must
+            // come from the incomplete receipt set, not from a receipt that
+            // cannot be read.
+            assert!(Receipt::load(&directory, &guard).is_ok());
+            assert!(fortinet_network::Receipt::load(&directory, &guard).is_ok());
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(
+                directory.join(crate::tunneld::network::RECEIPT).is_file(),
+                "the IPsec receipt is preserved"
+            );
+            assert!(
+                directory
+                    .join(crate::tunneld::fortinet_network::RECEIPT)
+                    .is_file(),
+                "the Fortinet receipt is preserved"
+            );
+            assert!(directory.exists(), "the directory survives the prune");
         }
     }
 }
