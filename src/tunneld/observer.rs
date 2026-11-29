@@ -4,16 +4,16 @@
 //! namespace (never `NETLINK_LISTEN_ALL_NSID`, never `NETLINK_NO_ENOBUFS`), is
 //! non-blocking and close-on-exec, and never interprets the payload of a
 //! datagram. The only action on one is to mark invalidation by batch. The
-//! bounded confirmation phase drains the batch, hands a plain [`DrainOutcome`]
-//! to the caller and discards the events themselves.
+//! dialogue (the single owner of the socket) drains the batch, hands a plain
+//! [`DrainOutcome`] to the caller and discards the events themselves.
 
 use std::{
+    fs::File,
     io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    os::unix::fs::MetadataExt,
+    time::{Duration, Instant},
 };
-
-#[cfg(test)]
-use std::os::fd::{AsFd, BorrowedFd};
 
 /// Bit N in `nl_groups` corresponds to group N + 1.
 /// Link group = 1 (bit 0), IPv4 interface address group = 5 (bit 4),
@@ -34,7 +34,7 @@ pub(super) const FRAMES_PER_PASS: u32 = 128;
 /// datagram so only genuinely oversized frames are marked truncated.
 const BUFFER_SIZE: usize = 32 * 1024;
 
-/// One drain pass, classified for the caller. No datagram text, attributes
+/// One drain pass, classified for the dialogue. No datagram text, attributes
 /// or payload are read or stored; only the shape of the reception is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DrainOutcome {
@@ -49,7 +49,7 @@ pub(super) struct DrainOutcome {
     /// Set when a read was interrupted by a signal (EINTR). The pass ends at
     /// the interruption: it is transient, still invalid and bounded. It is
     /// never a capacity loss and the queue is never observed quiet when this
-    /// flag is set, so a pass carrying it must never confirm anything.
+    /// flag is set, so a pass carrying it must never be applied as proof.
     pub(super) interrupted: bool,
 }
 
@@ -59,7 +59,7 @@ pub(super) enum DrainLoss {
     Capacity,
     /// The datagram did not fit the buffer (`MSG_TRUNC`/`MSG_CTRUNC`).
     Truncated,
-    /// Any other reception error. The descriptor must not be trusted.
+    /// Any other reception error. The descriptor needs re-arming or teardown.
     Other,
 }
 
@@ -73,22 +73,14 @@ impl DrainOutcome {
     }
 
     /// True when the queue was observed exhausted: no frames, no loss, no
-    /// cap and no interruption — the batch went to an empty EAGAIN read.
-    ///
-    /// A pass is inconclusive — never a clean queue, never a basis for a
-    /// stamp — whenever it ends by reaching the frame cap, by reporting a
-    /// loss, by interruption, or by consuming any frame, including a zero-byte
-    /// datagram: a zero-byte read is a datagram that was removed from the
-    /// queue, not an end-of-queue signal. Only a zero-frame pass that reached
-    /// EAGAIN with the queue empty is quiet.
+    /// cap and no interruption — the batch went to EAGAIN empty.
     pub(super) fn quiet(&self) -> bool {
         self.frames == 0 && self.loss.is_none() && !self.capped && !self.interrupted
     }
 
     /// True when the loss is attributable to queue capacity, either on the
     /// kernel side or on the frame size. An interruption is never a capacity
-    /// loss.
-    #[cfg(test)]
+    /// loss, and never counts toward reopen or teardown pressure.
     pub(super) fn capacity_loss(&self) -> bool {
         matches!(
             self.loss,
@@ -157,9 +149,8 @@ fn drain_impl<R: Reader>(reader: &mut R, cap: u32) -> DrainOutcome {
         }
         match reader.recv(&mut buffer) {
             Ok((_bytes, flags)) => {
-                // A zero-length datagram consumed this read: it is a frame
-                // that left the queue, not an empty queue. Count it, keep the
-                // existing flag semantics and continue past it.
+                // Count every datagram removed from the queue, even when it
+                // carries no bytes. Only an empty EAGAIN establishes quiet.
                 if flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
                     outcome.loss = Some(DrainLoss::Truncated);
                 }
@@ -247,7 +238,7 @@ fn create_reader() -> io::Result<LiveReader> {
     }
     // SAFETY: fd is a fresh descriptor owned by this process.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // Non-blocking: the read path must never stall the confirmation.
+    // Non-blocking: the read path must never stall the dialogue.
     // SAFETY: fd is a live, exclusively owned descriptor.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
@@ -284,24 +275,32 @@ fn create_reader() -> io::Result<LiveReader> {
     Ok(LiveReader { fd })
 }
 
-/// A passive netlink observer of the installed namespace, held only for the
-/// confirmation that validates the deployment.
+fn namespace_id() -> io::Result<(u64, u64)> {
+    let fd = File::open("/proc/self/ns/net")?;
+    let meta = fd.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// A passive netlink observer of one namespace, owned by one session.
 pub(super) struct Observer {
     reader: LiveReader,
     generation: String,
-    /// Monotonic: one bump per batch that yields frames, a loss or an
-    /// interruption. Never reset.
+    namespace: (u64, u64),
+    /// Monotonic: one bump per batch that yields frames, a loss or a reopen.
+    /// Never reset; the proof tracker is the single source of truth for the
+    /// period reopen count.
     sequence: u64,
 }
 
 impl Observer {
-    /// Arm the socket for one validated generation. The caller already
-    /// validated the receipt's generation and namespace before arming.
-    pub(super) fn arm(generation: &str) -> io::Result<Self> {
+    /// Arm the socket for the generation. The namespace passed in is the one
+    /// the caller already validated against the receipt.
+    pub(super) fn arm(namespace: (u64, u64), generation: &str) -> io::Result<Self> {
         let reader = create_reader()?;
         Ok(Self {
             reader,
             generation: generation.to_owned(),
+            namespace,
             sequence: 0,
         })
     }
@@ -310,10 +309,7 @@ impl Observer {
         &self.generation
     }
 
-    /// The socket descriptor, used by the namespace fixture to wait for
-    /// readiness. The payload is never read or interpreted.
-    #[cfg(test)]
-    #[allow(dead_code)] // Used by the opt-in integration fixture.
+    /// The socket descriptor, used in the dialogue's poll set.
     pub(super) fn watch_fd(&self) -> BorrowedFd<'_> {
         self.reader.fd.as_fd()
     }
@@ -322,15 +318,148 @@ impl Observer {
         self.sequence
     }
 
+    /// Re-arm the socket in the same namespace with a fresh namespace check.
+    /// The reopen count itself is owned by the proof tracker, the single
+    /// source of truth for the no-proof period.
+    pub(super) fn reopen(&mut self) -> io::Result<()> {
+        let current = namespace_id()?;
+        if current != self.namespace {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "observer namespace changed",
+            ));
+        }
+        // Re-bind before dropping the old socket. The old fd is dropped only
+        // after the new one is bound, so the namespace is never unwatched.
+        let reader = create_reader()?;
+        self.reader = reader;
+        self.sequence += 1;
+        Ok(())
+    }
+
     /// Drain the queued datagrams. Bumps the sequence once per batch that
-    /// yields frames, a loss or an interruption. Never reads or keeps
-    /// payload text.
+    /// yields frames or a loss. Never reads or keeps payload text.
     pub(super) fn drain(&mut self) -> DrainOutcome {
         let outcome = drain_impl(&mut self.reader, FRAMES_PER_PASS);
         if outcome.invalidated() {
             self.sequence += 1;
         }
         outcome
+    }
+}
+
+/// Proof state machine, anchored at the last valid proof. Pure: every
+/// decision is computed from the tracker's own state.
+pub(super) struct ProofTracker {
+    generation: String,
+    last_valid_proof: Option<Instant>,
+    /// Rounds that have not converged since the last valid proof.
+    nonconclusive_rounds: u32,
+    /// Capacity losses since the last valid proof.
+    capacity_losses: u32,
+    /// At most one reopen per no-proof period.
+    reopen_used: bool,
+}
+
+/// A bounded round gets this much absolute time.
+pub(super) const ROUND_TIMEOUT: Duration = Duration::from_secs(2);
+/// The window since the last valid proof is limited to this.
+pub(super) const WINDOW: Duration = Duration::from_secs(30);
+/// The fallback re-check while a proof is pending.
+pub(super) const PEND_RECHECK: Duration = Duration::from_secs(2);
+/// The fallback cadence in a quiet session.
+pub(super) const QUIET_FALLBACK: Duration = Duration::from_secs(8);
+/// At most this many non-conclusive rounds per window.
+pub(super) const MAX_NONCONCLUSIVE_ROUNDS: u32 = 8;
+
+/// The absolute deadline of one proof round, bounded by the round timeout.
+pub(super) fn round_deadline(now: Instant) -> Instant {
+    now.checked_add(ROUND_TIMEOUT).unwrap_or(now)
+}
+
+impl ProofTracker {
+    pub(super) fn new(generation: &str, now: Instant) -> Self {
+        Self {
+            generation: generation.to_owned(),
+            last_valid_proof: Some(now),
+            nonconclusive_rounds: 0,
+            capacity_losses: 0,
+            reopen_used: false,
+        }
+    }
+
+    pub(super) fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    pub(super) fn nonconclusive_rounds(&self) -> u32 {
+        self.nonconclusive_rounds
+    }
+
+    pub(super) fn capacity_losses(&self) -> u32 {
+        self.capacity_losses
+    }
+
+    pub(super) fn reopen_used(&self) -> bool {
+        self.reopen_used
+    }
+
+    /// The window since the last valid proof expires → teardown.
+    pub(super) fn window_expired(&self, now: Instant) -> bool {
+        self.last_valid_proof
+            .is_none_or(|last| now.saturating_duration_since(last) >= WINDOW)
+    }
+
+    /// Record a loss reported by a drain. Losses never renew the window or
+    /// the counters.
+    pub(super) fn note_loss(&mut self, capacity_loss: bool) {
+        if capacity_loss {
+            self.capacity_losses += 1;
+        }
+    }
+
+    /// Record a valid proof: reset the no-proof period.
+    pub(super) fn mark_valid_proof(&mut self, now: Instant) {
+        self.last_valid_proof = Some(now);
+        self.nonconclusive_rounds = 0;
+        self.capacity_losses = 0;
+        self.reopen_used = false;
+    }
+
+    /// Record one non-conclusive round. Returns `true` when the round cap or
+    /// the window expired and teardown must follow.
+    ///
+    /// Callers must reject stale verdicts first (`verdict_current`).
+    pub(super) fn note_nonconclusive(&mut self, now: Instant) -> bool {
+        self.nonconclusive_rounds += 1;
+        if self.nonconclusive_rounds >= MAX_NONCONCLUSIVE_ROUNDS {
+            return true;
+        }
+        self.window_expired(now)
+    }
+
+    /// A verdict produced by the given round must be rejected unless the
+    /// round's initial sequence still matches the observer's current one.
+    /// This check is only the sequence half of the guard: the caller must
+    /// also reject the round when the tracker's generation does not match
+    /// the generation the round was launched for.
+    pub(super) fn verdict_current(&self, sequence_at_spawn: u64, current_sequence: u64) -> bool {
+        sequence_at_spawn == current_sequence
+    }
+
+    /// Another reopen is allowed at most once per period, after either an
+    /// FD error or a second capacity loss in the same no-proof period.
+    pub(super) fn can_reopen(&self, drain: &DrainOutcome, fd_error: bool) -> bool {
+        if self.reopen_used {
+            return false;
+        }
+        fd_error || (drain.capacity_loss() && self.capacity_losses >= 2)
+    }
+
+    /// Mark a reopen as used and reset the loss counter for the new attempt.
+    pub(super) fn mark_reopened(&mut self) {
+        self.reopen_used = true;
+        self.capacity_losses = 0;
     }
 }
 
@@ -364,6 +493,10 @@ mod tests {
 
     fn framed(bytes: u32, flags: i32) -> io::Result<(u32, i32)> {
         Ok((bytes, flags))
+    }
+
+    fn now() -> Instant {
+        Instant::now()
     }
 
     #[test]
@@ -497,6 +630,90 @@ mod tests {
     }
 
     #[test]
+    fn second_invalidation_crossing_the_proof_discards_the_verdict() {
+        // Only the sequence recorded at launch can be accepted.
+        let tracker = ProofTracker::new("g", now());
+        assert!(tracker.verdict_current(7, 7));
+        assert!(!tracker.verdict_current(7, 8));
+        assert!(!tracker.verdict_current(8, 7));
+    }
+
+    #[test]
+    fn valid_proof_resets_the_no_proof_period() {
+        let mut tracker = ProofTracker::new("g", now());
+        tracker.note_loss(true);
+        tracker.note_loss(true);
+        tracker.note_nonconclusive(now());
+        assert_eq!(tracker.capacity_losses(), 2);
+        assert_eq!(tracker.nonconclusive_rounds(), 1);
+        tracker.mark_valid_proof(now().checked_add(Duration::from_secs(1)).unwrap());
+        assert_eq!(tracker.capacity_losses(), 0);
+        assert_eq!(tracker.nonconclusive_rounds(), 0);
+        assert!(!tracker.reopen_used());
+    }
+
+    #[test]
+    fn window_expires_after_the_limit() {
+        let tracker = ProofTracker::new("g", now());
+        let now = now();
+        assert!(!tracker.window_expired(now + WINDOW - Duration::from_secs(1)));
+        assert!(tracker.window_expired(now + WINDOW + Duration::from_secs(1)));
+        assert!(tracker.window_expired(now + WINDOW + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn reopen_is_refused_twice_in_one_period() {
+        let mut tracker = ProofTracker::new("g", now());
+        let drain = DrainOutcome {
+            frames: 1,
+            loss: Some(DrainLoss::Capacity),
+            capped: false,
+            interrupted: false,
+        };
+        tracker.note_loss(true);
+        tracker.note_loss(true);
+        assert!(
+            tracker.can_reopen(&drain, false),
+            "second capacity loss allows one reopen"
+        );
+        tracker.mark_reopened();
+        assert!(tracker.reopen_used());
+        assert!(
+            !tracker.can_reopen(&drain, false),
+            "a second reopen in one period is refused"
+        );
+        let tracker = ProofTracker::new("g", now());
+        assert!(
+            tracker.can_reopen(&drain, true),
+            "an FD error allows one reopen"
+        );
+    }
+
+    #[test]
+    fn nonconclusive_rounds_tear_down_at_the_cap() {
+        let mut tracker = ProofTracker::new("g", now());
+        let mut torn = false;
+        for _ in 0..MAX_NONCONCLUSIVE_ROUNDS {
+            torn = tracker.note_nonconclusive(now());
+        }
+        assert!(torn, "round cap must trigger teardown");
+    }
+
+    #[test]
+    fn stale_verdict_counts_toward_nonconvergence_and_never_resets_the_window() {
+        let now = now();
+        let mut tracker = ProofTracker::new("g", now);
+        // A verdict from a round whose sequence changed is discarded; it
+        // counts toward non-convergence and must never reset the window.
+        assert!(!tracker.verdict_current(3, 4));
+        assert!(!tracker.window_expired(now));
+        let torn = tracker.note_nonconclusive(now);
+        assert!(!torn, "one stale verdict is below the cap");
+        assert_eq!(tracker.nonconclusive_rounds(), 1);
+        assert!(tracker.window_expired(now + WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn a_zero_byte_read_is_a_consumed_frame_not_an_empty_queue() {
         // A zero-length datagram already left the queue: it must be counted
         // and the pass must continue past it, never reported quiet.
@@ -545,5 +762,14 @@ mod tests {
             "no group beyond the five documented ones"
         );
         assert_eq!(GROUPS_MASK, 0x8000_00D1);
+    }
+
+    #[test]
+    fn a_round_deadline_is_bounded_by_the_round_timeout() {
+        let now = now();
+        let deadline = round_deadline(now);
+        assert!(deadline > now);
+        assert!(deadline - now <= ROUND_TIMEOUT);
+        assert!(deadline - now >= ROUND_TIMEOUT - Duration::from_millis(1));
     }
 }
