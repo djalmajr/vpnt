@@ -2,6 +2,7 @@ use super::{Error, payload, policy, valid_hash};
 use payload::Payload;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::Path,
 };
 mod checks;
@@ -63,7 +64,14 @@ impl Executor {
         let old = Receipt::load(&self.tree)?.ok_or(Error::Conflict)?;
         old.verify(&self.tree)?;
         let plan = plan::Plan::remove(&self.tree, &old, uid)?;
-        self.apply(plan)
+        let mut outcome = self.apply(plan)?;
+        // The sweep runs once, under the same lock, and only after the
+        // transaction is confirmed: the JSON Outcome reports zero users. The
+        // version comes from `old`, which was loaded and verified above.
+        if outcome.users.is_empty() {
+            outcome.cleanup_pending |= cleanup_empty_runtime(&self.tree, old.app_version.as_str());
+        }
+        Ok(outcome)
     }
     fn apply(&mut self, plan: plan::Plan) -> Result<Outcome, Error> {
         let policy_paths = plan
@@ -156,6 +164,97 @@ fn rank(key: &str) -> u8 {
         1
     } else {
         0
+    }
+}
+/// Sweep the empty, provably-owned runtime branches of one channel and one
+/// version after a settled removal. The channel root and the version dir are
+/// validated before any access inside the runtime. `lib` is never entered, not
+/// even for inspection, until it is proved a normal directory. `rmdir` is the
+/// atomic proof of emptiness: occupied dirs are preserved on `DirectoryNotEmpty`,
+/// missing dirs are idempotent on `NotFound`, and everything else records a
+/// sweep pendência without blocking the remaining valid branches. Only empty
+/// directories with validated ancestors are removed, bottom-up, each accepted
+/// removal followed by a sync of the parent.
+fn cleanup_empty_runtime(tree: &Tree, version: &str) -> bool {
+    let root = tree.tools.join(crate::identifiers::RUNTIME);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+    if payload::files::directory(&root, tree.owner, false).is_err() {
+        return true;
+    }
+    let mut pending = false;
+    let version_dir = root.join(version);
+    match fs::symlink_metadata(&version_dir) {
+        Ok(_) => {
+            if payload::files::directory(&version_dir, tree.owner, false).is_err() {
+                pending = true;
+            } else {
+                // `lib` is the only branch entered after an extra probe: it is
+                // proved a valid directory before `lib/ossl-modules` is touched.
+                let lib = version_dir.join("lib");
+                match fs::symlink_metadata(&lib) {
+                    Ok(_) => {
+                        if payload::files::directory(&lib, tree.owner, false).is_err() {
+                            pending = true;
+                        } else {
+                            attempt_empty_runtime_branch(
+                                tree,
+                                &lib.join("ossl-modules"),
+                                &mut pending,
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        pending = true;
+                    }
+                }
+                attempt_empty_runtime_branch(tree, &version_dir.join("bin"), &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir.join("certs"), &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir.join("licenses"), &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir.join("run"), &mut pending);
+                attempt_empty_runtime_branch(tree, &lib, &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir, &mut pending);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            pending = true;
+        }
+    }
+    // The channel root only leaves once every version-known branch is gone;
+    // rmdir keeps empty parents and preserves anything occupied, including
+    // branches of other versions or other channels.
+    attempt_empty_runtime_branch(tree, &root, &mut pending);
+    pending
+}
+fn attempt_empty_runtime_branch(tree: &Tree, candidate: &std::path::Path, pending: &mut bool) {
+    match fs::symlink_metadata(candidate) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            *pending = true;
+            return;
+        }
+    }
+    if payload::files::directory(candidate, tree.owner, false).is_err() {
+        *pending = true;
+        return;
+    }
+    match fs::remove_dir(candidate) {
+        Ok(()) => {
+            if tree.sync(candidate.parent().unwrap()).is_err() {
+                *pending = true;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            *pending = true;
+        }
     }
 }
 fn outcome(receipt: &Receipt, cleanup_pending: bool) -> Outcome {
