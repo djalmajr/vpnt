@@ -4661,6 +4661,40 @@ mod tests {
         assert!(fixture.writes_since(ops_mark).is_empty());
     }
 
+    /// An `Abortable` run of the real runner with a blocked live child: a
+    /// cancellation that lands mid-wait kills and reaps the child and
+    /// forwards `ConnectionAborted` instead of waiting out the child.
+    #[test]
+    fn abortable_run_command_aborts_a_real_child_canceled_mid_wait() {
+        let started = Instant::now();
+        let cancel = Arc::new(SetupCancellation::default());
+        let cancel_mid_wait = Arc::clone(&cancel);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            cancel_mid_wait.cancel();
+        });
+        // `run_command` clears the environment, so the program is absolute.
+        let error = run_command(
+            "/usr/bin/sleep",
+            &["5"],
+            Some(cancel.as_ref()),
+            None,
+            RunMode::Abortable,
+        )
+        .expect_err("a cancellation landing mid-wait must abort the real child");
+        canceller.join().expect("the canceller thread");
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted, "{error}");
+        assert_eq!(error.to_string(), "client canceled setup");
+        // The wait was not waited out: `sleep 5` and the 4-second command
+        // cap would each have held the call far past this bound, and the
+        // quick return shows the child was killed and reaped on the abort.
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the abort must return long before the child would finish: {elapsed:?}"
+        );
+    }
+
     /// The marked-proof fixture: one canonical mark predicate (admitted by
     /// the same gate as the standard rules) plus a connected row inside the
     /// accepted scope, so the marked proof walks both a Simple candidate
