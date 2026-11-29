@@ -3,6 +3,8 @@
 mod mark_partition;
 #[path = "network/route_probe_destinations.rs"]
 mod route_probe_destinations;
+#[path = "network/route_proof_inventory.rs"]
+mod route_proof_inventory;
 #[path = "network/route_proof_plan.rs"]
 mod route_proof_plan;
 use super::observer::{DrainOutcome, Observer};
@@ -706,6 +708,7 @@ fn rule_word(value: &Value) -> Option<u32> {
 pub(super) struct PolicyInventory {
     rules: Vec<Value>,
     additional_tables: BTreeMap<String, Vec<Value>>,
+    marked_rules: Vec<(u32, u32)>,
 }
 
 impl PolicyInventory {
@@ -717,6 +720,14 @@ impl PolicyInventory {
         }
         Ok(())
     }
+
+    /// The (mask, value) pairs of the admitted marked rules, in admission
+    /// order. Lookup and terminal rules alike; the projection deliberately
+    /// carries no action.
+    #[allow(dead_code)]
+    pub(super) fn marked_rules(&self) -> &[(u32, u32)] {
+        &self.marked_rules
+    }
 }
 
 pub(super) fn check_ipv4_rules(
@@ -727,6 +738,7 @@ pub(super) fn check_ipv4_rules(
     let standard = [(0, "local"), (32766, "main"), (32767, "default")];
     let mut seen = [false; 3];
     let mut additional_tables = BTreeMap::new();
+    let mut marked_rules: Vec<(u32, u32)> = Vec::new();
     for rule in &rules {
         let priority = rule.get("priority").and_then(Value::as_u64);
         let table = rule.get("table").and_then(Value::as_str).filter(|name| {
@@ -771,9 +783,9 @@ pub(super) fn check_ipv4_rules(
             // iproute2 omits the mask for an exact mark match. The effective
             // mark must exclude zero, and the rule must not negate the match.
             let mask = rule.get("fwmask").map_or(Some(u32::MAX), rule_word);
-            let marked_only = rule_word(mark)
+            let predicate = rule_word(mark)
                 .zip(mask)
-                .is_some_and(|(mark, mask)| mark & mask != 0);
+                .filter(|(value, mask)| value & mask != 0);
             let has_table = rule.get("table").is_some();
             let has_action = rule.get("action").is_some();
             let lookup = !has_action && matches!(table, Some("main" | "default" | "254" | "253"));
@@ -782,12 +794,15 @@ pub(super) fn check_ipv4_rules(
                     rule["action"].as_str(),
                     Some("unreachable" | "blackhole" | "prohibit")
                 );
-            if marked_only
+            if let Some((value, mask)) = predicate
                 && (lookup || terminal)
                 && fields
                     .keys()
                     .all(|key| plain(key) || matches!(key.as_str(), "fwmark" | "fwmask" | "action"))
             {
+                // Admitted by the same gate: carry the (mask, value) pair
+                // for the route proof's mark partition.
+                marked_rules.push((mask, value));
                 continue;
             }
             return Err(reject("unsupported marked rule"));
@@ -834,6 +849,7 @@ pub(super) fn check_ipv4_rules(
     Ok(PolicyInventory {
         rules,
         additional_tables,
+        marked_rules,
     })
 }
 
