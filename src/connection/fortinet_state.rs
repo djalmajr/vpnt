@@ -11,7 +11,7 @@ const JOURNAL_PREFIX: &str = "vpnt-tunneld: fortinet client: ";
 
 /// Lines recognized whole, with their label. The `INFO:` and `ERROR:` ones are
 /// printed by `openfortivpn`; the others by `pppd` through `logfd`.
-const LINES: [(&str, &str); 14] = [
+const LINES: [(&str, &str); 15] = [
     ("INFO:   Connected to gateway.", "Connected to gateway."),
     ("INFO:   Authenticated.", "Authenticated."),
     (
@@ -33,6 +33,10 @@ const LINES: [(&str, &str); 14] = [
     (
         "INFO:   Tunnel is up and running.",
         "Tunnel is up and running.",
+    ),
+    (
+        "INFO:   IPCP request sent by local PPP.",
+        "Local PPP started IPCP.",
     ),
     (
         "LCP: timeout sending Config-Requests",
@@ -143,7 +147,7 @@ mod tests {
     }
 
     /// Every recognized line as the packaged client and pppd 2.5.4 print it.
-    const TABLE: [(&str, &str); 20] = [
+    const TABLE: [(&str, &str); 21] = [
         ("INFO:   Connected to gateway.", "Connected to gateway."),
         ("INFO:   Authenticated.", "Authenticated."),
         (
@@ -165,6 +169,10 @@ mod tests {
         (
             "INFO:   Tunnel is up and running.",
             "Tunnel is up and running.",
+        ),
+        (
+            "INFO:   IPCP request sent by local PPP.",
+            "Local PPP started IPCP.",
         ),
         ("Using interface ppp0", "Using interface"),
         ("Connect: vpntp1 <--> /dev/pts/3", "Connect"),
@@ -278,6 +286,14 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 14, "every whole line is covered");
+        // The new fixed line is not in the ends-with filter: the client prints
+        // its own prefix, so a tail anywhere around it must not match.
+        for variant in [
+            "INFO:   IPCP request sent by local PPP. alice",
+            "alice INFO:   IPCP request sent by local PPP.",
+        ] {
+            hostile.push(variant.as_bytes().to_vec());
+        }
         let output = Shared::default();
         let journal = StateJournal::new(output.clone());
         for line in &hostile {
@@ -295,6 +311,8 @@ mod tests {
             "Using interface ppp0",
             "Using interface ppp1",
             "Modem hangup",
+            "INFO:   IPCP request sent by local PPP.",
+            "INFO:   IPCP request sent by local PPP.",
             "Using interface ppp0",
             "Modem hangup",
         ] {
@@ -303,7 +321,8 @@ mod tests {
         assert_eq!(
             output.text(),
             "vpnt-tunneld: fortinet client: Using interface\n\
-             vpnt-tunneld: fortinet client: Modem hangup\n"
+             vpnt-tunneld: fortinet client: Modem hangup\n\
+             vpnt-tunneld: fortinet client: Local PPP started IPCP.\n"
         );
         // Another attempt has its own journal.
         let next = Shared::default();

@@ -197,5 +197,21 @@ if [ "$refused" != "ok" ]; then
   exit 1
 fi
 echo "PASS wiring: pppd_run() requires the scope before spawning pppd"
+
+# The VPT-50 marker: pppd_read() must log the fixed IPCP request line once,
+# after the validated decode, before the packet is queued for the gateway.
+marked=$(awk '
+  /^static void \*pppd_read\(/ { inside = 1 }
+  inside && /log_info\("IPCP request sent by local PPP\./ && !marked { marked = NR }
+  inside && /pool_push\(&tunnel->pty_to_ssl_pool/ && !push { push = NR }
+  inside && /^}/ { inside = 0 }
+  END { print (marked && push && marked < push) ? "ok" : "no" }
+' "$IO" 2> /dev/null)
+if [ "$marked" != "ok" ]; then
+  echo "FAIL wiring: pppd_read() in $IO does not log the IPCP marker once before pool_push()"
+  echo "RESULT: contract FAIL (wiring)"
+  exit 1
+fi
+echo "PASS wiring: pppd_read() logs the IPCP marker before pool_push()"
 echo "RESULT: contract PASS"
 exit 0
