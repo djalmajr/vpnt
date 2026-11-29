@@ -1,6 +1,8 @@
 import type {
   Command,
   OvpnInspection,
+  QuitResult,
+  QuitTarget,
   Reply,
   Snapshot,
   TokenCertificate,
@@ -110,6 +112,52 @@ export async function invoke(command: Command): Promise<Snapshot> {
   return reply.snapshot;
 }
 
+/** One target the broker reports as selected and the dialog must confirm. */
+const validQuitTarget = (target: QuitTarget): boolean =>
+  typeof target === "object" &&
+  target !== null &&
+  typeof target.id === "string" &&
+  /^[A-Za-z0-9-]{1,64}$/.test(target.id) &&
+  typeof target.name === "string" &&
+  // Profile validation in Rust uses Unicode White_Space.
+  /\P{White_Space}/u.test(target.name);
+
+/**
+ * The typed quit contract: the app asks for the current selection when no ids
+ * are sent; the presence of ids sends the dialog's exact selection. Throws
+ * `invalid_reply` on an unknown quit type, a confirmation without targets, or
+ * a snapshot-less reply — either way the reply never reaches the dialog.
+ * `exit` is the internal finalization result: the host closes, the bridge
+ * never tries.
+ */
+export async function invokeQuit(
+  confirmedIds?: string[],
+): Promise<{ snapshot: Snapshot; quit: QuitResult }> {
+  const reply = await request({
+    type: "request_quit",
+    ...(confirmedIds === undefined ? {} : { confirmed_ids: confirmedIds }),
+  });
+  if (!reply.snapshot) throw new Error("invalid_reply");
+  const quit = reply.quit;
+  if (!quit || typeof quit !== "object") throw new Error("invalid_reply");
+  if (quit.type === "exit") {
+    return { snapshot: reply.snapshot, quit: { type: "exit" } };
+  }
+  if (quit.type === "confirm") {
+    const targets = quit.targets;
+    if (
+      !Array.isArray(targets) ||
+      targets.length === 0 ||
+      targets.some((target) => !validQuitTarget(target))
+    )
+      throw new Error("invalid_reply");
+    if (new Set(targets.map((target) => target.id)).size !== targets.length)
+      throw new Error("invalid_reply");
+    return { snapshot: reply.snapshot, quit: { type: "confirm", targets } };
+  }
+  throw new Error("invalid_reply");
+}
+
 async function request(command: Command): Promise<Reply> {
   const interactive = [
     "toggle",
@@ -121,6 +169,7 @@ async function request(command: Command): Promise<Reply> {
     "remove_profile",
     "install_helper",
     "remove_helper",
+    "request_quit",
   ].includes(command.type);
   const component =
     command.type === "install_helper" || command.type === "remove_helper";

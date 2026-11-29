@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "./bridge";
 import {
   ComponentDialog,
   ComponentStatus,
   InstallButton,
 } from "./components/ComponentDialog";
-import { Group, Header, Icon, Notice } from "./components/common";
+import { Dialog, Group, Header, Icon, Notice } from "./components/common";
 import { Footer } from "./components/Footer";
 import { RemoveDialog } from "./components/RemoveDialog";
 import { SecretsDialog } from "./components/SecretsDialog";
@@ -38,6 +44,10 @@ export function App() {
     selected,
     modalVpn,
     run,
+    quit,
+    requestQuit,
+    confirmQuit,
+    closeQuit,
     componentAction,
     setComponentAction,
     installAttempt,
@@ -45,6 +55,24 @@ export function App() {
     installComponent,
   } = useAppState();
   const panelRef = useRef<HTMLElement>(null);
+  const quitCancelRef = useRef<HTMLButtonElement>(null);
+  const quitCloseRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    // Prefira foco inicial em Cancelar; no erro, o foco vai ao botão visível de fechar o aviso.
+    if (quit.phase === "confirm") quitCancelRef.current?.focus();
+    else if (quit.phase === "error") quitCloseRef.current?.focus();
+  }, [quit.phase]);
+  // O menu nativo envia este evento fixo, sem payload: dispara exatamente o
+  // mesmo requestQuit do rodapé (sem argumentos, nunca ids confirmados, nunca
+  // fechamento). O listener e o cleanup ficam aqui, no App, desmontando junto
+  // com o componente. Um layout effect instala o listener antes da primeira
+  // pintura: o host só arma o gesto do menu depois do primeiro GetSnapshot,
+  // então o gesto nunca dispara sem o listener montado.
+  useLayoutEffect(() => {
+    const onMenuQuit = () => void requestQuit();
+    window.addEventListener("vpnt:quit", onMenuQuit);
+    return () => window.removeEventListener("vpnt:quit", onMenuQuit);
+  }, [requestQuit]);
   const [dismissedNotices, setDismissedNotices] = useState<
     Record<string, { state: string; identity: string }>
   >({});
@@ -427,6 +455,79 @@ export function App() {
                 t={t}
               />
             )}
+            {quit.phase !== "closed" && (
+              <Dialog
+                title={t("quit")}
+                close={closeQuit}
+                busy={quit.phase === "waiting"}
+                t={t}
+              >
+                {quit.phase === "error" ? (
+                  <>
+                    <p role="alert">{t("quitError")}</p>
+                    <div className="actions end">
+                      <button
+                        type="button"
+                        ref={quitCloseRef}
+                        onClick={closeQuit}
+                      >
+                        {t("quitErrorClose")}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <p role="status">
+                      {quit.phase === "waiting"
+                        ? t("quitWaiting")
+                        : t(
+                            quit.targets.length === 1
+                              ? "quitConfirmOne"
+                              : "quitConfirmMany",
+                            { count: quit.targets.length },
+                          )}
+                    </p>
+                    <ul
+                      // biome-ignore lint/a11y/noRedundantRoles: WebKit hides list semantics when markers are removed.
+                      role="list"
+                      style={{
+                        margin: 0,
+                        paddingInlineStart: "var(--space-lg)",
+                        listStyle: "none",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "var(--space-xs)",
+                        overflowWrap: "anywhere",
+                      }}
+                    >
+                      {quit.targets.map((target) => (
+                        <li key={target.id}>{target.name}</li>
+                      ))}
+                    </ul>
+                    <div className="actions end">
+                      <button
+                        type="button"
+                        ref={quitCancelRef}
+                        disabled={quit.phase === "waiting"}
+                        onClick={closeQuit}
+                      >
+                        {t("cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        className="danger-fill"
+                        disabled={quit.phase === "waiting"}
+                        aria-busy={quit.phase === "waiting" || undefined}
+                        onClick={() => void confirmQuit()}
+                      >
+                        {quit.phase === "waiting" && <Icon name="loader" />}
+                        {t("disconnectAndQuit")}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </Dialog>
+            )}
           </>
         )}
       </div>
@@ -436,6 +537,7 @@ export function App() {
           navigate={navigate}
           navigationBlocked={navigationGuard?.blocked}
           run={run}
+          quit={requestQuit}
           t={t}
         />
       )}
