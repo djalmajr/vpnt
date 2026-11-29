@@ -137,7 +137,7 @@ impl Server {
                 let (launcher, cleanup, recovered) = worker;
                 reconcile(
                     &recovered,
-                    || launcher.recover_with(Some(&cleanup)),
+                    || launcher.recover_and_prune(Some(&cleanup)),
                     || cleanup.republish(),
                     |delay| {
                         thread::sleep(delay);
@@ -734,7 +734,7 @@ where
     let recovered = StartupRecovery::new(false);
     reconcile(
         &recovered,
-        || launcher.recover_with(Some(cleanup)),
+        || launcher.recover_and_prune(Some(cleanup)),
         || cleanup.republish(),
         |_| false,
     );
