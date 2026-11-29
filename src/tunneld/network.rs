@@ -4954,6 +4954,196 @@ mod marked_route_proof_tests {
     }
 
     #[test]
+    fn marked_proof_refuses_a_raw_lookup_on_a_different_device() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "eth-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup on another device must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup selected a different device"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_an_inconsistent_type() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "broadcast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup of another type must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has inconsistent type"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_an_inconsistent_protocol() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "boot", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup of another protocol must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has inconsistent protocol"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_an_inconsistent_scope() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "host", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup in another scope must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has inconsistent scope"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_a_different_prefix() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/25", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup of another prefix must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has a different prefix"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_carrying_a_forwarding_form() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main",
+                "gateway": "10.20.8.1", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup with a gateway must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup carries a forwarding form"
+        );
+    }
+
+    #[test]
+    fn expect_raw_refuses_a_local_route_of_another_address() {
+        use super::marked_route_proof::{RawLookup, expect_raw};
+
+        // The round cannot reach this divergence through revalidate_scope:
+        // a local-host candidate is a /32 row covering the witness, and the
+        // prefix guard already ties the response to the row, so a fibmatch
+        // answer of "local" type always carries the very witness address.
+        // The guard is the defense behind that selection, so it is held at
+        // its own boundary, with the accepted pairing as control.
+        let row: Route =
+            serde_json::from_value(local_host_row("10.20.8.7", "ens3-fixture")).unwrap();
+        let selected: RawLookup = serde_json::from_value(json!({
+            "dst": "10.20.8.7", "dev": "ens3-fixture", "type": "local",
+            "protocol": "kernel", "scope": "host", "table": "local", "flags": []
+        }))
+        .unwrap();
+        expect_raw(&selected, &row, Ipv4Addr::new(10, 20, 8, 7))
+            .expect("the local route of the very witness must be accepted");
+        let error = expect_raw(&selected, &row, Ipv4Addr::new(10, 20, 8, 8))
+            .expect_err("a local route of another address must refuse");
+        assert_eq!(
+            error.to_string(),
+            "marked local route has a different address"
+        );
+    }
+
+    #[test]
     fn marked_proof_refuses_a_multipath_or_non_unicast_marked_egress_answer() {
         let cases = [
             (
@@ -4995,6 +5185,74 @@ mod marked_route_proof_tests {
             };
             assert_eq!(error.to_string(), message, "egress fixture case {case}");
         }
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_non_ipv4_marked_egress_source() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"fe80::1"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("an IPv6 marked egress source must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress source is not IPv4");
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_marked_egress_without_the_receipt_source() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.99"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a marked egress of another source must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress lost the receipt source");
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_non_ipv4_marked_egress_gateway() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"fe80::2","prefsrc":"192.0.2.2"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("an IPv6 marked egress gateway must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress gateway is not IPv4");
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_marked_egress_without_the_receipt_gateway() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.99","prefsrc":"192.0.2.2"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a marked egress through another gateway must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress lost the receipt gateway");
     }
 
     #[test]
