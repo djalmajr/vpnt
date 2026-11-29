@@ -2294,6 +2294,52 @@ mod cancellation_tests {
     use std::sync::{TryLockError, mpsc};
 
     #[test]
+    fn cancellation_during_a_running_child_aborts_and_reaps_it() {
+        let fixture = super::post_install_proof_tests::FixtureRoot::new();
+        let started = fixture.0.join("child-pid");
+        let path = started.to_str().unwrap();
+        let cancel = SetupCancellation::default();
+        let deadline = Instant::now() + Duration::from_secs(4);
+
+        let (result, pid) = thread::scope(|scope| {
+            let cancelling = scope.spawn(|| {
+                loop {
+                    // A PID written by the child proves spawn has returned.
+                    if let Ok(value) = fs::read_to_string(&started)
+                        && let Ok(pid) = value.trim().parse::<u32>()
+                    {
+                        cancel.cancel();
+                        break pid;
+                    }
+                    assert!(Instant::now() < deadline, "the fixture child did not start");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let result = run_command(
+                "/bin/sh",
+                &[
+                    "-c",
+                    r#"printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#,
+                    "vpnt-cancellation-fixture",
+                    path,
+                ],
+                Some(&cancel),
+                Some(deadline),
+            );
+            (result, cancelling.join().unwrap())
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "a running child must observe cancellation"
+        );
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the runner must reap the fixture child before returning"
+        );
+    }
+
+    #[test]
     fn cancel_orders_with_the_start_of_network_effects() {
         let cancel = SetupCancellation::default();
         let (entered, executing) = mpsc::channel();
@@ -3345,10 +3391,10 @@ mod post_install_proof_tests {
     const VIP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
 
     /// Holds the temporary root so a failed install never leaks the fixture.
-    struct FixtureRoot(PathBuf);
+    pub(super) struct FixtureRoot(pub(super) PathBuf);
 
     impl FixtureRoot {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "vpnt-post-install-proof-{}-{}",
@@ -3820,6 +3866,187 @@ mod post_install_proof_tests {
             "the proof must never touch the route table: {spawned:?}"
         );
     }
+}
+
+#[cfg(test)]
+pub(super) struct Admissible {
+    pub(super) receipt: Receipt,
+    /// The live namespace identity the fixture-created observers carry. The
+    /// receipt's own identity is a different (coherent) value: the refuted
+    /// twin diverges from it on purpose.
+    pub(super) netns: (u64, u64),
+}
+
+/// The positive fixture receipt for the active-proof path. The namespace
+/// identity is read from the live process so the production namespace guard
+/// compares two real identities; the routes, address, egress, link shape and
+/// all flags are synthetic in-memory data, coherent with a fully installed
+/// session. The live namespace is read, never created or mutated.
+#[cfg(test)]
+pub(super) fn admissible_fixture(
+    generation: &str,
+    remote: Ipv4Addr,
+    vip: Ipv4Addr,
+) -> io::Result<Admissible> {
+    let namespace = Namespace::current()?;
+    let routes = vec![
+        CidrV4::new(Ipv4Addr::new(10, 20, 0, 0), 16).expect("the fixture route is admissible"),
+    ];
+    Ok(Admissible {
+        receipt: Receipt {
+            generation: generation.to_owned(),
+            boot: namespace.boot,
+            netns: namespace.id,
+            reqid: 1,
+            if_id: 1,
+            remote,
+            egress: Egress {
+                dev: "eth-fixture".to_owned(),
+                prefsrc: Ipv4Addr::new(192, 0, 2, 2),
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                ifindex: 2,
+            },
+            routes: routes.clone(),
+            vip: Some(vip),
+            creating: false,
+            ifindex: Some(7),
+            routes_intended: routes.len(),
+            address_intended: true,
+            confirmed: true,
+            complete: false,
+        },
+        netns: namespace.id,
+    })
+}
+
+/// The refuted twin of `admissible_fixture`. The boot id stays identical to
+/// the live process, so exactly the namespace identity comparison is
+/// divergent: the production guard refuses the round on that comparison and
+/// the test can discriminate it from the boot check.
+#[cfg(test)]
+pub(super) fn refuted_fixture(
+    generation: &str,
+    remote: Ipv4Addr,
+    vip: Ipv4Addr,
+) -> io::Result<Admissible> {
+    let mut fixture = admissible_fixture(generation, remote, vip)?;
+    fixture.receipt.netns = (
+        fixture.receipt.netns.0,
+        fixture.receipt.netns.1.wrapping_add(1),
+    );
+    Ok(fixture)
+}
+
+#[cfg(test)]
+pub(super) struct FixtureNetwork {
+    pub(super) run: Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>,
+    pub(super) calls: Arc<Mutex<Vec<String>>>,
+}
+
+/// The read-only fixture network for one active-proof round. It answers
+/// exactly the active-proof's read-only calls, records every call so the test
+/// can assert the production guards ran, and never issues a write. A
+/// `missing_link` drops the XFRM link from the inventory so the round fails.
+#[cfg(test)]
+pub(super) fn fixture_network(receipt: &Receipt, missing_link: bool) -> FixtureNetwork {
+    let name = receipt.name();
+    let marker = receipt.marker();
+    let remote = receipt.remote.to_string();
+    let vip = receipt
+        .vip
+        .expect("the fixture receipt carries the virtual address");
+    let vip_string = vip.to_string();
+    let egress_json = serde_json::json!([{
+        "dev": receipt.egress.dev.as_str(),
+        "prefsrc": receipt.egress.prefsrc.to_string(),
+        "gateway": receipt.egress.gateway.map(|gateway| gateway.to_string()),
+    }])
+    .to_string()
+    .into_bytes();
+    let route_keys: Vec<(u32, u8)> = receipt.routes.iter().map(route_key).collect();
+    let route_rows = serde_json::json!(
+        receipt
+            .routes
+            .iter()
+            .map(|route| {
+                serde_json::json!({
+                    "dst": cidr_text(route),
+                    "dev": name.as_str(),
+                    "type": "unicast",
+                    "table": "main",
+                    "scope": "link",
+                    "protocol": "boot",
+                })
+            })
+            .collect::<Vec<_>>()
+    )
+    .to_string()
+    .into_bytes();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let run = Arc::new(move |_program: &str, args: &[&str]| {
+        recorded.lock().unwrap().push(args.join(" "));
+        let data = match args {
+            ["-4", "-j", "route", "get", dst] if *dst == remote.as_str() => egress_json.clone(),
+            ["-4", "-j", "route", "get", dst] => {
+                let probe: Ipv4Addr = dst
+                    .parse()
+                    .map_err(|_| io::Error::other("fixture network: route probe"))?;
+                let key = (u32::from(probe), 32);
+                if route_keys.iter().any(|&route| overlaps(route, key)) {
+                    serde_json::json!([{"dev": name.as_str(), "type": "unicast"}])
+                        .to_string()
+                        .into_bytes()
+                } else {
+                    return Err(io::Error::other(
+                        "fixture network: probe outside the tunnel scope",
+                    ));
+                }
+            }
+            ["-4", "-j", "-d", "route", "show", "table", "all"] => route_rows.clone(),
+            ["-6", "-j", "-d", "route", "show", "table", "all"] => br#"[]"#.to_vec(),
+            ["-j", "-d", "link", "show"] => {
+                let mut links = vec![serde_json::json!({
+                    "ifname": "eth-fixture",
+                    "ifindex": 2,
+                    "flags": ["UP"],
+                })];
+                if !missing_link {
+                    links.push(serde_json::json!({
+                        "ifname": name.as_str(),
+                        "ifindex": 7,
+                        "flags": ["UP"],
+                        "link": "eth-fixture",
+                        "ifalias": marker.as_str(),
+                        "linkinfo": {
+                            "info_kind": "xfrm",
+                            "info_data": {"if_id": "0x1"},
+                        },
+                    }));
+                }
+                serde_json::json!(links).to_string().into_bytes()
+            }
+            ["-j", "addr", "show", "dev", other] if *other == name.as_str() => {
+                serde_json::json!([{
+                    "ifindex": 7,
+                    "addr_info": [{"family": "inet", "local": vip_string.as_str(), "prefixlen": 32}],
+                }])
+                .to_string()
+                .into_bytes()
+            }
+            ["-4", "-j", "rule", "show"] => {
+                br#"[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"},{"priority":32767,"src":"all","table":"default"}]"#
+                    .to_vec()
+            }
+            args => {
+                return Err(io::Error::other(format!(
+                    "fixture network: unexpected call {args:?}"
+                )));
+            }
+        };
+        Ok(data)
+    });
+    FixtureNetwork { run, calls }
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
 //! Admission, authenticated instance control, and lease recovery.
+#[cfg(test)]
+use super::network::{admissible_fixture, fixture_network, refuted_fixture};
 use super::{
     attest::SystemdAttestor,
     cleanup::{Reservation, Store},
@@ -1223,6 +1225,8 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                     proof_tracker,
                     current_proof: None,
                     test_runner: None,
+                    #[cfg(test)]
+                    proof_fixture: None,
                 }))
             }
             Err(failure) => {
@@ -1245,6 +1249,8 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                         proof_tracker,
                         current_proof: None,
                         test_runner: None,
+                        #[cfg(test)]
+                        proof_fixture: None,
                     };
                     if !managed_cleanup {
                         session.stop();
@@ -1515,6 +1521,21 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     }
 }
 
+/// The network the proof worker proves against in the fixture tests: this
+/// instance's fixture, cloned before the spawn, or the real read-only
+/// network when no fixture is installed. The field does not exist in the
+/// production binary; the production path always falls back to the real
+/// network.
+#[cfg(test)]
+fn proof_network(
+    fixture: Option<Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>>,
+) -> Network {
+    match fixture {
+        Some(run) => Network::fake(move |program, args| run(program, args)),
+        None => Network::default(),
+    }
+}
+
 /// One proof round in flight: a read-only round, spawned when the observer
 /// reports an invalidation or a fallback needs one.
 struct CurrentProof {
@@ -1557,6 +1578,12 @@ struct Session<'a, N: NetworkBackend, A: UnitAttestor + Send + Sync> {
     current_proof: Option<CurrentProof>,
     /// Inert worker runner for tests; `None` in production.
     test_runner: Option<TestRunner>,
+    /// The read-only fixture for this session's proof worker, installed by a
+    /// fixture test. The field does not exist in the production binary: the
+    /// production fallback is always the real read-only network, and no other
+    /// context can see this fixture.
+    #[cfg(test)]
+    proof_fixture: Option<Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>>,
 }
 
 /// Write the one-byte verdict for one round: proven, cancelled or failed.
@@ -1648,7 +1675,16 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                             return Ok(false);
                         };
                         let approved = self.approved.clone();
+                        // The fixture is cloned from this instance only,
+                        // before the spawn, so the worker — the one context
+                        // that captures it — proves against it. The
+                        // production path carries no fixture at all.
+                        #[cfg(test)]
+                        let proof_fixture = self.proof_fixture.clone();
                         Box::new(move || {
+                            #[cfg(test)]
+                            let network = proof_network(proof_fixture);
+                            #[cfg(not(test))]
                             let network = Network::default();
                             let outcome = network.prove_active_scope(
                                 &receipt,
@@ -6002,6 +6038,7 @@ printf '%s\n' "$*" >> '{log}'
                     generation: "test-generation".to_owned(),
                 }),
                 test_runner: None,
+                proof_fixture: None,
             };
             let state = session.stop();
             assert!(
@@ -6078,6 +6115,7 @@ printf '%s\n' "$*" >> '{log}'
                     generation: "test-generation".to_owned(),
                 }),
                 test_runner: None,
+                proof_fixture: None,
             };
             // The spawned round recorded sequence 7; the (absent) observer
             // reports 0, so the verdict is stale. No verdict is applied.
@@ -6147,6 +6185,7 @@ printf '%s\n' "$*" >> '{log}'
                     generation: "test-generation".to_owned(),
                 }),
                 test_runner: None,
+                proof_fixture: None,
             };
             let proof = session.current_proof.as_ref().expect("round in flight");
             assert!(
@@ -6218,6 +6257,7 @@ printf '%s\n' "$*" >> '{log}'
                     generation: "test-generation".to_owned(),
                 }),
                 test_runner: None,
+                proof_fixture: None,
             };
             // A wake before the worker writes: no byte, no removal, no reap.
             assert!(!session.process_completion_wake(Instant::now()));
@@ -6283,6 +6323,7 @@ printf '%s\n' "$*" >> '{log}'
                 proof_tracker: Some(ProofTracker::new("test-generation", Instant::now())),
                 current_proof: None,
                 test_runner: runner,
+                proof_fixture: None,
             }
         }
 
@@ -6300,6 +6341,21 @@ printf '%s\n' "$*" >> '{log}'
             )
         }
 
+        // -----------------------------------------------------------------
+        // Proof-round fixtures (cfg(test) only): the launch path and the
+        // completion pipeline against a fixture-admissible receipt, an
+        // in-memory reader and a read-only fixture network. No test here
+        // touches the kernel, the network or the real reader.
+        // -----------------------------------------------------------------
+
+        fn framed(bytes: u32, flags: i32) -> io::Result<(u32, i32)> {
+            Ok((bytes, flags))
+        }
+
+        fn loss(code: i32) -> io::Result<(u32, i32)> {
+            Err(io::Error::from_raw_os_error(code))
+        }
+
         #[test]
         fn a_session_without_an_observer_refuses_to_launch_a_proof() {
             let root = std::env::temp_dir().join(format!(
@@ -6312,6 +6368,99 @@ printf '%s\n' "$*" >> '{log}'
             assert!(
                 !session.launch_proof(Instant::now()).unwrap(),
                 "a session without an observer must not launch a proof round"
+            );
+        }
+
+        /// Build a session whose only network proof is the per-instance
+        /// fixture: the closure is stored on the session, cloned into the
+        /// worker at the spawn and unreadable by any other context.
+        fn fixture_session<'a>(
+            generation: &str,
+            receipt: Receipt,
+            netns: (u64, u64),
+            script: std::collections::VecDeque<io::Result<(u32, i32)>>,
+            tracker_generation: &str,
+            launcher: &'a Launcher<FakeNetwork, FakeAttestor>,
+            fixture: Option<Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>>,
+        ) -> Session<'a, FakeNetwork, FakeAttestor> {
+            let mut attempt = Attempt::new(Backend::Ipsec, generation.to_owned());
+            attempt.receipt = Some(receipt);
+            Session {
+                launcher,
+                attempt,
+                channel: None,
+                peer: None,
+                state: State::NetworkReady,
+                approved: Vec::new(),
+                observer: Some(Observer::for_test(netns, generation, 0, script).unwrap()),
+                proof_tracker: Some(ProofTracker::new(tracker_generation, Instant::now())),
+                current_proof: None,
+                test_runner: None,
+                proof_fixture: fixture,
+            }
+        }
+
+        #[test]
+        fn a_launch_proof_reaches_the_production_guards_verdict_and_tracker() {
+            let generation = generation().unwrap();
+            let remote = Ipv4Addr::new(192, 0, 2, 20);
+            let vip = Ipv4Addr::new(10, 99, 0, 2);
+            let admissible = admissible_fixture(&generation, remote, vip).unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-launch-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::new(),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            let started = Instant::now();
+            let window = crate::tunneld::observer::WINDOW;
+            session.proof_tracker = Some(ProofTracker::new(&generation, started));
+            let original_expiry = started + window;
+            assert!(
+                session.launch_proof(Instant::now()).unwrap(),
+                "the real launch path must start a round"
+            );
+            assert!(
+                !session.launch_proof(Instant::now()).unwrap(),
+                "a pending round is refused"
+            );
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(started + window / 2));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                0,
+                "a current verdict is not non-convergence"
+            );
+            assert_eq!(tracker.capacity_losses(), 0);
+            assert!(
+                !tracker.window_expired(original_expiry),
+                "a valid proof renews the window beyond the original expiry"
+            );
+            assert!(
+                session.current_proof.is_none(),
+                "the completed round is retired and reaped"
+            );
+            let calls = calls.lock().unwrap();
+            assert!(
+                calls.iter().any(|call| call == "-j -d link show"),
+                "the production guards ran: {calls:?}"
+            );
+            assert!(
+                calls.iter().any(|call| call.contains("route get")),
+                "the egress guard ran: {calls:?}"
             );
         }
 
@@ -6388,6 +6537,152 @@ printf '%s\n' "$*" >> '{log}'
         }
 
         #[test]
+        fn an_event_crossing_the_round_discards_the_verdict_and_counts_nonconvergence() {
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let _calls = fixture.calls.clone();
+            let root = std::env::temp_dir().join(format!("vpt44-proof-stale-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            // An event crosses the round: the worker is proving while the
+            // scripted queue carries one frame for the post-round drain.
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::from(vec![framed(8, 0)]),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            let started = Instant::now();
+            let window = crate::tunneld::observer::WINDOW;
+            session.proof_tracker = Some(ProofTracker::new(&generation, started));
+            let original_expiry = started + window;
+            assert!(session.launch_proof(Instant::now()).unwrap());
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(started + window / 2));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "a stale verdict counts toward non-convergence"
+            );
+            assert!(
+                tracker.window_expired(original_expiry),
+                "a stale verdict must preserve the original expiry"
+            );
+            assert!(session.current_proof.is_none(), "the round is retired");
+            assert_eq!(
+                session.observer.as_ref().expect("observer").sequence(),
+                1,
+                "the post-round drain bumped the sequence, so the verdict is not current"
+            );
+        }
+
+        #[test]
+        fn a_verdict_for_a_different_generation_is_discarded() {
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let _calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-generation-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::new(),
+                "00000000000000000000000000000000",
+                &launcher,
+                Some(fixture.run),
+            );
+            let started = Instant::now();
+            let window = crate::tunneld::observer::WINDOW;
+            session.proof_tracker = Some(ProofTracker::new(
+                "00000000000000000000000000000000",
+                started,
+            ));
+            let original_expiry = started + window;
+            assert!(session.launch_proof(Instant::now()).unwrap());
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(started + window / 2));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "a generation-mismatched verdict is discarded"
+            );
+            assert!(
+                tracker.window_expired(original_expiry),
+                "a generation-mismatched verdict must preserve the original expiry"
+            );
+            assert!(session.current_proof.is_none(), "the round is retired");
+        }
+
+        #[test]
+        fn a_failed_round_writes_zero_and_counts_nonconvergence() {
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, true);
+            let _calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-failed-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::new(),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            assert!(session.launch_proof(Instant::now()).unwrap());
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "a failed round counts toward non-convergence"
+            );
+            assert_eq!(tracker.capacity_losses(), 0);
+            assert!(
+                session.current_proof.is_none(),
+                "the failed round is retired and reaped"
+            );
+        }
+
+        #[test]
         fn a_ipsec_proof_session_launches_the_ipsec_worker() {
             // The control for the selection: the same fixture must pick the
             // IPsec worker for the IPsec session.
@@ -6422,6 +6717,48 @@ printf '%s\n' "$*" >> '{log}'
                 calls[0].0,
                 Backend::Ipsec,
                 "the IPsec session must select the IPsec worker"
+            );
+        }
+
+        #[test]
+        fn a_namespace_mismatch_refuses_the_round_before_any_read() {
+            let generation = generation().unwrap();
+            let admissible = refuted_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-refuted-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::new(),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            assert!(session.launch_proof(Instant::now()).unwrap());
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "a refused round counts toward non-convergence"
+            );
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "the namespace guard refuses before any network read: {calls:?}"
             );
         }
 
@@ -6502,6 +6839,122 @@ printf '%s\n' "$*" >> '{log}'
         }
 
         #[test]
+        fn a_bad_readiness_reopens_once_per_period_and_launches_a_fresh_round() {
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let _calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-reopen-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::from(vec![framed(6, 0)]),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            assert!(
+                !session.process_observer_wake(Instant::now(), true),
+                "the reopen path must not tear down"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert!(
+                tracker.reopen_used(),
+                "the reopen is recorded once per period"
+            );
+            assert_eq!(
+                tracker.capacity_losses(),
+                0,
+                "a reopen resets the loss counter"
+            );
+            assert!(
+                session.current_proof.is_some(),
+                "the reopen must launch a fresh round"
+            );
+            let observer = session.observer.as_ref().expect("observer");
+            assert_eq!(
+                observer.sequence(),
+                2,
+                "the drain and the reopen bump the sequence"
+            );
+            let proof = session.current_proof.as_ref().expect("fresh round");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "fresh round worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert!(
+                !tracker.reopen_used(),
+                "a valid proof re-arms the reopen for the next period"
+            );
+            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert!(
+                !tracker.window_expired(Instant::now()),
+                "a valid proof anchors the window"
+            );
+        }
+
+        #[test]
+        fn a_second_bad_readiness_in_one_period_tears_down_conservatively() {
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let _calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-teardown-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::from(vec![framed(6, 0)]),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            assert!(!session.process_observer_wake(Instant::now(), true));
+            assert!(
+                session
+                    .proof_tracker
+                    .as_ref()
+                    .expect("tracker")
+                    .reopen_used(),
+                "the first reopen must be recorded"
+            );
+            assert!(
+                session.process_observer_wake(Instant::now(), true),
+                "a second bad readiness without reopen record ends the period conservatively"
+            );
+            assert!(
+                session
+                    .proof_tracker
+                    .as_ref()
+                    .expect("tracker")
+                    .reopen_used(),
+                "the same reopen is never reused"
+            );
+            session.cancel_and_join_proof();
+            assert!(
+                session.current_proof.is_none(),
+                "the pending round is reaped"
+            );
+        }
+
+        #[test]
         fn a_fortinet_stop_cleans_only_this_generation_directory() {
             let root = std::env::temp_dir().join(format!(
                 "vpt44-fortinet-clean-{}",
@@ -6528,6 +6981,152 @@ printf '%s\n' "$*" >> '{log}'
                 sibling_probe.is_file(),
                 "teardown must not touch another generation's directory"
             );
+        }
+
+        #[test]
+        fn a_second_capacity_loss_reopens_once_per_period() {
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let _calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-capacity-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::from(vec![loss(libc::ENOBUFS)]),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            // One capacity loss in the period, then the second wake's drain.
+            session.proof_tracker.as_mut().unwrap().note_loss(true);
+            assert!(
+                !session.process_observer_wake(Instant::now(), false),
+                "the reopen path must not tear down"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert!(
+                tracker.reopen_used(),
+                "the reopen is recorded once per period"
+            );
+            assert_eq!(
+                tracker.capacity_losses(),
+                0,
+                "a reopen resets the loss counter"
+            );
+            assert!(
+                session.current_proof.is_some(),
+                "the reopen must launch a fresh round"
+            );
+            assert_eq!(
+                session.observer.as_ref().expect("observer").sequence(),
+                2,
+                "the drain and the reopen bump the sequence"
+            );
+            let proof = session.current_proof.as_ref().expect("fresh round");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "fresh round worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert!(
+                !tracker.reopen_used(),
+                "a valid proof re-arms the reopen for the next period"
+            );
+            assert_eq!(tracker.capacity_losses(), 0);
+            assert_eq!(tracker.nonconclusive_rounds(), 0);
+        }
+
+        #[test]
+        fn a_single_capacity_loss_launches_a_fresh_round_without_reopening() {
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let _calls = fixture.calls.clone();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-single-loss-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::from(vec![loss(libc::ENOBUFS)]),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            assert!(
+                !session.process_observer_wake(Instant::now(), false),
+                "a single loss must not tear down"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert!(
+                !tracker.reopen_used(),
+                "a single capacity loss never reopens"
+            );
+            assert_eq!(tracker.capacity_losses(), 1);
+            assert!(
+                session.current_proof.is_some(),
+                "a capacity loss launches a fresh round"
+            );
+            let proof = session.current_proof.as_ref().expect("fresh round");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "fresh round worker never wrote the verdict"
+            );
+            assert!(!session.process_completion_wake(Instant::now()));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(
+                tracker.capacity_losses(),
+                0,
+                "a valid proof resets the loss counter"
+            );
+        }
+
+        #[test]
+        fn a_launch_without_a_receipt_does_nothing() {
+            let generation = generation().unwrap();
+            let root =
+                std::env::temp_dir().join(format!("vpt44-proof-no-receipt-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut attempt = Attempt::new(Backend::Ipsec, generation.clone());
+            attempt.receipt = None;
+            let mut session = Session {
+                launcher: &launcher,
+                attempt,
+                channel: None,
+                peer: None,
+                state: State::NetworkReady,
+                approved: Vec::new(),
+                observer: Some(
+                    Observer::for_test((1, 2), &generation, 0, std::collections::VecDeque::new())
+                        .unwrap(),
+                ),
+                proof_tracker: Some(ProofTracker::new(&generation, Instant::now())),
+                current_proof: None,
+                test_runner: None,
+                proof_fixture: None,
+            };
+            assert!(
+                !session.launch_proof(Instant::now()).unwrap(),
+                "a session without a receipt must not launch a round"
+            );
+            assert!(session.current_proof.is_none());
         }
     }
 }
