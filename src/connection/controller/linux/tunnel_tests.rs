@@ -551,6 +551,34 @@ fn daemon_refusals_keep_their_typed_failure() {
             ErrorCode::BackendFailure,
             Step::Tunnel,
         ),
+        (
+            "policy-reapproval",
+            WireError::PolicyReapprovalRequired,
+            ConnectionState::Dropped,
+            ErrorCode::PolicyReapprovalRequired,
+            Step::Tunnel,
+        ),
+        (
+            "fortinet-local-address-denied",
+            WireError::FortinetLocalAddressDenied,
+            ConnectionState::Dropped,
+            ErrorCode::FortinetLocalAddressDenied,
+            Step::Tunnel,
+        ),
+        (
+            "tunnel-lease-present",
+            WireError::TunnelLeasePresent,
+            ConnectionState::Dropped,
+            ErrorCode::TunnelLeasePresent,
+            Step::Tunnel,
+        ),
+        (
+            "fortinet-route-conflict",
+            WireError::FortinetRouteConflict,
+            ConnectionState::Dropped,
+            ErrorCode::FortinetRouteConflict,
+            Step::Tunnel,
+        ),
     ] {
         let fixture = SocketFixture::new(name);
         thread::scope(|scope| {
@@ -601,6 +629,44 @@ fn daemon_refusals_keep_their_typed_failure() {
             server.join().unwrap();
         });
     }
+
+    // A synthetic frame carrying an error code this build does not know must
+    // fall back to Dropped/BackendFailure with the step preserved, the way any
+    // unrecognized protocol error does. The handshake (including Credentials
+    // and the Status wait) goes through the existing admitted flow and the
+    // decoder; only the final response is written raw, because the enum cannot
+    // represent the unknown category.
+    let fixture = SocketFixture::new("unknown");
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let stream = fixture.accept();
+            let mut raw = stream.try_clone().unwrap();
+            let mut decoder = admit_stream(stream, VpnKind::Ssl);
+            assert_eq!(decoder.command(wire_deadline()).unwrap(), Command::Status);
+            // Dropping the decoder closes its own stream; the socket stays
+            // open through the clone, which writes the raw final response.
+            drop(decoder);
+            raw.write_all(b"{\"op\":\"error\",\"code\":\"not_a_real_code\"}\n")
+                .unwrap();
+            drop(raw);
+            query(&fixture, CleanupState::Stopped);
+        });
+        let mut attempt = fixture.attempt(VpnKind::Ssl, no_probe);
+        let result = attempt
+            .start(&AtomicBool::new(false), wire_deadline())
+            .and_then(|()| attempt.ready());
+        let failure = result.unwrap_err();
+        assert_eq!(
+            (failure.state, failure.error, failure.step),
+            (
+                ConnectionState::Dropped,
+                ErrorCode::BackendFailure,
+                Step::Tunnel
+            )
+        );
+        assert!(attempt.cleanup());
+        server.join().unwrap();
+    });
 }
 
 #[test]

@@ -114,6 +114,7 @@ pub enum ErrorCode {
     PolicyReapprovalRequired,
     FortinetLocalAddressDenied,
     FortinetRouteConflict,
+    TunnelLeasePresent,
 }
 
 /// Transport errors expose only the OS error kind, never frame contents.
