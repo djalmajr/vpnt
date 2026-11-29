@@ -2560,4 +2560,844 @@ mod cadence_fixture_tests {
         drop(record);
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    /// Ordered events the fake sends on its bounded channel while the
+    /// dialogue thread is running: the order test receives them in delivery
+    /// order (observer before completion), and the re-anchor test keys its
+    /// negative/positive waits on them. Capacity is generous and the fake
+    /// never blocks a send, so a slow test can never park the dialogue.
+    #[derive(Debug, Clone, Copy)]
+    enum DialogueEvent {
+        ObserverProcessed,
+        CompletionProcessed(Instant),
+        Launched(Instant),
+    }
+
+    const EVENT_CAPACITY: usize = 16;
+
+    /// Shared counters for a dialogue fixture session. The ordered wakes and
+    /// launches flow through the event channel; the counts stay here because
+    /// negative and exact-count assertions read them.
+    struct DialogueCounters {
+        observer_processed: AtomicUsize,
+        completion_processed: AtomicUsize,
+        launches: AtomicUsize,
+        launches_at_completion: AtomicUsize,
+        stops: AtomicUsize,
+    }
+
+    impl DialogueCounters {
+        fn new() -> Self {
+            Self {
+                observer_processed: AtomicUsize::new(0),
+                completion_processed: AtomicUsize::new(0),
+                launches: AtomicUsize::new(0),
+                launches_at_completion: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    /// A test-only session carrying two independent UnixStream descriptors:
+    /// a passive observer (watch) and a proof-completion pipe, plus a
+    /// controllable proof_pending flag, a controlled completion teardown verdict
+    /// and a controlled launch failure. The descriptor pair is independent even
+    /// when only one side is armed. Both streams are set non-blocking at
+    /// construction, so a read can never park the dialogue thread — including
+    /// when a mutation swaps the fd slots in a guarded copy.
+    struct DialogueFake {
+        state: State,
+        binding: Option<ProbeBinding>,
+        watch: Option<UnixStream>,
+        completion: Option<UnixStream>,
+        proof_pending: Arc<AtomicBool>,
+        counters: Arc<DialogueCounters>,
+        events: mpsc::SyncSender<DialogueEvent>,
+        completion_teardown: bool,
+        launch_error: bool,
+    }
+
+    impl DialogueFake {
+        fn new(
+            state: State,
+            binding: Option<ProbeBinding>,
+            watch: Option<UnixStream>,
+            completion: Option<UnixStream>,
+            proof_pending: Arc<AtomicBool>,
+            counters: Arc<DialogueCounters>,
+            events: mpsc::SyncSender<DialogueEvent>,
+            completion_teardown: bool,
+            launch_error: bool,
+        ) -> Self {
+            if let Some(watch) = watch.as_ref() {
+                watch.set_nonblocking(true).unwrap();
+            }
+            if let Some(completion) = completion.as_ref() {
+                completion.set_nonblocking(true).unwrap();
+            }
+            Self {
+                state,
+                binding,
+                watch,
+                completion,
+                proof_pending,
+                counters,
+                events,
+                completion_teardown,
+                launch_error,
+            }
+        }
+
+        fn send_event(&self, event: DialogueEvent) {
+            // Never block the dialogue: a full queue means a slow test, not a
+            // reason to stop the session here.
+            let _ = self.events.try_send(event);
+        }
+    }
+
+    impl Running for DialogueFake {
+        fn state(&self) -> State {
+            self.state
+        }
+
+        fn probe_binding(&self, _: Instant) -> io::Result<ProbeBinding> {
+            Ok(self
+                .binding
+                .clone()
+                .expect("probe_binding requires a binding"))
+        }
+
+        fn watch_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.watch.as_ref().map(|stream| stream.as_fd())
+        }
+
+        fn completion_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.completion.as_ref().map(|stream| stream.as_fd())
+        }
+
+        fn proof_pending(&self) -> bool {
+            self.proof_pending.load(Ordering::SeqCst)
+        }
+
+        fn launch_proof(&mut self, now: Instant) -> io::Result<bool> {
+            self.counters.launches.fetch_add(1, Ordering::SeqCst);
+            self.send_event(DialogueEvent::Launched(now));
+            if self.launch_error {
+                return Err(io::Error::other("fixture launch failure"));
+            }
+            self.proof_pending.store(true, Ordering::SeqCst);
+            Ok(true)
+        }
+
+        fn process_observer_wake(&mut self, _now: Instant, _bad_revents: bool) -> bool {
+            self.counters
+                .observer_processed
+                .fetch_add(1, Ordering::SeqCst);
+            self.send_event(DialogueEvent::ObserverProcessed);
+            if let Some(watch) = self.watch.as_mut() {
+                let mut sink = [0u8; 256];
+                let _ = watch.read(&mut sink);
+            }
+            false
+        }
+
+        fn process_completion_wake(&mut self, now: Instant) -> bool {
+            self.counters.launches_at_completion.store(
+                self.counters.launches.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            self.counters
+                .completion_processed
+                .fetch_add(1, Ordering::SeqCst);
+            self.send_event(DialogueEvent::CompletionProcessed(now));
+            if let Some(completion) = self.completion.as_mut() {
+                let mut sink = [0u8; 256];
+                let _ = completion.read(&mut sink);
+            }
+            self.proof_pending.store(false, Ordering::SeqCst);
+            self.completion_teardown
+        }
+
+        fn stop(&mut self) -> State {
+            self.counters.stops.fetch_add(1, Ordering::SeqCst);
+            self.state = State::Stopped;
+            self.state
+        }
+    }
+
+    /// Per-process scratch root (mode 700) for the v2 fixture's store; the
+    /// caller drops the record and opens no other handles before removing it.
+    fn test_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("vpt44-{tag}-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        root
+    }
+
+    fn cleanup_root(root: &std::path::Path) {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The v2 dialogue on the shared handshake scaffold, carrying the result
+    /// back on a channel so teardown and launch-error tests assert it; the
+    /// other tests ignore the channel. The handshake and the barrier are the
+    /// ones the pre-existing v2 tests use (v2_worker!).
+    macro_rules! v2_worker_result {
+        ($scope:ident, $stream:ident, $record_ref:ident, $session:expr, $budget:expr, $tick:expr) => {{
+            let worker_stream = $stream.try_clone().unwrap();
+            let mut decoder = ServerDecoder::new(worker_stream.try_clone().unwrap());
+            let record_generation = $record_ref.generation().clone();
+            let (done_tx, done_rx) = mpsc::channel();
+            let (active_tx, active_rx) = mpsc::channel();
+            let worker = $scope.spawn(move || {
+                let deadline = Instant::now() + FRAME_TIMEOUT;
+                decoder.hello(deadline).unwrap();
+                decoder.prepare(deadline).unwrap();
+                decoder
+                    .acknowledge(Some(record_generation), deadline)
+                    .unwrap();
+                decoder.credentials(deadline).unwrap();
+                let _ = active_tx.send(());
+                let result = dialogue_v2_with_budget(
+                    &worker_stream,
+                    decoder,
+                    $session,
+                    $record_ref,
+                    $budget,
+                    $tick,
+                );
+                let _ = done_tx.send(result);
+            });
+            (worker, active_rx, done_rx)
+        }};
+    }
+
+    /// Run the v1 handshake and report the active dialogue's result.
+    fn spawn_v1_dialogue(
+        stream: UnixStream,
+        session: Box<dyn Running>,
+        budget: Duration,
+        fallback_tick: Duration,
+    ) -> (
+        mpsc::Receiver<()>,
+        mpsc::Receiver<Result<(), FrameError>>,
+        thread::JoinHandle<()>,
+    ) {
+        let (active_tx, active_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + FRAME_TIMEOUT;
+            let mut decoder = ServerDecoder::new(stream.try_clone().unwrap());
+            decoder.hello(deadline).unwrap();
+            decoder.prepare(deadline).unwrap();
+            decoder.prepared(deadline).unwrap();
+            decoder.credentials(deadline).unwrap();
+            let _ = active_tx.send(());
+            let result = dialogue_with_budget(&stream, decoder, session, budget, fallback_tick);
+            let _ = done_tx.send(result);
+        });
+        (active_rx, done_rx, worker)
+    }
+
+    /// Negative wait with recv_timeout over the fake's event channel: assert
+    /// that no event arrives inside the window, and panic if one does.
+    fn assert_no_event_within(event_rx: &mpsc::Receiver<DialogueEvent>, window: Duration) {
+        match event_rx.recv_timeout(window) {
+            Ok(event) => {
+                panic!("an event arrived {window:?} before the expected boundary: {event:?}")
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the event channel disconnected before the boundary")
+            }
+        }
+    }
+
+    /// The first event after the session started: the completion processing.
+    fn expect_completion_processed(event_rx: &mpsc::Receiver<DialogueEvent>) -> Instant {
+        match event_rx.recv_timeout(FRAME_TIMEOUT).unwrap() {
+            DialogueEvent::CompletionProcessed(at) => at,
+            event => panic!("expected a completion processing event, got {event:?}"),
+        }
+    }
+
+    /// The next launch after the completion was processed.
+    fn expect_launched(event_rx: &mpsc::Receiver<DialogueEvent>) -> Instant {
+        match event_rx.recv_timeout(FRAME_TIMEOUT).unwrap() {
+            DialogueEvent::Launched(at) => at,
+            event => panic!("expected the next launch, got {event:?}"),
+        }
+    }
+
+    fn assert_reanchored_completion(
+        completion: &mut UnixStream,
+        events: &mpsc::Receiver<DialogueEvent>,
+        counters: &DialogueCounters,
+        tick: Duration,
+    ) {
+        // The caller observed a reply from the active dialogue. Leave the
+        // round pending past the original tick before writing its result.
+        assert_no_event_within(events, tick + Duration::from_millis(25));
+        completion.write_all(b"x").unwrap();
+        let processed_at = expect_completion_processed(events);
+        assert_eq!(counters.observer_processed.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.launches_at_completion.load(Ordering::SeqCst), 0);
+        assert_no_event_within(events, tick / 2);
+        let launched = expect_launched(events);
+        let earliest = processed_at + tick - Duration::from_millis(150);
+        assert!(
+            launched >= earliest,
+            "the next proof launched at {launched:?} before the re-anchored interval {earliest:?}"
+        );
+    }
+
+    /// A round in flight must answer Confirm with a typed Timeout, not with
+    /// NetworkReady. The same fixture serves the fresh control: after the
+    /// round is consumed, Confirm answers NetworkReady.
+    #[test]
+    fn a_round_in_flight_makes_confirm_answer_a_typed_timeout_instead_of_network_ready() {
+        let budget = Duration::from_secs(5);
+        let tick = Duration::from_millis(400);
+        let root = test_root("v2-inflight");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (completion_read, _completion_write) = UnixStream::pair().unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let proof_pending = Arc::new(AtomicBool::new(true));
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                None,
+                Some(completion_read),
+                proof_pending.clone(),
+                counters.clone(),
+                event_tx,
+                false,
+                false,
+            ));
+            let (worker, active_rx, _done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            // Round in flight: Confirm must answer the typed Timeout.
+            let expires_ms = monotonic_ms().unwrap() + 60_000;
+            write_control(&mut client, &Request::Confirm { expires_ms }).unwrap();
+            let reply = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(
+                    reply,
+                    Response::Error {
+                        code: ErrorCode::Timeout
+                    }
+                ),
+                "a round in flight must answer Confirm with the typed Timeout, got {reply:?}"
+            );
+            assert!(
+                !matches!(reply, Response::NetworkReady { .. }),
+                "a round in flight must not answer Confirm with NetworkReady, got {reply:?}"
+            );
+            assert!(
+                proof_pending.load(Ordering::SeqCst),
+                "the fake session must report proof_pending while the round is in flight"
+            );
+            // Control: with the round consumed, Confirm answers NetworkReady —
+            // the Fresh proof the suite already covers.
+            proof_pending.store(false, Ordering::SeqCst);
+            let expires_ms = monotonic_ms().unwrap() + 60_000;
+            write_control(&mut client, &Request::Confirm { expires_ms }).unwrap();
+            let fresh = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(fresh, Response::NetworkReady { .. }),
+                "with no round in flight Confirm must answer NetworkReady, got {fresh:?}"
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// The real re-anchoring proof: start with a pending proof, let the
+    /// original tick pass, and only then enqueue the completion. The next
+    /// launch must wait the full interval from the completion — not the
+    /// original tick — so a mutant that drops the re-anchor fires the launch
+    /// inside the negative window.
+    #[test]
+    fn a_completion_wake_re_anchors_the_tick_from_the_completion_in_v2() {
+        let tick = Duration::from_millis(700);
+        let budget = Duration::from_secs(5);
+        let root = test_root("v2-reanchor");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        let (event_tx, event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let proof_pending = Arc::new(AtomicBool::new(true));
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                None,
+                Some(completion_read),
+                proof_pending.clone(),
+                counters.clone(),
+                event_tx,
+                false,
+                false,
+            ));
+            let (worker, active_rx, _done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            // The active event proves the session started.
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            write_control(
+                &mut client,
+                &Request::Confirm {
+                    expires_ms: monotonic_ms().unwrap() + 60_000,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                receive_response(&client, Instant::now() + FRAME_TIMEOUT),
+                Response::Error {
+                    code: ErrorCode::Timeout
+                }
+            ));
+            assert_reanchored_completion(&mut completion_write, &event_rx, &counters, tick);
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// The same real re-anchoring control over the v1 dialogue.
+    #[test]
+    fn a_completion_wake_re_anchors_the_tick_from_the_completion_in_v1() {
+        let tick = Duration::from_millis(700);
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        let (event_tx, event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let proof_pending = Arc::new(AtomicBool::new(true));
+        let session = Box::new(DialogueFake::new(
+            State::NetworkReady,
+            None,
+            None,
+            Some(completion_read),
+            proof_pending,
+            counters.clone(),
+            event_tx,
+            false,
+            false,
+        ));
+        let (active_rx, _done_rx, worker) =
+            spawn_v1_dialogue(stream, session, Duration::from_secs(5), tick);
+        handshake_client(&mut client, None);
+        // The active event proves the session started.
+        active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+        assert!(matches!(
+            receive_response(&client, Instant::now() + FRAME_TIMEOUT),
+            Response::Status {
+                state: State::NetworkReady
+            }
+        ));
+        assert_reanchored_completion(&mut completion_write, &event_rx, &counters, tick);
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    /// Watch and completion ready in the same poll: the observer must be
+    /// processed before the completion. Both bytes are queued before the
+    /// dialogue starts.
+    #[test]
+    fn watch_and_completion_ready_in_one_poll_process_the_observer_first_in_v2() {
+        let tick = Duration::from_millis(400);
+        let budget = Duration::from_secs(5);
+        let root = test_root("v2-order");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (watch_read, mut watch_write) = UnixStream::pair().unwrap();
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // Enqueue both bytes before the dialogue can poll.
+        watch_write.write_all(b"x").unwrap();
+        completion_write.write_all(b"x").unwrap();
+        let (event_tx, event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                Some(watch_read),
+                Some(completion_read),
+                Arc::new(AtomicBool::new(true)),
+                counters.clone(),
+                event_tx,
+                false,
+                false,
+            ));
+            let (worker, active_rx, _done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let first = event_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let second = event_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            assert!(
+                matches!(first, DialogueEvent::ObserverProcessed),
+                "the observer must be processed before the completion, got {first:?}"
+            );
+            assert!(
+                matches!(second, DialogueEvent::CompletionProcessed(_)),
+                "the completion must be processed after the observer, got {second:?}"
+            );
+            assert_eq!(counters.observer_processed.load(Ordering::SeqCst), 1);
+            assert_eq!(counters.completion_processed.load(Ordering::SeqCst), 1);
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// The same order discipline over the v1 dialogue.
+    #[test]
+    fn watch_and_completion_ready_in_one_poll_process_the_observer_first_in_v1() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (watch_read, mut watch_write) = UnixStream::pair().unwrap();
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // Enqueue both bytes before the dialogue can poll.
+        watch_write.write_all(b"x").unwrap();
+        completion_write.write_all(b"x").unwrap();
+        let (event_tx, event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let session = Box::new(DialogueFake::new(
+            State::NetworkReady,
+            None,
+            Some(watch_read),
+            Some(completion_read),
+            Arc::new(AtomicBool::new(true)),
+            counters.clone(),
+            event_tx,
+            false,
+            false,
+        ));
+        let (active_rx, _done_rx, worker) =
+            spawn_v1_dialogue(stream, session, Duration::from_secs(5), QUIET_FALLBACK);
+        handshake_client(&mut client, None);
+        active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        let first = event_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        let second = event_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        assert!(
+            matches!(first, DialogueEvent::ObserverProcessed),
+            "the observer must be processed before the completion, got {first:?}"
+        );
+        assert!(
+            matches!(second, DialogueEvent::CompletionProcessed(_)),
+            "the completion must be processed after the observer, got {second:?}"
+        );
+        assert_eq!(counters.observer_processed.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.completion_processed.load(Ordering::SeqCst), 1);
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    /// A completion result that requires teardown ends with stop and no
+    /// unsolicited frame.
+    #[test]
+    fn a_completion_wake_with_a_teardown_verdict_ends_with_stop_and_no_unsolicited_frame_in_v2() {
+        let tick = Duration::from_secs(5);
+        let budget = Duration::from_secs(5);
+        let root = test_root("v2-teardown");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // Enqueue the completion byte before the dialogue can poll.
+        completion_write.write_all(b"x").unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                None,
+                Some(completion_read),
+                Arc::new(AtomicBool::new(true)),
+                counters.clone(),
+                event_tx,
+                true,
+                false,
+            ));
+            let (worker, active_rx, done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let result = done_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            assert!(
+                result.is_ok(),
+                "a teardown wake must end the dialogue cleanly, got {result:?}"
+            );
+            assert!(
+                counters.stops.load(Ordering::SeqCst) >= 1,
+                "the teardown must stop the session"
+            );
+            worker.join().unwrap();
+            let mut client_read = timed(&client, Instant::now() + FRAME_TIMEOUT).unwrap();
+            let mut byte = [0u8; 1];
+            let read = client_read.read(&mut byte).unwrap();
+            assert_eq!(read, 0, "a teardown wake writes no unsolicited frame");
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// The same teardown discipline over the v1 dialogue.
+    #[test]
+    fn a_completion_wake_with_a_teardown_verdict_ends_with_stop_and_no_unsolicited_frame_in_v1() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // Enqueue the completion byte before the dialogue can poll.
+        completion_write.write_all(b"x").unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let session = Box::new(DialogueFake::new(
+            State::NetworkReady,
+            None,
+            None,
+            Some(completion_read),
+            Arc::new(AtomicBool::new(true)),
+            counters.clone(),
+            event_tx,
+            true,
+            false,
+        ));
+        let (_active_rx, done_rx, worker) =
+            spawn_v1_dialogue(stream, session, Duration::from_secs(5), QUIET_FALLBACK);
+        handshake_client(&mut client, None);
+        let result = done_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        assert!(
+            result.is_ok(),
+            "a teardown wake must end the dialogue cleanly, got {result:?}"
+        );
+        assert_eq!(
+            counters.stops.load(Ordering::SeqCst),
+            1,
+            "the teardown must stop the session exactly once"
+        );
+        worker.join().unwrap();
+        let mut client_read = timed(&client, Instant::now() + FRAME_TIMEOUT).unwrap();
+        let mut byte = [0u8; 1];
+        let read = client_read.read(&mut byte).unwrap();
+        assert_eq!(read, 0, "a teardown wake writes no unsolicited frame");
+    }
+
+    /// A failed fallback launch takes the same conservative no-authorization
+    /// path: stop and no unsolicited frame.
+    #[test]
+    fn a_failed_fallback_launch_ends_with_stop_and_no_unsolicited_frame_in_v2() {
+        let tick = Duration::from_millis(150);
+        let budget = Duration::from_secs(5);
+        let root = test_root("v2-launch-error");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                counters.clone(),
+                event_tx,
+                false,
+                true,
+            ));
+            let (worker, active_rx, done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let result = done_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            assert!(
+                result.is_ok(),
+                "a failed launch must end the dialogue cleanly, got {result:?}"
+            );
+            assert_eq!(
+                counters.launches.load(Ordering::SeqCst),
+                1,
+                "the fallback launch must be attempted exactly once"
+            );
+            assert!(
+                counters.stops.load(Ordering::SeqCst) >= 1,
+                "a failed launch must stop the session"
+            );
+            worker.join().unwrap();
+            let mut client_read = timed(&client, Instant::now() + FRAME_TIMEOUT).unwrap();
+            let mut byte = [0u8; 1];
+            let read = client_read.read(&mut byte).unwrap();
+            assert_eq!(read, 0, "a failed launch writes no unsolicited frame");
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// The same failure discipline over the v1 dialogue.
+    #[test]
+    fn a_failed_fallback_launch_ends_with_stop_and_no_unsolicited_frame_in_v1() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let session = Box::new(DialogueFake::new(
+            State::NetworkReady,
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            counters.clone(),
+            event_tx,
+            false,
+            true,
+        ));
+        let (_active_rx, done_rx, worker) = spawn_v1_dialogue(
+            stream,
+            session,
+            Duration::from_secs(5),
+            Duration::from_millis(150),
+        );
+        handshake_client(&mut client, None);
+        let result = done_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        assert!(
+            result.is_ok(),
+            "a failed launch must end the dialogue cleanly, got {result:?}"
+        );
+        assert_eq!(
+            counters.launches.load(Ordering::SeqCst),
+            1,
+            "the fallback launch must be attempted exactly once"
+        );
+        assert_eq!(
+            counters.stops.load(Ordering::SeqCst),
+            1,
+            "the failed launch must stop the session exactly once"
+        );
+        worker.join().unwrap();
+        let mut client_read = timed(&client, Instant::now() + FRAME_TIMEOUT).unwrap();
+        let mut byte = [0u8; 1];
+        let read = client_read.read(&mut byte).unwrap();
+        assert_eq!(read, 0, "a failed launch writes no unsolicited frame");
+    }
+
+    /// The Core change ("Handle proof completion after replying to Confirm"):
+    /// two normal Confirm frames and a ready completion are queued before the
+    /// first poll — the barrier releases the worker only when everything is
+    /// queued — and the completion is consumed in the same wake that answers
+    /// the first Confirm. The first Confirm answers the typed Timeout; the
+    /// processing of the completion lets the second Confirm answer Fresh.
+    /// A Fresh reply here is what distinguishes the fixed order from the
+    /// temporary branch that replies and skips every poll descriptor.
+    #[test]
+    fn a_completion_consumed_in_the_same_wake_allows_the_next_confirm_to_be_fresh() {
+        let budget = Duration::from_secs(5);
+        let tick = Duration::from_secs(10);
+        let root = test_root("v2-two-confirms");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                None,
+                Some(completion_read),
+                Arc::new(AtomicBool::new(false)),
+                counters.clone(),
+                event_tx,
+                false,
+                false,
+            ));
+            // The barrier: the worker waits on the client's release before
+            // entering the dialogue, so the frames and the completion are
+            // queued before the first poll.
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let worker_stream = stream.try_clone().unwrap();
+            let record_generation = record_ref.generation().clone();
+            let worker = scope.spawn(move || {
+                let deadline = Instant::now() + FRAME_TIMEOUT;
+                let mut decoder = ServerDecoder::new(worker_stream.try_clone().unwrap());
+                decoder.hello(deadline).unwrap();
+                decoder.prepare(deadline).unwrap();
+                decoder
+                    .acknowledge(Some(record_generation), deadline)
+                    .unwrap();
+                decoder.credentials(deadline).unwrap();
+                go_rx
+                    .recv_timeout(FRAME_TIMEOUT)
+                    .expect("the client must release the dialogue");
+                let _ = dialogue_v2_with_budget(
+                    &worker_stream,
+                    decoder,
+                    session,
+                    record_ref,
+                    budget,
+                    tick,
+                );
+            });
+            v2_handshake_client(&mut client);
+            // Both Confirm frames and the ready completion before the barrier.
+            let expires_ms = monotonic_ms().unwrap() + 60_000;
+            write_control(&mut client, &Request::Confirm { expires_ms }).unwrap();
+            write_control(&mut client, &Request::Confirm { expires_ms }).unwrap();
+            completion_write.write_all(b"x").unwrap();
+            go_tx.send(()).unwrap();
+            let first = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(
+                    first,
+                    Response::Error {
+                        code: ErrorCode::Timeout
+                    }
+                ),
+                "the first Confirm must answer the typed Timeout with the completion ready in the same poll, got {first:?}"
+            );
+            let second = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(second, Response::NetworkReady { .. }),
+                "the completion processed in the same wake must let the second Confirm answer Fresh, got {second:?}"
+            );
+            assert_eq!(
+                counters.completion_processed.load(Ordering::SeqCst),
+                1,
+                "the completion must be consumed in the same wake that answered the first Confirm"
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
 }
