@@ -88,6 +88,14 @@ export type Snapshot = {
   preferences: NativePreferences;
   vpns: VpnView[];
 };
+export type QuitTarget = {
+  id: string;
+  name: string;
+};
+export type QuitResult =
+  | { type: "confirm"; targets: QuitTarget[] }
+  | { type: "exit" };
+
 export type Command =
   | {
       type:
@@ -99,6 +107,10 @@ export type Command =
         | "open_project"
         | "quit";
     }
+  // The typed quit contract, mirroring the backend: without `confirmed_ids` the
+  // app asks for the current selection; the presence carries the dialog's exact
+  // ids. The legacy `quit` stays until the footer is wired.
+  | { type: "request_quit"; confirmed_ids?: string[] }
   | { type: "toggle" | "reconnect" | "probe" | "remove_profile"; id: string }
   // Explicit direction for the manual card action. `toggle` stays typed only as
   // the legacy contract: a toggle derives the command from the latest snapshot,
@@ -125,6 +137,7 @@ export type Reply = {
   detail?: string;
   ovpn?: OvpnInspection;
   certificates?: TokenCertificate[];
+  quit?: QuitResult;
 };
 export const active = (state: ConnectionState) =>
   [
