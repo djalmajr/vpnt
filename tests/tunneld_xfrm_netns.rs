@@ -215,7 +215,7 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
     }
     let receipt = network::Receipt::load(&directory, &guard).unwrap();
     assert!(backend.verify_xfrm_clear(&receipt).is_err());
-    assert!(backend.clean(&guard, &directory, &receipt).is_err());
+    assert!(backend.clean(&guard, &directory, &receipt, None).is_err());
     assert!(guard.tunnels_present().unwrap());
 
     let states = ip(&["xfrm", "state", "list", "nokeys"]);
@@ -261,7 +261,7 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
             "1",
         ]);
     }
-    backend.clean(&guard, &directory, &receipt).unwrap();
+    backend.clean(&guard, &directory, &receipt, None).unwrap();
     backend.verify_xfrm_clear(&receipt).unwrap();
     guard.withdraw(generation).unwrap();
     assert!(!guard.tunnels_present().unwrap());

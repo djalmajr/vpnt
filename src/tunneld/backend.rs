@@ -1,7 +1,7 @@
 //! Admission, authenticated instance control, and lease recovery.
 use super::{
     attest::SystemdAttestor,
-    cleanup::{Reservation, Store},
+    cleanup::{PublicationOutcome, Reservation, Store},
     fortinet_instance::{self, Event},
     fortinet_network::{self, FortinetNetwork},
     handshake::{
@@ -9,7 +9,9 @@ use super::{
         UnitIdentity, Writer,
     },
     instance_protocol::{Order, Reply, Start, encode_credentials},
-    network::{Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation},
+    network::{
+        Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation, witness,
+    },
     policy::{Entry, MAX_IPSEC_ROUTES},
     protocol::{
         self, CidrV4, Credentials, ErrorCode, FortinetRequest, Prepare, ProbeBinding, State,
@@ -147,6 +149,11 @@ pub(super) struct Launcher<N, A> {
     pending_cleanup: Mutex<Option<PendingCleanup>>,
     cleanup: Option<Arc<Store>>,
     limits: Limits,
+    /// Test-only one-shot fault planted between the build and the write of
+    /// the retained evidence, so a refused publication keeps the validated
+    /// evidence while the admission fails before the first network effect.
+    #[cfg(test)]
+    pub(super) witness_write_fault: AtomicBool,
 }
 
 struct PendingCleanup {
@@ -156,6 +163,9 @@ struct PendingCleanup {
     /// Shared with the Attempt that registered this pending: set only by a
     /// retry that proved the same generation, never by the registration.
     confirmation: Arc<AtomicBool>,
+    /// The v2 managed flag of the attempt that registered this pending: the
+    /// retry must honor it, not the kind of the admission doing the retry.
+    managed_cleanup: bool,
 }
 
 impl<N: NetworkBackend> Launcher<N, SystemdAttestor> {
@@ -171,6 +181,8 @@ impl<N: NetworkBackend> Launcher<N, SystemdAttestor> {
             pending_cleanup: Mutex::default(),
             cleanup: Some(cleanup),
             limits: Limits::default(),
+            #[cfg(test)]
+            witness_write_fault: AtomicBool::new(false),
         }
     }
 }
@@ -194,6 +206,9 @@ struct Attempt {
     managed_cleanup: bool,
     receipt: Option<Receipt>,
     fortinet: Option<fortinet_network::Receipt>,
+    /// Validated evidence of the accepted selection, retained in memory by
+    /// the owner for the cleanup path. Never promoted into the receipt.
+    witness: Option<witness::Witness>,
 }
 
 impl Attempt {
@@ -216,6 +231,7 @@ impl Attempt {
             managed_cleanup: false,
             receipt: None,
             fortinet: None,
+            witness: None,
         }
     }
 }
@@ -528,6 +544,27 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         }
     }
 
+    /// Durable write of the retained evidence. In test builds only, a
+    /// one-shot fault replaces the write so the admission fails with the
+    /// validated evidence already retained for the cleanup path after Stop;
+    /// production code passes through this seam untouched.
+    fn write_witness(
+        &self,
+        directory: &Path,
+        witness: &witness::Witness,
+        deadline: Instant,
+        cancel: &SetupCancellation,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        let fault = self.witness_write_fault.swap(false, Ordering::SeqCst);
+        #[cfg(not(test))]
+        let fault = false;
+        if fault {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        witness::write(directory, witness, deadline, cancel)
+    }
+
     fn establish(
         &self,
         attempt: &mut Attempt,
@@ -573,6 +610,23 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 ));
             }
         };
+        // The accepted selection is validated once and retained before any
+        // network effect. No evidence is derived from an error, and nothing
+        // is published before select_routes accepted. The validated proof is
+        // conserved in the attempt before the write, so it survives a failed
+        // publication and is reused by the cleanup path after Stop; a write
+        // failure preserves the setup refusal and leaves the evidence alone.
+        let witness_deadline = Instant::now() + self.limits.lock;
+        let retained =
+            witness::build(receipt, vip).map_err(|e| Failure::io("witness publication", &e))?;
+        attempt.witness = Some(retained);
+        let publication = self.write_witness(
+            &directory,
+            attempt.witness.as_ref().expect("retained evidence"),
+            witness_deadline,
+            cancel,
+        );
+        publication.map_err(|e| Failure::io("witness publication", &e))?;
         let guard = (self.lock)(Instant::now() + self.limits.lock)
             .map_err(|e| Failure::io("network write lock", &e))?;
         self.xfrm
@@ -752,7 +806,15 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             let Some(generation) = filename.to_str().filter(|name| valid_generation(name)) else {
                 continue;
             };
-            self.recover_generation(guard, &entry.path(), generation, cleanup, None)?;
+            match self.recover_generation(guard, &entry.path(), generation, cleanup, None)? {
+                // Startup stays fail-closed: a deferred publication is not a
+                // ready outcome, so the recovery is retried instead of
+                // admitting the generation.
+                Some(PublicationOutcome::Deferred) => {
+                    return Err(io::Error::other("cleanup publication is deferred"));
+                }
+                _ => {}
+            }
         }
         if let Some(cleanup) = cleanup {
             cleanup.finish_recovery(|id| self.recovery_lease_present(guard, id.as_str()))?;
@@ -848,6 +910,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 return;
             }
         };
+        let is_ipsec = ipsec.is_some();
         let (receipt_name, complete) = match (ipsec, fortinet) {
             (Some(receipt), None) => (crate::tunneld::network::RECEIPT, receipt.complete),
             (None, Some(receipt)) => (fortinet_network::RECEIPT, receipt.complete),
@@ -889,6 +952,21 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 }
             }
         }
+        // Known witness names go before the eligible receipt. Unknown names
+        // are never touched; a failure preserves the receipt for the next
+        // prune pass.
+        if is_ipsec {
+            for name in [witness::WITNESS, witness::WITNESS_TEMP] {
+                if let Err(error) = fs::remove_file(directory.join(name)) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        eprintln!(
+                            "vpnt-tunneld: could not prune witness {name} for {generation}: {error}"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         if let Err(error) = fs::remove_file(directory.join(receipt_name)) {
             eprintln!("vpnt-tunneld: could not prune {generation}: {error}");
             return;
@@ -911,6 +989,25 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         }
     }
 
+    /// Load the durable witness bound to the durable plan. The recovery
+    /// path has no in-memory evidence, so the guard is held and the stop is
+    /// confirmed by the current path before this runs.
+    fn load_witness(
+        &self,
+        directory: &Path,
+        guard: &NetworkGuard,
+        receipt: &Receipt,
+    ) -> io::Result<Option<witness::Witness>> {
+        let deadline = Instant::now() + self.limits.lock;
+        witness::load(
+            directory,
+            guard,
+            receipt,
+            deadline,
+            &SetupCancellation::default(),
+        )
+    }
+
     fn recover_generation(
         &self,
         guard: &NetworkGuard,
@@ -918,7 +1015,13 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         generation: &str,
         cleanup: Option<&Store>,
         mut pending: Option<&mut PendingCleanup>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<PublicationOutcome>> {
+        let confirmation = pending
+            .as_deref()
+            .map(|pending| pending.confirmation.clone());
+        let expect_record = pending
+            .as_deref()
+            .is_some_and(|pending| pending.managed_cleanup);
         require_private(directory)?;
         let ipsec = absent_receipt(Receipt::load(directory, guard))?;
         let fortinet = absent_receipt(fortinet_network::Receipt::load(directory, guard))?;
@@ -937,7 +1040,25 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 if !receipt.complete {
                     if !staged {
                         self.prepare_recovery(Backend::Ipsec, generation, pending.as_deref_mut())?;
-                        self.xfrm.clean(guard, directory, &receipt)?;
+                        // The producer stop is confirmed by the current path
+                        // before the evidence is consulted, and only under
+                        // the guard. The durable receipt is the authority:
+                        // a receipt that has advanced past the publication
+                        // moment (effect signals, link intent or a set VIP)
+                        // is the later intact record and governs the cleanup
+                        // alone. The witness is consulted only for a
+                        // pre-effect receipt — the generation's publication
+                        // record — so the cleanup can be restricted to the
+                        // accepted publication-time selection. Absence keeps
+                        // the compatible path; a broken read fails the proof
+                        // instead of cleaning without evidence.
+                        let evidence = if receipt.pre_effect_plan() {
+                            self.load_witness(directory, guard, &receipt)?
+                        } else {
+                            None
+                        };
+                        self.xfrm
+                            .clean(guard, directory, &receipt, evidence.as_ref())?;
                     }
                     receipt.complete = true;
                     receipt.save(directory, guard)?;
@@ -957,7 +1078,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                     receipt.save(directory, guard)?;
                 }
             }
-            (None, None) => return Ok(()),
+            (None, None) => return Ok(None),
             (Some(_), Some(_)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -969,10 +1090,12 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             retry.network_recovered = true;
         }
         guard.withdraw(generation)?;
-        if let Some(cleanup) = cleanup {
-            cleanup.recovered(generation)?;
-        }
-        Ok(())
+        let outcome = if let Some(cleanup) = cleanup {
+            Some(cleanup.recovered(generation, confirmation.as_ref(), expect_record)?)
+        } else {
+            None
+        };
+        Ok(outcome)
     }
 
     fn prepare_recovery(
@@ -995,6 +1118,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         Ok(())
     }
 
+    /// Prove and publish the pending generation. The publication is separated
+    /// from the proof: a deferred final write leaves the retry registered in
+    /// the Store with the observer attached, and the confirmation is marked
+    /// only once Stopped is durable. v1 attempts carry their own confirmation
+    /// directly off the network proof.
     fn retry_pending_generation(&self, guard: &NetworkGuard) -> io::Result<bool> {
         let mut pending = self.pending_cleanup.lock().expect("pending tunnel cleanup");
         let Some(retry) = pending.as_mut() else {
@@ -1002,15 +1130,23 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         };
         let generation = retry.generation.clone();
         let confirmation = retry.confirmation.clone();
+        // The distinction is per attempt, not per retrying admission: only a
+        // v2 pending consults the Store. A v1 pending confirms off the network
+        // proof alone, with no record consulted.
+        let cleanup = if retry.managed_cleanup {
+            self.cleanup.as_deref()
+        } else {
+            None
+        };
         let present = self.recovery_lease_present(guard, &generation)?;
-        let proven = if present {
+        let outcome = if present {
             let parent = self.runtime.join(INSTANCE_DIRECTORY);
             require_private(&parent)?;
-            self.recover_generation(
+            let outcome = self.recover_generation(
                 guard,
                 &parent.join(&generation),
                 &generation,
-                self.cleanup.as_deref(),
+                cleanup,
                 Some(retry),
             )?;
             if self.recovery_lease_present(guard, &generation)? {
@@ -1018,25 +1154,35 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                     "pending generation lacks a network receipt",
                 ));
             }
-            true
+            outcome
         } else if retry.network_recovered {
             // Retry the lease directory sync and publication without touching
             // XFRM. The completed network receipt was saved before withdrawal.
             guard.withdraw(&generation)?;
-            if let Some(cleanup) = &self.cleanup {
-                cleanup.recovered(&generation)?;
+            if let Some(cleanup) = cleanup {
+                Some(cleanup.recovered(&generation, Some(&confirmation), true)?)
+            } else {
+                None
             }
-            true
         } else {
-            false
+            // The lease is gone and no recovery was attempted: keep the
+            // existing refusal-path behavior — never confirm anything.
+            *pending = None;
+            return Ok(present);
         };
-        if proven {
-            // Only complete proof of the same generation, absence of the lease
-            // and, when a Store exists, a successful publication confirms the
-            // attempt. A failed retry never promotes the confirmation.
-            confirmation.store(true, Ordering::Release);
+        match outcome {
+            Some(_) => {
+                // The Store holds the observer (or the write succeeded): the
+                // slot is released only once the proof closed.
+                *pending = None;
+            }
+            None => {
+                // No Store: the confirmation is derived from the network
+                // proof alone, as before.
+                confirmation.store(true, Ordering::Release);
+                *pending = None;
+            }
         }
-        *pending = None;
         Ok(present)
     }
 
@@ -1088,6 +1234,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 allowed: attempt.allowed,
                 network_recovered: false,
                 confirmation,
+                managed_cleanup: attempt.managed_cleanup,
             });
         } else if pending
             .as_ref()
@@ -1185,7 +1332,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 .expect("IPsec cleanup has a receipt");
             if !receipt.complete {
                 if attempt.credentials_sent {
-                    self.xfrm.clean_stopped_xfrm(guard, receipt)?;
+                    // The owner retains the accepted evidence in memory: it
+                    // narrows the XFRM cleanup keys to the same generation.
+                    self.xfrm
+                        .clean_stopped_xfrm(guard, receipt, attempt.witness.as_ref())?;
                 } else {
                     self.xfrm.verify_xfrm_clear(receipt)?;
                 }
@@ -1806,6 +1956,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             pending_cleanup: Mutex::default(),
             cleanup: None,
             limits,
+            witness_write_fault: AtomicBool::new(false),
         }
     }
 }
@@ -3608,6 +3759,11 @@ mod tests {
                         let routes: Vec<CidrV4> = serde_json::from_value(intent["routes"].clone()).unwrap();
                         assert_eq!(routes, [parse_cidr("10.20.0.0/16").unwrap()]);
                     }
+                    // The durable evidence exists before the first effect.
+                    assert!(
+                        directory.join(witness::WITNESS).is_file(),
+                        "witness is not published before the first network effect"
+                    );
                     k.link = true;
                     return Ok(vec![]);
                 }
@@ -5544,21 +5700,6 @@ mod tests {
             let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
             launcher.cleanup = Some(cleanup.clone());
 
-            let pending = |launcher: &Launcher<FakeNetwork, FakeAttestor>| {
-                launcher
-                    .pending_cleanup
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|pending| {
-                        (
-                            pending.generation.clone(),
-                            pending.network_recovered,
-                            pending.confirmation.load(Ordering::Acquire),
-                        )
-                    })
-            };
-
             thread::scope(|scope| {
                 // v2 first attempt: the cleanup record lives in the Store.
                 let (mut first, stream) = UnixStream::pair().unwrap();
@@ -5576,15 +5717,11 @@ mod tests {
 
                 // Teardown failed before the receipt was completed: the lease
                 // stays registered, the record stays Pending and the pending
-                // slot holds no proof.
+                // slot holds no confirmation.
                 assert_eq!(harness.leases(), [generation.as_str()]);
                 assert_eq!(
                     v2_query(1000, &policy, &launcher, &cleanup, &generation),
                     CleanupState::Pending
-                );
-                assert_eq!(
-                    pending(&launcher),
-                    Some((generation.as_str().to_owned(), false, false))
                 );
                 let confirmation = Arc::clone(
                     &launcher
@@ -5592,20 +5729,469 @@ mod tests {
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .unwrap()
+                        .expect("a failed teardown registers the pending")
                         .confirmation,
                 );
 
                 // The retry: the fake network confirms teardown, the lease is
-                // withdrawn, but the publication fails because the .tmp staging
-                // file is a directory. No confirmation may survive this error.
+                // withdrawn, but the durable final write fails because the
+                // .tmp staging file is a directory. The admission proceeds:
+                // the retry is registered in the queue with the observer,
+                // the confirmation stays false. The replacement admission
+                // needs its own instance.
                 kernel.lock().unwrap().leftover_state = false;
                 let staging = harness.runtime.join("tunneld-cleanup").join(".tmp");
                 fs::create_dir(&staging).unwrap();
+                let mut replacement = supervisor(&harness);
                 let (mut second, stream) = UnixStream::pair().unwrap();
                 let second_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
                 client_prepare(&mut second);
                 client_credentials(&mut second);
+                command(&mut second, b"{\"op\":\"status\"}\n", State::NetworkReady);
+
+                // The old generation's lease is withdrawn; the admission has
+                // its own lease.
+                let replacement_leases = harness.leases();
+                assert_eq!(replacement_leases.len(), 1);
+                assert_ne!(replacement_leases, [generation.as_str()]);
+                // The record stays Pending (the publication is deferred),
+                // the confirmation stays false and the retry is registered
+                // with the observer. The slot is released: the observer
+                // continues in the queue, not in the pending slot.
+                assert_eq!(
+                    v2_query(1000, &policy, &launcher, &cleanup, &generation),
+                    CleanupState::Pending
+                );
+                assert!(
+                    !confirmation.load(Ordering::Acquire),
+                    "marked confirmation before publishing the cleanup result"
+                );
+                let enqueued = cleanup.pending_generations();
+                assert_eq!(enqueued, [generation.as_str()]);
+                assert!(
+                    launcher.pending_cleanup.lock().unwrap().is_none(),
+                    "the slot is released once the observer continues in the queue"
+                );
+
+                // Both records stay pending: not eligible for pruning while
+                // the publication is deferred.
+                assert!(
+                    !cleanup.pruning_eligible(generation.as_str()).unwrap(),
+                    "a deferred publication must block pruning"
+                );
+
+                // Publish the record: the deferred retry completes. Only now
+                // does the confirmation flip and the record become eligible.
+                fs::remove_dir(&staging).unwrap();
+                cleanup.republish().unwrap();
+                assert!(cleanup.pending_generations().is_empty());
+                assert_eq!(
+                    v2_query(1000, &policy, &launcher, &cleanup, &generation),
+                    CleanupState::Stopped
+                );
+                assert!(confirmation.load(Ordering::Acquire));
+                assert!(
+                    cleanup.pruning_eligible(generation.as_str()).unwrap(),
+                    "a fully published record must be eligible for pruning"
+                );
+
+                command(&mut second, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(second);
+                let result = second_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "{result:?}"
+                );
+                assert!(replacement.0.wait().unwrap().success());
+            });
+
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn a_deferred_publication_leaves_a_neighboring_unproven_generation_alone() {
+            if !namespaced_in(
+                "a_deferred_publication_leaves_a_neighboring_unproven_generation_alone",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            use crate::tunneld::{protocol::CleanupState, server::serve_cleanup_fixture};
+
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            launcher.cleanup = Some(cleanup.clone());
+            let mut generation_b_final = String::new();
+
+            thread::scope(|scope| {
+                // A: the first v2 admission fails its teardown.
+                let (mut first, stream) = UnixStream::pair().unwrap();
+                let first_worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, &launcher, &cleanup)
+                });
+                let generation_a = v2_prepare(&mut first);
+                client_credentials(&mut first);
+                v2_ready(&mut first);
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::Stopping);
+                drop(first);
+                first_worker.join().unwrap().unwrap();
+                assert!(first_process.0.wait().unwrap().success());
+                assert_eq!(harness.leases(), [generation_a.as_str()]);
+
+                // A's publication is deferred: the .tmp staging is a directory.
+                let staging = harness.runtime.join("tunneld-cleanup").join(".tmp");
+                fs::create_dir(&staging).unwrap();
+                kernel.lock().unwrap().leftover_state = false;
+
+                // B: the retry of A proceeds; its publication stays deferred.
+                // B needs its own instance.
+                let mut replacement = supervisor(&harness);
+                let (mut second, stream) = UnixStream::pair().unwrap();
+                let second_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut second);
+                client_credentials(&mut second);
+                command(&mut second, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                let generation_b = harness.leases();
+                assert_eq!(generation_b.len(), 1);
+                assert_ne!(generation_b, [generation_a.as_str()]);
+                generation_b_final = generation_b[0].clone();
+                assert_eq!(
+                    v2_query(1000, &policy, &launcher, &cleanup, &generation_a),
+                    CleanupState::Pending
+                );
+
+                // B's own teardown is unproven: the next stop fails and keeps
+                // the lease registered.
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut second, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                drop(second);
+                let result = second_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "{result:?}"
+                );
+                assert!(replacement.0.wait().unwrap().success());
+                assert_eq!(harness.leases(), generation_b);
+                let pending_b = launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|pending| pending.generation.clone());
+                assert_eq!(pending_b, Some(generation_b[0].clone()));
+
+                // A's publication concludes without altering B.
+                fs::remove_dir(&staging).unwrap();
+                cleanup.republish().unwrap();
+                assert!(cleanup.pending_generations().is_empty());
+                assert_eq!(
+                    v2_query(1000, &policy, &launcher, &cleanup, &generation_a),
+                    CleanupState::Stopped
+                );
+                assert!(harness.leases().contains(&generation_b[0]));
+
+                // The retry of B continues Busy/PendingCleanup: B's network
+                // proof cannot close.
+                let (mut third, stream) = UnixStream::pair().unwrap();
+                let third_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut third);
+                client_credentials(&mut third);
+                assert!(matches!(
+                    response(&third),
+                    Response::Error {
+                        code: ErrorCode::Busy
+                    }
+                ));
+                third_worker.join().unwrap().unwrap();
+                drop(third);
+
+                // Pruning preserves B's receipt: B is a v1 attempt with an
+                // unproven teardown, so the store holds no record for it and
+                // the launcher's pending slot keeps it out of pruning. The
+                // lease and the receipt stay in place; A's record is now
+                // Stopped and eligible.
+                assert!(harness.directory(&generation_b[0]).exists());
+                assert!(harness.leases().contains(&generation_b[0]));
+                assert!(cleanup.pruning_eligible(generation_a.as_str()).unwrap());
+                assert!(harness.directory(generation_a.as_str()).exists());
+            });
+
+            // B's lease stays registered: B's teardown is unproven and no
+            // admission completed.
+            assert_eq!(harness.leases(), [generation_b_final.as_str()]);
+        }
+
+        #[test]
+        fn a_v1_retry_with_a_store_installed_confirms_without_touching_the_store() {
+            if !namespaced_in(
+                "a_v1_retry_with_a_store_installed_confirms_without_touching_the_store",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            launcher.cleanup = Some(cleanup.clone());
+
+            thread::scope(|scope| {
+                // A v1 admission: the launcher has a Store installed, but the
+                // attempt has no cleanup record.
+                let (mut first, stream) = UnixStream::pair().unwrap();
+                let first_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut first);
+                client_credentials(&mut first);
+                command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
+
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                let generation = generation_of(&started_unit(&harness.log).unwrap());
+
+                let confirmation = launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("a failed teardown registers the pending")
+                    .confirmation
+                    .clone();
+                let managed = launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("a failed teardown registers the pending")
+                    .managed_cleanup;
+                assert!(!managed, "a v1 admission must register a v1 pending");
+                assert!(!confirmation.load(Ordering::Acquire));
+
+                // The retry: teardown proves the same generation. The
+                // confirmation is derived from the network proof alone: the
+                // Store is never consulted for a v1 pending. The replacement
+                // admission needs its own instance.
+                kernel.lock().unwrap().leftover_state = false;
+                let mut replacement = supervisor(&harness);
+                let (mut second, stream) = UnixStream::pair().unwrap();
+                let second_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut second);
+                client_credentials(&mut second);
+                command(&mut second, b"{\"op\":\"status\"}\n", State::NetworkReady);
+
+                assert!(
+                    confirmation.load(Ordering::Acquire),
+                    "the v1 confirmation is derived from the network proof"
+                );
+                assert!(
+                    launcher.pending_cleanup.lock().unwrap().is_none(),
+                    "the slot is released after the proof"
+                );
+                assert!(
+                    cleanup.pending_generations().is_empty(),
+                    "a v1 retry must not publish through the Store"
+                );
+                let replacement_leases = harness.leases();
+                assert_eq!(replacement_leases.len(), 1);
+                assert_ne!(replacement_leases, [generation.as_str()]);
+
+                // The old dialogue closes on the in-memory confirmation.
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(first);
+                let result = first_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "{result:?}"
+                );
+
+                command(&mut second, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(second);
+                let result = second_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "{result:?}"
+                );
+                assert!(replacement.0.wait().unwrap().success());
+                assert!(first_process.0.wait().unwrap().success());
+            });
+
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn a_complete_receipt_closes_the_old_dialogue_without_a_confirmation() {
+            if !namespaced_in(
+                "a_complete_receipt_closes_the_old_dialogue_without_a_confirmation",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+
+            thread::scope(|scope| {
+                let (mut first, stream) = UnixStream::pair().unwrap();
+                let first_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut first);
+                client_credentials(&mut first);
+                command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
+
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
+                let generation = generation_of(&started_unit(&harness.log).unwrap());
+
+                // The retry proves the same generation: the receipt is completed
+                // and the lease is withdrawn, but no confirmation is ever
+                // marked. The boundary test must not touch the successor's
+                // lease or markers.
+                kernel.lock().unwrap().leftover_state = false;
+                let guard = NetworkLock::acquire_test(
+                    &harness.runtime,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .unwrap();
+                let directory = harness.directory(&generation);
+                launcher
+                    .recover_generation(&guard, &directory, &generation, None, None)
+                    .unwrap();
+                let receipt = crate::tunneld::network::Receipt::load(&directory, &guard).unwrap();
+                drop(guard);
+                assert!(
+                    receipt.complete,
+                    "the receipt is complete after the retry proof"
+                );
+                assert!(
+                    directory.join(crate::tunneld::network::RECEIPT).is_file(),
+                    "the receipt belongs to the old generation"
+                );
+
+                // The confirmation never fires: the boundary of cleanup closes
+                // on the complete receipt, not on the flag. The copy is taken
+                // while the guard is alive; the Stop call below must not hold it.
+                let confirmation = {
+                    let pending = launcher.pending_cleanup.lock().unwrap();
+                    pending
+                        .as_ref()
+                        .expect("a failed teardown registers the pending")
+                        .confirmation
+                        .clone()
+                };
+                assert!(
+                    !confirmation.load(Ordering::Acquire),
+                    "the confirmation is not marked by the proof alone"
+                );
+
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(first);
+                let result = first_worker.join().unwrap();
+                assert!(
+                    result.is_ok()
+                        || matches!(
+                            result,
+                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                        ),
+                    "{result:?}"
+                );
+                assert!(first_process.0.wait().unwrap().success());
+            });
+
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn a_v2_retry_with_a_missing_record_is_not_success() {
+            if !namespaced_in(
+                "a_v2_retry_with_a_missing_record_is_not_success",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            use crate::tunneld::server::serve_cleanup_fixture;
+
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut first_process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            launcher.cleanup = Some(cleanup.clone());
+
+            thread::scope(|scope| {
+                // v2 first admission: the cleanup record lives in the Store.
+                let (mut first, stream) = UnixStream::pair().unwrap();
+                let first_worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, &launcher, &cleanup)
+                });
+                let generation = v2_prepare(&mut first);
+                client_credentials(&mut first);
+                v2_ready(&mut first);
+
+                kernel.lock().unwrap().leftover_state = true;
+                command(&mut first, b"{\"op\":\"stop\"}\n", State::Stopping);
+                drop(first);
+                first_worker.join().unwrap().unwrap();
+                assert!(first_process.0.wait().unwrap().success());
+                assert_eq!(harness.leases(), [generation.as_str()]);
+
+                let confirmation = launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("a failed teardown registers the pending")
+                    .confirmation
+                    .clone();
+
+                // The v2 record the retry expected is gone.
+                let record = harness
+                    .runtime
+                    .join("tunneld-cleanup")
+                    .join(generation.as_str());
+                fs::remove_file(&record).unwrap();
+                kernel.lock().unwrap().leftover_state = false;
+
+                let (mut second, stream) = UnixStream::pair().unwrap();
+                let second_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut second);
+                client_credentials(&mut second);
+                // The missing expected record is an error, not a success.
                 assert!(matches!(
                     response(&second),
                     Response::Error {
@@ -5615,65 +6201,31 @@ mod tests {
                 second_worker.join().unwrap().unwrap();
                 drop(second);
 
-                assert!(harness.leases().is_empty());
+                // The pending is not consumed, the confirmation never fires
+                // and nothing is enqueued: the failed retry stays honest.
+                let pending = launcher
+                    .pending_cleanup
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|pending| (pending.generation.clone(), pending.managed_cleanup));
                 assert_eq!(
-                    v2_query(1000, &policy, &launcher, &cleanup, &generation),
-                    CleanupState::Pending
+                    pending,
+                    Some((generation.as_str().to_owned(), true)),
+                    "the failed v2 retry keeps the pending slot"
                 );
                 assert!(
                     !confirmation.load(Ordering::Acquire),
-                    "marked confirmation before publishing the cleanup result"
+                    "the confirmation must not be marked without a durable publication"
                 );
-                assert_eq!(
-                    pending(&launcher),
-                    Some((generation.as_str().to_owned(), true, false))
-                );
-                // The rejected admission created no generation directory: the old
-                // generation is alone and its proof was neither lost nor moved.
-                let directories: Vec<String> =
-                    fs::read_dir(harness.runtime.join(INSTANCE_DIRECTORY))
-                        .unwrap()
-                        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                        .collect();
-                assert_eq!(directories, [generation.as_str()]);
-
-                // Restore the publication and rerun the retry with the same
-                // generation and an absent lease. The record becomes Stopped
-                // before the pending slot is cleared.
-                fs::remove_dir(&staging).unwrap();
-                let mut third_process = supervisor(&harness);
-                let (mut third, stream) = UnixStream::pair().unwrap();
-                let third_worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
-                client_prepare(&mut third);
-                client_credentials(&mut third);
-                command(&mut third, b"{\"op\":\"status\"}\n", State::NetworkReady);
-
-                assert_eq!(
-                    v2_query(1000, &policy, &launcher, &cleanup, &generation),
-                    CleanupState::Stopped
-                );
-                assert!(launcher.pending_cleanup.lock().unwrap().is_none());
-                assert!(confirmation.load(Ordering::Acquire));
-                let replacement = harness.leases();
-                assert_eq!(replacement.len(), 1);
-                assert_ne!(replacement, [generation.as_str()]);
-
-                command(&mut third, b"{\"op\":\"stop\"}\n", State::Stopped);
-                drop(third);
-                let result = third_worker.join().unwrap();
                 assert!(
-                    result.is_ok()
-                        || matches!(
-                            result,
-                            Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
-                        ),
-                    "{result:?}"
+                    cleanup.pending_generations().is_empty(),
+                    "the failed v2 retry must not enqueue a deferred retry"
                 );
-                assert!(third_process.0.wait().unwrap().success());
+                assert_eq!(harness.leases(), Vec::<String>::new());
             });
-
-            assert!(harness.leases().is_empty());
         }
+
         #[test]
         fn oversized_ipsec_grant_on_disk_is_refused_before_backend_setup() {
             use crate::tunneld::{admin::IPSEC_SNAPSHOT, policy::canonical_snapshot};
@@ -6201,6 +6753,7 @@ printf '%s\n' "$*" >> '{log}'
                 allowed: false,
                 network_recovered: false,
                 confirmation: Arc::new(AtomicBool::new(false)),
+                managed_cleanup: false,
             });
             drop(slot);
             let guard = NetworkLock::acquire_test(
@@ -6383,6 +6936,462 @@ printf '%s\n' "$*" >> '{log}'
                 cleanup.status(1000, reservation.generation()),
                 CleanupState::Stopped,
                 "the stop proof survives the retry"
+            );
+        }
+
+        /// Publish the witness for a receipt exactly the way the admission
+        /// path does — save the durable receipt and publish without holding
+        /// the guard.
+        fn publish_witness(harness: &Harness, directory: &Path) {
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let receipt = Receipt::load(directory, &guard).unwrap();
+            let witness = witness::publish(
+                directory,
+                &receipt,
+                Ipv4Addr::new(10, 99, 0, 2),
+                Instant::now() + Duration::from_secs(2),
+                &SetupCancellation::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                witness.generation(),
+                directory.file_name().unwrap().to_str().unwrap(),
+                "the witness is bound to the generation directory"
+            );
+        }
+
+        #[test]
+        fn witness_is_conserved_after_acceptance_before_the_first_effect() {
+            let name = "witness_is_conserved_after_acceptance_before_the_first_effect";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                command(&mut client, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(client);
+                assert!(worker.join().is_ok());
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(harness.leases().is_empty());
+            // The evidence is readable back, after the stop, from the
+            // generation's private directory.
+            let generations: Vec<String> = fs::read_dir(harness.runtime.join(INSTANCE_DIRECTORY))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(generations.len(), 1, "one generation directory");
+            let directory = harness
+                .runtime
+                .join(INSTANCE_DIRECTORY)
+                .join(&generations[0]);
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let receipt = Receipt::load(&directory, &guard).unwrap();
+            let found = witness::load(
+                &directory,
+                &guard,
+                &receipt,
+                Instant::now() + Duration::from_secs(2),
+                &SetupCancellation::default(),
+            )
+            .unwrap()
+            .expect("the witness is retained after the stop");
+            let selected = [parse_cidr("10.20.0.0/16").unwrap()];
+            assert_eq!(found.selectors(), &selected[..]);
+            assert!(!directory.join(witness::WITNESS_TEMP).exists());
+        }
+
+        #[test]
+        fn witness_publication_refusal_keeps_the_evidence_for_cleanup() {
+            let name = "witness_publication_refusal_keeps_the_evidence_for_cleanup";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            // A one-shot refusal planted between the build and the write: the
+            // admission fails at the durable publication with the accepted
+            // evidence already retained.
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            launcher
+                .witness_write_fault
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Barrier: the supervisor pauses just after the Start order and
+            // before Established, so the residual objects are introduced
+            // deterministically after the receipt is planned and before the
+            // fixture's write is refused.
+            harness.flag("pause-before-established", true);
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                wait_for_file(&harness.root.join("received-start"));
+                // A residual owned ESP state and a residual policy bound to
+                // the same accepted selector: the teardown must reverse both
+                // through the retained evidence, and leave the independent
+                // residual alone.
+                {
+                    let mut k = kernel.lock().unwrap();
+                    k.leftover_policy = true;
+                    k.orphan_states = [true, false, false];
+                }
+                fs::write(harness.root.join("allow-established"), b"").unwrap();
+                // The refused publication is the setup error: the admission
+                // is not accepted as NetworkReady.
+                assert!(matches!(
+                    response(&client),
+                    Response::Error {
+                        code: ErrorCode::Backend
+                    }
+                ));
+                drop(client);
+                assert!(worker.join().is_ok());
+            });
+            assert!(process.0.wait().unwrap().success());
+            // The instance had to be stopped and its runtime drop-in reverted
+            // even though the establishment failed.
+            assert!(harness.root.join("instance-stopped").is_file());
+            let log = harness.log();
+            assert!(
+                log.iter().any(|line| line.starts_with("stop -- ")),
+                "unit stopped: {log:?}"
+            );
+            assert!(
+                log.iter().any(|line| line.starts_with("revert -- ")),
+                "runtime drop-in reverted: {log:?}"
+            );
+            // No network effect happened before the failure.
+            {
+                let k = kernel.lock().unwrap();
+                assert_no_install(&k);
+            }
+            // The refused write published nothing.
+            let generations: Vec<String> = fs::read_dir(harness.runtime.join(INSTANCE_DIRECTORY))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(generations.len(), 1, "one generation directory");
+            let directory = harness
+                .runtime
+                .join(INSTANCE_DIRECTORY)
+                .join(&generations[0]);
+            assert!(
+                !directory.join(witness::WITNESS).exists(),
+                "the refused write publishes nothing"
+            );
+            assert!(
+                !directory.join(witness::WITNESS_TEMP).exists(),
+                "the refused write leaves no temp"
+            );
+            // The retained evidence is consumed in the cleanup after Stop:
+            // the residual ESP state and the residual policy for the accepted
+            // selector are deleted, and the independent residual policy is
+            // never touched.
+            let k = kernel.lock().unwrap();
+            assert!(
+                !k.leftover_policy,
+                "the residual policy is deleted through the retained evidence"
+            );
+            assert_eq!(k.orphan_states, [false, false, false]);
+            assert!(
+                k.ops
+                    .iter()
+                    .any(|op| op.starts_with("xfrm policy delete index 17 dir out if_id 1")),
+                "the evidence narrows the cleanup: {:?}",
+                k.ops
+            );
+            assert!(
+                !k.ops.iter().any(|op| {
+                    op.starts_with("xfrm policy delete index 33")
+                        || op.starts_with("xfrm policy delete index 49")
+                }),
+                "the independent residual policy is preserved: {:?}",
+                k.ops
+            );
+            drop(k);
+            // The teardown saved the receipt as proven.
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                Receipt::load(&directory, &guard).unwrap().complete,
+                "the teardown proves the cleanup even though the write failed"
+            );
+            assert!(harness.leases().is_empty(), "the lease is withdrawn");
+        }
+
+        #[test]
+        fn recovery_uses_only_the_witness_of_the_correct_generation() {
+            let name = "recovery_uses_only_the_witness_of_the_correct_generation";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let witnessed = generation().unwrap();
+            let witnessed_directory = aged_receipt(&launcher, &harness, &witnessed, false);
+            publish_witness(&harness, &witnessed_directory);
+            let unwitnessed = generation().unwrap();
+            let unwitnessed_directory = aged_receipt(&launcher, &harness, &unwitnessed, false);
+            launcher.recover_with(None).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                Receipt::load(&witnessed_directory, &guard)
+                    .unwrap()
+                    .complete,
+                "the witnessed generation recovered"
+            );
+            assert!(
+                Receipt::load(&unwitnessed_directory, &guard)
+                    .unwrap()
+                    .complete,
+                "the unwitnessed generation used the compatible path"
+            );
+            assert!(
+                witness::load(
+                    &witnessed_directory,
+                    &guard,
+                    &Receipt::load(&witnessed_directory, &guard).unwrap(),
+                    Instant::now() + Duration::from_secs(2),
+                    &SetupCancellation::default(),
+                )
+                .unwrap()
+                .is_some(),
+                "the witnessed generation keeps its evidence"
+            );
+            assert!(!unwitnessed_directory.join(witness::WITNESS).exists());
+        }
+
+        #[test]
+        fn recovery_retains_the_lease_when_the_witness_contradicts_the_plan() {
+            let name = "recovery_retains_the_lease_when_the_witness_contradicts_the_plan";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, false);
+            publish_witness(&harness, &directory);
+            let path = directory.join(witness::WITNESS);
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            document["boot"] = serde_json::json!("bogus-boot-id");
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            {
+                let guard = NetworkLock::acquire_test(
+                    &harness.runtime,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .unwrap();
+                guard.register(&generation).unwrap();
+            }
+            assert_eq!(harness.leases(), [generation.as_str()]);
+            assert!(launcher.recover_with(None).is_err());
+            assert_eq!(
+                harness.leases(),
+                [generation.as_str()],
+                "ambiguous evidence retains the lease"
+            );
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                !Receipt::load(&directory, &guard).unwrap().complete,
+                "the receipt is not complete after the failed proof"
+            );
+        }
+
+        #[test]
+        fn recovery_prefers_the_later_receipt_over_the_witness() {
+            let name = "recovery_prefers_the_later_receipt_over_the_witness";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, false);
+            publish_witness(&harness, &directory);
+            // A stale, contradictory witness: the cleanup must not be held
+            // hostage by evidence from a different publication moment. The
+            // later intact receipt governs alone in recovery.
+            let witness_path = directory.join(witness::WITNESS);
+            let mut evidence: serde_json::Value =
+                serde_json::from_slice(&fs::read(&witness_path).unwrap()).unwrap();
+            evidence["boot"] = serde_json::json!("bogus-boot-id");
+            fs::write(&witness_path, serde_json::to_vec(&evidence).unwrap()).unwrap();
+            // The disk receipt is "later": it carries effect signals and no
+            // longer precedes the publication moment — the receipt stands
+            // alone and the witness is not consulted for it.
+            let path = directory.join(crate::tunneld::network::RECEIPT);
+            let bytes = fs::read(&path).unwrap();
+            let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            document["vip"] = serde_json::json!("10.99.0.2");
+            document["creating"] = serde_json::json!(true);
+            document["routes_intended"] = serde_json::json!(2);
+            document["address_intended"] = serde_json::json!(true);
+            document["confirmed"] = serde_json::json!(true);
+            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            launcher.recover_with(None).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            let receipt = Receipt::load(&directory, &guard).unwrap();
+            assert!(
+                receipt.complete,
+                "the later receipt stands alone through the recovery"
+            );
+            assert!(
+                directory.join(witness::WITNESS).is_file(),
+                "the stale witness is left alone for the prune to remove"
+            );
+        }
+
+        #[test]
+        fn old_receipts_without_a_witness_use_the_compatible_path() {
+            let name = "old_receipts_without_a_witness_use_the_compatible_path";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, false);
+            assert!(!directory.join(witness::WITNESS).exists());
+            launcher.recover_with(None).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(
+                Receipt::load(&directory, &guard).unwrap().complete,
+                "an old receipt with no witness completes through the existing path"
+            );
+            assert!(!directory.join(witness::WITNESS).exists());
+        }
+
+        #[test]
+        fn prune_removes_the_known_witness_and_temp_before_the_receipt() {
+            let name = "prune_removes_the_known_witness_and_temp_before_the_receipt";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            publish_witness(&harness, &directory);
+            fs::write(directory.join(witness::WITNESS_TEMP), b"junk").unwrap();
+            fs::write(directory.join("helper.json"), b"{}").unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(
+                !directory.join(witness::WITNESS).exists(),
+                "the witness is removed before the receipt"
+            );
+            assert!(
+                !directory.join(witness::WITNESS_TEMP).exists(),
+                "the temp is removed before the receipt"
+            );
+            assert!(
+                !directory.join(crate::tunneld::network::RECEIPT).exists(),
+                "the eligible receipt is removed"
+            );
+            assert!(
+                directory.join("helper.json").is_file(),
+                "unknown names are never touched"
+            );
+        }
+
+        #[test]
+        fn prune_retries_after_the_witness_removal_fails_and_preserves_the_receipt() {
+            let name = "prune_retries_after_the_witness_removal_fails_and_preserves_the_receipt";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let generation = generation().unwrap();
+            let directory = aged_receipt(&launcher, &harness, &generation, true);
+            publish_witness(&harness, &directory);
+            // A witness that cannot be unlinked (a directory): the removal
+            // fails and the receipt must survive for the next prune pass.
+            let witness_path = directory.join(witness::WITNESS);
+            fs::remove_file(&witness_path).unwrap();
+            fs::create_dir(&witness_path).unwrap();
+            let guard = NetworkLock::acquire_test(
+                &harness.runtime,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(
+                directory.join(crate::tunneld::network::RECEIPT).is_file(),
+                "the receipt survives the failed witness removal"
+            );
+            assert!(
+                directory.join(witness::WITNESS).is_dir(),
+                "the broken witness is preserved"
+            );
+            // Restored, the retry converges.
+            fs::remove_dir(&witness_path).unwrap();
+            launcher.prune_completed_receipts(&guard, None, None);
+            assert!(
+                !directory.exists(),
+                "witness, temp and receipt are removed after the retry"
             );
         }
 
