@@ -455,10 +455,14 @@ Appliance, quase todo na negociação LCP/IPCP do `pppd`.
   DHCP hostil, pode cobrir parte de uma rota aprovada, e esse trecho sai pela
   rede local (TunnelCrack LocalNet). O journal registra só a contagem de rotas
   parcialmente cobertas.
-- A conferência vale no estabelecimento. Mudanças posteriores nas tabelas de
-  terceiros e tráfego já marcado por firewall do host não são observados
-  durante a sessão (VPT-44).
-- Follow-ups no Cinzel: VPT-34 a VPT-44.
+- A conferência vale durante a sessão, no IPsec e no Fortinet: o observador
+  acompanha link, endereço, roteamento IPv4 e next hop, a prova cobre cada
+  classe de marca alcançável pelas regras admitidas, e uma mudança
+  incompatível com o escopo aprovado encerra o túnel com limpeza (VPT-44). A
+  leitura de rotas IPv6 no enlace continua pontual. A evidência é de fixtures
+  e namespace isolado; uma sessão de VPN real com tráfego marcado ainda depende
+  de aceite manual.
+- Follow-ups no Cinzel: VPT-34 a VPT-43.
 
 ## Checkpoint atual — 14/11/2026
 
