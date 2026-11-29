@@ -556,6 +556,7 @@ struct Control {
     restart_epoch: u64,
     invalidate_after_probe: bool,
     invalid: bool,
+    invalid_code: Option<ErrorCode>,
     cleanup_allowed: bool,
     cleanup_calls: usize,
     cleanup_unconfirmed: bool,
@@ -731,8 +732,20 @@ impl Attempt for FixtureAttempt {
         Ok(true)
     }
     fn healthy(&mut self) -> Result<(), Failure> {
-        if self.kernel.lock().unwrap().attempts[&self.key()].invalid {
-            return Err(Failure::at(Step::Health));
+        let (invalid, invalid_code) = {
+            let kernel = self.kernel.lock().unwrap();
+            let control = &kernel.attempts[&self.key()];
+            (control.invalid, control.invalid_code)
+        };
+        if invalid {
+            return Err(match invalid_code {
+                Some(code) => Failure {
+                    state: ConnectionState::Dropped,
+                    error: code,
+                    step: Step::Health,
+                },
+                None => Failure::at(Step::Health),
+            });
         }
         self.routes
             .lock()
@@ -2554,4 +2567,477 @@ fn sign_reply_is_refused_with_invalid_request_and_the_engine_keeps_serving() {
     });
     assert!(harness.kernel.lock().unwrap().attempts.is_empty());
     harness.finish();
+}
+
+/// Run a connect until the worker reports Connected, fail it with the given
+/// code and wait for the engine to emit the new `Failed` frame for it.
+/// Returns the count of `Failed` frames already seen before the attempt.
+fn failed_attempt(h: &mut Harness, id: &str, generation: u64, code: ErrorCode) -> usize {
+    let failed_before = h
+        .seen
+        .iter()
+        .filter(|m| matches!(m, Message::Failed { .. }))
+        .count();
+    h.connect(id, generation);
+    h.started(id, generation);
+    h.control(id, generation, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.state(id, generation, ConnectionState::Connected));
+    h.control(id, generation, |c| {
+        c.invalid = true;
+        c.invalid_code = Some(code);
+    });
+    h.wait(|h| h.state(id, generation, ConnectionState::Dropped));
+    h.control(id, generation, |c| c.cleanup_allowed = true);
+    h.wait(|h| {
+        h.seen
+            .iter()
+            .filter(|m| matches!(m, Message::Failed { .. }))
+            .count()
+            > failed_before
+    });
+    failed_before
+}
+
+#[test]
+fn verify_cleanup_and_capability_ack_project_the_retained_note() {
+    use crate::helper::protocol::{
+        CLEANUP_ACK_SNAPSHOT_ID, CLEANUP_PROBE_SNAPSHOT_ID, FAILURE_NOTE_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_PROBE_SNAPSHOT_ID, FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+
+    let mut h = Harness::new(vec![profile("one")], 64);
+    failed_attempt(&mut h, "one", 1, ErrorCode::ApprovalNotReceived);
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: CLEANUP_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen
+            .iter()
+            .any(|m| matches!(m, Message::Snapshot { id, .. } if id == CLEANUP_ACK_SNAPSHOT_ID))
+    });
+
+    for (probe, ack, expected_code) in [
+        (
+            FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+            FAILURE_NOTE_ACK_SNAPSHOT_ID,
+            ErrorCode::BackendFailure,
+        ),
+        (
+            FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+            FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+            ErrorCode::ApprovalNotReceived,
+        ),
+    ] {
+        let note = Some(FailureNote {
+            code: expected_code,
+            step: Step::Health,
+        });
+        let assert_snapshot = |h: &mut Harness, expected_id: &str| {
+            h.wait(|h| {
+                h.seen
+                    .iter()
+                    .any(|m| matches!(m, Message::Snapshot { id, .. } if id == expected_id))
+            });
+            let statuses = h
+                .seen
+                .iter()
+                .find_map(|m| match m {
+                    Message::Snapshot {
+                        id, connections, ..
+                    } if id == expected_id => Some(connections.as_slice()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(statuses.len(), 1);
+            assert_eq!(statuses[0].failure, note, "note on {expected_id}");
+        };
+        h.input
+            .as_ref()
+            .unwrap()
+            .send(Request {
+                id: probe.into(),
+                command: Command::Snapshot {},
+            })
+            .unwrap();
+        assert_snapshot(&mut h, ack);
+        let verification = h.command(Command::VerifyCleanup {
+            profile: "one".into(),
+        });
+        assert_snapshot(&mut h, &verification);
+    }
+}
+
+/// The synthetic `ApprovalNotReceived` note: omitted without the capability,
+/// projected to the old contract at V1 and delivered whole at V2 — in Changed,
+/// in Snapshot and in Failed.
+#[test]
+fn approval_note_is_projected_for_all_capability_levels() {
+    use crate::helper::protocol::{
+        FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let note = FailureNote {
+        code: ErrorCode::ApprovalNotReceived,
+        step: Step::Health,
+    };
+    let projected_old = FailureNote {
+        code: ErrorCode::BackendFailure,
+        step: Step::Health,
+    };
+    let mut h = Harness::new(vec![profile("one")], 64);
+
+    // Level None: no capability — no note in any Changed or Snapshot, and the
+    // Failed frame carries the known code.
+    failed_attempt(&mut h, "one", 1, ErrorCode::ApprovalNotReceived);
+    assert!(
+        !h.seen.iter().any(|m| matches!(
+            m,
+            Message::Changed {
+                generation: 1,
+                failure: Some(_),
+                ..
+            }
+        )),
+        "no Changed frame may carry a note without the capability"
+    );
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, None);
+    let last_failed = h.seen.iter().rev().find_map(|message| match message {
+        Message::Failed { error, .. } => Some(*error),
+        _ => None,
+    });
+    assert_eq!(
+        last_failed,
+        Some(ErrorCode::BackendFailure),
+        "a peer without note capability gets its known error code"
+    );
+
+    // V1: the retained note is delivered at V1 in Changed, Snapshot and Failed.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID),
+        )
+    });
+    failed_attempt(&mut h, "one", 2, ErrorCode::ApprovalNotReceived);
+    let dropped = h
+        .seen
+        .iter()
+        .filter_map(|m| match m {
+            Message::Changed {
+                generation: 2,
+                state: ConnectionState::Dropped,
+                cleaning,
+                failure,
+                ..
+            } => Some((*cleaning, *failure)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!dropped.is_empty());
+    assert!(
+        dropped
+            .iter()
+            .all(|(_, failure)| *failure == Some(projected_old)),
+        "V1 must project the new category to the old contract: {dropped:?}"
+    );
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, Some(projected_old));
+    let last_failed = h
+        .seen
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Failed { error, .. } => Some(*error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_failed, ErrorCode::BackendFailure);
+
+    // V2: the retained note is delivered whole at V2 — Changed, Snapshot and
+    // Failed — including the new category.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+    failed_attempt(&mut h, "one", 3, ErrorCode::ApprovalNotReceived);
+    let dropped = h
+        .seen
+        .iter()
+        .filter_map(|m| match m {
+            Message::Changed {
+                generation: 3,
+                state: ConnectionState::Dropped,
+                cleaning,
+                failure,
+                ..
+            } => Some((*cleaning, *failure)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!dropped.is_empty());
+    assert!(
+        dropped.iter().all(|(_, failure)| *failure == Some(note)),
+        "V2 must deliver the new category whole: {dropped:?}"
+    );
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, Some(note));
+    let last_failed = h
+        .seen
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Failed { error, .. } => Some(*error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_failed, ErrorCode::ApprovalNotReceived);
+}
+
+/// The ack snapshot confirming v2 already carries the retained note, so the
+/// first frame a v2 peer sees is the whole value, including the new category.
+#[test]
+fn v2_ack_projects_the_original_retained_note() {
+    use crate::helper::protocol::{
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let mut h = Harness::new(vec![profile("one")], 64);
+    failed_attempt(&mut h, "one", 1, ErrorCode::ApprovalNotReceived);
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+    let ack = h
+        .seen
+        .iter()
+        .find(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+        .unwrap();
+    let Message::Snapshot { connections, .. } = ack else {
+        panic!("the v2 ack is a snapshot")
+    };
+    assert_eq!(connections.len(), 1);
+    assert_eq!(
+        connections[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        })
+    );
+}
+
+/// A fixture whose first `profiles()` call fails, so a v2 probe's prep can
+/// fail while later requests succeed.
+struct FailingPrepFactory {
+    fixture: Fixture,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl Factory for FailingPrepFactory {
+    type Attempt = FixtureAttempt;
+    fn create(
+        &self,
+        profile: Profile,
+        uid: u32,
+        generation: u64,
+        credentials: Credentials,
+        canceled: Arc<AtomicBool>,
+    ) -> Self::Attempt {
+        self.fixture
+            .create(profile, uid, generation, credentials, canceled)
+    }
+    fn profiles(&self) -> Result<Option<Vec<Profile>>, ErrorCode> {
+        if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            Err(ErrorCode::UntrustedConfiguration)
+        } else {
+            Ok(None)
+        }
+    }
+    fn idle(&self) -> bool {
+        self.fixture.idle()
+    }
+}
+
+/// The level is enabled only after a successful prep and is monotonic: a v2
+/// probe whose prep fails raises nothing, and a v1 probe after a v2 ack does
+/// not downgrade.
+#[test]
+fn v2_is_monotonic_and_only_enabled_after_successful_snapshot() {
+    use crate::helper::protocol::{
+        FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let kernel = Arc::new(Mutex::new(Kernel::default()));
+    let routes = Arc::new(Mutex::new(Coordinator::new(Table(kernel.clone())).unwrap()));
+    let factory = FailingPrepFactory {
+        fixture: Fixture {
+            uid: 501,
+            kernel: kernel.clone(),
+            routes,
+        },
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let (input, requests) = mpsc::sync_channel(64);
+    let (output, receiver) = mpsc::sync_channel(64);
+    let timing = Timing {
+        connect: Duration::from_secs(5),
+        probe: Duration::from_secs(1),
+        interval: Duration::from_secs(60),
+        health: Duration::from_millis(2),
+        poll: Duration::from_millis(2),
+    };
+    let worker =
+        thread::spawn(move || run(factory, 501, vec![profile("one")], requests, output, timing));
+    let mut h = Harness {
+        input: Some(input),
+        output: receiver,
+        kernel,
+        worker: Some(worker),
+        seen: vec![],
+        next_request: 0,
+    };
+
+    h.connect("one", 1);
+    h.started("one", 1);
+    h.control("one", 1, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.state("one", 1, ConnectionState::Connected));
+    h.control("one", 1, |c| {
+        c.invalid = true;
+        c.invalid_code = Some(ErrorCode::ApprovalNotReceived);
+    });
+    h.wait(|h| h.state("one", 1, ConnectionState::Dropped));
+
+    // A failed v2 prep raises nothing: no ack, a Failed correlated to the ack id.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Failed { id, error: ErrorCode::UntrustedConfiguration } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+
+    // Level still None: a fresh snapshot carries no note.
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, None);
+
+    // A successful v1 probe raises the level to V1.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID),
+        )
+    });
+    let states = h.snapshot_states();
+    assert_eq!(
+        states[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Health,
+        })
+    );
+
+    // A successful v2 probe raises the level to V2.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+    let states = h.snapshot_states();
+    assert_eq!(
+        states[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        })
+    );
+
+    // A later v1 probe does not downgrade.
+    let v1_acks_before = h
+        .seen
+        .iter()
+        .filter(|m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID))
+        .count();
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen
+            .iter()
+            .filter(
+                |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID),
+            )
+            .count()
+            > v1_acks_before
+    });
+    let states = h.snapshot_states();
+    assert_eq!(
+        states[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        })
+    );
 }

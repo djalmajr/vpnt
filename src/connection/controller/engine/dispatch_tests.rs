@@ -104,7 +104,7 @@ fn dispatch_diagnostics_record_slot_and_generation_rejections_and_disconnects() 
                 &mut output,
                 &interval,
                 false,
-                false,
+                FailureNoteLevel::None,
                 &mut Memory(&mut diagnostics),
             );
             std::mem::take(&mut output)
@@ -173,7 +173,7 @@ fn dispatch_diagnostics_record_slot_and_generation_rejections_and_disconnects() 
             &mut output,
             &interval,
             false,
-            false,
+            FailureNoteLevel::None,
             &mut Memory(&mut diagnostics),
         );
         assert!(matches!(
@@ -223,7 +223,7 @@ fn set_probe_interval_replaces_the_default_and_every_slot_clock_and_accepts() {
         &mut outgoing,
         &default,
         false,
-        false,
+        FailureNoteLevel::None,
     );
     assert_eq!(default.get(), Duration::from_secs(60));
     assert_eq!(slots["one"].interval.get(), Duration::from_secs(60));
@@ -270,7 +270,7 @@ fn connect_carries_its_generation_interval_and_resets_a_failure_streak() {
         &mut outgoing,
         &default,
         false,
-        false,
+        FailureNoteLevel::None,
     );
     assert_eq!(slots["one"].generation, 1);
     assert_eq!(slots["one"].state, ConnectionState::Connecting);
@@ -350,7 +350,7 @@ fn cleanup_verification_refuses_a_profile_with_queued_connection() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
     );
     assert!(slots["one"].pending.is_some());
     out.clear();
@@ -367,7 +367,7 @@ fn cleanup_verification_refuses_a_profile_with_queued_connection() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
     );
     assert!(matches!(
         out.pop_front(),
@@ -393,7 +393,7 @@ fn cleanup_verification_refuses_a_profile_with_queued_connection() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
     );
     assert!(matches!(out.pop_front(), Some(Message::Snapshot { .. })));
     assert!(!factory.0.load(Ordering::SeqCst));
@@ -422,7 +422,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
             &mut out,
             &interval,
             capable,
-            false,
+            FailureNoteLevel::None,
         );
         let Some(Message::Snapshot { connections, .. }) = out.pop_front() else {
             panic!("snapshot expected")
@@ -448,7 +448,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
     );
     assert!(matches!(
         out.pop_front(),
@@ -465,7 +465,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
     );
     assert!(matches!(out.pop_front(), Some(Message::Accepted { .. })));
     out.clear();
@@ -482,7 +482,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         false,
-        false,
+        FailureNoteLevel::None,
     );
     assert!(matches!(
         out.pop_front(),
@@ -499,7 +499,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
     );
     let Some(Message::Snapshot { connections, .. }) = out.pop_front() else {
         panic!("snapshot expected")
@@ -515,7 +515,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
     );
     assert!(matches!(out.pop_front(), Some(Message::Accepted { .. })));
 }
@@ -570,7 +570,7 @@ mod recovery {
                 out,
                 &clock,
                 true,
-                false,
+                FailureNoteLevel::None,
             )
         };
         send("snap", Command::Snapshot {}, &mut slots, &mut out);
