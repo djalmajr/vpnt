@@ -3,6 +3,8 @@
 mod mark_partition;
 #[path = "network/route_probe_destinations.rs"]
 mod route_probe_destinations;
+#[path = "network/route_proof_plan.rs"]
+mod route_proof_plan;
 use super::observer::{DrainOutcome, Observer};
 use super::protocol::{CidrV4, Generation, ProbeBinding};
 use crate::netlease::NetworkGuard;
