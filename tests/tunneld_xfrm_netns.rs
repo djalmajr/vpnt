@@ -533,3 +533,142 @@ fn isolated_ipsec_marked_path_positive_control() {
         "the marked egress query must reach the proof: {observed:?}"
     );
 }
+
+/// The native maintenance control: the marked topology of the positive
+/// control, whose writer-registered route is then removed. The post-init
+/// change is observed by the passive observer with a bounded wait, and the
+/// production proof must then refuse the scope. Cleanup must remove the
+/// receipt's objects while the fixture transport device survives. No
+/// traffic, connection, collision or host action; the namespace dies with
+/// the child.
+#[test]
+fn isolated_ipsec_route_removal_reaction() {
+    if !enter_namespace("isolated_ipsec_route_removal_reaction") {
+        return;
+    }
+
+    let generation = "0123456789abcdef0123456789abcdef";
+    let remote = "192.0.2.1".parse().unwrap();
+    let vip = "10.99.0.2".parse().unwrap();
+    let routes = ["10.20.0.0/15", "172.16.0.0/12"]
+        .into_iter()
+        .map(network::parse_cidr)
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+
+    ip(&["link", "add", "dummy0", "type", "dummy"]);
+    ip(&["link", "set", "dev", "dummy0", "up"]);
+    ip(&["addr", "add", "192.0.2.2/24", "dev", "dummy0"]);
+    // The one admitted marked rule of selection, same as the positive
+    // control; nothing else about the namespace is changed.
+    ip(&["rule", "add", "fwmark", "0x80000", "table", "main"]);
+
+    let root = std::env::temp_dir().join(format!("vpnt-xfrm-netns-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = Temp(root);
+    let guard =
+        netlease::NetworkLock::acquire_test(&root.0, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+    let directory = root.0.join(generation);
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    let backend = network::Network::default();
+    let mut receipt = backend
+        .plan(&guard, generation, remote, &[remote], routes)
+        .unwrap();
+    guard.register(generation).unwrap();
+    receipt.save(&directory, &guard).unwrap();
+    backend
+        .install(&guard, &directory, &mut receipt, vip, &[remote])
+        .unwrap();
+
+    // The active proof, with an explicit deadline, before any maintenance.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    backend
+        .prove_active_scope(&receipt, vip, &[remote], Some(deadline), None)
+        .unwrap();
+
+    // Arm the passive observer only after the session is installed and the
+    // proof has passed: no event is expected yet, so the queue must be quiet.
+    let mut observer = observer::Observer::arm(namespace_id(), generation).unwrap();
+    assert_eq!(observer.generation(), generation);
+    assert_eq!(observer.sequence(), 0);
+    let initial = observer.drain();
+    assert!(
+        initial.quiet(),
+        "initial pass must be quiet, got {initial:?}"
+    );
+
+    // Maintenance: remove the route this fixture's writer registered, with
+    // the same command shape the writer used to install it.
+    let interface = format!("vpnti{}", receipt.reqid);
+    ip(&[
+        "-4",
+        "route",
+        "del",
+        "10.20.0.0/15",
+        "dev",
+        interface.as_str(),
+        "table",
+        "main",
+        "proto",
+        "boot",
+        "scope",
+        "link",
+    ]);
+
+    // Observe the post-initialization change with a bounded wait; the
+    // readiness signal is polled, never a blind sleep, and no payload is
+    // read or interpreted and no traffic is sent.
+    let observer_deadline = Instant::now() + Duration::from_secs(2);
+    let observed = loop {
+        let outcome = observer.drain();
+        assert!(outcome.loss.is_none(), "lost observation: {outcome:?}");
+        if outcome.frames > 0 {
+            break outcome;
+        }
+        await_readable(observer.watch_fd().as_raw_fd(), observer_deadline);
+        if Instant::now() >= observer_deadline {
+            break outcome;
+        }
+    };
+    assert!(
+        observed.frames > 0 && observer.sequence() > 0,
+        "expected a change after the route removal, got {observed:?}"
+    );
+
+    // The scope is no longer complete: the production proof must refuse it
+    // for the route-count reason, not the deadline.
+    let negative_deadline = Instant::now() + Duration::from_secs(60);
+    let error = backend
+        .prove_active_scope(&receipt, vip, &[remote], Some(negative_deadline), None)
+        .unwrap_err();
+    assert!(
+        error.kind() == io::ErrorKind::InvalidData
+            && error
+                .to_string()
+                .contains("network configuration confirmation failed"),
+        "the scope must no longer pass the active proof after the route removal: {error}"
+    );
+
+    // Cleanup: the receipt's objects are gone, the fixture transport device
+    // survives.
+    backend.clean(&guard, &directory, &receipt).unwrap();
+    backend.verify_xfrm_clear(&receipt).unwrap();
+
+    let links = ip(&["-j", "link", "show"]);
+    let links: serde_json::Value = serde_json::from_slice(&links.stdout).unwrap();
+    assert!(
+        links
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["ifname"] == "dummy0")
+    );
+    assert!(
+        links
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["ifname"] != "vpnti1")
+    );
+}
