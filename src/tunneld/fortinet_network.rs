@@ -119,6 +119,24 @@ impl Namespace {
 }
 
 impl Receipt {
+    /// The receipt is provably the plan that precedes the first effect: no link
+    /// identity, no local or peer address, no routes, no write intent, no
+    /// refusals and no probe evidence. Static target, approval and egress
+    /// fields are never effects.
+    pub(super) fn pre_effect_plan(&self) -> bool {
+        self.ifindex.is_none()
+            && self.local.is_none()
+            && self.peer.is_none()
+            && self.routes.is_empty()
+            && self.routes_intended == 0
+            && self.dns.is_none()
+            && !self.dns_intended
+            && self.refused_routes == 0
+            && self.refused_dns == 0
+            && !self.confirmed
+            && !self.probe_marked
+    }
+
     fn validate(&self, directory: &Path, namespace: &Namespace) -> io::Result<()> {
         if !valid_generation(&self.generation)
             || directory.file_name().and_then(|n| n.to_str()) != Some(&self.generation)
