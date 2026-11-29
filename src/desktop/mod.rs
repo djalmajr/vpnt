@@ -27,7 +27,7 @@ use tao::{
     platform::macos::{ActivationPolicy, EventLoopExtMacOS},
     window::{Window, WindowBuilder},
 };
-use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::MenuEvent};
 use wry::{NewWindowResponse, WebViewBuilder, http::Response};
 use zeroize::Zeroizing;
 
@@ -85,7 +85,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     // the footer uses. It carries no arguments — never confirmed ids, never
     // a close — and it never reaches the actor. The anchor is read at the
     // moment the item is clicked, not when the reply opens the panel.
-    tray_icon::menu::MenuEvent::set_event_handler(Some(move |event| {
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if edit_menu::is_quit_event(event.id()) {
             let _ = menu_proxy.send_event(UserEvent::MenuQuit(placement::capture()));
         }
