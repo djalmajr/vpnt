@@ -5459,17 +5459,16 @@ mod tests {
             launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
             thread::scope(|scope| {
                 let connect = || UnixStream::pair().unwrap();
-                let busy = || {
+                let busy = |expected: ErrorCode| {
                     let (mut client, stream) = connect();
                     let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
                     client_prepare(&mut client);
                     client_credentials(&mut client);
-                    assert!(matches!(
-                        response(&client),
-                        Response::Error {
-                            code: ErrorCode::Busy
-                        }
-                    ));
+                    let reply = response(&client);
+                    assert!(
+                        matches!(reply, Response::Error { code } if code == expected),
+                        "{reply:?}"
+                    );
                     worker.join().unwrap().unwrap();
                 };
                 let (mut first, stream) = connect();
@@ -5478,14 +5477,16 @@ mod tests {
                 client_credentials(&mut first);
                 command(&mut first, b"{\"op\":\"status\"}\n", State::NetworkReady);
                 let original = harness.leases();
-                busy();
+                // The live dialogue's lease classifies as a present reservation.
+                busy(ErrorCode::TunnelLeasePresent);
                 assert_eq!(harness.leases(), original);
 
                 kernel.lock().unwrap().leftover_state = true;
                 command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
                 assert!(first_process.0.wait().unwrap().success());
                 let generation = generation_of(&started_unit(&harness.log).unwrap());
-                busy();
+                // The unproven teardown of the pending generation keeps refusing Busy.
+                busy(ErrorCode::Busy);
                 assert_eq!(harness.leases(), original);
                 kernel.lock().unwrap().leftover_state = false;
 
@@ -6565,6 +6566,22 @@ printf '%s\n' "$*" >> '{log}'
                     .unwrap();
                 receipt.save(&directory, &guard).unwrap();
                 guard.register(&generation).unwrap();
+                // The dead writer published the accepted selection exactly the
+                // way admission does: after the registration and before the
+                // first network effect. The fixture models that sequence.
+                let published = witness::publish(
+                    &directory,
+                    &receipt,
+                    Ipv4Addr::new(10, 99, 0, 2),
+                    Instant::now() + Duration::from_secs(2),
+                    &SetupCancellation::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    published.generation(),
+                    generation.as_str(),
+                    "the witness is bound to the generation directory"
+                );
                 launcher
                     .xfrm
                     .install(
