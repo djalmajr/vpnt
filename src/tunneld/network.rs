@@ -1,4 +1,6 @@
 //! Journaled Linux XFRM effects serialized by the shared network writer lock.
+#[path = "network/mark_partition.rs"]
+mod mark_partition;
 use super::protocol::{CidrV4, Generation, ProbeBinding};
 use crate::netlease::NetworkGuard;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
