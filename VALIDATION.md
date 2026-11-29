@@ -14,9 +14,10 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 
 ## PRs de release
 
-Use `release/<X.Y.Z>` com a próxima versão SemVer. Após o merge da
-release, use a tag anotada `v<X.Y.Z>` para marcar o commit publicado na
-`main`.
+Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
+`v<X.Y.Z>` marca o commit de merge na `main`. Djalma define quais cartões
+entram na versão e autoriza explicitamente o merge e a tag. Use merge
+manual no PR da release para a `main`.
 
 Para um PR de issue com base `release/*`, o workflow `Checks` registra no
 job `release-scope` os checks selecionados pelo diff. A seleção distingue
