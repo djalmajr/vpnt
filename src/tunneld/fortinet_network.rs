@@ -72,8 +72,11 @@ struct Dns {
     domains: Vec<String>,
 }
 
-/// What the writer did and may have to undo, saved before each step.
-#[derive(Debug, Serialize, Deserialize)]
+/// What the writer did and may have to undo, saved before each step. The
+/// whole record is retained in memory for the session lifetime: the proof
+/// and the dialogue take it from the session, never by re-reading it from
+/// the disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
     generation: String,
