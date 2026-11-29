@@ -1888,6 +1888,7 @@ mod tests {
                 .filter(|op| {
                     op.contains(" route add ")
                         || op.contains(" route del ")
+                        || op.contains(" link set ")
                         || op.contains(" revert ")
                         || op.starts_with(&format!("{RESOLVECTL} dns {NAME} "))
                         || op.starts_with(&format!("{RESOLVECTL} domain {NAME} "))
@@ -3973,6 +3974,23 @@ mod tests {
         up(&fixture);
         apply(&fixture, &mut receipt, &delivered, &entry).unwrap();
         (fixture, receipt, grant)
+    }
+
+    #[test]
+    fn proof_fixture_records_a_link_alias_write() {
+        let fixture = Fixture::new();
+        let mark = fixture.ops().len();
+        let alias = "ip link set dev ppp-fixture alias sample";
+        fixture.kernel.lock().unwrap().ops.extend([
+            "ip -j link show dev ppp-fixture".to_owned(),
+            alias.to_owned(),
+        ]);
+
+        assert_eq!(
+            fixture.writes_since(mark),
+            [alias],
+            "the proof recorder must identify an alias write"
+        );
     }
 
     #[test]
