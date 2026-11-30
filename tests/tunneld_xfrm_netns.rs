@@ -3,6 +3,8 @@
 use std::{
     fs::{self, DirBuilder},
     io,
+    net::Ipv4Addr,
+    os::fd::{AsRawFd, RawFd},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::PathBuf,
     process::{Command, Output},
@@ -16,6 +18,9 @@ mod netlease;
 #[allow(dead_code)]
 #[path = "../src/tunneld/network.rs"]
 mod network;
+#[allow(dead_code)]
+#[path = "../src/tunneld/observer.rs"]
+mod observer;
 #[allow(dead_code)]
 mod protocol {
     use std::net::Ipv4Addr;
@@ -59,9 +64,43 @@ mod protocol {
 const OPT_IN: &str = "VPNT_TEST_NETNS";
 const PARENT_NS: &str = "VPNT_XFRM_PARENT_NETNS";
 
-fn netns() -> String {
+fn namespace_id() -> (u64, u64) {
     let status = fs::metadata("/proc/self/ns/net").unwrap();
-    format!("{}:{}", status.dev(), status.ino())
+    (status.dev(), status.ino())
+}
+
+fn netns() -> String {
+    let (dev, ino) = namespace_id();
+    format!("{dev}:{ino}")
+}
+
+/// Wait for the socket to be readable or the deadline to elapse. Reads only
+/// the readiness signal; the payload stays unread and never interpreted.
+fn await_readable(fd: RawFd, deadline: Instant) {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pollfd is live and points at a live, non-blocking socket
+        // descriptor; the timeout is bounded.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, remaining.as_millis() as i32) };
+        if ready > 0 {
+            return;
+        }
+        if ready == 0 {
+            return;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            panic!("could not poll passive observer: {error}");
+        }
+    }
 }
 
 fn ip(args: &[&str]) -> Output {
@@ -115,8 +154,44 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
     let mapping: Vec<_> = mapping.split_whitespace().collect();
     assert!(matches!(mapping.as_slice(), ["0", _, "1"]), "{mapping:?}");
 
+    let generation = "0123456789abcdef0123456789abcdef";
+    // Arm the passive observer in the same validated namespace with the
+    // identity measured by this guard and the synthetic fixture generation,
+    // before any further action. The arm verifies the kernel assigned exactly
+    // the five documented group memberships; a pass with nothing queued since
+    // arming must report quiet.
+    let mut observer = observer::Observer::arm(namespace_id(), generation).unwrap();
+    assert_eq!(observer.generation(), generation);
+    assert_eq!(observer.sequence(), 0);
+    let initial = observer.drain();
+    assert!(
+        initial.quiet(),
+        "initial pass must be quiet, got {initial:?}"
+    );
+
     ip(&["link", "add", "dummy0", "type", "dummy"]);
     ip(&["link", "set", "dev", "dummy0", "up"]);
+    // A normal change of the synthetic link performed by the fixture must be
+    // observed as an invalidation. Bounded by a deadline; readiness only is
+    // waited for, no payload is read or interpreted and no traffic is sent.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let observed = loop {
+        let outcome = observer.drain();
+        assert!(outcome.loss.is_none(), "lost observation: {outcome:?}");
+        if outcome.frames > 0 {
+            break outcome;
+        }
+        await_readable(observer.watch_fd().as_raw_fd(), deadline);
+        if Instant::now() >= deadline {
+            break outcome;
+        }
+    };
+    assert!(
+        observed.frames > 0 && observer.sequence() > 0,
+        "expected a datagram and invalidation after the link change, got {observed:?}"
+    );
+    drop(observer);
+
     ip(&["addr", "add", "192.0.2.2/24", "dev", "dummy0"]);
 
     let root = std::env::temp_dir().join(format!("vpnt-xfrm-netns-{}", std::process::id()));
@@ -125,7 +200,6 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
     let guard =
         netlease::NetworkLock::acquire_test(&root.0, Instant::now() + Duration::from_secs(1))
             .unwrap();
-    let generation = "0123456789abcdef0123456789abcdef";
     let directory = root.0.join(generation);
     DirBuilder::new().mode(0o700).create(&directory).unwrap();
     let backend = network::Network::default();
@@ -265,6 +339,331 @@ fn isolated_xfrm_writer_creates_and_removes_kernel_objects() {
     backend.verify_xfrm_clear(&receipt).unwrap();
     guard.withdraw(generation).unwrap();
     assert!(!guard.tunnels_present().unwrap());
+
+    let links = ip(&["-j", "link", "show"]);
+    let links: serde_json::Value = serde_json::from_slice(&links.stdout).unwrap();
+    assert!(
+        links
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["ifname"] == "dummy0")
+    );
+    assert!(
+        links
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["ifname"] != "vpnti1")
+    );
+}
+
+/// Raw stdout of an ip invocation; errors propagate instead of panicking,
+/// so the marked proof can see the kernel's verdict.
+fn ip_bytes(args: &[&str]) -> io::Result<Vec<u8>> {
+    let output = Command::new("/usr/bin/ip")
+        .args(args)
+        .env_clear()
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("ip {args:?}: {}", String::from_utf8_lossy(&output.stderr)),
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// The shared opt-in guard of the native fixture: the same gate, the same
+/// re-execution into a fresh user/network namespace and the same identity
+/// checks — namespace different from the parent and the single-mapped UID
+/// before any fixture mutation. Returns true when called in the child
+/// namespace and the caller should proceed; false in the parent, which must
+/// wait for the child and then return.
+fn enter_namespace(test_name: &str) -> bool {
+    if std::env::var(OPT_IN).as_deref() != Ok("1") {
+        eprintln!("set {OPT_IN}=1 to exercise the XFRM writer in a private netns");
+        return false;
+    }
+    let Ok(parent_ns) = std::env::var(PARENT_NS) else {
+        let result = Command::new("/usr/bin/unshare")
+            .args(["-Urn", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env_clear()
+            .env(OPT_IN, "1")
+            .env(PARENT_NS, netns())
+            .env("TMPDIR", std::env::temp_dir())
+            .status()
+            .unwrap();
+        assert!(result.success(), "namespace fixture: {result}");
+        return false;
+    };
+    assert_ne!(netns(), parent_ns, "must run in a new network namespace");
+    let mapping = fs::read_to_string("/proc/self/uid_map").unwrap();
+    let mapping: Vec<_> = mapping.split_whitespace().collect();
+    assert!(matches!(mapping.as_slice(), ["0", _, "1"]), "{mapping:?}");
+    true
+}
+
+/// An isolated positive control of the IPsec path per mark class: the same
+/// writer, the same synthetic topology and addresses as the original control,
+/// plus one admitted marked rule of selection in the same (main) table, one
+/// protected route set in XFRM and the shared read proof driven by this
+/// test. No traffic, peer or host action; the namespace dies with the child.
+#[test]
+fn isolated_ipsec_marked_path_positive_control() {
+    if !enter_namespace("isolated_ipsec_marked_path_positive_control") {
+        return;
+    }
+
+    let generation = "0123456789abcdef0123456789abcdef";
+    let remote = "203.0.113.1".parse().unwrap();
+    let vip = "10.99.0.2".parse().unwrap();
+    let routes = ["10.20.0.0/15", "172.16.0.0/12"]
+        .into_iter()
+        .map(network::parse_cidr)
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+
+    ip(&["link", "add", "dummy0", "type", "dummy"]);
+    ip(&["link", "set", "dev", "dummy0", "up"]);
+    ip(&["addr", "add", "192.0.2.2/24", "dev", "dummy0"]);
+    // Benchmark-only link and gateway. The fixture never sends packets.
+    ip(&[
+        "route",
+        "add",
+        "203.0.113.1/32",
+        "via",
+        "192.0.2.1",
+        "dev",
+        "dummy0",
+    ]);
+    // The one admitted marked rule of selection in the same (main) table as
+    // the protected routes. Everything else in the namespace stays standard:
+    // the three standard rules and no auxiliary table.
+    ip(&["rule", "add", "fwmark", "0x80000", "table", "main"]);
+
+    let root = std::env::temp_dir().join(format!("vpnt-xfrm-netns-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = Temp(root);
+    let guard =
+        netlease::NetworkLock::acquire_test(&root.0, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+    let directory = root.0.join(generation);
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    let backend = network::Network::default();
+    let mut receipt = backend
+        .plan(&guard, generation, remote, &[remote], routes.clone())
+        .unwrap();
+    guard.register(generation).unwrap();
+    receipt.save(&directory, &guard).unwrap();
+    backend
+        .install(&guard, &directory, &mut receipt, vip, &[remote])
+        .unwrap();
+
+    // The active proof, with an explicit deadline: the link (present, up,
+    // addressed), the transport (the proved egress identity) and the
+    // authorized inventory (the admitted rules plus the protected scope),
+    // every read under the same deadline.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    backend
+        .prove_active_scope(&receipt, vip, &[remote], Some(deadline), None)
+        .unwrap();
+
+    // An observable two-class proof: the shared marked read proof itself,
+    // driven by this test. Every query the plan issues is recorded, so the
+    // zero and the marked class provably reach the native selection.
+    let dump = ip_bytes(&["-4", "-j", "-d", "route", "show", "table", "all"]).unwrap();
+    // The admission gate's protected scope is only consulted for auxiliary
+    // tables; this namespace has none, so the empty scope is the exact input.
+    let inventory = network::check_ipv4_rules(|args| ip_bytes(args), &[]).unwrap();
+    assert_eq!(
+        inventory.marked_rules(),
+        &[(u32::MAX, 0x80000)],
+        "the single admitted marked rule of selection"
+    );
+    let requested: Vec<(u32, u8)> = routes.iter().map(network::route_key).collect();
+    let interface = format!("vpnti{}", receipt.reqid);
+    let proof =
+        network::MarkedRouteProof::from_dump(&dump, &requested, &inventory, remote).unwrap();
+    let mut observed: Vec<Vec<String>> = Vec::new();
+    proof
+        .run(
+            &interface,
+            "dummy0",
+            Ipv4Addr::new(192, 0, 2, 2),
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            |args| {
+                observed.push(args.iter().map(|arg| arg.to_string()).collect());
+                ip_bytes(args)
+            },
+        )
+        .unwrap();
+    assert!(
+        observed
+            .iter()
+            .any(|args| args.iter().any(|arg| arg.as_str() == "mark")),
+        "the marked class must reach the proof: {observed:?}"
+    );
+    assert!(
+        observed
+            .iter()
+            .all(|args| !args.iter().any(|arg| arg.as_str() == "mark")
+                || args.iter().any(|arg| arg.as_str() == "524288")),
+        "marked queries carry the exact mark of the admitted class: {observed:?}"
+    );
+    assert!(
+        observed
+            .iter()
+            .all(|args| args.iter().any(|arg| arg.as_str() == "route")),
+        "every query is a real route selection: {observed:?}"
+    );
+    let zero = observed
+        .iter()
+        .filter(|args| !args.iter().any(|arg| arg.as_str() == "mark"))
+        .count();
+    let marked = observed
+        .iter()
+        .filter(|args| args.iter().any(|arg| arg.as_str() == "mark"))
+        .count();
+    assert_eq!(
+        zero, 2,
+        "the zero class must probe the two protected ranges: {observed:?}"
+    );
+    assert!(
+        marked >= 3,
+        "the marked class must probe both ranges and the marked egress: {observed:?}"
+    );
+    assert!(
+        observed
+            .iter()
+            .any(|args| args.contains(&remote.to_string()) && args.contains(&"524288".to_string())),
+        "the marked egress query must reach the proof: {observed:?}"
+    );
+}
+
+/// The native maintenance control: the marked topology of the positive
+/// control, whose writer-registered route is then removed. The post-init
+/// change is observed by the passive observer with a bounded wait, and the
+/// production proof must then refuse the scope. Cleanup must remove the
+/// receipt's objects while the fixture transport device survives. No
+/// traffic, connection, collision or host action; the namespace dies with
+/// the child.
+#[test]
+fn isolated_ipsec_route_removal_reaction() {
+    if !enter_namespace("isolated_ipsec_route_removal_reaction") {
+        return;
+    }
+
+    let generation = "0123456789abcdef0123456789abcdef";
+    let remote = "192.0.2.1".parse().unwrap();
+    let vip = "10.99.0.2".parse().unwrap();
+    let routes = ["10.20.0.0/15", "172.16.0.0/12"]
+        .into_iter()
+        .map(network::parse_cidr)
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+
+    ip(&["link", "add", "dummy0", "type", "dummy"]);
+    ip(&["link", "set", "dev", "dummy0", "up"]);
+    ip(&["addr", "add", "192.0.2.2/24", "dev", "dummy0"]);
+    // The one admitted marked rule of selection, same as the positive
+    // control; nothing else about the namespace is changed.
+    ip(&["rule", "add", "fwmark", "0x80000", "table", "main"]);
+
+    let root = std::env::temp_dir().join(format!("vpnt-xfrm-netns-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = Temp(root);
+    let guard =
+        netlease::NetworkLock::acquire_test(&root.0, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+    let directory = root.0.join(generation);
+    DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    let backend = network::Network::default();
+    let mut receipt = backend
+        .plan(&guard, generation, remote, &[remote], routes)
+        .unwrap();
+    guard.register(generation).unwrap();
+    receipt.save(&directory, &guard).unwrap();
+    backend
+        .install(&guard, &directory, &mut receipt, vip, &[remote])
+        .unwrap();
+
+    // The active proof, with an explicit deadline, before any maintenance.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    backend
+        .prove_active_scope(&receipt, vip, &[remote], Some(deadline), None)
+        .unwrap();
+
+    // Arm the passive observer only after the session is installed and the
+    // proof has passed: no event is expected yet, so the queue must be quiet.
+    let mut observer = observer::Observer::arm(namespace_id(), generation).unwrap();
+    assert_eq!(observer.generation(), generation);
+    assert_eq!(observer.sequence(), 0);
+    let initial = observer.drain();
+    assert!(
+        initial.quiet(),
+        "initial pass must be quiet, got {initial:?}"
+    );
+
+    // Maintenance: remove the route this fixture's writer registered, with
+    // the same command shape the writer used to install it.
+    let interface = format!("vpnti{}", receipt.reqid);
+    ip(&[
+        "-4",
+        "route",
+        "del",
+        "10.20.0.0/15",
+        "dev",
+        interface.as_str(),
+        "table",
+        "main",
+        "proto",
+        "boot",
+        "scope",
+        "link",
+    ]);
+
+    // Observe the post-initialization change with a bounded wait; the
+    // readiness signal is polled, never a blind sleep, and no payload is
+    // read or interpreted and no traffic is sent.
+    let observer_deadline = Instant::now() + Duration::from_secs(2);
+    let observed = loop {
+        let outcome = observer.drain();
+        assert!(outcome.loss.is_none(), "lost observation: {outcome:?}");
+        if outcome.frames > 0 {
+            break outcome;
+        }
+        await_readable(observer.watch_fd().as_raw_fd(), observer_deadline);
+        if Instant::now() >= observer_deadline {
+            break outcome;
+        }
+    };
+    assert!(
+        observed.frames > 0 && observer.sequence() > 0,
+        "expected a change after the route removal, got {observed:?}"
+    );
+
+    // The scope is no longer complete: the production proof must refuse it
+    // for the route-count reason, not the deadline.
+    let negative_deadline = Instant::now() + Duration::from_secs(60);
+    let error = backend
+        .prove_active_scope(&receipt, vip, &[remote], Some(negative_deadline), None)
+        .unwrap_err();
+    assert!(
+        error.kind() == io::ErrorKind::InvalidData
+            && error
+                .to_string()
+                .contains("network configuration confirmation failed"),
+        "the scope must no longer pass the active proof after the route removal: {error}"
+    );
+
+    // Cleanup: the receipt's objects are gone, the fixture transport device
+    // survives. No witness exists for this fixture receipt, so the compatible
+    // path applies, as the release itself calls it in this file (58816bc).
+    backend.clean(&guard, &directory, &receipt, None).unwrap();
+    backend.verify_xfrm_clear(&receipt).unwrap();
 
     let links = ip(&["-j", "link", "show"]);
     let links: serde_json::Value = serde_json::from_slice(&links.stdout).unwrap();

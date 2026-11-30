@@ -383,6 +383,22 @@ tudo. Exige `unshare` sem privilégio e o módulo `xfrm_interface` carregado. Se
 `VPNT_TEST_NETNS=1`, o caso sai sem tocar o kernel. A CI o roda com o opt-in
 desde este PR.
 
+Os controles `isolated_ipsec_marked_path_positive_control` e
+`isolated_ipsec_route_removal_reaction` usam a mesma fixture de namespace.
+O primeiro exige seleção IPv4 pelo enlace XFRM em duas faixas protegidas,
+com a classe zero e uma classe marcada, e revalida a saída física da classe
+marcada através de um gateway da fixture. O segundo parte de uma prova
+válida em uma saída direta, retira uma rota do próprio
+recibo, exige que o observador indique a mudança, chama a revalidação e
+comprova que a limpeza preserva a interface de transporte.
+
+O teste de retirada chama o observador, a prova e a limpeza diretamente.
+Os testes do diálogo e do worker exercitam a decisão de encerrar uma sessão
+com processos e leituras de fixture. O observador acompanha eventos de link,
+endereço e roteamento IPv4 e next hop. A verificação de rotas IPv6 no enlace
+é uma leitura pontual. Os controles nativos rodam sem enviar tráfego. O
+Fortinet e o PPP têm evidência de fixtures nas camadas abaixo.
+
 **[PASS, verificação nativa isolada, 21/11/2026]** O
 `systemd-analyze verify --instance=0123456789abcdef0123456789abcdef` passou
 nos dois templates do #53 em `fb6a66cc5003858f33c9ecb993c3f06c72f33191`.
@@ -497,10 +513,14 @@ Appliance, quase todo na negociação LCP/IPCP do `pppd`.
   DHCP hostil, pode cobrir parte de uma rota aprovada, e esse trecho sai pela
   rede local (TunnelCrack LocalNet). O journal registra só a contagem de rotas
   parcialmente cobertas.
-- A conferência vale no estabelecimento. Mudanças posteriores nas tabelas de
-  terceiros e tráfego já marcado por firewall do host não são observados
-  durante a sessão (VPT-44).
-- Follow-ups no Cinzel: VPT-34 a VPT-44.
+- A conferência vale durante a sessão, no IPsec e no Fortinet: o observador
+  acompanha link, endereço, roteamento IPv4 e next hop, a prova cobre cada
+  classe de marca alcançável pelas regras admitidas, e uma mudança
+  incompatível com o escopo aprovado encerra o túnel com limpeza (VPT-44). A
+  leitura de rotas IPv6 no enlace continua pontual. A evidência é de fixtures
+  e namespace isolado; uma sessão de VPN real com tráfego marcado ainda depende
+  de aceite manual.
+- Follow-ups no Cinzel: VPT-34 a VPT-43.
 
 ## Checkpoint atual — 14/11/2026
 
