@@ -19,7 +19,10 @@ Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
 entram na versão e autoriza explicitamente o merge e a tag. Use merge
 manual no PR da release para a `main`.
 
-Os PRs usam lint, tipagem e testes focados nos caminhos alterados. A CI
+Os PRs usam lint, tipagem e testes focados nos caminhos alterados. Mudanças
+em testes executam os testes de integração afetados (apoio compartilhado roda
+todos), um módulo de teste incluído pelo pai roda o filtro do módulo pai, e
+Rust fora do mapa roda a suíte portátil da biblioteca. A CI
 reserva a matriz completa, os oráculos nativos por host e os gates de
 runtime para o PR de release pronto para revisão. Esse PR é o último
 gate: o push na `main` e a tag não rodam testes. Cada execução valida o

@@ -59,7 +59,10 @@ jobs:
         run: |
           echo "selection: $SELECTION"
       - name: Install UI toolchain
-        if: fromJSON(needs.release-scope.outputs.selection).ui || fromJSON(needs.release-scope.outputs.selection).shared_fallback
+        if: >-
+          fromJSON(needs.release-scope.outputs.selection).ui ||
+          fromJSON(needs.release-scope.outputs.selection).shared_fallback ||
+          fromJSON(needs.release-scope.outputs.selection).integration_check
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
@@ -74,6 +77,8 @@ jobs:
           fromJSON(needs.release-scope.outputs.selection).connection ||
           fromJSON(needs.release-scope.outputs.selection).broker ||
           fromJSON(needs.release-scope.outputs.selection).rust_check ||
+          fromJSON(needs.release-scope.outputs.selection).integration_check ||
+          fromJSON(needs.release-scope.outputs.selection).lib_filter_check ||
           fromJSON(needs.release-scope.outputs.selection).shared_fallback
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
       - name: 'UI checks: lint, typecheck and unit tests'
@@ -116,9 +121,60 @@ jobs:
       - name: Rust broker slice checks
         if: fromJSON(needs.release-scope.outputs.selection).broker
         run: cargo +1.99.0 test --locked --no-default-features --lib broker
-      - name: 'Rust check: manifests, lock and outside-the-map changes'
+      - name: Install desktop libraries for integration tests
+        if: fromJSON(needs.release-scope.outputs.selection).integration_check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev
+      - name: Build UI for integration tests
+        if: fromJSON(needs.release-scope.outputs.selection).integration_check
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: 'Rust integration tests: selected targets'
+        if: fromJSON(needs.release-scope.outputs.selection).integration_check
+        env:
+          SELECTION: ${{ needs.release-scope.outputs.selection }}
+        run: |
+          python3 - << 'PY'
+          import json, os, re, subprocess, sys
+          d = json.loads(os.environ["SELECTION"])
+          names = d.get("integration_tests") or []
+          bad = [n for n in names if not re.fullmatch(r"[a-z0-9_]+", n)]
+          if bad:
+              sys.exit("integration test names rejected by validation: %r" % (bad,))
+          cmd = ["cargo", "+1.99.0", "test", "--locked", "--all-features"]
+          if d.get("all_integration_tests"):
+              cmd.append("--tests")
+          else:
+              for name in names:
+                  cmd += ["--test", name]
+          print("+ " + " ".join(cmd), flush=True)
+          subprocess.run(cmd, check=True)
+          PY
+      - name: 'Rust library tests: derived module filters'
+        if: fromJSON(needs.release-scope.outputs.selection).lib_filter_check
+        env:
+          SELECTION: ${{ needs.release-scope.outputs.selection }}
+        run: |
+          python3 - << 'PY'
+          import json, os, re, subprocess, sys
+          d = json.loads(os.environ["SELECTION"])
+          filters = d.get("lib_filters") or []
+          bad = [f for f in filters if not re.fullmatch(r"[a-z0-9_]+(::[a-z0-9_]+)*", f)]
+          if bad:
+              sys.exit("lib test filters rejected by validation: %r" % (bad,))
+          for module in filters:
+              cmd = ["cargo", "+1.99.0", "test", "--locked", "--no-default-features", "--lib", module]
+              print("+ " + " ".join(cmd), flush=True)
+              subprocess.run(cmd, check=True)
+          PY
+      - name: 'Rust portable suite: manifests, lock and outside-the-map changes'
         if: fromJSON(needs.release-scope.outputs.selection).rust_check
-        run: cargo +1.99.0 check --locked --no-default-features --lib
+        run: |
+          cargo +1.99.0 check --locked --no-default-features --lib
+          cargo +1.99.0 test --locked --no-default-features --lib
       - name: 'OpenFortiVPN checks: script syntax and fixture area'
         if: fromJSON(needs.release-scope.outputs.selection).openfortivpn
         run: |
@@ -155,8 +211,15 @@ jobs:
           for slice_name, module in (("network", "tunneld::network"), ("backend", "tunneld::backend"), ("fortinet_network", "tunneld::fortinet_network"), ("server", "tunneld::server"), ("cleanup", "tunneld::cleanup"), ("connection", "connection"), ("broker", "broker")):
               if d.get(slice_name):
                   checks.append("Rust slice %s: filtered test (%s)" % (slice_name, module))
+          if d.get("integration_check"):
+              if d.get("all_integration_tests"):
+                  checks.append("Rust integration tests: every integration target (--all-features --tests)")
+              else:
+                  checks.append("Rust integration tests: cargo test --all-features --test %s" % ", --test ".join(d.get("integration_tests", [])))
+          if d.get("lib_filter_check"):
+              checks.append("Rust test modules: filtered lib test (%s)" % ", ".join(d.get("lib_filters", [])))
           if d.get("rust_check"):
-              checks.append("Rust outside the map/manifests: cargo check --locked --no-default-features --lib")
+              checks.append("Rust outside the map/manifests: cargo check and the portable library suite")
           if d.get("openfortivpn"):
               checks.append("OpenFortiVPN: script syntax, fixture area")
           if d.get("shared_fallback"):

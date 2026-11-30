@@ -4,13 +4,20 @@
 The selector only feeds the light gate; it never selects a heavy job. Every
 path it cannot map to a known family, and an empty diff, surface as the
 explicit `shared_fallback` light check instead of a silent pass or a full
-matrix. Rust slices get their own fixed, host-portable test filters; Rust
-changes outside the map and the build manifests only get `rust_check`, which
-runs cargo check without the full suite.
+matrix. Rust slices get their own fixed, host-portable test filters. Test
+modules included by their parent (`src/<path>/<mod>_tests.rs` and files under
+`src/<path>/<mod>/tests/`) select the parent module's filter; a file under
+`tests/` selects the integration test it belongs to, and shared test support
+selects every integration test. Rust changes outside the map and the build
+manifests get `rust_check`, which runs the portable library suite instead of a
+bare cargo check.
 """
 
 import json
+import os
+import re
 import sys
+from pathlib import Path
 
 
 IPSEC_INSTANCE_PATHS = {
@@ -31,7 +38,10 @@ UI_CONFIG_PATHS = {
 
 # Fixed prefix allowlist for Rust slices with their own portable test filter.
 # The ipsec_instance family keeps its exact-path set above; all other Rust
-# slices are prefix-matched (with a path/file boundary).
+# slices are prefix-matched (with a path/file boundary). A parent module in
+# this map also owns the test modules it includes (for example
+# `src/tunneld/backend_tests.rs` and `src/tunneld/backend/tests/x.rs` keep
+# the existing `backend` filter).
 RUST_SLICE_PREFIXES = {
     "network": b"src/tunneld/network",
     "backend": b"src/tunneld/backend",
@@ -43,11 +53,25 @@ RUST_SLICE_PREFIXES = {
 }
 
 # Manifests, the lock and the build script change Rust typing: the same
-# cargo check as Rust-outside-the-map changes.
+# portable library suite as Rust-outside-the-map changes.
 MANIFEST_PATHS = {b"Cargo.toml", b"Cargo.lock", b"build.rs"}
 
-# Rust outside the map: at least one portable check, never the full suite.
+# Rust outside the map: at least the portable library suite, never a silent
+# pass. `src/` files take a derived parent filter when they are test modules.
 RUST_PREFIXES = (b"src/", b"examples/")
+
+# Repo root resolved from this script so the integration-target checks do not
+# depend on the caller's working directory.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Shell-safe names accepted in the selection lists. The selector only emits
+# these, and the workflow steps validate again before running cargo.
+INTEGRATION_NAME_RE = re.compile(rb"^[a-z0-9_]+$")
+LIB_FILTER_RE = re.compile(rb"^[a-z0-9_]+(::[a-z0-9_]+)*$")
+
+# Shared support under tests/ always runs the whole integration suite; other
+# directories select `tests/<dir>.rs` when that target exists.
+TESTS_SUPPORT_DIRS = {b"common", b"browser", b"fixtures"}
 
 
 def changed_paths(data):
@@ -70,6 +94,63 @@ def matches_prefix(path, prefix):
     )
 
 
+def integration_target_exists(name):
+    """True when Cargo builds `tests/<name>.rs` at the checked-out head."""
+    if not INTEGRATION_NAME_RE.fullmatch(name):
+        return False
+    tests_dir = os.fsencode(REPO_ROOT / "tests")
+    return os.path.isfile(tests_dir + b"/" + name + b".rs")
+
+
+def derive_lib_filter(path):
+    """Parent-module filter for a parent-included test module, else None.
+
+    `src/<path>/<mod>_tests.rs` and any `.rs` file under
+    `src/<path>/<mod>/tests/` compile into the module that includes them, so
+    they select that module's portable filter. A derived name that would not
+    survive the workflow's shell validation returns None, so the caller
+    requests the full portable library suite instead of the filtered run.
+    """
+    rel = path[len(b"src/"):]
+    if path.endswith(b"_tests.rs"):
+        module = rel[: -len(b"_tests.rs")].replace(b"/", b"::")
+    elif path.endswith(b".rs") and b"/tests/" in path:
+        parts = rel.split(b"/")
+        module = b"::".join(parts[: parts.index(b"tests")])
+    else:
+        return None
+    if not LIB_FILTER_RE.fullmatch(module):
+        return None
+    return module.decode("utf-8")
+
+
+def integration_selection(path):
+    """Integration pick for a path under tests/: ("test", name), "all" or
+    "shared".
+
+    `tests/<name>.rs` selects its own target; a file under `tests/<dir>/`
+    selects `tests/<dir>.rs` when it exists. Shared support (the support
+    directories, or a directory whose target is missing or rejected by
+    validation) runs every integration test. A non-Rust file at the top of
+    tests/ keeps the shared fallback.
+    """
+    rest = path[len(b"tests/"):]
+    if b"/" not in rest:
+        if not rest.endswith(b".rs"):
+            return ("shared", None)
+        name = rest[: -len(b".rs")]
+        if integration_target_exists(name):
+            return ("test", name.decode("utf-8"))
+        # Deleted or validation-rejected target: keep the whole suite green.
+        return ("all", None)
+    top = rest.split(b"/", 1)[0]
+    if top in TESTS_SUPPORT_DIRS:
+        return ("all", None)
+    if integration_target_exists(top):
+        return ("test", top.decode("utf-8"))
+    return ("all", None)
+
+
 def select_checks(paths):
     flags = {
         "ui": False,
@@ -84,7 +165,15 @@ def select_checks(paths):
         "openfortivpn": False,
         "rust_check": False,
         "shared_fallback": not paths,
+        "integration_check": False,
+        "integration_tests": [],
+        "all_integration_tests": False,
+        "lib_filter_check": False,
+        "lib_filters": [],
     }
+    integration_tests = set()
+    lib_filters = set()
+    all_integration = False
     for path in paths:
         if path in IPSEC_INSTANCE_PATHS:
             flags["ipsec_instance"] = True
@@ -98,13 +187,30 @@ def select_checks(paths):
                     flags[slice_name] = True
         elif path in MANIFEST_PATHS:
             flags["rust_check"] = True
-        elif path.startswith(RUST_PREFIXES) or (
-            path.startswith(b"tests/") and path.endswith(b".rs")
-        ):
+        elif path.startswith(b"src/"):
+            derived = derive_lib_filter(path)
+            if derived is None:
+                flags["rust_check"] = True
+            else:
+                lib_filters.add(derived)
+        elif path.startswith(b"tests/"):
+            kind, name = integration_selection(path)
+            if kind == "test":
+                integration_tests.add(name)
+            elif kind == "all":
+                all_integration = True
+            else:
+                flags["shared_fallback"] = True
+        elif path.startswith(RUST_PREFIXES):
             flags["rust_check"] = True
         else:
             # Shared inputs and paths outside the map never silently pass.
             flags["shared_fallback"] = True
+    flags["integration_tests"] = sorted(integration_tests)
+    flags["all_integration_tests"] = all_integration
+    flags["integration_check"] = all_integration or bool(integration_tests)
+    flags["lib_filters"] = sorted(lib_filters)
+    flags["lib_filter_check"] = bool(lib_filters)
     return flags
 
 
