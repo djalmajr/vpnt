@@ -771,6 +771,35 @@ fn scope_from(config: &Config, gateways: &[Ipv4Addr], ifindex: NonZeroU32) -> Op
     })
 }
 
+/// Identify the narrower destinations that must keep winning after the
+/// candidate's pushed routes are installed. The helper's connected range
+/// cannot take part in this exception, even if it was also pushed.
+fn preserved_partner_routes(
+    config: &Config,
+    candidate: &LeaseScope,
+    partner: &LeaseClaim,
+) -> Option<Vec<RouteRange>> {
+    let connected = RouteRange::new(config.address, config.prefix).ok()?;
+    let mut preserved = Vec::new();
+    let conflict = candidate.conflicts_except_routes(&partner.scope, |ours, theirs| {
+        if ours.prefix() >= theirs.prefix()
+            || *ours == connected
+            || !matches!(partner.kind, LeaseKind::Ipsec | LeaseKind::Fortinet)
+            || !config
+                .routes
+                .iter()
+                .any(|route| route.network == ours.network() && route.prefix == ours.prefix())
+        {
+            return false;
+        }
+        if !preserved.contains(theirs) {
+            preserved.push(*theirs);
+        }
+        true
+    });
+    (!conflict).then_some(preserved)
+}
+
 /// Devices of every vpnt-managed family: helper TUNs (`vpnt<index>`),
 /// IPsec (`vpnti<index>`) and Fortinet (`vpntp<index>`) links. Transport
 /// egressing through any of them already travels inside a vpnt-managed
@@ -879,11 +908,25 @@ impl<B: Backend + 'static> Session<'_, B> {
                     log_tun("scope_sharing_unproven", self.uid, &name);
                     return Err(ErrorCode::RouteConflict);
                 }
+                let mut precedence = Vec::new();
                 if let Some((scope, _, _, _)) = &candidate {
                     for partner in &partners {
-                        if scope.conflicts(&partner.scope) {
+                        let Some(preserved) = preserved_partner_routes(&config, scope, partner)
+                        else {
                             log_tun("scope_conflict", self.uid, &name);
                             return Err(ErrorCode::RouteConflict);
+                        };
+                        if !preserved.is_empty() {
+                            if !self
+                                .server
+                                .backend
+                                .proves_partner_routes(partner, &preserved)
+                                .unwrap_or(false)
+                            {
+                                log_tun("scope_precedence_unproven", self.uid, &name);
+                                return Err(ErrorCode::RouteConflict);
+                            }
+                            precedence.push((*partner, preserved));
                         }
                     }
                 }
@@ -933,7 +976,14 @@ impl<B: Backend + 'static> Session<'_, B> {
                             .as_ref()
                             == Some(egress)
                     });
-                    let mut published_ok = identity && egress_still_proven;
+                    let precedence_still_proven = precedence.iter().all(|(partner, routes)| {
+                        self.server
+                            .backend
+                            .proves_partner_routes(partner, routes)
+                            .unwrap_or(false)
+                    });
+                    let mut published_ok =
+                        identity && egress_still_proven && precedence_still_proven;
                     if published_ok {
                         if let Err(error) = publish_scope(&lock, &name, scope) {
                             log_tun("lease_publish_failed", self.uid, &name);

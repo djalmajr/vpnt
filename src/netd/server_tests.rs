@@ -29,12 +29,23 @@ pub(in crate::netd) struct Fake {
     egress_src: Mutex<Option<Ipv4Addr>>,
     fail_egress: AtomicBool,
     break_egress_after_configure: AtomicBool,
+    partner_proof_budget: AtomicUsize,
+    partner_proofs: Mutex<Vec<Vec<RouteRange>>>,
     owned_ifindex: Mutex<HashMap<TunName, NonZeroU32>>,
     pause_create: Mutex<Option<Pause>>,
     pause_inventory: Mutex<Option<Pause>>,
     pause_delete: Mutex<Option<Pause>>,
 }
 impl Backend for Arc<Fake> {
+    fn proves_partner_routes(
+        &self,
+        _partner: &LeaseClaim,
+        routes: &[RouteRange],
+    ) -> io::Result<bool> {
+        let mut proofs = self.partner_proofs.lock().unwrap();
+        proofs.push(routes.to_vec());
+        Ok(proofs.len() <= self.partner_proof_budget.load(Ordering::SeqCst))
+    }
     fn create_tun(&self, name: &TunName, owner: u32) -> io::Result<()> {
         self.events
             .lock()
@@ -1706,6 +1717,128 @@ fn open_and_configure_share_verified_partner_scopes() {
     assert_eq!(state.ready[1].scope, ipsec);
     drop(wire);
     worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_broad_openvpn_route_requires_narrower_partner_routes_before_and_after_configure() {
+    let vip = range("10.99.0.2", 32);
+    let narrow = range("10.50.60.0", 24);
+    for budget in [0, 2, 4] {
+        let f = Fixture::new(HELLO_TIMEOUT);
+        f.fake.partner_proof_budget.store(budget, Ordering::SeqCst);
+        f.fake.set_egress("eth0", Some("192.0.2.1"));
+        let ipsec = partner(vec![vip], &["192.0.2.1"], &[], false);
+        let fortinet = partner(vec![vip, narrow], &["192.0.2.1"], &["corp.example"], false);
+        f.publish_partner("gen-f", LeaseKind::Fortinet, &fortinet);
+        f.publish_partner("gen-i", LeaseKind::Ipsec, &ipsec);
+        let (mut wire, worker) = f.connection(1000);
+        hello_v2(&mut wire);
+        open(&mut wire, "vpnt0");
+        let response = exchange(
+            &mut wire,
+            &scoped_configure(
+                "vpnt0",
+                serde_json::json!([{"network": "10.0.0.0", "prefix": 8}]),
+                our_dns(),
+                Some("198.51.100.7"),
+            ),
+        );
+        match budget {
+            0 => {
+                assert!(matches!(
+                    response,
+                    Response::Error(ErrorCode::RouteConflict)
+                ));
+                assert!(f.fake.configure_events().is_empty());
+            }
+            2 => {
+                assert!(matches!(response, Response::Error(ErrorCode::Backend)));
+                assert_eq!(f.fake.configure_events(), ["configure vpnt0"]);
+                assert!(
+                    !f.leases()
+                        .ready
+                        .iter()
+                        .any(|claim| claim.kind == LeaseKind::Openvpn)
+                );
+            }
+            _ => {
+                assert!(matches!(response, Response::Ok));
+                assert_eq!(f.fake.configure_events(), ["configure vpnt0"]);
+                assert!(
+                    f.leases()
+                        .ready
+                        .iter()
+                        .any(|claim| claim.kind == LeaseKind::Openvpn
+                            && claim.scope.routes.contains(&range("10.0.0.0", 8)))
+                );
+                assert!(matches!(
+                    exchange(&mut wire, &close_tun("vpnt0")),
+                    Response::Ok
+                ));
+                let proofs = f.fake.partner_proofs.lock().unwrap();
+                assert_eq!(
+                    proofs.as_slice(),
+                    [vec![narrow, vip], vec![vip], vec![narrow, vip], vec![vip]]
+                );
+            }
+        }
+        drop(wire);
+        worker.unwrap().join().unwrap();
+        let state = f.leases();
+        assert_eq!(
+            state.ready,
+            [
+                LeaseClaim {
+                    name: "gen-f".into(),
+                    kind: LeaseKind::Fortinet,
+                    scope: LeaseScope {
+                        routes: sorted(fortinet.routes),
+                        ..fortinet
+                    }
+                },
+                LeaseClaim {
+                    name: "gen-i".into(),
+                    kind: LeaseKind::Ipsec,
+                    scope: ipsec
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn narrower_partner_routes_never_excuse_connected_transport_or_dns_conflicts() {
+    let wire = scoped_configure(
+        "vpnt0",
+        serde_json::json!([{"network": "10.0.0.0", "prefix": 8}]),
+        our_dns(),
+        Some("198.51.100.7"),
+    );
+    let Request::Configure(config) = parse_request(wire.as_bytes()).unwrap() else {
+        panic!()
+    };
+    let config = config.validate().unwrap();
+    let candidate =
+        scope_from(&config, &["198.51.100.7".parse().unwrap()], NonZeroU32::MIN).unwrap();
+    let mut claim = LeaseClaim {
+        name: "gen-f".into(),
+        kind: LeaseKind::Fortinet,
+        scope: partner(
+            vec![range("10.50.60.0", 24)],
+            &["192.0.2.1"],
+            &["corp.example"],
+            false,
+        ),
+    };
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_some());
+    claim.scope.routes.push(range("10.1.2.7", 32));
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_none());
+    claim.scope.routes.pop();
+    claim.scope.gateways.push("10.50.60.1".parse().unwrap());
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_none());
+    claim.scope.gateways.pop();
+    claim.scope.dns_domains.push("example".into());
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_none());
 }
 
 #[test]

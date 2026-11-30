@@ -14,10 +14,10 @@
 //! every claim with one of its own live sessions and withdraw stale
 //! generations under the lock. Before admitting a sibling over a ready
 //! claim, the caller must prove under the same guard that no live local
-//! session owns the claim's key, that [`LeaseScope::conflicts`] is false
-//! against that claim's scope (the under-lock route and DNS protection the
-//! scope exists to feed), and that [`LeaseState::blocks_setup`] is false:
-//! a pending, legacy or malformed entry always blocks admission.
+//! session owns the claim's key and that [`LeaseState::blocks_setup`] is
+//! false. [`LeaseScope::conflicts`] is the conservative comparison. A
+//! writer can make a narrower route exception only by corroborating it in
+//! the kernel. Pending, legacy or malformed entries always block admission.
 use std::{
     ffi::{CStr, CString},
     fs::{File, OpenOptions},

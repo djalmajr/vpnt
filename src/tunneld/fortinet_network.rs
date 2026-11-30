@@ -21,6 +21,7 @@ use super::{
     policy::Entry,
     protocol::{CidrV4, Generation, ProbeBinding},
 };
+use crate::netd::protocol::TunName;
 use crate::netlease::{LeaseClaim, LeaseKind, LeaseScope, NetworkGuard};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(test)]
@@ -51,6 +52,8 @@ const PPP_PEER: Ipv4Addr = Ipv4Addr::new(169, 254, 2, 1);
 const PPP_PEER_PREFIX: (u32, u8) = (PPP_PEER.to_bits(), 32);
 // Same protocol and scope as the routes netd adds.
 const PROTOCOL: &str = "boot";
+// The alias the helper sets on every tun it owns.
+const HELPER_ALIAS: &str = "vpnt-helper";
 const COMMAND_DEADLINE: Duration = Duration::from_secs(4);
 
 fn invalid(message: &'static str) -> io::Error {
@@ -595,11 +598,18 @@ impl Default for FortinetNetwork {
 }
 
 #[derive(Deserialize)]
+struct LinkInfo {
+    info_kind: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Link {
     ifname: String,
     ifindex: u32,
     #[serde(default)]
     link_type: Option<String>,
+    #[serde(default)]
+    linkinfo: Option<LinkInfo>,
     ifalias: Option<String>,
     flags: Vec<String>,
 }
@@ -718,6 +728,9 @@ impl Route {
 struct Applied {
     routes: Vec<CidrV4>,
     technical_peer: bool,
+    /// The receipt's own local host route over the PPP link is in the same
+    /// snapshot that admitted the inventory.
+    local_route: bool,
 }
 
 #[derive(Deserialize)]
@@ -761,6 +774,59 @@ fn takes_dns_server(receipt: &Receipt, destination: (u32, u8)) -> bool {
                     .filter(|route| contains(route, server))
                     .all(|route| route.prefix() < destination.1)
         })
+}
+
+/// The destination may nest the proven local /32 under a helper tunnel route:
+/// the kernel's longest-prefix rule keeps the own host route on top, so the
+/// shared and the active proof accept a strictly broader OpenVPN route while
+/// the /32 itself is proven in the same snapshot. The row must carry exactly
+/// the shape `ip route add <network> dev vpnt<n>` leaves in the kernel:
+/// unicast in the main table, direct, link scope, the protocol of the routes
+/// the writers add, over a unique link the current inventory proves to be a
+/// helper-owned tun that is up: the alias of the helper, the tun kind in the
+/// link info, the canonical name, one row under the name and one under the
+/// index. The inventory is the live kernel read, never a lease the sibling
+/// may not have published yet while its tunnel is still installing.
+fn helper_nests_local(
+    destination: (u32, u8),
+    local: Option<Ipv4Addr>,
+    route: &Route,
+    links: &[Link],
+) -> bool {
+    destination.1 < 32
+        && local.is_some_and(|local| overlaps(destination, (local.into(), 32)))
+        && route
+            .dev
+            .as_deref()
+            .is_some_and(|dev| TunName::parse(dev).is_ok())
+        && route.main_table()
+        && route.kind.as_deref() == Some("unicast")
+        && route.protocol.as_deref() == Some(PROTOCOL)
+        && route.scope.as_deref() == Some("link")
+        && route.direct()
+        && route.prefsrc.is_none()
+        && {
+            let mut named = links
+                .iter()
+                .filter(|link| Some(link.ifname.as_str()) == route.dev.as_deref());
+            let Some(link) = named.next() else {
+                return false;
+            };
+            named.next().is_none()
+                && link.ifindex != 0
+                && link
+                    .linkinfo
+                    .as_ref()
+                    .and_then(|info| info.info_kind.as_deref())
+                    == Some("tun")
+                && link.ifalias.as_deref() == Some(HELPER_ALIAS)
+                && link.flags.iter().any(|flag| flag == "UP")
+                && links
+                    .iter()
+                    .filter(|other| other.ifindex == link.ifindex)
+                    .count()
+                    == 1
+        }
 }
 
 impl FortinetNetwork {
@@ -1135,6 +1201,7 @@ impl FortinetNetwork {
                 if dst == PPP_PEER_PREFIX && std::mem::replace(&mut applied.technical_peer, true) {
                     return Err(invalid("ambiguous PPP peer route"));
                 }
+                applied.local_route |= receipt.local == Some(Ipv4Addr::from(dst.0));
                 continue;
             }
             let route = receipt.routes[..receipt.routes_intended]
@@ -1207,6 +1274,7 @@ impl FortinetNetwork {
         let mut has_egress_device = false;
         let mut has_egress_default = false;
         let mut others = Vec::new();
+        let mut helper_links: Option<Vec<Link>> = None;
         for existing in routes
             .iter()
             .filter(|r| r.dev.as_deref() != Some(&receipt.ifname))
@@ -1266,7 +1334,19 @@ impl FortinetNetwork {
             if overlaps(PPP_PEER_PREFIX, dst) {
                 return Err(invalid("PPP peer conflicts with an existing route"));
             }
-            if overlaps(route_key(&local_scope), dst) {
+            if overlaps(route_key(&local_scope), dst)
+                && !(applied.local_route && {
+                    // The exception is proven from this snapshot alone: the
+                    // own /32 host route, the shape of the row and the link
+                    // inventory of the moment. The inventory is read once,
+                    // on the first route that needs it, under the same
+                    // deadline and cancellation as every other read.
+                    if helper_links.is_none() {
+                        helper_links = Some(self.links(deadline, cancel, mode)?);
+                    }
+                    helper_nests_local(dst, receipt.local, existing, helper_links.as_ref().unwrap())
+                })
+            {
                 return Err(invalid("Fortinet local scope overlaps a host route"));
             }
             // Broader routes coexist by longest prefix; the same destination
@@ -1963,6 +2043,8 @@ pub(super) mod fixture {
         pub link_type: &'static str,
         pub ifindex: u32,
         pub ifalias: Option<String>,
+        /// Foreign link rows the inventory answers besides the fixture's own.
+        pub links: Vec<serde_json::Value>,
         pub peer: Option<&'static str>,
         pub peer_route: Option<&'static str>,
         pub routes: Vec<String>,
@@ -2006,6 +2088,7 @@ pub(super) mod fixture {
                 link_type: "ppp",
                 ifindex: 9,
                 ifalias: None,
+                links: Vec::new(),
                 peer: Some(PEER),
                 peer_route: Some(PEER),
                 routes: Vec::new(),
@@ -2197,7 +2280,12 @@ pub(super) mod fixture {
                     (Some(_), _) => say(json!([
                         {"dev": if k.wrong_tunnel_path { k.egress_dev } else { NAME }}
                     ])),
-                    (None, _) => say(json!([
+                    // A foreign route covering the lookup beats the default
+                    // route, as the kernel's longest prefix picks.
+                    (None, Some((_, route))) => say(json!([
+                        {"dev": route["dev"], "prefsrc": "192.0.2.2"}
+                    ])),
+                    (None, None) => say(json!([
                         {"dev": k.egress_dev, "prefsrc": "192.0.2.2", "gateway": k.egress_gateway.as_deref().unwrap_or("192.0.2.1")}
                     ])),
                 }
@@ -2248,7 +2336,8 @@ pub(super) mod fixture {
                     (Some(_), _) => say(json!([
                         {"dev": if k.wrong_marked_tunnel_path { k.egress_dev } else { NAME }}
                     ])),
-                    (None, _) => say(json!([{
+                    (None, Some((_, route))) => say(json!([{"dev": route["dev"]}])),
+                    (None, None) => say(json!([{
                         "type": "unicast",
                         "dev": k.wrong_marked_egress_dev.as_deref().map(str::to_owned).unwrap_or_else(|| k.egress_dev.into()),
                         "prefsrc": "192.0.2.2",
@@ -2295,6 +2384,7 @@ pub(super) mod fixture {
                             "flags": if k.up { vec!["POINTOPOINT", "UP"] } else { vec!["POINTOPOINT"] }
                         }));
                 }
+                links.extend(k.links.iter().cloned());
                 say(json!(links))
             }
             ["link", "set", "dev", NAME, "alias", alias] if k.ppp => {
@@ -3305,6 +3395,360 @@ mod tests {
             "Fortinet local scope overlaps a host route"
         );
         assert_no_network_effects(&fixture);
+    }
+
+    /// The route of an OpenVPN tunnel the helper admitted, as the kernel
+    /// lists what `ip route add <network> dev vpntN` left in the table.
+    fn helper_route(dst: &str, dev: &str) -> Value {
+        json!({
+            "dst": dst, "dev": dev, "type": "unicast", "table": "main",
+            "protocol": "boot", "scope": "link", "flags": []
+        })
+    }
+
+    /// The tun of a helper-managed tunnel, as the kernel lists it: the
+    /// helper's alias and the tun kind in the link info.
+    fn helper_link(dev: &str, ifindex: u32, alias: Option<&str>, up: bool) -> Value {
+        json!({
+            "ifname": dev, "ifindex": ifindex, "linkinfo": {"info_kind": "tun"},
+            "ifalias": alias,
+            "flags": if up { vec!["NOARP", "POINTOPOINT", "UP"] } else { vec!["NOARP", "POINTOPOINT"] }
+        })
+    }
+
+    fn helper_tun() -> Vec<Value> {
+        vec![helper_link("vpnt3", 12, Some("vpnt-helper"), true)]
+    }
+
+    /// The established session beside one foreign route and the given link
+    /// rows, then the active proof under the writer lock.
+    fn active_proof_beside(route: Value, links: Vec<Value>) -> io::Result<()> {
+        let (fixture, receipt, grant) = proof_fixture();
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(route);
+            kernel.links = links;
+        }
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, None)
+    }
+
+    #[test]
+    fn an_openvpn_route_nesting_the_proven_local_address_is_preserved() {
+        // The Serpro /8 contains the established /32 and the approved route:
+        // the kernel's longest prefix keeps the host route and the tunnel
+        // route on top, so the proof of the session must stand.
+        let (fixture, receipt, grant) = proof_fixture();
+        let mark = fixture.ops().len();
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt3"));
+            kernel
+                .links
+                .push(helper_link("vpnt3", 12, Some("vpnt-helper"), true));
+        }
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, None).unwrap();
+        let writes = fixture.writes_since(mark);
+        assert!(writes.is_empty(), "the proof issued a write: {writes:?}");
+    }
+
+    #[test]
+    fn a_helper_route_arriving_during_setup_is_preserved_through_confirmation() {
+        // The observer can learn of the tunnel while this session installs:
+        // the route exists between the admission and the confirmation, and
+        // every read sees it beside the already-installed /32. The proof
+        // never asks whether the other tunnel published its lease.
+        let fixture = Fixture::new();
+        let entry = entry(&["10.20.0.0/16"], &["10.20.1.53"], &["corp.example"]);
+        let delivered = ready(&[("10.20.0.0", 16)], &["10.20.1.53"]);
+        let grant = Grant::from_entry(&entry).unwrap();
+        let mut receipt = fixture.plan();
+        up(&fixture);
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt3"));
+            kernel
+                .links
+                .push(helper_link("vpnt3", 12, Some("vpnt-helper"), true));
+        }
+        apply(&fixture, &mut receipt, &delivered, &entry).unwrap();
+        assert_applied(&fixture, &receipt, "10.20.0.0/16");
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, None).unwrap();
+    }
+
+    #[test]
+    fn a_nested_helper_route_is_refused_unless_the_inventory_proves_the_tunnel() {
+        let alter = |mut route: Value, key: &str, value: Value| {
+            route[key] = value;
+            route
+        };
+        let route = helper_route("10.0.0.0/8", "vpnt3");
+        let tun = helper_link("vpnt3", 12, Some("vpnt-helper"), true);
+        let mut no_kind = tun.clone();
+        no_kind.as_object_mut().unwrap().remove("linkinfo");
+        let mut tap = tun.clone();
+        tap["linkinfo"] = json!({"info_kind": "tap"});
+        for (label, route, links) in [
+            (
+                "foreign name",
+                helper_route("10.0.0.0/8", "eth9"),
+                vec![helper_link("eth9", 12, Some("vpnt-helper"), true)],
+            ),
+            (
+                "PPP name",
+                helper_route("10.0.0.0/8", "vpntp3"),
+                helper_tun(),
+            ),
+            (
+                "route with a gateway",
+                alter(route.clone(), "gateway", json!("192.0.2.1")),
+                helper_tun(),
+            ),
+            (
+                "route with a metric",
+                alter(route.clone(), "metric", json!(100)),
+                helper_tun(),
+            ),
+            (
+                "multipath route",
+                alter(route.clone(), "nexthops", json!([{"dev": "eth-lan"}])),
+                helper_tun(),
+            ),
+            (
+                "route with a source",
+                alter(route.clone(), "prefsrc", json!("10.99.0.1")),
+                helper_tun(),
+            ),
+            (
+                "route with flags",
+                alter(route.clone(), "flags", json!(["onlink"])),
+                helper_tun(),
+            ),
+            (
+                "route with another protocol",
+                alter(route.clone(), "protocol", json!("static")),
+                helper_tun(),
+            ),
+            (
+                "route without a protocol",
+                alter(route.clone(), "protocol", Value::Null),
+                helper_tun(),
+            ),
+            (
+                "route with another scope",
+                alter(route.clone(), "scope", json!("global")),
+                helper_tun(),
+            ),
+            (
+                "route without a scope",
+                alter(route.clone(), "scope", Value::Null),
+                helper_tun(),
+            ),
+            (
+                "route in the local table",
+                alter(route.clone(), "table", json!("local")),
+                helper_tun(),
+            ),
+            (
+                "discarded route",
+                alter(route.clone(), "type", json!("blackhole")),
+                helper_tun(),
+            ),
+            ("route over an absent link", route.clone(), vec![]),
+            (
+                "link with another alias",
+                route.clone(),
+                vec![helper_link("vpnt3", 12, Some("foreign"), true)],
+            ),
+            (
+                "link without an alias",
+                route.clone(),
+                vec![helper_link("vpnt3", 12, None, true)],
+            ),
+            ("link that is not a tun", route.clone(), vec![no_kind]),
+            ("link that is a tap", route.clone(), vec![tap]),
+            (
+                "link that is not up",
+                route.clone(),
+                vec![helper_link("vpnt3", 12, Some("vpnt-helper"), false)],
+            ),
+            (
+                "two links under the name",
+                route.clone(),
+                vec![
+                    tun.clone(),
+                    helper_link("vpnt3", 13, Some("vpnt-helper"), true),
+                ],
+            ),
+            (
+                "index shared with the PPP link",
+                route.clone(),
+                vec![helper_link("vpnt3", 9, Some("vpnt-helper"), true)],
+            ),
+            (
+                "link without an index",
+                route.clone(),
+                vec![helper_link("vpnt3", 0, Some("vpnt-helper"), true)],
+            ),
+        ] {
+            let error =
+                active_proof_beside(route, links).expect_err(&format!("{label} must be refused"));
+            assert_eq!(
+                error.to_string(),
+                "Fortinet local scope overlaps a host route",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_route_equal_to_the_local_address_or_to_an_approved_one_is_refused() {
+        // Equal prefixes do not nest: the helper route over the very host
+        // address is a duplicate, not the kernel's longest-prefix case.
+        let error = active_proof_beside(helper_route(LOCAL, "vpnt3"), helper_tun()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Fortinet local scope overlaps a host route"
+        );
+        // The same destination as an approved route still collides, whoever
+        // installed it.
+        let error =
+            active_proof_beside(helper_route("10.20.0.0/16", "vpnt3"), helper_tun()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "VPN route /16 collides with an existing route on vpnt3"
+        );
+        assert_eq!(route_refusal(&error), Some(RouteRefusal::DestinationTaken));
+    }
+
+    #[test]
+    fn a_helper_route_capturing_the_transport_or_the_dns_server_is_refused() {
+        // The path to the gateway would run into the OpenVPN tunnel: the
+        // egress proof keeps the session's transport on a physical device.
+        let error =
+            active_proof_beside(helper_route("192.0.0.0/8", "vpnt3"), helper_tun()).unwrap_err();
+        assert_eq!(error.to_string(), "egress is a VPN link");
+        // A route of the tunnel that takes a published server away from the
+        // approved route stays the TunnelVision refusal.
+        let error =
+            active_proof_beside(helper_route("10.20.1.0/24", "vpnt3"), helper_tun()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "VPN route /16 is shadowed by a non-connected route /24 on vpnt3"
+        );
+        assert_eq!(
+            route_refusal(&error),
+            Some(RouteRefusal::ShadowedNonConnected)
+        );
+    }
+
+    #[test]
+    fn the_appliance_proof_stands_with_the_helper_route_and_with_the_cluster_gone() {
+        // The Serpro tunnel is admitted last, while the Appliance is
+        // established and shares its address with the Cluster. The proof of
+        // the Appliance must stand with the nested route present, and it
+        // must keep standing after the Cluster disconnects: the validation
+        // never depends on the brother still being there.
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, true);
+        let entry = entry(&["10.20.0.0/16"], &[], &[]);
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.pin_shared_vip(shared.clone()).unwrap();
+        let guard = fixture.guard();
+        let mut receipt = fixture
+            .network
+            .plan(&guard, GENERATION, REMOTE, &grant)
+            .unwrap();
+        let sibling = LeaseClaim {
+            name: shared.generation,
+            kind: LeaseKind::Ipsec,
+            scope: lease_scope(
+                [(shared.address, 32)],
+                ["192.0.2.21".parse().unwrap()],
+                vec![],
+            ),
+        };
+        up(&fixture);
+        fixture
+            .network
+            .apply(
+                &guard,
+                &fixture.directory,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16)], &[]),
+                &Scope {
+                    entry: &entry,
+                    grant: &grant,
+                    siblings: &[sibling],
+                },
+                &SetupCancellation::default(),
+            )
+            .unwrap();
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt3"));
+            kernel
+                .links
+                .push(helper_link("vpnt3", 12, Some("vpnt-helper"), true));
+        }
+        let active = ActiveScope::from_grant(&grant).unwrap();
+        fixture.network.fib_clear(&receipt, &active).unwrap();
+        // The Cluster disconnects: its local route for the shared address is
+        // gone from the snapshot. Only the Appliance's own proof remains.
+        fixture.kernel.lock().unwrap().foreign.remove(0);
+        fixture.network.fib_clear(&receipt, &active).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_local_address_keeps_its_proof_when_the_cluster_never_arrives() {
+        // The same case for a Fortinet whose shared address is already
+        // proven as /32 while no XFRM link of the Cluster is present at all.
+        let fixture = Fixture::new();
+        let entry = entry(&["10.20.0.0/16"], &[], &[]);
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant
+            .pin_shared_vip(SharedVip {
+                address: LOCAL.parse().unwrap(),
+                interface: "vpnti1".into(),
+                ifindex: 8,
+                generation: "fedcba9876543210fedcba9876543210".into(),
+            })
+            .unwrap();
+        let mut receipt;
+        {
+            let guard = fixture.guard();
+            receipt = fixture
+                .network
+                .plan(&guard, GENERATION, REMOTE, &grant)
+                .unwrap();
+            up(&fixture);
+            fixture
+                .network
+                .apply(
+                    &guard,
+                    &fixture.directory,
+                    &mut receipt,
+                    &ready(&[("10.20.0.0", 16)], &[]),
+                    &Scope {
+                        entry: &entry,
+                        grant: &grant,
+                        siblings: &[],
+                    },
+                    &SetupCancellation::default(),
+                )
+                .unwrap();
+        }
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt3"));
+            kernel
+                .links
+                .push(helper_link("vpnt3", 12, Some("vpnt-helper"), true));
+        }
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, None).unwrap();
     }
 
     /// A connected network of the host, as the kernel lists it.

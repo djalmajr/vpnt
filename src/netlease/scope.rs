@@ -102,10 +102,22 @@ impl LeaseScope {
     /// or DNS claims that collide (equal or dotted-suffix domains, or one
     /// side taking global DNS while the other claims DNS at all).
     pub fn conflicts(&self, other: &Self) -> bool {
-        self.routes
-            .iter()
-            .any(|a| other.routes.iter().any(|b| a.overlaps(b)))
-            || self.captures_gateways(other)
+        self.conflicts_except_routes(other, |_, _| false)
+    }
+
+    /// Apply a writer's exception only to destination overlap. Physical
+    /// egress and DNS reservations retain the same rules for all writers.
+    pub(crate) fn conflicts_except_routes(
+        &self,
+        other: &Self,
+        mut permitted: impl FnMut(&RouteRange, &RouteRange) -> bool,
+    ) -> bool {
+        self.routes.iter().any(|a| {
+            other
+                .routes
+                .iter()
+                .any(|b| a.overlaps(b) && !permitted(a, b))
+        }) || self.captures_gateways(other)
             || other.captures_gateways(self)
             || self.dns_conflicts(other)
     }

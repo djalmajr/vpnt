@@ -1,5 +1,6 @@
 use super::*;
 use crate::netd::protocol::{Request, parse_request};
+use serde_json::json;
 use std::{
     fs,
     sync::atomic::{AtomicU64, Ordering},
@@ -13,6 +14,59 @@ fn config(servers: &str, domains: &str) -> Config {
         panic!()
     };
     c.validate().unwrap()
+}
+
+#[test]
+fn narrower_partner_routes_require_live_owned_link_and_exact_kernel_shape() {
+    let name = "0123456789abcdef0123456789abcdef";
+    let partner = LeaseClaim {
+        kind: LeaseKind::Fortinet,
+        name: name.into(),
+        scope: Default::default(),
+    };
+    let links = json!([{
+        "ifname": "vpntp1", "ifindex": 17, "ifalias": format!("vpnt:{name}"),
+        "link_type": "ppp", "flags": ["UP", "POINTOPOINT"]
+    }]);
+    let routes = json!([
+        {"dst":"10.50.60.0/24", "dev":"vpntp1", "table":"main", "type":"unicast",
+         "protocol":"boot", "scope":"link"},
+        {"dst":"10.99.0.2", "dev":"vpntp1", "table":"local", "type":"local",
+         "protocol":"kernel", "scope":"host", "prefsrc":"10.99.0.2"},
+    ]);
+    let expected = [
+        RouteRange::new("10.50.60.0".parse().unwrap(), 24).unwrap(),
+        RouteRange::new("10.99.0.2".parse().unwrap(), 32).unwrap(),
+    ];
+    let matches = |links: &serde_json::Value, routes: &serde_json::Value| {
+        let links: Vec<PartnerLink> = serde_json::from_value(links.clone()).unwrap();
+        let routes: Vec<PartnerRoute> = serde_json::from_value(routes.clone()).unwrap();
+        partner_routes_match(&links, &routes, &partner, &expected)
+    };
+    assert!(matches(&links, &routes));
+    let mut bad = links.clone();
+    bad[0]["ifalias"] = json!("vpnt:fedcba9876543210fedcba9876543210");
+    assert!(!matches(&bad, &routes));
+    let mut bad = links.clone();
+    bad[0]["flags"] = json!(["POINTOPOINT"]);
+    assert!(!matches(&bad, &routes));
+    let mut bad = routes.clone();
+    bad[0]["gateway"] = json!("192.0.2.1");
+    assert!(!matches(&links, &bad));
+    let mut bad = routes.clone();
+    // A peer's technical kernel route is never a precedented destination.
+    bad[1]["table"] = json!("main");
+    bad[1]["scope"] = json!("link");
+    bad[1]["type"] = json!("unicast");
+    assert!(!matches(&links, &bad));
+    let mut bad = routes.clone();
+    bad.as_array_mut().unwrap().push(routes[0].clone());
+    assert!(!matches(&links, &bad));
+    let mut bad = routes.clone();
+    let mut competitor = routes[0].clone();
+    competitor["dev"] = json!("eth0");
+    bad.as_array_mut().unwrap().push(competitor);
+    assert!(!matches(&links, &bad));
 }
 #[test]
 fn exact_argv_and_dns_branches() {

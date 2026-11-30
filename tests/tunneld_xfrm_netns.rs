@@ -408,6 +408,102 @@ fn enter_namespace(test_name: &str) -> bool {
     true
 }
 
+#[test]
+fn isolated_openvpn_broad_route_preserves_proven_xfrm_destinations() {
+    use vpnt::netd::{
+        iproute::{Backend, IpRoute},
+        protocol::{Config, Dns, Route, TunName},
+    };
+    use vpnt::netlease::{LeaseClaim, LeaseKind, LeaseScope, RouteRange};
+
+    if !enter_namespace("isolated_openvpn_broad_route_preserves_proven_xfrm_destinations") {
+        return;
+    }
+    let generation = "0123456789abcdef0123456789abcdef";
+    ip(&["link", "set", "lo", "up"]);
+    ip(&["link", "add", "vpnti1", "type", "xfrm", "if_id", "1"]);
+    ip(&[
+        "link",
+        "set",
+        "vpnti1",
+        "alias",
+        &format!("vpnt:{generation}"),
+    ]);
+    ip(&["link", "set", "vpnti1", "up"]);
+    ip(&[
+        "addr",
+        "add",
+        "10.99.0.2/32",
+        "dev",
+        "vpnti1",
+        "noprefixroute",
+    ]);
+    ip(&[
+        "route",
+        "add",
+        "10.50.60.0/24",
+        "dev",
+        "vpnti1",
+        "proto",
+        "boot",
+        "scope",
+        "link",
+    ]);
+
+    let routes = [
+        RouteRange::new("10.50.60.0".parse().unwrap(), 24).unwrap(),
+        RouteRange::new("10.99.0.2".parse().unwrap(), 32).unwrap(),
+    ];
+    let partner = LeaseClaim {
+        name: generation.into(),
+        kind: LeaseKind::Ipsec,
+        scope: LeaseScope {
+            routes: routes.to_vec(),
+            ..LeaseScope::default()
+        },
+    };
+    let backend = IpRoute::with_paths(
+        "/usr/bin/ip".into(),
+        "/usr/bin/true".into(),
+        Duration::from_secs(2),
+    );
+    assert!(backend.proves_partner_routes(&partner, &routes).unwrap());
+    let name = TunName::parse("vpnt0").unwrap();
+    let config = Config {
+        name: name.clone(),
+        address: "10.200.0.2".parse().unwrap(),
+        prefix: 24,
+        mtu: 1500,
+        routes: vec![Route {
+            network: "10.0.0.0".parse().unwrap(),
+            prefix: 8,
+        }],
+        dns: Dns {
+            servers: vec![],
+            domains: vec![],
+        },
+        transport: None,
+    };
+    let lookup = |destination| -> serde_json::Value {
+        serde_json::from_slice(&ip(&["-j", "route", "get", destination]).stdout).unwrap()
+    };
+    backend.create_tun(&name, 0).unwrap();
+    backend.configure(&config).unwrap();
+    assert!(backend.proves_partner_routes(&partner, &routes).unwrap());
+    assert_eq!(lookup("10.50.60.8")[0]["dev"], "vpnti1");
+    assert_eq!(lookup("10.70.80.8")[0]["dev"], "vpnt0");
+    assert_eq!(lookup("10.99.0.2")[0]["type"], "local");
+
+    backend.delete_tun(&name).unwrap();
+    assert_eq!(lookup("10.50.60.8")[0]["dev"], "vpnti1");
+    backend.create_tun(&name, 0).unwrap();
+    backend.configure(&config).unwrap();
+    ip(&["link", "del", "vpnti1"]);
+    assert_eq!(lookup("10.50.60.8")[0]["dev"], "vpnt0");
+    assert!(!backend.proves_partner_routes(&partner, &routes).unwrap());
+    backend.delete_tun(&name).unwrap();
+}
+
 /// An isolated positive control of the IPsec path per mark class: the same
 /// writer, the same synthetic topology and addresses as the original control,
 /// plus one admitted marked rule of selection in the same (main) table, one
