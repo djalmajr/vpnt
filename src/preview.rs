@@ -11,15 +11,20 @@ use zeroize::Zeroizing;
 pub fn serve(port: u16) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = Server::http((std::net::Ipv4Addr::LOCALHOST, port))?;
     let mut app = App::demo();
-    println!("vpnt demo: http://127.0.0.1:{port}");
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| std::io::Error::other("Demo server did not bind to an IP address."))?;
+    // The ready banner reports the address the server bound, not the requested port.
+    println!("vpnt demo: http://{}", bound);
+    let expected_host = bound.to_string();
+    let expected_origin = format!("http://{expected_host}");
     for mut request in server.incoming_requests() {
         let host = request
             .headers()
             .iter()
             .find(|header| header.field.equiv("Host"))
             .map(|header| header.value.as_str());
-        let expected_host = format!("127.0.0.1:{port}");
-        let expected_origin = format!("http://{expected_host}");
         let origin = request
             .headers()
             .iter()
