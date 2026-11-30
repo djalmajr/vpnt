@@ -12,6 +12,40 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 
+## PRs de release
+
+Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
+`v<X.Y.Z>` marca o commit de merge na `main`. Djalma define quais cartões
+entram na versão e autoriza explicitamente o merge e a tag. Use merge
+manual no PR da release para a `main`.
+
+Os PRs usam lint, tipagem e testes focados nos caminhos alterados. Mudanças
+em testes executam os testes de integração afetados (apoio compartilhado roda
+todos), um módulo de teste incluído pelo pai roda o filtro do módulo pai, e
+Rust fora do mapa roda a suíte portátil da biblioteca. A CI
+reserva a matriz completa, os oráculos nativos por host e os gates de
+runtime para o PR de release pronto para revisão. Esse PR é o último
+gate: o push na `main` e a tag não rodam testes. Cada execução valida o
+SHA do head correspondente, e o merge na `main` exige que esse head
+contenha a `main` atual. Enquanto a `main` não tiver proteção de branch,
+confira com `git merge-base --is-ancestor origin/main <head>` antes do
+merge; se falhar, atualize o branch da release e espere a CI do head
+novo. A geração automática do pacote Arch segue o mesmo gatilho quando os
+caminhos de empacotamento mudam. O workflow também gera artefatos sob
+demanda.
+
+Abra o PR de release para a `main` em draft enquanto as issues entram.
+Volte para draft durante mudanças de escopo. Para retirar uma issue já
+integrada, faça um PR de revert para o branch de release. Execute o E2E
+manual do app instalado quando o PR ficar pronto e a cada head novo nessa
+fase. Registre o resultado com o SHA do head. Nos lotes pesados locais,
+registre também a árvore testada. O recibo só é reaproveitável após o
+merge se a árvore resultante for igual à que passou no lote.
+
+Depois do merge, repita o roteiro de VPN real no commit da `main` antes
+do deploy. Faça os dois aceites em ambiente autorizado. Se encontrar uma
+falha, integre a correção por PR na release e valide o conjunto atualizado.
+
 ## Código do app
 
 Na raiz do repositório, após instalar as dependências da UI:
@@ -381,6 +415,30 @@ Charon e VICI falsos, openfortivpn e pppd falsos e efeitos de rede simulados
 cobrem conexão, sonda ligada à geração, prazo de confirmação,
 `CleanupUnconfirmed`, recuperação depois de queda do escritor (fase
 `PreparingNetwork`) e limpeza.
+
+### Evidência de propriedade IPsec e limpeza de geração (inerte)
+
+- Publicação de evidência IPsec (`witness.json`) após `select_routes` aceito e
+  antes de readquirir `NetworkGuard`; a evidência é construída e validada
+  uma vez, retida na tentativa antes da escrita e publicada em seguida.
+  A recusa da escrita impede os efeitos do estabelecimento. Após a parada
+  comprovada, o teardown usa a evidência retida. A confirmação da limpeza é
+  registrada no próprio recibo.
+- Cleanup XFRM de recibo pré-efeito sem VIP usa o VIP e os seletores da
+  evidência válida da mesma geração. O recibo durável posterior governa com
+  seus próprios dados. Recibos antigos sem evidência seguem o caminho
+  compatível. Se a recuperação depender da evidência, uma leitura inválida
+  ou contraditória preserva a lease.
+- Poda: nomes conhecidos `witness.json`/`witness.tmp` são removidos antes do
+  recibo elegível; falha parcial preserva o recibo; nomes desconhecidos são
+  ignorados; o caminho Fortinet mantém os predicados existentes.
+- Os testes de armazenamento e do cálculo de chaves cobrem publicação,
+  identidade de geração, seleção pela evidência e precedência do recibo
+  posterior. As fixtures do backend usam kernel simulado e namespaces
+  privados de usuário e montagem. Elas verificam a recusa de publicação
+  antes da instalação de rede, a limpeza após a parada, a preservação de
+  objetos independentes, a retirada da lease após a confirmação da limpeza,
+  a retenção de lease diante de evidência ambígua e a repetição da poda.
 
 ### Evidência de fixture (cliente real em loopback)
 
@@ -1133,6 +1191,21 @@ somente loopback. Precisa de permissão de socket. Ele verifica origem/Host,
 rejeição de JSON ambíguo, sobrevivência a UTF-8 inválido e uma resposta posterior
 válida. Os testes de sessão exercitam tokens de geração, cancelamento, reconexão
 e classificação de resultados sem subprocessos de VPN.
+
+Semântica da porta 0 (VPT-23): `--demo-server 0` pede ao SO uma porta efêmera
+loopback; o processo filho liga o socket e só então imprime, em stdout, uma linha
+`vpnt demo: http://127.0.0.1:<porta vinculada>` derivada do endereço real
+vinculado (`Server::server_addr().to_ip()`), e esse endereço decide tanto o
+banner quanto a checagem de Host/Origin. As duas provas do teste `tests/preview.rs`
+ficam separadas: (1) prontidão — o filho imprime o banner, permanece vivo e é
+exercado pela fronteira HTTP (403/400/200) sobre a porta vinculada; (2) falha de
+bind — o filho recebe uma porta explícita mantida viva pela própria fixture, não
+imprime o banner, sai com status não-zero normal e reporta o erro de bind legível
+sob `LC_ALL=C`. A prova de falha é uma prova de falha limpa, não uma reprodução do
+erro histórico da janela de escolha de porta; nenhum recibo deste commit prova a
+causa exata de uma execução anterior. Porta explícita válida segue o mesmo fluxo
+(sem mudança de comportamento); a rejeição de número negativo, fora do u16 e
+argumentos não numéricos permanece.
 
 O CI em `.github/workflows/check.yml` repete os checks de macOS e do núcleo
 portável em Linux. Preparar o workflow e executar checks locais não equivale

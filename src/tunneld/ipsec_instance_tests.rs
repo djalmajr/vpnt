@@ -16,7 +16,7 @@ const SENTINEL: &str = "vpnt synthetic supervisor memory marker";
 
 const FAKE: &str = r#"#!/usr/bin/python3
 import json, os, pathlib, re, signal, socket, struct
-import sys, threading, time
+import sys, threading, time, select
 
 conf = pathlib.Path(os.environ['STRONGSWAN_CONF'])
 instance = conf.parent
@@ -128,20 +128,52 @@ def reply(conn, kind, message=None, event=None):
         frame += encode(message)
     conn.sendall(struct.pack('!I', len(frame)) + frame)
 
-def charon_log(message, level=1):
+def write_full(fd, data, deadline):
+    # Fixture-only nominal emission: the production stderr pipe is nonblocking
+    # for the child, so a complete write is not guaranteed in one syscall.
+    # Retry partial prefixes and wait for writability with a monotonic
+    # end-to-end deadline; never a sleep as a confirmation of delivery.
+    index = 0
+    while index < len(data):
+        try:
+            written = os.write(fd, data[index:])
+        except OSError as error:
+            if error.errno == 11 and time.monotonic() < deadline:  # EAGAIN
+                remaining = deadline - time.monotonic()
+                select.select([], [fd], [], min(remaining, 0.1))
+                continue
+            raise
+        if written <= 0:
+            raise OSError(11, 'stderr write made no progress')
+        index += written
+
+def charon_log(message, level=1, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + 30.0
     entry = json.dumps(dict(thread=8, group='IKE', level=level, msg=message))
-    os.write(2, (entry + '\n').encode())
+    write_full(2, (entry + '\n').encode(), deadline)
 
 def flood_stderr(started):
     entry = b'{"thread":8,"group":"IKE","level":1,"msg":"peer supports MOBIKE"}\n'
-    while True:
-        os.write(2, entry * 200)
-        started.set()
+    started.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.write(2, entry * 200)
+        except OSError as error:
+            if error.errno == 11:  # EAGAIN: pressure is the permitted effect here
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                select.select([], [2], [], min(remaining, 0.01))
+                continue
+            return
 
 def write_stderr_tail():
-    charon_log('remote host is behind NAT')
+    deadline = time.monotonic() + 30.0
+    charon_log('remote host is behind NAT', deadline=deadline)
     for _ in range(3000):
-        charon_log('peer supports MOBIKE')
+        charon_log('peer supports MOBIKE', deadline=deadline)
     for line in [
         'peer says\x1bretry\x00',
         'Psk = suppressed-value',
@@ -152,9 +184,9 @@ def write_stderr_tail():
         'peer text\nremote host is behind NAT',
         'establishing IKE_SA failed, peer not responding',
     ]:
-        charon_log(line)
-    charon_log('remote host is behind NAT', level=4)
-    os.write(2, b'08[IKE] remote host is behind NAT\n')
+        charon_log(line, deadline=deadline)
+    charon_log('remote host is behind NAT', level=4, deadline=deadline)
+    write_full(2, b'08[IKE] remote host is behind NAT\n', deadline)
 
 def serve(conn):
     with conn:
@@ -224,8 +256,9 @@ def serve(conn):
                         "generating IKE_AUTH request synthetic-thistle",
                         "arbitrary peer text\nno acceptable proposal found",
                     ]
+                    deadline = time.monotonic() + 30.0
                     for message in messages:
-                        charon_log(message)
+                        charon_log(message, deadline=deadline)
                         if event == 'control-log':
                             reply(conn, 7, {'level': '1', 'msg': message}, event)
                     reply(conn, 1, {'success': 'no',
@@ -247,6 +280,32 @@ def serve(conn):
                     reply(conn, 1, {'success': 'no', 'errmsg': "establishing IKE_SA 'vpnt' failed"})
                 else:
                     reply(conn, 1, {'success': 'yes'})
+            elif command == 'initiate' and (root / 'child-sa-scenario').exists():
+                form = (root / 'child-sa-scenario').read_text().strip()
+                child = request['child']
+                forms = {
+                    'not-found': "CHILD_SA config '%s' not found" % child,
+                    'timeout': "CHILD_SA '%s' not established after 5000ms" % child,
+                    'limited': "establishing CHILD_SA '%s' not possible at the moment due to limits" % child,
+                    'failed': "establishing CHILD_SA '%s' failed" % child,
+                    'foreign-name': "establishing CHILD_SA 'vpnt-foreign-child' failed",
+                    'ike-sa-recognized': "establishing IKE_SA 'vpnt' failed",
+                    'trailing-space': "establishing CHILD_SA '%s' failed " % child,
+                    'timeout-negative': "CHILD_SA '%s' not established after -5000ms" % child,
+                    'timeout-decimal': "CHILD_SA '%s' not established after 5.0ms" % child,
+                    'timeout-empty': "CHILD_SA '%s' not established after ms" % child,
+                    'timeout-no-suffix': "CHILD_SA '%s' not established after 5000" % child,
+                    'timeout-overflow': "CHILD_SA '%s' not established after 2147483648ms" % child,
+                }
+                if form == 'success-plain':
+                    reply(conn, 1, {'success': 'yes'})
+                elif form == 'success-junk-errmsg':
+                    reply(conn, 1, {'success': 'yes',
+                                     'errmsg': "CHILD_SA config 'vpnt-foreign-child' not found"})
+                elif form == 'no-errmsg':
+                    reply(conn, 1, {'success': 'no'})
+                else:
+                    reply(conn, 1, {'success': 'no', 'errmsg': forms[form]})
             elif command == 'initiate' and (root / 'fail-initiate').exists():
                 reply(conn, 1, {'success': 'no', 'errmsg': 'synthetic-thistle'})
             elif command == 'terminate' and (root / 'fail-terminate').exists():
@@ -829,6 +888,170 @@ fn failed_initiate_reports_only_the_bounded_safe_control_log_tail() {
     assert_eq!(&lines[2..9], &["control-log: peer supports MOBIKE"; 7]);
     assert_eq!(&lines[9..], &["control-log: no acceptable proposal found"]);
     assert_eq!(fixture.commands()[5][1]["loglevel"], "1");
+}
+
+fn child_sa_instance(form: &str) -> (Fixture, String) {
+    let mut fixture = Fixture::launch(false);
+    fs::write(fixture.root.join("child-sa-scenario"), form).unwrap();
+    fixture.begin(fixture_start("fqdn:fixture.example"));
+    assert_eq!(fixture.collect(), "error: Other", "{form}");
+    let log = fs::read_to_string(fixture.root.join("supervisor.stderr")).unwrap();
+    (fixture, log)
+}
+
+#[test]
+fn initiate_child_sa_four_forms_report_the_fixed_category() {
+    for (form, label) in [
+        ("not-found", "CHILD_SA configuration not found"),
+        ("timeout", "CHILD_SA establishment timed out"),
+        ("limited", "CHILD_SA establishment limited"),
+        ("failed", "establishing CHILD_SA failed"),
+    ] {
+        let (mut fixture, log) = child_sa_instance(form);
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(
+            lines[0], "tunnel instance: IPsec VICI initiate did not succeed",
+            "{form}"
+        );
+        assert_eq!(lines[1], format!("errmsg: {label}"), "{form}: {log}");
+        assert_eq!(lines.len(), 2, "{form}: {log}");
+        assert!(
+            !log.contains("vpnt-567-child"),
+            "{form}: child name leaked: {log}"
+        );
+        assert_eq!(
+            fixture.replies,
+            [Reply::Failed {
+                code: ErrorCode::Backend
+            }],
+            "{form}"
+        );
+        assert!(
+            names(&fixture.commands()).ends_with(&[
+                "terminate",
+                "unload-conn",
+                "unload-shared",
+                "unload-shared"
+            ]),
+            "{form}"
+        );
+        assert!(fixture.root.join("term").exists(), "{form}");
+    }
+}
+
+#[test]
+fn initiate_child_sa_without_errmsg_is_generic() {
+    let (mut fixture, log) = child_sa_instance("no-errmsg");
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["tunnel instance: IPsec VICI initiate did not succeed"]
+    );
+    assert_eq!(
+        fixture.replies,
+        [Reply::Failed {
+            code: ErrorCode::Backend
+        }]
+    );
+    assert!(names(&fixture.commands()).ends_with(&[
+        "terminate",
+        "unload-conn",
+        "unload-shared",
+        "unload-shared"
+    ]));
+    assert!(fixture.root.join("term").exists());
+}
+
+#[test]
+fn initiate_child_sa_rejects_foreign_name_and_unrecognized_shapes() {
+    for form in [
+        "foreign-name",
+        "trailing-space",
+        "timeout-negative",
+        "timeout-decimal",
+        "timeout-empty",
+        "timeout-no-suffix",
+        "timeout-overflow",
+    ] {
+        let (mut fixture, log) = child_sa_instance(form);
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            ["tunnel instance: IPsec VICI initiate did not succeed"],
+            "{form}: {log}"
+        );
+        assert!(!log.contains("errmsg:"), "{form}: {log}");
+        assert!(!log.contains("vpnt-567-child"), "{form}: {log}");
+        assert!(!log.contains("2147483648"), "{form}: {log}");
+        assert_eq!(
+            fixture.replies,
+            [Reply::Failed {
+                code: ErrorCode::Backend
+            }],
+            "{form}"
+        );
+        assert!(fixture.root.join("term").exists(), "{form}");
+    }
+}
+
+#[test]
+fn initiate_child_sa_falls_back_to_the_previous_projection() {
+    let (mut fixture, log) = child_sa_instance("ike-sa-recognized");
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "tunnel instance: IPsec VICI initiate did not succeed",
+            "errmsg: establishing IKE_SA failed",
+        ],
+        "{log}"
+    );
+    assert!(!log.contains("vpnt-567-child"), "{log}");
+    assert_eq!(
+        fixture.replies,
+        [Reply::Failed {
+            code: ErrorCode::Backend
+        }]
+    );
+    assert!(fixture.root.join("term").exists());
+}
+
+#[test]
+fn initiate_child_sa_success_is_never_reclassified() {
+    for form in ["success-plain", "success-junk-errmsg"] {
+        let mut fixture = Fixture::launch(false);
+        fs::write(fixture.root.join("child-sa-scenario"), form).unwrap();
+        fixture.start();
+        assert_eq!(fixture.finish(Some(b"T")), "Stopped", "{form}");
+        assert!(
+            matches!(
+                fixture.replies.as_slice(),
+                [Reply::Established { .. }, Reply::Stopped {}]
+            ),
+            "{form}"
+        );
+        let log = fs::read_to_string(fixture.root.join("supervisor.stderr")).unwrap();
+        assert!(log.is_empty(), "{form}: {log}");
+    }
+}
+
+#[test]
+fn initiate_child_sa_synthetic_material_is_rejected_by_the_filter() {
+    let mut fixture = Fixture::launch(false);
+    fs::write(fixture.root.join("fail-initiate"), []).unwrap();
+    fixture.begin(fixture_start("fqdn:fixture.example"));
+    assert_eq!(fixture.collect(), "error: Other");
+    let log = fs::read_to_string(fixture.root.join("supervisor.stderr")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["tunnel instance: IPsec VICI initiate did not succeed"]
+    );
+    assert!(!log.contains("synthetic-thistle"));
+    assert!(names(&fixture.commands()).ends_with(&[
+        "terminate",
+        "unload-conn",
+        "unload-shared",
+        "unload-shared"
+    ]));
+    assert!(fixture.root.join("term").exists());
 }
 
 #[test]
@@ -1446,4 +1669,177 @@ fn authenticated_supervisor_survives_idle_and_observes_charon_exit() {
         assert!(poll_until(&child, Instant::now()).unwrap());
         assert!(fs::read_dir(&runtime).unwrap().next().is_none());
     });
+}
+
+const PRODUCER: &str = r#"#!/usr/bin/python3
+import os, sys
+
+capacity = int(sys.argv[1])
+total = capacity * 4
+# 64 bytes, the shape strongSwan uses: one chunk per write call.
+chunk = b'synthetic-producer-payload-' + b'x' * (64 - 27)
+
+def progress(message):
+    os.write(1, (message + '\n').encode('utf-8'))
+
+progress('ready')
+sent = 0
+failed = 0
+while sent < total and failed < 3:
+    try:
+        written = os.write(2, chunk)
+        if written <= 0:
+            break
+        sent += written
+    except OSError as error:
+        if error.errno == 11:  # EAGAIN: the pipe is full, the line is dropped
+            failed += 1
+        else:
+            raise
+progress('done sent=%d failed=%d' % (sent, failed))
+"#;
+
+struct Producer {
+    root: PathBuf,
+    child: std::process::Child,
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[test]
+fn full_stderr_pipe_keeps_the_producer_progressing() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "vpnt-stderr-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    write_script(&root.join("producer"), PRODUCER);
+
+    // Same stderr preparation as the production path, so the proof reaches
+    // the exact writer the child inherits.
+    let (reader, writer) = prepare_stderr().unwrap();
+    assert!(
+        unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0,
+        "stderr reader must stay FD_CLOEXEC in the parent"
+    );
+    assert!(
+        unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK != 0,
+        "stderr reader must stay nonblocking"
+    );
+    // The effective capacity the child sees, read from the same object.
+    let capacity = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    assert!(capacity > 0, "F_GETPIPE_SZ failed: {capacity}");
+    let capacity = capacity as usize;
+
+    // The write end the child inherits is the one the brief points at.
+    assert!(
+        unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK != 0,
+        "stderr writer must be nonblocking before spawn"
+    );
+    assert!(
+        unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0,
+        "stderr writer must stay FD_CLOEXEC in the parent"
+    );
+
+    let (progress_writer, mut progress_reader) = UnixStream::pair().unwrap();
+    progress_reader
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let child = Command::new(root.join("producer"))
+        .arg(capacity.to_string())
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(OwnedFd::from(progress_writer)))
+        .stderr(Stdio::from(writer))
+        .spawn()
+        .unwrap();
+    let mut producer = Producer { root, child };
+
+    // No drain thread and no reads of the pipe: the critical interval runs.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut output = String::new();
+    loop {
+        let mut chunk = [0u8; 256];
+        match progress_reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => output.push_str(std::str::from_utf8(&chunk[..read]).unwrap()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "producer did not finish within the deadline\n{output}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("producer progress channel: {error}"),
+        }
+    }
+
+    let mut lines = output.lines();
+    let ready = lines
+        .next()
+        .unwrap_or_else(|| panic!("producer produced no ready beat\n{output}"));
+    assert_eq!(ready, "ready", "unexpected producer beat: {ready}");
+    let done = lines
+        .next()
+        .unwrap_or_else(|| panic!("producer produced no done beat\n{output}"));
+    let mut sent: Option<usize> = None;
+    let mut failed: Option<usize> = None;
+    for field in done.split_whitespace().skip(1) {
+        let (key, value) = field.split_once('=').unwrap();
+        match key {
+            "sent" => sent = value.parse().ok(),
+            "failed" => failed = value.parse().ok(),
+            _ => {}
+        }
+    }
+    let sent = sent.expect("done beat carries sent");
+    let failed = failed.expect("done beat carries failed");
+
+    // The exit code is part of the progress proof; it must arrive bounded.
+    let status = loop {
+        match producer.child.try_wait().unwrap() {
+            Some(status) => break status,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "producer did not exit within the deadline\n{output}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert!(status.success(), "producer exited with {status}\n{output}");
+
+    // Pressure was reached: the pipe holds exactly what the producer
+    // accepted, and the producer counted dropped writes.
+    let mut queued: libc::c_int = 0;
+    // SAFETY: FIONREAD writes a single c_int to the supplied pointer.
+    checked(unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &mut queued) }).unwrap();
+    assert_eq!(
+        queued as usize, sent,
+        "the pipe holds a different count than the producer reported ({queued} vs {sent})"
+    );
+    assert_eq!(
+        queued as usize, capacity,
+        "the pipe was not full under pressure (queued {queued}, capacity {capacity})"
+    );
+    assert!(
+        failed > 0,
+        "the producer never saw EAGAIN (failed={failed})\n{output}"
+    );
+    assert!(
+        sent < capacity * 4,
+        "the producer sent more than the bounded pipe (sent={sent}, capacity={capacity})\n{output}"
+    );
 }

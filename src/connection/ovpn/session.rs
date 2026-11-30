@@ -1011,6 +1011,11 @@ fn drive_with_approval(
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
+    // A refused signature is terminal for this session: a remaining request
+    // must not reach the signer, announce a second approval or start another
+    // approval. The flag lives here, in the one driver loop of the session,
+    // and a new connection starts with it clear.
+    let mut signature_refused = false;
     // A failed write means openvpn is gone; its last lines are still worth
     // reading, so writes never end the loop, only the end of the stream does.
     let _ = send(control, management::VERSION).and_then(|()| send(control, management::STATE_ON));
@@ -1086,6 +1091,10 @@ fn drive_with_approval(
                 Ok(der) => management::certificate(&der),
                 Err(error) => refuse(progress, error),
             }),
+            Event::Sign { .. } | Event::UnreadableSign if signature_refused => {
+                // Repeat the termination request while still reading shutdown events.
+                Some(management::TERMINATE.to_owned())
+            }
             Event::Sign { data, algorithm } => Some(match request(algorithm.as_deref(), &data) {
                 Ok(padding) => {
                     // A HOLD may arrive before the restart state. The token is
@@ -1101,12 +1110,21 @@ fn drive_with_approval(
                     approval_pending.store(false, Ordering::Release);
                     match signature {
                         Ok(signature) => management::signature(&signature),
-                        Err(error) => refuse(progress, error),
+                        Err(error) => {
+                            signature_refused = true;
+                            refuse(progress, error)
+                        }
                     }
                 }
-                Err(error) => refuse(progress, error),
+                Err(error) => {
+                    signature_refused = true;
+                    refuse(progress, error)
+                }
             }),
-            Event::UnreadableSign => Some(refuse(progress, SignError::Unsupported)),
+            Event::UnreadableSign => {
+                signature_refused = true;
+                Some(refuse(progress, SignError::Unsupported))
+            }
             Event::State(state) => {
                 if state.reason.is_some() {
                     *lock(reason) = state.reason;

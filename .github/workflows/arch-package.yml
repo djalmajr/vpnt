@@ -2,7 +2,11 @@ name: Arch package
 
 # Builds the Linux package with packaging/arch/build.sh in an Arch container and
 # keeps it as an artifact, so the package is built in CI rather than on a
-# developer machine. Runs on demand and when the packaging changes.
+# developer machine. A manual workflow_dispatch builds the artifact on
+# demand; a pull request on the packaging paths builds it only when the
+# request is a ready release PR from this repository (base main, head
+# release/*, draft false). A push to main builds nothing: the release PR is
+# the last gate.
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +15,7 @@ on:
         required: false
         type: string
   pull_request:
+    types: [opened, synchronize, ready_for_review, converted_to_draft, reopened]
     paths:
       - packaging/**
       - Cargo.toml
@@ -22,8 +27,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: arch-package-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   arch-package:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
@@ -55,6 +69,7 @@ jobs:
             openvpn libsecret iproute2 systemd xdg-utils strongswan ppp
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:

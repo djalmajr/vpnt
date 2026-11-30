@@ -138,6 +138,81 @@ if ! grep -q -F -- '/usr/sbin/pppd' "$BUILD/Makefile"; then
   exit 2
 fi
 sed -i "s|/usr/sbin/pppd|$T/fake-pppd|g" "$BUILD/Makefile"
+# VPT-38 B: instrument the fixture build copy only, never the prepared tree.
+# The client reports a ready interface synthetically and marks the real STATE_UP
+# transition right after the assignment, with a local, address-free file in
+# VPNT_FAKE_PPPD_DIR — but only when the case's environment opts in (the two
+# state-up cases). With no opt-in, the previous real interface-read behavior
+# applies, so the 17 existing cases behave exactly as before. Kept out of the
+# production sources and out of any release artifact.
+python3 -I - "$BUILD" <<'PY'
+import sys
+build = sys.argv[1]
+tunnel = build + "/src/tunnel.c"
+io = build + "/src/io.c"
+
+stub = (
+    "\t/* VPT-38 B fixture: synthetic, controlled observation of a\n"
+    "\t   ready interface, only when the fixture opts in. True only\n"
+    "\t   once the client has obtained an approved local address (the\n"
+    "\t   same gate sem_if_config posts on) and only when the case\n"
+    "\t   environment opts in; otherwise the previous real interface\n"
+    "\t   read (getifaddrs) applies unchanged. */\n"
+    "\tif (getenv(\"VPNT_FIXTURE_STATE_UP\") != NULL &&\n"
+    "\t    tunnel->ipv4.ip_addr.s_addr != 0)\n"
+    "\t\treturn 1;\n"
+)
+anchor = "int ppp_interface_is_up(struct tunnel *tunnel)\n{\n"
+src = open(tunnel).read()
+if src.count(anchor) != 1:
+    print("tunnel.c anchor not found or ambiguous: %r" % anchor, file=sys.stderr)
+    sys.exit(1)
+src = src.replace(anchor, anchor + stub)
+src = src.replace("#include <string.h>\n", "#include <string.h>\n#include <stdlib.h>\n", 1)
+open(tunnel, "w").write(src)
+
+marker = (
+    "\t\t\t/* VPT-38 B fixture: mark the real STATE_UP transition\n"
+    "\t\t\t   immediately after the assignment, only in the opted-in\n"
+    "\t\t\t   cases. Local, address-free; the oracle polls this file in\n"
+    "\t\t\t   VPNT_FAKE_PPPD_DIR. */\n"
+    "\t\t\t{\n"
+    "\t\t\t\tconst char *dir = getenv(\"VPNT_FAKE_PPPD_DIR\");\n"
+    "\t\t\t\tif (getenv(\"VPNT_FIXTURE_STATE_UP\") != NULL && dir != NULL && dir[0] != '\\0') {\n"
+    "\t\t\t\t\tchar path[PATH_MAX];\n"
+    "\t\t\t\t\tint fd;\n"
+    "\t\t\t\t\tsnprintf(path, sizeof(path), \"%s/state-up\", dir);\n"
+    "\t\t\t\t\tfd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
+    "\t\t\t\t\tif (fd >= 0) {\n"
+    "\t\t\t\t\t\t(void)write(fd, \"up\\n\", 3);\n"
+    "\t\t\t\t\t\tclose(fd);\n"
+    "\t\t\t\t\t} else {\n"
+    "\t\t\t\t\t\tlog_error(\"state-up marker: %s: %s\\n\", path, strerror(errno));\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t}\n"
+    "\t\t\t}\n"
+)
+anchor = "\t\t\ttunnel->state = STATE_UP;\n"
+src = open(io).read()
+if src.count(anchor) != 1:
+    print("io.c anchor not found or ambiguous: %r" % anchor, file=sys.stderr)
+    sys.exit(1)
+src = src.replace(anchor, anchor + marker)
+src = src.replace("#include <string.h>\n", "#include <string.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <fcntl.h>\n", 1)
+open(io, "w").write(src)
+PY
+if [ "$?" -ne 0 ]; then
+  echo "BLOCKED: could not instrument the fixture build" >&2
+  exit 2
+fi
+if ! grep -q -F -- 'VPT-38 B fixture' "$BUILD/src/tunnel.c"; then
+  echo "BLOCKED: state-up stub did not land in tunnel.c" >&2
+  exit 2
+fi
+if ! grep -q -F -- 'VPT-38 B fixture' "$BUILD/src/io.c"; then
+  echo "BLOCKED: state-up marker did not land in io.c" >&2
+  exit 2
+fi
 touch "$BUILD/src/tunnel.c"
 if ! make -s -C "$BUILD" openfortivpn > "$T/make.log" 2>&1; then
   echo "BLOCKED: the private copy did not build" >&2
@@ -165,6 +240,7 @@ if [ "$rc" -ne 0 ]; then
   exit 1
 fi
 echo "PASS behaviour: the real client delivers, refuses and configures pppd as required"
+echo "PASS state-up oracle: the real client reaches STATE_UP and the policy stays active afterwards"
 
 # Structural wiring check (it reads the sources; it does not run the client):
 # in ssl_read() the policy check must come before the pool_push() that hands a

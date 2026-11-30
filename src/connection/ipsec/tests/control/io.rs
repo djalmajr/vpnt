@@ -51,17 +51,36 @@ fn registry_failure_still_requests_producer_retirement_and_retains_the_claim() {
 #[test]
 fn deadline_during_initiate_returns_while_the_producer_is_alive_and_cleanup_has_its_own_budget() {
     let (mut control, harness, observation, registry) = setup("hold-initiate", false);
-    let started = Instant::now();
-    assert_eq!(
-        control.start(creds(), started + Duration::from_millis(150), token()),
-        Err(Error::Timeout)
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (result, finished) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let result = control.start(creds(), deadline, token());
+            (result, Instant::now())
+        });
+        harness.wait_for("initiate");
+        worker.join().unwrap()
+    });
+    assert_eq!(result, Err(Error::Timeout));
+    assert!(
+        finished >= deadline,
+        "Initiate timed out before the caller's deadline: finished {finished:?}, deadline {deadline:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_millis(800),
-        "lifecycle deadline was extended"
+        finished < deadline + Duration::from_millis(650),
+        "Initiate timed out after the allowed margin: finished {finished:?}, deadline {deadline:?}"
     );
     assert!(!harness.process.lock().unwrap().exited());
-    assert_eq!(harness.audit().len(), 6);
+    assert_eq!(
+        harness.audit(),
+        [
+            "version",
+            "stats",
+            "load-conn",
+            "load-shared",
+            "load-shared",
+            "initiate"
+        ]
+    );
     assert_eq!(control.cleanup(until()), Ok(false));
     assert!(harness.audit().iter().any(|s| s == "terminate"));
     settle(&mut control, &harness, &observation, &registry);

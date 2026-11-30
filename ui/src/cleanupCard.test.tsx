@@ -143,3 +143,170 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     expect(log).toContain(`${t("state.dropped")} · ${t("step.routes")}`);
   });
 }
+
+const fixtures = {
+  profile: {
+    id: "fixture",
+    name: "Fixture",
+    kind: "ipsec" as const,
+    gateway: "vpn.example.test",
+    username: "fixture",
+    networks: [],
+    port: 500,
+    certificate: "",
+    probeHost: "192.0.2.1",
+    probePort: 8443,
+    probeMethod: "tcp" as const,
+  },
+};
+
+const linuxFailure = (code: string, step: "routes" | "tunnel" = "routes") => ({
+  code,
+  step,
+});
+
+for (const locale of ["pt-BR", "en-US"] as const) {
+  const renderLinux = (vpn: VpnView, otherConnectedName?: string) =>
+    renderToStaticMarkup(
+      createElement(VpnCard, {
+        vpn,
+        t: (key, values) => translate(locale, key, values),
+        run: async () => true,
+        navigate: () => {},
+        secrets: () => {},
+        otherConnectedName,
+        dismiss: () => {},
+      }),
+    );
+  const escaped = (value: string) =>
+    value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/'/g, "&#x27;");
+  const droppedCard = (code: string, cleaning = false): VpnView => ({
+    profile: { ...fixtures.profile },
+    state: "dropped",
+    cleaning,
+    cleanupVerifying: false,
+    hasPassword: true,
+    hasPsk: true,
+    log: [],
+    failure: linuxFailure(code),
+  });
+
+  test(`${locale} dropped policy_reapproval_required: replaces the generic reason with the command line`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const html = renderLinux(droppedCard("policy_reapproval_required"));
+    expect(html).toContain(escaped(t("reaprovalHint")));
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.routes") }));
+    expect(html).not.toContain(t("droppedHint"));
+    expect(html).toMatch(/<code>[^<]*<\/code>/);
+    // The command shows the placeholder only — never the profile's data.
+    expect(html).toContain(escaped(t("reaprovalCommand")));
+    expect(html).toContain("&lt;id&gt;");
+    expect(html).toContain(
+      locale === "pt-BR" ? "&lt;faixa&gt;" : "&lt;range&gt;",
+    );
+    expect(html).not.toContain("vpn.example.test");
+    // Cleanup blocks the action exactly like any other dropped notice.
+    const cleaning = renderLinux(
+      droppedCard("policy_reapproval_required", true),
+    );
+    expect(cleaning).toContain(t("cleanupHint"));
+  });
+
+  test(`${locale} dropped fortinet_local_address_denied: specific reason only`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const html = renderLinux(droppedCard("fortinet_local_address_denied"));
+    expect(html).toContain(t("addressDeniedHint"));
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.routes") }));
+    expect(html).not.toContain(t("droppedHint"));
+    expect(html).not.toContain(t("reaprovalHint"));
+  });
+
+  test(`${locale} dropped tunnel_lease_present: generic without a connected identity`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const html = renderLinux(droppedCard("tunnel_lease_present"));
+    expect(html).toContain(t("leaseHint"));
+    expect(html).not.toContain(t("leaseConnectedHint", { name: "Fixture" }));
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.routes") }));
+  });
+
+  test(`${locale} dropped tunnel_lease_present: names the one identified other VPN`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const name = "Alpha VPN";
+    const html = renderLinux(droppedCard("tunnel_lease_present"), name);
+    expect(html).toContain(t("leaseConnectedHint", { name }));
+    expect(html).not.toContain(t("leaseHint"));
+    // The name arrives as plain text through React's escaping.
+    const hostile = "<img src=x onerror=alert(1)>";
+    const hostileHtml = renderLinux(
+      droppedCard("tunnel_lease_present"),
+      hostile,
+    );
+    expect(hostileHtml).not.toContain(hostile);
+    expect(hostileHtml).toContain("&lt;img src=x onerror=alert(1)&gt;");
+  });
+
+  test(`${locale} dropped fortinet_route_conflict: specific reason only`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const html = renderLinux(droppedCard("fortinet_route_conflict"));
+    expect(html).toContain(t("routeConflictHint"));
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.routes") }));
+    expect(html).not.toContain(t("droppedHint"));
+  });
+
+  test(`${locale}: previous states keep the previous notice for unknown or unrelated codes`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const backendFailure = renderLinux(droppedCard("backend_failure"));
+    expect(backendFailure).toContain(
+      t("failedAtHint", { step: t("step.routes") }),
+    );
+    expect(backendFailure).not.toContain(t("leaseHint"));
+    const unrelated = renderLinux(droppedCard("some_other_code"));
+    expect(unrelated).toContain(t("failedAtHint", { step: t("step.routes") }));
+    const noFailure = renderLinux({
+      profile: { ...fixtures.profile },
+      state: "dropped",
+      cleaning: false,
+      cleanupVerifying: false,
+      hasPassword: true,
+      hasPsk: true,
+      log: [],
+    });
+    expect(noFailure).toContain(t("droppedHint"));
+  });
+
+  test(`${locale}: the four Linux notices keep the dismiss control, the primary action and a secondary`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const codes = [
+      "policy_reapproval_required",
+      "fortinet_local_address_denied",
+      "tunnel_lease_present",
+      "fortinet_route_conflict",
+    ] as const;
+    for (const code of codes) {
+      const html = renderLinux(droppedCard(code));
+      expect(html).toMatch(
+        /class="icon-button notice-dismiss" aria-label="[^"]+"/,
+      );
+      expect(html).toMatch(/<button[^>]*class="primary"/);
+      // Actions stay the two existing ones: no control suggests the app applies the policy.
+      const actions = html.split('class="actions"').slice(1)[0] ?? "";
+      expect(actions.match(/<button/g) ?? []).toHaveLength(2);
+      expect(actions).toContain(t("reconnect"));
+      expect(actions).toContain(t("viewLog"));
+    }
+  });
+
+  test(`${locale}: cleaning still blocks the action for a Linux notice`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const html = renderLinux(droppedCard("tunnel_lease_present", true));
+    expect(html).toContain(t("cleanupHint"));
+    expect(html).toMatch(
+      /class="primary"[^>]*aria-disabled="true" aria-describedby="cleanup-fixture"/,
+    );
+    expect(html).not.toMatch(/class="primary" disabled=""/);
+  });
+}

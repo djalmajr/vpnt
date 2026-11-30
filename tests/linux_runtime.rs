@@ -182,6 +182,85 @@ fn runtime_protocol_lock_and_admin_round_trip() {
 }
 
 #[test]
+fn runtime_disconnect_accepts_first_generation_and_rejects_replay() {
+    use vpnt::session::ConnectionState;
+    let fixture = Fixture::new();
+    // The engine seeds its slots from the store at startup, so the profile
+    // must be saved before the runtime starts.
+    assert!(matches!(
+        run_admin(
+            &fixture,
+            serde_json::json!({"type":"save_profile","profile":profile()})
+        ),
+        Message::Accepted { .. }
+    ));
+    let (mut process, mut stream) = fixture.start("runtime");
+    // One reader for the whole sequence: a fresh BufReader per read would
+    // discard the frames the peer already read into the buffer.
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    protocol::write_request(
+        &mut stream,
+        &Request {
+            id: "disconnect-first".into(),
+            command: RequestCommand::Disconnect {
+                id: "first".into(),
+                generation: 1,
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        protocol::read_message(&mut reader).unwrap().unwrap(),
+        Message::Accepted { id } if id == "disconnect-first"
+    ));
+    assert!(matches!(
+        protocol::read_message(&mut reader).unwrap().unwrap(),
+        Message::Changed { profile_id, generation, state, .. }
+            if profile_id == "first" && generation == 1 && state == ConnectionState::Off
+    ));
+    // The same generation must be refused now that the slot advanced past it:
+    // any bare parse-error check would prove nothing, so the operation id
+    // is asserted against the rejection that came back.
+    protocol::write_request(
+        &mut stream,
+        &Request {
+            id: "disconnect-replay".into(),
+            command: RequestCommand::Disconnect {
+                id: "first".into(),
+                generation: 1,
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        protocol::read_message(&mut reader).unwrap().unwrap(),
+        Message::Failed { id, error }
+            if id == "disconnect-replay" && error == protocol::ErrorCode::InvalidRequest
+    ));
+    // The rejected replay must leave the slot unchanged.
+    protocol::write_request(
+        &mut stream,
+        &Request {
+            id: "verify-after".into(),
+            command: RequestCommand::Snapshot {},
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        protocol::read_message(&mut reader).unwrap().unwrap(),
+        Message::Snapshot { id, connections, .. }
+            if id == "verify-after"
+                && connections.len() == 1
+                && connections[0].id == "first"
+                && connections[0].generation == 1
+                && connections[0].state == ConnectionState::Off
+    ));
+    drop(reader);
+    drop(stream);
+    assert!(process.wait().success());
+}
+
+#[test]
 fn runtime_refuses_symlinked_lock_without_touching_target() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
@@ -336,7 +415,10 @@ from pathlib import Path
 allowed={'PATH','LANG','LC_ALL','HOME','USER','LOGNAME','XDG_DATA_HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'}
 expected={'USER':'fixture-user','LOGNAME':'fixture-log','XDG_CONFIG_HOME':'/fixture/config','XDG_CACHE_HOME':'/fixture/cache','XDG_RUNTIME_DIR':'/fixture/runtime','DBUS_SESSION_BUS_ADDRESS':'unix:path=/fixture/bus'}
 ok=set(os.environ).issubset(allowed) and all(os.environ.get(k)==v for k,v in expected.items()) and os.environ.get('VPNT_MUST_NOT_REACH_HELPER') is None and os.environ.get('LANG')=='C' and os.environ.get('LC_ALL')=='C' and os.environ.get('PATH')=='/usr/bin:/bin:/usr/sbin:/sbin' and os.environ.get('HOME')==os.environ.get('XDG_DATA_HOME') and sys.argv[1] == 'helper' and sys.argv[2] in ('runtime','admin')
-Path(os.environ['XDG_DATA_HOME'], 'fake-'+sys.argv[2]).write_text('ok' if ok else 'bad')
+marker = Path(os.environ['XDG_DATA_HOME'], 'fake-'+sys.argv[2])
+pending = marker.with_suffix('.tmp')
+pending.write_text('ok' if ok else 'bad')
+pending.replace(marker)
 while os.read(0,1024): pass
 "##).unwrap();
     use std::os::unix::fs::PermissionsExt;

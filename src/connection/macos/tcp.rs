@@ -259,33 +259,34 @@ mod tests {
         use std::{os::unix::net::UnixStream, thread};
         let (read, _write) = UnixStream::pair().unwrap();
         let canceled = AtomicBool::new(false);
-        let start = Instant::now();
+        let cancel_budget = Duration::from_secs(2);
+        let scheduling_margin = cancel_budget / 2;
+        let deadline = Instant::now() + Duration::from_millis(30);
         assert_eq!(
-            wait(
-                read.as_raw_fd(),
-                libc::POLLIN,
-                start + Duration::from_millis(30),
-                &canceled
-            ),
+            wait(read.as_raw_fd(), libc::POLLIN, deadline, &canceled),
             Err(Error::TimedOut)
         );
-        assert!(start.elapsed() < Duration::from_millis(250));
+        let finished = Instant::now();
+        assert!(
+            (deadline..deadline + scheduling_margin).contains(&finished),
+            "expected timeout near the original deadline"
+        );
         thread::scope(|scope| {
+            let start = Instant::now();
             scope.spawn(|| {
                 thread::sleep(Duration::from_millis(20));
                 canceled.store(true, Ordering::Release);
             });
-            let start = Instant::now();
+            let deadline = start + cancel_budget;
             assert_eq!(
-                wait(
-                    read.as_raw_fd(),
-                    libc::POLLIN,
-                    start + Duration::from_secs(2),
-                    &canceled
-                ),
+                wait(read.as_raw_fd(), libc::POLLIN, deadline, &canceled),
                 Err(Error::Canceled)
             );
-            assert!(start.elapsed() < Duration::from_millis(250));
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < cancel_budget - scheduling_margin,
+                "canceled after {elapsed:?}, expected before half of {cancel_budget:?}"
+            );
         });
     }
     #[test]

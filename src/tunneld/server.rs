@@ -29,12 +29,19 @@ use std::{
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_REPLY_TIMEOUT: Duration = Duration::from_millis(100);
+const RECOVERY_RECHECK_WINDOW: Duration = Duration::from_millis(50);
 const SESSION_IDLE_MS: libc::c_int = 24 * 60 * 60 * 1000;
 const MAX_PER_UID: usize = 2;
 const MAX_CONNECTIONS: usize = 8;
 const LISTEN_FD: RawFd = 3;
 const RECONCILE_MIN: Duration = Duration::from_secs(1);
 const RECONCILE_MAX: Duration = Duration::from_secs(8);
+
+enum StartupRecoveryWait {
+    Ready,
+    Deadline,
+    PeerClosed,
+}
 
 struct Server {
     connections: Mutex<Connections>,
@@ -69,17 +76,44 @@ impl StartupRecovery {
         self.completed.notify_all();
     }
 
-    fn wait_until_ready(&self, deadline: Instant) -> bool {
-        let completed_at = self.completed_at.lock().expect("startup recovery");
-        let (completed_at, _) = self
-            .completed
-            .wait_timeout_while(
-                completed_at,
-                deadline.saturating_duration_since(Instant::now()),
-                |completed| completed.is_none(),
-            )
-            .expect("startup recovery");
-        completed_at.is_some_and(|completed| completed < deadline)
+    /// Wait for startup recovery to complete, the deadline to expire, or the
+    /// peer to close. The Condvar stays as the immediate recovery wake-up;
+    /// the poll below only reads close indicators and never consumes data.
+    fn wait_until_ready_or_closed(
+        &self,
+        deadline: Instant,
+        stream: &UnixStream,
+    ) -> StartupRecoveryWait {
+        let mut completed = self.completed_at.lock().expect("startup recovery");
+        loop {
+            let mut peer = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLRDHUP,
+                revents: 0,
+            };
+            // SAFETY: poll updates one initialized descriptor owned by stream.
+            let ready = unsafe { libc::poll(&mut peer, 1, 0) };
+            // Queued bytes do not mean the peer closed; do not consume input.
+            if ready > 0
+                && peer.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL)
+                    != 0
+            {
+                return StartupRecoveryWait::PeerClosed;
+            }
+            if completed.is_some_and(|completed| completed < deadline) {
+                return StartupRecoveryWait::Ready;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return StartupRecoveryWait::Deadline;
+            }
+            let wait = remaining.min(RECOVERY_RECHECK_WINDOW);
+            let (guard, _) = self
+                .completed
+                .wait_timeout_while(completed, wait, |completed| completed.is_none())
+                .expect("startup recovery");
+            completed = guard;
+        }
     }
 }
 
@@ -137,7 +171,7 @@ impl Server {
                 let (launcher, cleanup, recovered) = worker;
                 reconcile(
                     &recovered,
-                    || launcher.recover_with(Some(&cleanup)),
+                    || launcher.recover_and_prune(Some(&cleanup)),
                     || cleanup.republish(),
                     |delay| {
                         thread::sleep(delay);
@@ -312,11 +346,19 @@ fn serve(
         }
         Err(error) => return Err(error),
     };
-    if !recovered.wait_until_ready(prepare_deadline) {
-        eprintln!("vpnt-tunneld: admission ended: startup recovery still running");
-        // The prepare budget has expired. Give only the terminal reply a
-        // short write budget so the peer can still receive the typed error.
-        return decoder.reject(ErrorCode::Busy, Instant::now() + RECOVERY_REPLY_TIMEOUT);
+    match recovered.wait_until_ready_or_closed(prepare_deadline, &stream) {
+        StartupRecoveryWait::Ready => {}
+        StartupRecoveryWait::PeerClosed => {
+            // The peer left during the wait: release the slot through the
+            // drop path and never attempt the terminal reply.
+            return Ok(());
+        }
+        StartupRecoveryWait::Deadline => {
+            eprintln!("vpnt-tunneld: admission ended: startup recovery still running");
+            // The prepare budget has expired. Give only the terminal reply a
+            // short write budget so the peer can still receive the typed error.
+            return decoder.reject(ErrorCode::Busy, Instant::now() + RECOVERY_REPLY_TIMEOUT);
+        }
     }
     let read_policy = || {
         let directory = policy.open()?;
@@ -1023,7 +1065,7 @@ where
     let recovered = StartupRecovery::new(false);
     reconcile(
         &recovered,
-        || launcher.recover_with(Some(cleanup)),
+        || launcher.recover_and_prune(Some(cleanup)),
         || cleanup.republish(),
         |_| false,
     );
@@ -1277,6 +1319,60 @@ mod policy_dialogue_tests {
             }
         ));
         assert!(started.elapsed() >= FRAME_TIMEOUT);
+    }
+
+    #[test]
+    fn startup_recovery_checks_when_it_finished_and_whether_the_peer_is_live() {
+        let (client, stream) = UnixStream::pair().unwrap();
+        let recovery = StartupRecovery::new(false);
+        let deadline = Instant::now() - Duration::from_millis(100);
+        *recovery.completed_at.lock().unwrap() = Some(deadline - Duration::from_millis(1));
+        assert!(matches!(
+            recovery.wait_until_ready_or_closed(deadline, &stream),
+            StartupRecoveryWait::Ready
+        ));
+        // Publish closure to the peer even if a concurrent test is spawning a child.
+        client.shutdown(Shutdown::Both).unwrap();
+        drop(client);
+        assert!(matches!(
+            recovery.wait_until_ready_or_closed(deadline, &stream),
+            StartupRecoveryWait::PeerClosed
+        ));
+    }
+
+    #[test]
+    fn startup_recovery_peer_close_releases_slot_before_the_deadline() {
+        for version in [VERSION, CLEANUP_VERSION] {
+            let server = Arc::new(Server {
+                recovered: Arc::new(StartupRecovery::new(false)),
+                ..Server::default()
+            });
+            let (mut client, worker) = open_dialogue(&server, version);
+            send_recovery_offer(&mut client);
+            // The server consumed the Prepare and is parked in the recovery
+            // wait: no reply arrives within a short window.
+            assert!(matches!(
+                receive_by(&client, Instant::now() + Duration::from_millis(100)),
+                Err(FrameError::Io(io::ErrorKind::TimedOut))
+            ));
+            let started = Instant::now();
+            drop(client);
+            worker.join().unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < FRAME_TIMEOUT - Duration::from_secs(1),
+                "v{version}: slot was not released at close ({elapsed:?})"
+            );
+            assert!(
+                server
+                    .connections
+                    .lock()
+                    .expect("connection slots")
+                    .active
+                    .is_empty(),
+                "v{version}: slot leaked after close"
+            );
+        }
     }
 
     #[test]

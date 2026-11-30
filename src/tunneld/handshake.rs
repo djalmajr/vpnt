@@ -958,8 +958,16 @@ impl AuthenticatedChannel {
     /// Send one application datagram to the authenticated peer. An error
     /// closes the channel.
     pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.send_until(bytes, Instant::now() + PHASE_TIMEOUT)
+    }
+
+    /// Like `send`, with an absolute deadline for the application phase. The
+    /// transport gets the earlier of the deadline and the phase ceiling. An
+    /// error closes the channel.
+    pub(super) fn send_until(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
         let transport = self.transport.take().ok_or(io::ErrorKind::NotConnected)?;
-        transport.send(bytes, Instant::now() + PHASE_TIMEOUT)?;
+        let window = deadline.min(Instant::now() + PHASE_TIMEOUT);
+        transport.send(bytes, window)?;
         self.transport = Some(transport);
         Ok(())
     }

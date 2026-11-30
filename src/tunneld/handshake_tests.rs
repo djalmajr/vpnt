@@ -939,6 +939,94 @@ fn handshake_send_respects_phase_deadline_when_peer_does_not_read() {
 }
 
 #[test]
+fn authenticated_send_respects_a_shorter_deadline_and_closes_the_channel() {
+    let fixture = Fixture::new();
+    let writer = fixture.publish(ids(), PHASE_TIMEOUT).unwrap();
+    let mut instance = child(&fixture, "no-read", false, std::process::id());
+    let transport = accept_fixture(&writer);
+    let (message, sender) = transport.receive(Instant::now() + PHASE_TIMEOUT).unwrap();
+    assert_eq!(message, b"ready");
+    assert_eq!(sender, instance.0.id() as libc::pid_t);
+
+    let mut channel = AuthenticatedChannel {
+        transport: Some(transport),
+        invocation: INVOCATION.to_owned(),
+    };
+    let frame = Frame::WriterChallenge {
+        challenge_i: challenge().unwrap(),
+        challenge_w: challenge().unwrap(),
+    };
+    let bytes = serde_json::to_vec(&frame).unwrap();
+
+    // A send with room in the queue succeeds inside the window: the send path
+    // is live, so the blocked proof below is not a broken harness.
+    let window = Duration::from_millis(500);
+    let start = Instant::now();
+    channel.send_until(&bytes, start + window).unwrap();
+    assert!(start.elapsed() < window);
+
+    // Fill the queue so the send blocks: the same fixture contract as the
+    // phase-ceiling control above.
+    let capacity = (2 * MAX_FRAME) as libc::c_int;
+    let socket_fd = channel.readable_fd().unwrap().as_raw_fd();
+    // SAFETY: setsockopt reads the supplied integer.
+    unsafe {
+        syscall_result(libc::setsockopt(
+            socket_fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            ptr::from_ref(&capacity).cast(),
+            size_of::<libc::c_int>() as _,
+        ))
+        .unwrap();
+    }
+    let fill = [0_u8; MAX_FRAME];
+    let full = (0..1024).any(|_| {
+        // SAFETY: send reads the supplied buffer. DONTWAIT makes the fill
+        // bounded even if the test socket settings change.
+        let count = unsafe {
+            libc::send(
+                socket_fd,
+                fill.as_ptr().cast(),
+                fill.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        match count {
+            -1 => {
+                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                true
+            }
+            count => {
+                assert_eq!(count as usize, fill.len());
+                false
+            }
+        }
+    });
+    assert!(full, "fixture failed to fill the connected socket queue");
+
+    // The send reports TimedOut by the short deadline, before the phase ceiling.
+    let start = Instant::now();
+    let deadline = start + window;
+    let error = channel.send_until(&bytes, deadline).unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(elapsed >= window, "{elapsed:?}");
+    assert!(elapsed < window + Duration::from_millis(500), "{elapsed:?}");
+    assert!(elapsed < PHASE_TIMEOUT, "{elapsed:?}");
+
+    // An error closes the channel: a later send refuses the transport.
+    assert_eq!(
+        channel.send(b"after close").unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+
+    // EOF on the fixture's stdin lets it close the socket and exit.
+    drop(instance.0.stdin.take().expect("fixture stdin pipe"));
+    assert!(instance.0.wait().unwrap().success());
+}
+
+#[test]
 fn writer_rejects_a_client_outside_the_attested_instance() {
     let fixture = Fixture::new();
     let writer = fixture.publish(ids(), PHASE_TIMEOUT).unwrap();

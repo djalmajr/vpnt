@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::Write,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -35,7 +35,7 @@ struct Line {
 }
 
 impl StderrSink {
-    const fn new(label: &'static str) -> Self {
+    pub(crate) const fn new(label: &'static str) -> Self {
         Self {
             label,
             queue: Mutex::new(Queue::Pending),
@@ -43,9 +43,14 @@ impl StderrSink {
         }
     }
 
-    fn record_with<W: Write>(&self, text: String, writer: impl FnOnce() -> W + Send + 'static) {
-        let Ok(mut queue) = self.queue.try_lock() else {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+    /// Create the queue and its writer during startup, before handling requests.
+    /// Serialize preparation with producers without waiting for the writer.
+    /// A spawn failure disables the sink.
+    pub(crate) fn prepare<W: Write + Send + 'static>(
+        &self,
+        writer: impl FnOnce() -> W + Send + 'static,
+    ) {
+        let Ok(mut queue) = self.queue.lock() else {
             return;
         };
         if matches!(*queue, Queue::Pending) {
@@ -61,6 +66,17 @@ impl StderrSink {
                 Queue::Disabled
             };
         }
+    }
+
+    /// Offers one line to the prepared sink. Never blocks the caller and
+    /// never creates anything: no queue allocation, no thread spawn, no join.
+    /// A line that cannot be admitted is lost; when a prepare is still
+    /// possible the loss is counted so a later admitted line reports it.
+    fn record_line(&self, text: String) {
+        let Ok(mut queue) = self.queue.try_lock() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         if let Queue::Active(sender) = &*queue {
             // Attach the count to the next admitted line, behind older entries.
             let dropped = self.dropped.swap(0, Ordering::Relaxed);
@@ -72,13 +88,22 @@ impl StderrSink {
                 }
                 Err(TrySendError::Disconnected(_)) => *queue = Queue::Disabled,
             }
+        } else if matches!(*queue, Queue::Pending) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+impl StderrSink {
+    pub(crate) fn is_prepared(&self) -> bool {
+        matches!(*self.queue.lock().unwrap(), Queue::Active(_))
     }
 }
 
 impl Sink for &StderrSink {
     fn record(&mut self, line: String) {
-        self.record_with(line, io::stderr);
+        self.record_line(line);
     }
 }
 
@@ -106,6 +131,57 @@ impl<W: Write + Send> Sink for Memory<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::sync::Arc;
+
+    /// Holds the queue lock while a producer tries to record and a prepare
+    /// waits: the producer must return and count the miss, the prepare must
+    /// complete after the lock is released, and the queue must go Active.
+    /// The writer is an inert sink: nothing here reads the written line.
+    #[test]
+    fn prepare_waits_for_a_held_lock_and_keeps_the_producer_nonblocking() {
+        const DEADLINE: Duration = Duration::from_secs(3);
+        let sink = Arc::new(StderrSink::new("vpnt-helper"));
+        let guard = sink.queue.lock().unwrap();
+        let (starting, started) = mpsc::channel();
+        let (prepared, preparation) = mpsc::channel();
+        let prepare = thread::spawn({
+            let sink = Arc::clone(&sink);
+            move || {
+                starting.send(()).unwrap();
+                sink.prepare(io::sink);
+                let _ = prepared.send(());
+            }
+        });
+        started.recv_timeout(DEADLINE).unwrap();
+        let (done, completion) = mpsc::channel();
+        let producer = thread::spawn({
+            let sink = Arc::clone(&sink);
+            move || {
+                sink.record_line("event".into());
+                let _ = done.send(());
+            }
+        });
+        let result = completion.recv_timeout(DEADLINE);
+        let while_locked = preparation.recv_timeout(Duration::from_millis(250));
+        drop(guard);
+        assert!(
+            result.is_ok(),
+            "producer blocked while the queue lock was held"
+        );
+        producer.join().unwrap();
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+        assert!(
+            matches!(while_locked, Err(RecvTimeoutError::Timeout)),
+            "prepare returned while the queue lock was held"
+        );
+        preparation.recv_timeout(DEADLINE).unwrap();
+        prepare.join().unwrap();
+        assert!(
+            sink.is_prepared(),
+            "queue must be active once the lock is released"
+        );
+    }
     use std::{
         sync::mpsc::{self, RecvTimeoutError, Sender},
         time::Duration,
@@ -144,17 +220,16 @@ mod tests {
         let (entered, started) = mpsc::channel();
         let (unblock, release) = mpsc::channel();
         let (output, lines) = mpsc::channel();
-        sink.record_with("first".into(), || BlockedWriter {
+        sink.prepare(|| BlockedWriter {
             entered: Some(entered),
             release,
             output,
         });
+        sink.record_line("first".into());
         started.recv_timeout(DEADLINE).unwrap();
 
         let enqueue = |line| {
-            sink.record_with(line, || -> BlockedWriter {
-                panic!("a second writer was started")
-            });
+            sink.record_line(line);
         };
         thread::scope(|scope| {
             let (done, completion) = mpsc::channel();
@@ -179,7 +254,7 @@ mod tests {
                 format!("{index}\n").as_bytes()
             );
         }
-        enqueue("after".into());
+        sink.record_line("after".into());
         assert_eq!(
             lines.recv_timeout(DEADLINE).unwrap(),
             format!("vpnt-helper: diagnostics: dropped={}\n", EVENTS - CAPACITY).as_bytes()
@@ -190,5 +265,36 @@ mod tests {
             lines.recv_timeout(DEADLINE),
             Err(RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn record_before_prepare_does_not_initialize_and_only_the_prepared_event_reaches() {
+        const DEADLINE: Duration = Duration::from_secs(1);
+        let sink = StderrSink::new("vpnt-helper");
+        sink.record_line("before".into());
+        assert!(matches!(*sink.queue.lock().unwrap(), Queue::Pending));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
+
+        let (entered, started) = mpsc::channel();
+        let (unblock, release) = mpsc::channel();
+        let (output, lines) = mpsc::channel();
+        sink.prepare(|| BlockedWriter {
+            entered: Some(entered),
+            release,
+            output,
+        });
+        // A repeated prepare must not recreate the writer.
+        sink.prepare(|| -> BlockedWriter { panic!("a second writer was started") });
+        sink.record_line("after".into());
+        started.recv_timeout(DEADLINE).unwrap();
+
+        unblock.send(()).unwrap();
+
+        assert_eq!(
+            lines.recv_timeout(DEADLINE).unwrap(),
+            b"vpnt-helper: diagnostics: dropped=1\n"
+        );
+        assert_eq!(lines.recv_timeout(DEADLINE).unwrap(), b"after\n");
+        drop(sink);
     }
 }

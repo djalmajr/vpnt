@@ -214,6 +214,10 @@ impl<S: SecretStore> Broker<S> {
             _ => "outdated",
         };
         if initial {
+            // The new, complete, compatible initial snapshot is the fresh
+            // proof of the VPN/cleanup state: a missing quit proof is cleared
+            // here only, after the version, generation and states checks.
+            self.quit_needs_snapshot = false;
             if let Some(retry) = &mut self.retry {
                 retry.ready();
             }
