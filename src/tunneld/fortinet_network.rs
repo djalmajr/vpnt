@@ -878,6 +878,13 @@ impl FortinetNetwork {
                         .is_none_or(|src| src == receipt.egress.prefsrc);
                 continue;
             }
+            // A route pointing at an unresolved next-hop object names no
+            // address in the inventory: an empty list, or one expanded only
+            // for some other field, proves nothing about the hop. Refuse the
+            // reference rather than widen the kernel probe.
+            if existing.nhid.is_some() {
+                return Err(invalid("Fortinet next-hop inventory is indeterminate"));
+            }
             // So are the next hops and sources of every other route.
             if existing
                 .named_addresses()?
@@ -2563,7 +2570,6 @@ mod tests {
             ("scope", json!("global")),
             ("scope", Value::Null),
             ("gateway", json!("192.0.2.1")),
-            ("nhid", json!(7)),
             ("nexthops", json!([{"dev": "eth-lan"}])),
             ("via", json!({"family": "inet6", "host": "fe80::1"})),
             ("encap", json!({"type": "mpls"})),
@@ -3333,6 +3339,92 @@ mod tests {
             );
             assert_no_network_effects(&fixture);
         }
+    }
+
+    /// A disjoint specific route that points at an unresolved next-hop object
+    /// names no explicit address: previously the scope comparison passed on an
+    /// empty list. With nhid the inventory is indeterminate and must refuse.
+    #[test]
+    fn a_specific_route_with_an_unresolved_next_hop_is_refused_before_any_effect() {
+        let next_hop_only = json!({
+            "dst": "10.30.0.0/24", "dev": "eth-other", "type": "unicast", "table": "main",
+            "protocol": "static", "scope": "global", "flags": ["onlink"], "nhid": 7
+        });
+        let fixed = "Fortinet next-hop inventory is indeterminate";
+
+        // Plan: the refusal precedes the receipt and any write.
+        let fixture = Fixture::new();
+        fixture
+            .kernel
+            .lock()
+            .unwrap()
+            .foreign
+            .push(next_hop_only.clone());
+        let error = fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &fixture.grant())
+            .unwrap_err();
+        assert_eq!(error.to_string(), fixed);
+        assert!(!fixture.directory.join(RECEIPT).exists());
+        assert!(fixture.writes().is_empty());
+
+        // Apply: refused before any route or DNS effect is published.
+        let fixture = Fixture::new();
+        let mut receipt = fixture.plan();
+        up(&fixture);
+        fixture
+            .kernel
+            .lock()
+            .unwrap()
+            .foreign
+            .push(next_hop_only.clone());
+        let approved = entry(&["10.20.0.0/15"], &[], &["corp.example"]);
+        let delivered = ready(&[("10.20.0.0", 16)], &["10.20.1.53"]);
+        let error = apply(&fixture, &mut receipt, &delivered, &approved).unwrap_err();
+        assert_eq!(error.to_string(), fixed);
+        assert_no_network_effects(&fixture);
+
+        // The same inventory found later in the configuration is refused too.
+        let fixture = Fixture::new();
+        let mut receipt = fixture.plan();
+        up(&fixture);
+        fixture.kernel.lock().unwrap().foreign_on_add = Some(next_hop_only);
+        let approved = entry(&["10.20.0.0/15"], &[], &[]);
+        let error = apply(
+            &fixture,
+            &mut receipt,
+            &ready(&[("10.20.0.0", 16)], &[]),
+            &approved,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), fixed);
+        assert!(!receipt.confirmed);
+        let saved = Receipt::load(&fixture.directory, &fixture.guard()).unwrap();
+        assert_eq!((saved.routes_intended, saved.confirmed), (1, false));
+        let kernel = fixture.kernel.lock().unwrap();
+        assert!(kernel.routes.is_empty());
+        assert!(kernel.dns.is_empty() && kernel.domains.is_empty());
+
+        // Control: the same shape without nhid and with an explicit valid
+        // gateway follows through and is confirmed.
+        let mut control = json!({
+            "dst": "10.30.0.0/24", "dev": "eth-other", "type": "unicast", "table": "main",
+            "protocol": "static", "scope": "global", "flags": ["onlink"]
+        });
+        control["gateway"] = json!("192.0.2.5");
+        let fixture = Fixture::new();
+        fixture.kernel.lock().unwrap().foreign.push(control);
+        let mut receipt = fixture.plan();
+        up(&fixture);
+        let approved = entry(&["10.20.0.0/15"], &[], &[]);
+        let result = apply(
+            &fixture,
+            &mut receipt,
+            &ready(&[("10.20.0.0", 16)], &[]),
+            &approved,
+        );
+        result.unwrap();
+        assert_applied(&fixture, &receipt, "10.20.0.0/16");
     }
 
     #[test]
