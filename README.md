@@ -3,12 +3,17 @@
 Ícone de bandeja (tray) para ligar, desligar e acompanhar VPNs no macOS, no
 Windows e no Linux, com a mesma interface nos três.
 
-> Protótipo visual aprovado. A interface bilíngue e o runtime estão preparados
-> em um pacote de desenvolvimento local. O Installer concluiu a instalação dos
-> arquivos e o aplicativo já reconhece o componente instalado. A persistência
-> das preferências foi verificada; abertura no login, notificações e VPN real
-> permanecem pendentes. Windows e
-> Linux ficam para depois. Consulte o checkpoint atual em `VALIDATION.md`.
+> No macOS, conexão testada com gateways reais: IPsec IKEv2, SSL da Fortinet e
+> OpenVPN com token PKCS#11, inclusive os três ligados ao mesmo tempo pelo app
+> no canal `prd` (25/11/2026). O aplicativo foi lançado na versão 0.1.0, e a
+> abertura no login e a entrega de notificações seguem sem aceite completo. No
+> Linux, IPsec IKEv2 e SSL da Fortinet pelo serviço `vpnt-tunneld` e OpenVPN
+> pelo helper de rede, com pacote para Arch e aceite real registrado em
+> 27–28/11/2026; a vigilância do roteamento durante a sessão e a limpeza com
+> prova de parada têm evidência de fixtures e namespace isolado e ainda
+> dependem de aceite manual. Windows: não iniciado. O estado de cada camada,
+> com a evidência nativa, simulada, de fixture e a validação com gateways
+> reais, está em [`VALIDATION.md`](VALIDATION.md).
 
 ## Proposta
 

@@ -356,7 +356,10 @@ vpnt tunnel-policy <profile-id> [--dns-server <ipv4>]... \
   aprovação anterior.
 - `--dns-server` vale só para o Fortinet; uma entrada IPsec exige listas de DNS
   vazias. No Fortinet, o DNS por link é publicado quando a política tem
-  domínios e um servidor alcançável pelas rotas aceitas.
+  domínios e um servidor alcançável pelas rotas aceitas, e só depois de o
+  `vpnt-tunneld` confirmar no systemd-resolved que a rota padrão de DNS está
+  desligada no link; uma leitura falha ou ambígua interrompe a publicação e
+  mantém a intenção de limpeza para o teardown (VPT-36).
 - Um gateway IPsec com IPv4 literal ganha a identidade IKE `ipv4:`, aceita só
   quando corresponde a um endereço de transporte da mesma entrada.
 - Uma entrada Fortinet precisa de `fortinet_local_cidr`. Entradas antigas sem o
@@ -415,6 +418,32 @@ Charon e VICI falsos, openfortivpn e pppd falsos e efeitos de rede simulados
 cobrem conexão, sonda ligada à geração, prazo de confirmação,
 `CleanupUnconfirmed`, recuperação depois de queda do escritor (fase
 `PreparingNetwork`) e limpeza.
+
+- A fixture do `initiate` espera o par VICI observar o pedido antes de conferir
+  a sequência, e cobre o vencimento durante o `Initiate` e o orçamento de tempo
+  separado da chamada de limpeza (fixture; #102).
+- O slot de Prepare pendente libera-se quando o cliente fecha durante a
+  recuperação de partida, com o prazo original preservado e a recuperação
+  compartilhada concluindo à parte; o par de sockets Unix exerce as duas
+  versões do protocolo com `shutdown` explícito, e o cliente seguinte passa
+  pela admissão normal (fixture; #107).
+- O inventário de rotas do Fortinet com next hop não resolvido é recusado antes
+  dos efeitos; a mesma prova vale no planejamento, na aplicação e na
+  confirmação, a confirmação falha faz o rollback dos recursos da tentativa, e
+  o gateway explícito continua aceito no caso suportado (fixture; #109).
+- O `Disconnect` percorre o binário de runtime do Linux com perfil sintético:
+  aceitação correlacionada, snapshot `Off` resultante e rejeição do replay da
+  mesma geração; prova o contrato de resposta do runtime — o clique no cartão e
+  o teardown de uma VPN conectada ainda pedem checagem ao vivo (fixture; #111).
+- O supervisor lê o stderr privado do charon sem bloquear: fluxo ocupado descarta
+  o excedente em vez de parar a instância, erros conhecidos de `initiate` mapeiam
+  categorias fixas de falha, e texto desconhecido ou hostil cai na categoria
+  genérica sem que nenhuma linha bruta do peer chegue ao app (unidade e fixture;
+  #112).
+- O destino de diagnósticos prepara-se antes do primeiro evento para que o
+  broker e o motor de conexão não descartem diagnóstico precoce durante a
+  partida das filas; as fixtures cobrem a disputa pelo destino e as duas
+  partidas (fixture; #114).
 
 ### Evidência de propriedade IPsec e limpeza de geração (inerte)
 
@@ -520,7 +549,9 @@ Appliance, quase todo na negociação LCP/IPCP do `pppd`.
   leitura de rotas IPv6 no enlace continua pontual. A evidência é de fixtures
   e namespace isolado; uma sessão de VPN real com tráfego marcado ainda depende
   de aceite manual.
-- Follow-ups no Cinzel: VPT-34 a VPT-43.
+- Os follow-ups VPT-34 a VPT-44 estão concluídos: VPT-34 e VPT-40 a VPT-43
+  entraram na `main` depois da 0.1.0 e antes da base desta release, e VPT-35 a
+  VPT-39 e VPT-44 compõem a 0.2.0.
 
 ## Checkpoint atual — 14/11/2026
 
@@ -2720,6 +2751,11 @@ Separar as evidências deste comando:
 Os testes não criam interfaces, rotas, SAs ou registros no `configd`. O comando
 pode precisar sair do sandbox para sockets, ICMP e o serviço nativo. Isso é
 execução como usuário comum; não instala componentes nem se torna root.
+
+- A fixture da espera TCP do Darwin confere o prazo que efetivamente passa à
+  espera do kernel, admite o atraso de agendamento do runner e exige que um
+  cancelamento em voo retorne antes da metade do orçamento de dois segundos
+  (fixture; #105).
 
 ## Retenção PPP e protocolo de ADD
 
