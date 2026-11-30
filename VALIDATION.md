@@ -12,6 +12,32 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 
+## PRs de release
+
+Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
+`v<X.Y.Z>` marca o commit de merge na `main`. Djalma define quais cartões
+entram na versão e autoriza explicitamente o merge e a tag. Use merge
+manual no PR da release para a `main`.
+
+Os PRs usam lint, tipagem e testes focados nos caminhos alterados. A CI
+reserva a matriz completa, os oráculos nativos por host e os gates de
+runtime para o PR de release pronto para revisão e para o push na
+`main`. Cada execução valida o SHA do head correspondente. A geração
+automática do pacote Arch segue esses gatilhos quando os caminhos de
+empacotamento mudam. O workflow também gera artefatos sob demanda.
+
+Abra o PR de release para a `main` em draft enquanto as issues entram.
+Volte para draft durante mudanças de escopo. Para retirar uma issue já
+integrada, faça um PR de revert para o branch de release. Execute o E2E
+manual do app instalado quando o PR ficar pronto e a cada head novo nessa
+fase. Registre o resultado com o SHA do head. Nos lotes pesados locais,
+registre também a árvore testada. O recibo só é reaproveitável após o
+merge se a árvore resultante for igual à que passou no lote.
+
+Depois do merge, repita o roteiro de VPN real no commit da `main` antes
+do deploy. Faça os dois aceites em ambiente autorizado. Se encontrar uma
+falha, integre a correção por PR na release e valide o conjunto atualizado.
+
 ## Código do app
 
 Na raiz do repositório, após instalar as dependências da UI:
