@@ -400,6 +400,30 @@ cobrem conexão, sonda ligada à geração, prazo de confirmação,
 `CleanupUnconfirmed`, recuperação depois de queda do escritor (fase
 `PreparingNetwork`) e limpeza.
 
+### Evidência de propriedade IPsec e limpeza de geração (inerte)
+
+- Publicação de evidência IPsec (`witness.json`) após `select_routes` aceito e
+  antes de readquirir `NetworkGuard`; a evidência é construída e validada
+  uma vez, retida na tentativa antes da escrita e publicada em seguida.
+  A recusa da escrita impede os efeitos do estabelecimento. Após a parada
+  comprovada, o teardown usa a evidência retida. A confirmação da limpeza é
+  registrada no próprio recibo.
+- Cleanup XFRM de recibo pré-efeito sem VIP usa o VIP e os seletores da
+  evidência válida da mesma geração. O recibo durável posterior governa com
+  seus próprios dados. Recibos antigos sem evidência seguem o caminho
+  compatível. Se a recuperação depender da evidência, uma leitura inválida
+  ou contraditória preserva a lease.
+- Poda: nomes conhecidos `witness.json`/`witness.tmp` são removidos antes do
+  recibo elegível; falha parcial preserva o recibo; nomes desconhecidos são
+  ignorados; o caminho Fortinet mantém os predicados existentes.
+- Os testes de armazenamento e do cálculo de chaves cobrem publicação,
+  identidade de geração, seleção pela evidência e precedência do recibo
+  posterior. As fixtures do backend usam kernel simulado e namespaces
+  privados de usuário e montagem. Elas verificam a recusa de publicação
+  antes da instalação de rede, a limpeza após a parada, a preservação de
+  objetos independentes, a retirada da lease após a confirmação da limpeza,
+  a retenção de lease diante de evidência ambígua e a repetição da poda.
+
 ### Evidência de fixture (cliente real em loopback)
 
 - Pin TLS obrigatório; senha pelo fd 3 de uso único, pedida só depois do pin;
