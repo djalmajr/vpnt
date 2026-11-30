@@ -12,6 +12,40 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 
+## PRs de release
+
+Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
+`v<X.Y.Z>` marca o commit de merge na `main`. Djalma define quais cartões
+entram na versão e autoriza explicitamente o merge e a tag. Use merge
+manual no PR da release para a `main`.
+
+Os PRs usam lint, tipagem e testes focados nos caminhos alterados. Mudanças
+em testes executam os testes de integração afetados (apoio compartilhado roda
+todos), um módulo de teste incluído pelo pai roda o filtro do módulo pai, e
+Rust fora do mapa roda a suíte portátil da biblioteca. A CI
+reserva a matriz completa, os oráculos nativos por host e os gates de
+runtime para o PR de release pronto para revisão. Esse PR é o último
+gate: o push na `main` e a tag não rodam testes. Cada execução valida o
+SHA do head correspondente, e o merge na `main` exige que esse head
+contenha a `main` atual. Enquanto a `main` não tiver proteção de branch,
+confira com `git merge-base --is-ancestor origin/main <head>` antes do
+merge; se falhar, atualize o branch da release e espere a CI do head
+novo. A geração automática do pacote Arch segue o mesmo gatilho quando os
+caminhos de empacotamento mudam. O workflow também gera artefatos sob
+demanda.
+
+Abra o PR de release para a `main` em draft enquanto as issues entram.
+Volte para draft durante mudanças de escopo. Para retirar uma issue já
+integrada, faça um PR de revert para o branch de release. Execute o E2E
+manual do app instalado quando o PR ficar pronto e a cada head novo nessa
+fase. Registre o resultado com o SHA do head. Nos lotes pesados locais,
+registre também a árvore testada. O recibo só é reaproveitável após o
+merge se a árvore resultante for igual à que passou no lote.
+
+Depois do merge, repita o roteiro de VPN real no commit da `main` antes
+do deploy. Faça os dois aceites em ambiente autorizado. Se encontrar uma
+falha, integre a correção por PR na release e valide o conjunto atualizado.
+
 ## Código do app
 
 Na raiz do repositório, após instalar as dependências da UI:
@@ -322,7 +356,10 @@ vpnt tunnel-policy <profile-id> [--dns-server <ipv4>]... \
   aprovação anterior.
 - `--dns-server` vale só para o Fortinet; uma entrada IPsec exige listas de DNS
   vazias. No Fortinet, o DNS por link é publicado quando a política tem
-  domínios e um servidor alcançável pelas rotas aceitas.
+  domínios e um servidor alcançável pelas rotas aceitas, e só depois de o
+  `vpnt-tunneld` confirmar no systemd-resolved que a rota padrão de DNS está
+  desligada no link; uma leitura falha ou ambígua interrompe a publicação e
+  mantém a intenção de limpeza para o teardown (VPT-36).
 - Um gateway IPsec com IPv4 literal ganha a identidade IKE `ipv4:`, aceita só
   quando corresponde a um endereço de transporte da mesma entrada.
 - Uma entrada Fortinet precisa de `fortinet_local_cidr`. Entradas antigas sem o
@@ -349,6 +386,22 @@ tudo. Exige `unshare` sem privilégio e o módulo `xfrm_interface` carregado. Se
 `VPNT_TEST_NETNS=1`, o caso sai sem tocar o kernel. A CI o roda com o opt-in
 desde este PR.
 
+Os controles `isolated_ipsec_marked_path_positive_control` e
+`isolated_ipsec_route_removal_reaction` usam a mesma fixture de namespace.
+O primeiro exige seleção IPv4 pelo enlace XFRM em duas faixas protegidas,
+com a classe zero e uma classe marcada, e revalida a saída física da classe
+marcada através de um gateway da fixture. O segundo parte de uma prova
+válida em uma saída direta, retira uma rota do próprio
+recibo, exige que o observador indique a mudança, chama a revalidação e
+comprova que a limpeza preserva a interface de transporte.
+
+O teste de retirada chama o observador, a prova e a limpeza diretamente.
+Os testes do diálogo e do worker exercitam a decisão de encerrar uma sessão
+com processos e leituras de fixture. O observador acompanha eventos de link,
+endereço e roteamento IPv4 e next hop. A verificação de rotas IPv6 no enlace
+é uma leitura pontual. Os controles nativos rodam sem enviar tráfego. O
+Fortinet e o PPP têm evidência de fixtures nas camadas abaixo.
+
 **[PASS, verificação nativa isolada, 21/11/2026]** O
 `systemd-analyze verify --instance=0123456789abcdef0123456789abcdef` passou
 nos dois templates do #53 em `fb6a66cc5003858f33c9ecb993c3f06c72f33191`.
@@ -365,6 +418,56 @@ Charon e VICI falsos, openfortivpn e pppd falsos e efeitos de rede simulados
 cobrem conexão, sonda ligada à geração, prazo de confirmação,
 `CleanupUnconfirmed`, recuperação depois de queda do escritor (fase
 `PreparingNetwork`) e limpeza.
+
+- A fixture do `initiate` espera o par VICI observar o pedido antes de conferir
+  a sequência, e cobre o vencimento durante o `Initiate` e o orçamento de tempo
+  separado da chamada de limpeza (fixture; #102).
+- O slot de Prepare pendente libera-se quando o cliente fecha durante a
+  recuperação de partida, com o prazo original preservado e a recuperação
+  compartilhada concluindo à parte; o par de sockets Unix exerce as duas
+  versões do protocolo com `shutdown` explícito, e o cliente seguinte passa
+  pela admissão normal (fixture; #107).
+- O inventário de rotas do Fortinet com next hop não resolvido é recusado antes
+  dos efeitos; a mesma prova vale no planejamento, na aplicação e na
+  confirmação, a confirmação falha faz o rollback dos recursos da tentativa, e
+  o gateway explícito continua aceito no caso suportado (fixture; #109).
+- O `Disconnect` percorre o binário de runtime do Linux com perfil sintético:
+  aceitação correlacionada, snapshot `Off` resultante e rejeição do replay da
+  mesma geração; prova o contrato de resposta do runtime — o clique no cartão e
+  o teardown de uma VPN conectada ainda pedem checagem ao vivo (fixture; #111).
+- O supervisor lê o stderr privado do charon sem bloquear: fluxo ocupado descarta
+  o excedente em vez de parar a instância, erros conhecidos de `initiate` mapeiam
+  categorias fixas de falha, e texto desconhecido ou hostil cai na categoria
+  genérica sem que nenhuma linha bruta do peer chegue ao app (unidade e fixture;
+  #112).
+- O destino de diagnósticos prepara-se antes do primeiro evento para que o
+  broker e o motor de conexão não descartem diagnóstico precoce durante a
+  partida das filas; as fixtures cobrem a disputa pelo destino e as duas
+  partidas (fixture; #114).
+
+### Evidência de propriedade IPsec e limpeza de geração (inerte)
+
+- Publicação de evidência IPsec (`witness.json`) após `select_routes` aceito e
+  antes de readquirir `NetworkGuard`; a evidência é construída e validada
+  uma vez, retida na tentativa antes da escrita e publicada em seguida.
+  A recusa da escrita impede os efeitos do estabelecimento. Após a parada
+  comprovada, o teardown usa a evidência retida. A confirmação da limpeza é
+  registrada no próprio recibo.
+- Cleanup XFRM de recibo pré-efeito sem VIP usa o VIP e os seletores da
+  evidência válida da mesma geração. O recibo durável posterior governa com
+  seus próprios dados. Recibos antigos sem evidência seguem o caminho
+  compatível. Se a recuperação depender da evidência, uma leitura inválida
+  ou contraditória preserva a lease.
+- Poda: nomes conhecidos `witness.json`/`witness.tmp` são removidos antes do
+  recibo elegível; falha parcial preserva o recibo; nomes desconhecidos são
+  ignorados; o caminho Fortinet mantém os predicados existentes.
+- Os testes de armazenamento e do cálculo de chaves cobrem publicação,
+  identidade de geração, seleção pela evidência e precedência do recibo
+  posterior. As fixtures do backend usam kernel simulado e namespaces
+  privados de usuário e montagem. Elas verificam a recusa de publicação
+  antes da instalação de rede, a limpeza após a parada, a preservação de
+  objetos independentes, a retirada da lease após a confirmação da limpeza,
+  a retenção de lease diante de evidência ambígua e a repetição da poda.
 
 ### Evidência de fixture (cliente real em loopback)
 
@@ -439,10 +542,16 @@ Appliance, quase todo na negociação LCP/IPCP do `pppd`.
   DHCP hostil, pode cobrir parte de uma rota aprovada, e esse trecho sai pela
   rede local (TunnelCrack LocalNet). O journal registra só a contagem de rotas
   parcialmente cobertas.
-- A conferência vale no estabelecimento. Mudanças posteriores nas tabelas de
-  terceiros e tráfego já marcado por firewall do host não são observados
-  durante a sessão (VPT-44).
-- Follow-ups no Cinzel: VPT-34 a VPT-44.
+- A conferência vale durante a sessão, no IPsec e no Fortinet: o observador
+  acompanha link, endereço, roteamento IPv4 e next hop, a prova cobre cada
+  classe de marca alcançável pelas regras admitidas, e uma mudança
+  incompatível com o escopo aprovado encerra o túnel com limpeza (VPT-44). A
+  leitura de rotas IPv6 no enlace continua pontual. A evidência é de fixtures
+  e namespace isolado; uma sessão de VPN real com tráfego marcado ainda depende
+  de aceite manual.
+- Os follow-ups VPT-34 a VPT-44 estão concluídos: VPT-34 e VPT-40 a VPT-43
+  entraram na `main` depois da 0.1.0 e antes da base desta release, e VPT-35 a
+  VPT-39 e VPT-44 compõem a 0.2.0.
 
 ## Checkpoint atual — 14/11/2026
 
@@ -1113,6 +1222,21 @@ somente loopback. Precisa de permissão de socket. Ele verifica origem/Host,
 rejeição de JSON ambíguo, sobrevivência a UTF-8 inválido e uma resposta posterior
 válida. Os testes de sessão exercitam tokens de geração, cancelamento, reconexão
 e classificação de resultados sem subprocessos de VPN.
+
+Semântica da porta 0 (VPT-23): `--demo-server 0` pede ao SO uma porta efêmera
+loopback; o processo filho liga o socket e só então imprime, em stdout, uma linha
+`vpnt demo: http://127.0.0.1:<porta vinculada>` derivada do endereço real
+vinculado (`Server::server_addr().to_ip()`), e esse endereço decide tanto o
+banner quanto a checagem de Host/Origin. As duas provas do teste `tests/preview.rs`
+ficam separadas: (1) prontidão — o filho imprime o banner, permanece vivo e é
+exercado pela fronteira HTTP (403/400/200) sobre a porta vinculada; (2) falha de
+bind — o filho recebe uma porta explícita mantida viva pela própria fixture, não
+imprime o banner, sai com status não-zero normal e reporta o erro de bind legível
+sob `LC_ALL=C`. A prova de falha é uma prova de falha limpa, não uma reprodução do
+erro histórico da janela de escolha de porta; nenhum recibo deste commit prova a
+causa exata de uma execução anterior. Porta explícita válida segue o mesmo fluxo
+(sem mudança de comportamento); a rejeição de número negativo, fora do u16 e
+argumentos não numéricos permanece.
 
 O CI em `.github/workflows/check.yml` repete os checks de macOS e do núcleo
 portável em Linux. Preparar o workflow e executar checks locais não equivale
@@ -2627,6 +2751,11 @@ Separar as evidências deste comando:
 Os testes não criam interfaces, rotas, SAs ou registros no `configd`. O comando
 pode precisar sair do sandbox para sockets, ICMP e o serviço nativo. Isso é
 execução como usuário comum; não instala componentes nem se torna root.
+
+- A fixture da espera TCP do Darwin confere o prazo que efetivamente passa à
+  espera do kernel, admite o atraso de agendamento do runner e exige que um
+  cancelamento em voo retorne antes da metade do orçamento de dois segundos
+  (fixture; #105).
 
 ## Retenção PPP e protocolo de ADD
 

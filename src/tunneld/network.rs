@@ -1,4 +1,15 @@
 //! Journaled Linux XFRM effects serialized by the shared network writer lock.
+#[path = "network/mark_partition.rs"]
+mod mark_partition;
+#[path = "network/marked_route_proof.rs"]
+mod marked_route_proof;
+#[path = "network/route_probe_destinations.rs"]
+mod route_probe_destinations;
+#[path = "network/route_proof_inventory.rs"]
+mod route_proof_inventory;
+#[path = "network/route_proof_plan.rs"]
+mod route_proof_plan;
+use super::observer::{DrainOutcome, Observer};
 use super::protocol::{CidrV4, Generation, ProbeBinding};
 use crate::netlease::NetworkGuard;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -20,17 +31,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The private IPsec ownership evidence for cleanup. The admission path
+// publishes it; the cleanup and recovery paths consume it under the guard.
+#[path = "network/witness.rs"]
+pub(super) mod witness;
+
 pub(super) const RECEIPT: &str = "network.json";
+pub(super) const MAX_IPSEC_ROUTES: usize = 64;
 const MAX_REQID: u16 = 0x3fff;
 // iproute2 defaults to RTPROT_BOOT for the explicit routes added by netd.
 const PROTOCOL: &str = "boot";
 const MAX_OUTPUT: usize = 1024 * 1024;
+// A positive round may be repeated at most this many times within the one
+// absolute deadline the establishment wait started: the retry does not grant
+// a fresh deadline.
+pub(super) const MAX_CONFIRMATION_ATTEMPTS: usize = 3;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Egress {
     dev: String,
@@ -39,7 +60,7 @@ struct Egress {
     ifindex: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
     generation: String,
@@ -114,6 +135,10 @@ impl Receipt {
 
     fn name(&self) -> String {
         format!("vpnti{}", self.reqid)
+    }
+
+    pub(super) fn vip(&self) -> Option<Ipv4Addr> {
+        self.vip
     }
 
     fn marker(&self) -> String {
@@ -406,9 +431,30 @@ struct XfrmPolicyKey<'a> {
     policy_type: Option<&'a str>,
 }
 
-fn xfrm_policy_keys<'a>(text: &'a str, receipt: &Receipt) -> io::Result<Vec<XfrmPolicyKey<'a>>> {
-    let Some(vip) = receipt.vip else {
-        return Ok(Vec::new());
+/// Keys whose selectors the plan already admitted. A validated witness may
+/// only narrow the gate, never widen it; the identity and kernel checks stay
+/// with the receipt.
+fn xfrm_policy_keys<'a>(
+    text: &'a str,
+    receipt: &Receipt,
+    evidence: Option<&witness::Witness>,
+) -> io::Result<Vec<XfrmPolicyKey<'a>>> {
+    // The gate is formed in this exact precedence:
+    //
+    // 1. The durable receipt governs alone whenever it carries effect
+    //    signals: it is the later intact record and the witness is never
+    //    consulted for it. Its routes are already the accepted selection,
+    //    so it is never widened or narrowed by the evidence.
+    // 2. A pre-effect plan without a VIP takes the VIP and the already
+    //    validated selectors from the evidence of the same generation: the
+    //    accepted selection narrows the gate, never widens it. The VIP is
+    //    never copied into the receipt from the evidence.
+    // 3. No usable proof: the early return stays. A receipt without a VIP
+    //    and without evidence is the compatible path and deletes nothing.
+    let (vip, selectors) = match (receipt.vip, evidence) {
+        (Some(vip), _) => (vip, receipt.routes.clone()),
+        (None, Some(witness)) => (witness.vip(), witness.selectors().to_vec()),
+        (None, None) => return Ok(Vec::new()),
     };
     let vip = (u32::from(vip), 32);
     let mut lines = text.lines().filter(|line| !line.is_empty()).peekable();
@@ -455,8 +501,8 @@ fn xfrm_policy_keys<'a>(text: &'a str, receipt: &Receipt) -> io::Result<Vec<Xfrm
         if mark.unwrap_or_default() != (0, 0) || templates != 1 || !owned_template {
             continue;
         }
-        let selectors: Vec<_> = header.split_ascii_whitespace().collect();
-        let (src, dst) = match selectors.as_slice() {
+        let header_fields: Vec<_> = header.split_ascii_whitespace().collect();
+        let (src, dst) = match header_fields.as_slice() {
             ["src", src, "dst", dst] => (*src, *dst),
             ["src", src, "dst", dst, "uid", uid] if uid.parse::<u32>().is_ok() => (*src, *dst),
             _ => continue,
@@ -464,8 +510,7 @@ fn xfrm_policy_keys<'a>(text: &'a str, receipt: &Receipt) -> io::Result<Vec<Xfrm
         let (Ok(src), Ok(dst)) = (prefix(src), prefix(dst)) else {
             continue;
         };
-        if !receipt
-            .routes
+        if !selectors
             .iter()
             .map(route_key)
             .any(|route| (src == vip && dst == route) || (dst == vip && src == route))
@@ -703,6 +748,7 @@ fn rule_word(value: &Value) -> Option<u32> {
 pub(super) struct PolicyInventory {
     rules: Vec<Value>,
     additional_tables: BTreeMap<String, Vec<Value>>,
+    marked_rules: Vec<(u32, u32)>,
 }
 
 impl PolicyInventory {
@@ -714,6 +760,14 @@ impl PolicyInventory {
         }
         Ok(())
     }
+
+    /// The (mask, value) pairs of the admitted marked rules, in admission
+    /// order. Lookup and terminal rules alike; the projection deliberately
+    /// carries no action.
+    #[allow(dead_code)]
+    pub(super) fn marked_rules(&self) -> &[(u32, u32)] {
+        &self.marked_rules
+    }
 }
 
 pub(super) fn check_ipv4_rules(
@@ -724,6 +778,7 @@ pub(super) fn check_ipv4_rules(
     let standard = [(0, "local"), (32766, "main"), (32767, "default")];
     let mut seen = [false; 3];
     let mut additional_tables = BTreeMap::new();
+    let mut marked_rules: Vec<(u32, u32)> = Vec::new();
     for rule in &rules {
         let priority = rule.get("priority").and_then(Value::as_u64);
         let table = rule.get("table").and_then(Value::as_str).filter(|name| {
@@ -768,9 +823,9 @@ pub(super) fn check_ipv4_rules(
             // iproute2 omits the mask for an exact mark match. The effective
             // mark must exclude zero, and the rule must not negate the match.
             let mask = rule.get("fwmask").map_or(Some(u32::MAX), rule_word);
-            let marked_only = rule_word(mark)
+            let predicate = rule_word(mark)
                 .zip(mask)
-                .is_some_and(|(mark, mask)| mark & mask != 0);
+                .filter(|(value, mask)| value & mask != 0);
             let has_table = rule.get("table").is_some();
             let has_action = rule.get("action").is_some();
             let lookup = !has_action && matches!(table, Some("main" | "default" | "254" | "253"));
@@ -779,12 +834,15 @@ pub(super) fn check_ipv4_rules(
                     rule["action"].as_str(),
                     Some("unreachable" | "blackhole" | "prohibit")
                 );
-            if marked_only
+            if let Some((value, mask)) = predicate
                 && (lookup || terminal)
                 && fields
                     .keys()
                     .all(|key| plain(key) || matches!(key.as_str(), "fwmark" | "fwmask" | "action"))
             {
+                // Admitted by the same gate: carry the (mask, value) pair
+                // for the route proof's mark partition.
+                marked_rules.push((mask, value));
                 continue;
             }
             return Err(reject("unsupported marked rule"));
@@ -831,6 +889,7 @@ pub(super) fn check_ipv4_rules(
     Ok(PolicyInventory {
         rules,
         additional_tables,
+        marked_rules,
     })
 }
 
@@ -912,6 +971,152 @@ pub(super) fn verify_tunnel_routes(
     Ok(partly_covered)
 }
 
+/// The generation and sequence recorded after the queue was observed quiet.
+/// One fresh stamp per attempt: after an event, the sequence diverges in
+/// every later attempt even with a new proof, and an old stamp would never
+/// match again.
+#[derive(Debug, PartialEq, Eq)]
+struct ProofStamp {
+    generation: String,
+    sequence: u64,
+}
+
+impl ProofStamp {
+    fn record(generation: &str, sequence: u64) -> Self {
+        Self {
+            generation: generation.to_owned(),
+            sequence,
+        }
+    }
+
+    fn holds(&self, generation: &str, sequence: u64) -> bool {
+        self.generation == generation && self.sequence == sequence
+    }
+}
+
+/// The acceptance rule of one confirmation attempt. A proof authorizes only
+/// when the queue was observed quiet before and after the positive round and
+/// the fresh stamp still holds: an event, loss, cap or interruption crossing
+/// the round discards the result.
+fn confirmation_accepts(before: &DrainOutcome, stamp_holds: bool, after: &DrainOutcome) -> bool {
+    before.quiet() && stamp_holds && after.quiet()
+}
+
+/// The slice of the confirmation queue the bounded confirmation phase reads:
+/// one drain pass, and the stamp identity. The live observer implements it;
+/// the fixture tests in this module drive the same phase with a scripted
+/// queue, with no netlink involved.
+pub(super) trait ConfirmationQueue {
+    fn drain_once(&mut self) -> DrainOutcome;
+    fn generation(&self) -> &str;
+    fn sequence(&self) -> u64;
+}
+
+impl ConfirmationQueue for Observer {
+    fn drain_once(&mut self) -> DrainOutcome {
+        self.drain()
+    }
+
+    fn generation(&self) -> &str {
+        self.generation()
+    }
+
+    fn sequence(&self) -> u64 {
+        self.sequence()
+    }
+}
+
+/// Maximum batches one bounded pass may absorb before the queue is declared
+/// not quiet. Sized so that absorbing a full own-write batch never exhausts
+/// the bound in practice.
+const DRAIN_MAX_BATCHES: usize = 32;
+
+/// Drain one bounded pass of the queue. Stops as soon as the queue is
+/// observed quiet, lost or interrupted — and never re-reads past that stop —
+/// and absorbs frames until one quiet batch is observed or the bound is
+/// reached. The returned outcome's quiet-ness is the pass's verdict.
+fn drain_bounded(
+    queue: &mut impl ConfirmationQueue,
+    cancel: &SetupCancellation,
+) -> io::Result<DrainOutcome> {
+    let mut outcome = DrainOutcome {
+        frames: 0,
+        loss: None,
+        capped: false,
+        interrupted: false,
+    };
+    for _ in 0..DRAIN_MAX_BATCHES {
+        cancel.check()?;
+        outcome = queue.drain_once();
+        if outcome.quiet() || outcome.loss.is_some() || outcome.capped || outcome.interrupted {
+            return Ok(outcome);
+        }
+        // Frames were absorbed: keep draining until the queue is observed quiet.
+    }
+    Ok(outcome)
+}
+
+/// The bounded confirmation phase shared by the IPsec and Fortinet
+/// establishments: one fresh stamp per attempt, one drain bounded until the
+/// queue is observed quiet before and after the read-only round, and no
+/// event, loss, cap or interruption crossing a round — a loss or cap during
+/// a round discards the proof. Retries start from the drain and new
+/// stamps, share the establishment deadline and the aggregate attempt
+/// limit, and never reset their count on an event. Cancellation errors
+/// propagate exactly as they do on the installation path.
+///
+/// Each consumer supplies the phase deadline's error kind. The IPsec rollback
+/// removes the link through
+/// the receipt domain; the Fortinet error path keeps the receipt and lets
+/// the current teardown remove exactly what the attempt applied.
+pub(super) fn bounded_confirmation<Q: ConfirmationQueue, R: FnMut(io::Error) -> io::Error>(
+    queue: &mut Q,
+    round: &mut dyn FnMut() -> io::Result<()>,
+    cancel: &SetupCancellation,
+    deadline: Option<Instant>,
+    max_attempts: usize,
+    deadline_kind: io::ErrorKind,
+    mut rollback: R,
+) -> io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        cancel.check()?;
+        check_deadline(deadline).map_err(|_| {
+            rollback(io::Error::new(
+                deadline_kind,
+                "installation confirmation deadline elapsed",
+            ))
+        })?;
+        let before = drain_bounded(queue, cancel)?;
+        if !before.quiet() {
+            attempts += 1;
+            if attempts >= max_attempts {
+                return Err(rollback(invalid(
+                    "network scope confirmation did not stabilize",
+                )));
+            }
+            continue;
+        }
+        // Record the fresh stamp only after the queue was observed quiet.
+        let stamp = ProofStamp::record(queue.generation(), queue.sequence());
+        round().map_err(&mut rollback)?;
+        let after = drain_bounded(queue, cancel)?;
+        if confirmation_accepts(
+            &before,
+            stamp.holds(queue.generation(), queue.sequence()),
+            &after,
+        ) {
+            return Ok(());
+        }
+        attempts += 1;
+        if attempts >= max_attempts {
+            return Err(rollback(invalid(
+                "network scope confirmation did not stabilize",
+            )));
+        }
+    }
+}
+
 pub(super) fn rollback_error(error: io::Error, cleanup: io::Result<()>) -> io::Error {
     match cleanup {
         Ok(()) => error,
@@ -919,6 +1124,51 @@ pub(super) fn rollback_error(error: io::Error, cleanup: io::Result<()>) -> io::E
             error.kind(),
             format!("{error}; network rollback failed: {cleanup}"),
         ),
+    }
+}
+
+/// A validated marked route proof based on a caller's one admitted FIB dump.
+/// Callers prove the unmarked transport before executing the plan.
+pub(super) struct MarkedRouteProof {
+    dump: Vec<Route>,
+    plan: route_proof_plan::RouteProofPlan,
+}
+
+impl MarkedRouteProof {
+    pub(super) fn from_dump(
+        dump: &[u8],
+        requested: &[(u32, u8)],
+        inventory: &PolicyInventory,
+        remote: Ipv4Addr,
+    ) -> io::Result<Self> {
+        let dump: Vec<Route> = decode(dump)?;
+        let projection = route_proof_inventory::route_proof_inventory(&dump)?;
+        let plan = route_proof_plan::RouteProofPlan::new(
+            requested,
+            &projection,
+            inventory.marked_rules(),
+            Some(remote),
+        )?;
+        Ok(Self { dump, plan })
+    }
+
+    pub(super) fn run(
+        &self,
+        tunnel_interface: &str,
+        egress_interface: &str,
+        egress_prefsrc: Ipv4Addr,
+        egress_gateway: Option<Ipv4Addr>,
+        read: impl FnMut(&[&str]) -> io::Result<Vec<u8>>,
+    ) -> io::Result<()> {
+        marked_route_proof::run_marked_plan(
+            &self.plan,
+            &self.dump,
+            tunnel_interface,
+            egress_interface,
+            egress_prefsrc,
+            egress_gateway,
+            read,
+        )
     }
 }
 
@@ -944,16 +1194,22 @@ impl Network {
         (self.0)("/usr/bin/ip", args, cancel, None)
     }
 
-    fn json<T: DeserializeOwned>(&self, args: &[&str]) -> io::Result<T> {
-        decode(&self.ip(args)?)
-    }
-
     fn json_until<T: DeserializeOwned>(
         &self,
         args: &[&str],
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<T> {
-        decode(&(self.0)("/usr/bin/ip", args, None, deadline)?)
+        decode(&(self.0)("/usr/bin/ip", args, cancel, deadline)?)
+    }
+
+    fn ip_until(
+        &self,
+        args: &[&str],
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Vec<u8>> {
+        (self.0)("/usr/bin/ip", args, cancel, deadline)
     }
 
     pub(super) fn resolve(&self, hostname: &str, approved: &[Ipv4Addr]) -> io::Result<Ipv4Addr> {
@@ -1006,27 +1262,56 @@ impl Network {
             .ok_or_else(|| invalid("no resolved transport is authorized"))
     }
 
-    fn links(&self, deadline: Option<Instant>) -> io::Result<Vec<Link>> {
-        self.json_until(&["-j", "-d", "link", "show"], deadline)
+    fn links(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Vec<Link>> {
+        self.json_until(&["-j", "-d", "link", "show"], deadline, cancel)
     }
 
     fn routes(&self, family: &str) -> io::Result<Vec<Route>> {
-        self.json(&[family, "-j", "-d", "route", "show", "table", "all"])
+        self.routes_until(family, None, None)
+    }
+
+    fn routes_until(
+        &self,
+        family: &str,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Vec<Route>> {
+        self.json_until(
+            &[family, "-j", "-d", "route", "show", "table", "all"],
+            deadline,
+            cancel,
+        )
     }
 
     fn egress(&self, remote: Ipv4Addr) -> io::Result<Egress> {
+        self.egress_until(remote, None, None)
+    }
+
+    fn egress_until(
+        &self,
+        remote: Ipv4Addr,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Egress> {
         #[derive(Deserialize)]
         struct SelectedRoute {
             dev: String,
             prefsrc: Ipv4Addr,
             gateway: Option<Ipv4Addr>,
         }
-        let routes: Vec<SelectedRoute> =
-            self.json(&["-4", "-j", "route", "get", &remote.to_string()])?;
+        let routes: Vec<SelectedRoute> = self.json_until(
+            &["-4", "-j", "route", "get", &remote.to_string()],
+            deadline,
+            cancel,
+        )?;
         let [route] = routes.as_slice() else {
             return Err(invalid("ambiguous egress lookup"));
         };
-        let links = self.links(None)?;
+        let links = self.links(deadline, cancel)?;
         let link = links
             .iter()
             .find(|link| link.ifname == route.dev && link.flags.iter().any(|flag| flag == "UP"))
@@ -1079,6 +1364,19 @@ impl Network {
         remote: Ipv4Addr,
         egress: &Egress,
     ) -> io::Result<PolicyInventory> {
+        self.policy_inventory_until(requested, vip, approved, remote, egress, None, None)
+    }
+
+    fn policy_inventory_until(
+        &self,
+        requested: &[(u32, u8)],
+        vip: Option<Ipv4Addr>,
+        approved: &[Ipv4Addr],
+        remote: Ipv4Addr,
+        egress: &Egress,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<PolicyInventory> {
         let protected = approved
             .iter()
             .copied()
@@ -1092,7 +1390,7 @@ impl Network {
         }
         let mut policy_scope = requested.to_vec();
         policy_scope.extend(protected.chain(vip).map(|ip| (ip.into(), 32)));
-        check_ipv4_rules(|args| self.ip(args), &policy_scope)
+        check_ipv4_rules(|args| self.ip_until(args, deadline, cancel), &policy_scope)
     }
 
     fn fib_clear(
@@ -1177,6 +1475,140 @@ impl Network {
         Ok(inventory)
     }
 
+    /// Read-only proof that the configured session is already in place: the
+    /// link exists under the reserved name, is up and holds the exact address
+    /// and the applied routes. Plain errors, as in the original block.
+    fn prove_configured(
+        &self,
+        receipt: &Receipt,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<()> {
+        let current = self
+            .owned_link_until(receipt, deadline, cancel)?
+            .ok_or_else(|| invalid("XFRM link missing after configuration"))?;
+        if !current.flags.iter().any(|flag| flag == "UP")
+            || !self.address_present_until(receipt, &current, deadline, cancel)?
+            || self.applied_routes_until(receipt, deadline, cancel)?.len() != receipt.routes.len()
+        {
+            return Err(invalid("network configuration confirmation failed"));
+        }
+        Ok(())
+    }
+
+    /// Active proof for one proof round: the namespace is unchanged and the
+    /// owned XFRM link is present under the reserved name with the expected
+    /// index and the configured address, the exact route set the receipt
+    /// intends is applied, and the effective-scope verification passes.
+    /// Read-only: the worker passes the same absolute deadline and
+    /// cancellation as the round and the caller owns no writes (no guard).
+    pub(super) fn prove_active_scope(
+        &self,
+        receipt: &Receipt,
+        vip: Ipv4Addr,
+        approved: &[Ipv4Addr],
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<()> {
+        check_deadline(deadline)?;
+        let namespace = Namespace::current()?;
+        if namespace.id != receipt.netns || namespace.boot != receipt.boot {
+            return Err(invalid("active proof namespace does not match the receipt"));
+        }
+        let link = self
+            .owned_link_until(receipt, deadline, cancel)?
+            .ok_or_else(|| invalid("active proof link is missing"))?;
+        if receipt.ifindex.is_some_and(|index| index != link.ifindex) {
+            return Err(invalid("active proof link index changed"));
+        }
+        // The setup's configured proof covers the reserved link (present, up),
+        // the exact address and the exact route set, with the setup's
+        // messages; the active proof adds only the namespace and ifindex
+        // guards above.
+        self.prove_configured(receipt, deadline, cancel)?;
+        self.revalidate_scope(receipt, vip, approved, deadline, cancel)
+            .map(|_| ())
+    }
+
+    /// Read-only revalidation of the protected scope after the routes and
+    /// the interface exist: the initial egress, the effective unicast routes
+    /// for the approved destinations and a fresh proof of inventory. Returns
+    /// the fresh inventory; the caller keeps the admission comparison and any
+    /// rollback decision.
+    pub(super) fn revalidate_scope(
+        &self,
+        receipt: &Receipt,
+        vip: Ipv4Addr,
+        approved: &[Ipv4Addr],
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<PolicyInventory> {
+        // No route get before the plan is validated: the protected domain
+        // is formed from the egress the receipt already proved.
+        let dump = self.routes_until("-4", deadline, cancel)?;
+        let requested: Vec<_> = receipt.routes.iter().map(route_key).collect();
+        let inventory = self.policy_inventory_until(
+            &requested,
+            Some(vip),
+            approved,
+            receipt.remote,
+            &receipt.egress,
+            deadline,
+            cancel,
+        )?;
+        let interface = receipt.name();
+        let (others, attached) =
+            marked_route_proof::protected_others(&dump, &receipt.routes, &interface)?;
+        probe_addresses(receipt.routes.iter().map(route_key), &others)?;
+        let partly_covered = receipt
+            .routes
+            .iter()
+            .map(route_key)
+            .filter(|&route| {
+                attached
+                    .iter()
+                    .any(|&network: &(u32, u8)| network.1 > route.1 && overlaps(route, network))
+            })
+            .count();
+        if partly_covered > 0 {
+            eprintln!(
+                "vpnt-tunneld: {partly_covered} approved routes partly covered by connected networks"
+            );
+        }
+        // The plan is built before the first selection query: the aggregate
+        // budget — 130 inclusive of egress — is validated here. On accepted
+        // output, the unmarked egress read is the zero-class egress proof:
+        // it preserves the identity-by-index contract (interface, source and
+        // gateway) without a per-class re-read of the links.
+        let projection = route_proof_inventory::route_proof_inventory(&dump)?;
+        let plan = route_proof_plan::RouteProofPlan::new(
+            &requested,
+            &projection,
+            inventory.marked_rules(),
+            Some(receipt.remote),
+        )?;
+        let egress = self.egress_until(receipt.remote, deadline, cancel)?;
+        if egress != receipt.egress {
+            return Err(invalid("network configuration confirmation failed"));
+        }
+        // The shared execution of the plan: the caller passes the same
+        // deadline and cancellation it carried for the round and a readonly
+        // callback; the runner owns the iteration, the query shapes, the
+        // decodification and the interpretation. The unmarked egress read
+        // above already proved the zero-class egress — the runner skips only
+        // that class; the zero-class tunnel proof runs as usual.
+        marked_route_proof::run_marked_plan(
+            &plan,
+            &dump,
+            &interface,
+            &receipt.egress.dev,
+            receipt.egress.prefsrc,
+            receipt.egress.gateway,
+            |args| self.ip_until(args, deadline, cancel),
+        )?;
+        Ok(inventory)
+    }
+
     pub(super) fn plan(
         &self,
         _guard: &NetworkGuard,
@@ -1189,7 +1621,7 @@ impl Network {
         let egress = self.egress(remote)?;
         let requested: Vec<_> = routes.iter().map(route_key).collect();
         self.fib_clear(&requested, None, approved, remote, &egress)?;
-        let links = self.links(None)?;
+        let links = self.links(None, None)?;
         let ids = self.xfrm_ids()?;
         let link_ids: Vec<_> = links.iter().map(Link::xfrm_id).collect::<io::Result<_>>()?;
         let reqid = (1..=MAX_REQID)
@@ -1236,7 +1668,9 @@ impl Network {
             vip,
             approved,
             &SetupCancellation::default(),
+            None,
         )
+        .map(|_| ())
     }
 
     pub(super) fn install_checked(
@@ -1247,10 +1681,14 @@ impl Network {
         vip: Ipv4Addr,
         approved: &[Ipv4Addr],
         cancel: &SetupCancellation,
-    ) -> io::Result<()> {
+        deadline: Option<Instant>,
+    ) -> io::Result<Option<Observer>> {
         cancel.check()?;
         let namespace = Namespace::current()?;
         receipt.validate(directory, &namespace)?;
+        // Arm the passive observer for the validated namespace before the
+        // first installation read: every later write below is observed.
+        let mut observer = Observer::arm(namespace.id, &receipt.generation)?;
         CidrV4::new(vip, 32).map_err(|_| invalid("invalid virtual IPv4"))?;
         if self.egress(receipt.remote)? != receipt.egress {
             return Err(invalid("egress changed between start and establishment"));
@@ -1324,46 +1762,81 @@ impl Network {
             receipt.save(directory, guard)?;
             self.route_change("add", route, &name, Some(cancel))?;
         }
-        let current = self
-            .owned_link(receipt)?
-            .ok_or_else(|| invalid("XFRM link missing after configuration"))?;
-        if !current.flags.iter().any(|flag| flag == "UP")
-            || !self.address_present(receipt, &current)?
-            || self.applied_routes(receipt)?.len() != receipt.routes.len()
-        {
-            return Err(invalid("network configuration confirmation failed"));
-        }
-        let paths = (|| {
-            if self.egress(receipt.remote)? != receipt.egress {
-                return Err(invalid("network configuration confirmation failed"));
-            }
-            verify_tunnel_routes(|args| self.ip(args), &receipt.routes, &name)?;
-            // Recheck the entire protected scope after the sampled lookups.
-            let current_inventory = self.policy_inventory(
-                &requested,
-                Some(vip),
-                approved,
-                receipt.remote,
-                &receipt.egress,
-            )?;
+        // Own writes have been observed. Drain bounded until the queue is
+        // observed quiet, and record one stamp per attempt: after an event,
+        // the sequence diverges in every later attempt even with a fresh
+        // proof, so an old stamp must never match again. Every round must be
+        // followed by a re-drain of the queue; the result authorizes only
+        // when the queue was observed quiet before and after the round, with
+        // no new invalidation crossing it. Loss, cap or interruption in any
+        // drain discards the attempt; the retry starts from the drain with a
+        // fresh stamp, sharing the one establishment deadline and the
+        // aggregate attempt limit — the count never resets on an event.
+        let mut round = || {
+            self.prove_configured(receipt, deadline, None)?;
+            let current_inventory =
+                self.revalidate_scope(receipt, vip, approved, deadline, Some(cancel))?;
             inventory.require_unchanged(&current_inventory)
-        })();
-        if let Err(error) = paths {
-            return Err(rollback_error(error, self.clean_link(receipt)));
-        }
+        };
+        self.confirmation_phase(
+            receipt,
+            &mut observer,
+            &mut round,
+            cancel,
+            deadline,
+            MAX_CONFIRMATION_ATTEMPTS,
+        )?;
         cancel.check()?;
         receipt.confirmed = true;
-        receipt.save(directory, guard)
+        receipt.save(directory, guard)?;
+        Ok(Some(observer))
+    }
+
+    /// The bounded confirmation phase for a freshly installed session.
+    ///
+    /// One fresh stamp per attempt, one drain bounded until the queue is
+    /// observed quiet before and after the read-only round, and no event,
+    /// loss, cap or interruption crossing a round — a loss or cap during a
+    /// round discards the proof. Retries start from the drain and new
+    /// stamps, share the establishment deadline and the aggregate attempt
+    /// limit, and never reset their count on an event. Cancellation errors
+    /// propagate exactly as they do on the installation path; every failure
+    /// that means the proof never stabilized rolls the receipt back through
+    /// the same receipt domain.
+    fn confirmation_phase<Q: ConfirmationQueue>(
+        &self,
+        receipt: &Receipt,
+        queue: &mut Q,
+        round: &mut dyn FnMut() -> io::Result<()>,
+        cancel: &SetupCancellation,
+        deadline: Option<Instant>,
+        max_attempts: usize,
+    ) -> io::Result<()> {
+        let rollback = |error| rollback_error(error, self.clean_link(receipt));
+        bounded_confirmation(
+            queue,
+            round,
+            cancel,
+            deadline,
+            max_attempts,
+            io::ErrorKind::InvalidData,
+            rollback,
+        )
     }
 
     fn link(&self, receipt: &Receipt) -> io::Result<Option<Link>> {
-        self.link_until(receipt, None)
+        self.link_until(receipt, None, None)
     }
 
-    fn link_until(&self, receipt: &Receipt, deadline: Option<Instant>) -> io::Result<Option<Link>> {
+    fn link_until(
+        &self,
+        receipt: &Receipt,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Option<Link>> {
         let name = receipt.name();
         let mut owned = None;
-        for link in self.links(deadline)? {
+        for link in self.links(deadline, cancel)? {
             if link.ifname == name {
                 if owned.is_some()
                     || link.ifindex == 0
@@ -1384,15 +1857,16 @@ impl Network {
     }
 
     fn owned_link(&self, receipt: &Receipt) -> io::Result<Option<Link>> {
-        self.owned_link_until(receipt, None)
+        self.owned_link_until(receipt, None, None)
     }
 
     fn owned_link_until(
         &self,
         receipt: &Receipt,
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<Option<Link>> {
-        let link = self.link_until(receipt, deadline)?;
+        let link = self.link_until(receipt, deadline, cancel)?;
         if link.as_ref().is_some_and(|link| {
             link.ifalias.as_deref() != Some(&receipt.marker())
                 || receipt.ifindex.is_some_and(|index| index != link.ifindex)
@@ -1414,12 +1888,12 @@ impl Network {
             return Err(invalid("XFRM probe scope is unconfirmed"));
         }
         let link = self
-            .owned_link_until(receipt, Some(deadline))?
+            .owned_link_until(receipt, Some(deadline), None)?
             .filter(|link| {
                 receipt.ifindex == Some(link.ifindex) && link.flags.iter().any(|flag| flag == "UP")
             })
             .ok_or_else(|| invalid("XFRM probe link is unproven"))?;
-        if !self.address_present_until(receipt, &link, Some(deadline))? {
+        if !self.address_present_until(receipt, &link, Some(deadline), None)? {
             return Err(invalid("XFRM probe address is unproven"));
         }
         let generation = Generation::parse(receipt.generation.clone())
@@ -1459,10 +1933,19 @@ impl Network {
     }
 
     fn applied_routes(&self, receipt: &Receipt) -> io::Result<Vec<CidrV4>> {
+        self.applied_routes_until(receipt, None, None)
+    }
+
+    fn applied_routes_until(
+        &self,
+        receipt: &Receipt,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<Vec<CidrV4>> {
         let name = receipt.name();
         let mut applied: Vec<CidrV4> = Vec::new();
         for existing in self
-            .routes("-4")?
+            .routes_until("-4", deadline, cancel)?
             .into_iter()
             .filter(|r| r.dev.as_deref() == Some(&name))
         {
@@ -1495,7 +1978,7 @@ impl Network {
                 .ok_or_else(|| invalid("unexpected IPv4 route on XFRM link"))?;
             applied.push(*route);
         }
-        if self.routes("-6")?.iter().any(|r| {
+        if self.routes_until("-6", deadline, cancel)?.iter().any(|r| {
             r.dev.as_deref() == Some(&name)
                 && !(r.dst == "ff00::/8"
                     && r.kind.as_deref() == Some("multicast")
@@ -1508,7 +1991,7 @@ impl Network {
     }
 
     fn address_present(&self, receipt: &Receipt, link: &Link) -> io::Result<bool> {
-        self.address_present_until(receipt, link, None)
+        self.address_present_until(receipt, link, None, None)
     }
 
     fn address_present_until(
@@ -1516,9 +1999,13 @@ impl Network {
         receipt: &Receipt,
         link: &Link,
         deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
     ) -> io::Result<bool> {
-        let result: Vec<AddressList> =
-            self.json_until(&["-j", "addr", "show", "dev", &link.ifname], deadline)?;
+        let result: Vec<AddressList> = self.json_until(
+            &["-j", "addr", "show", "dev", &link.ifname],
+            deadline,
+            cancel,
+        )?;
         let [row] = result.as_slice() else {
             return Err(invalid("ambiguous address inventory"));
         };
@@ -1544,9 +2031,10 @@ impl Network {
         guard: &NetworkGuard,
         directory: &Path,
         receipt: &Receipt,
+        evidence: Option<&witness::Witness>,
     ) -> io::Result<()> {
         self.clean_interface(guard, directory, receipt)?;
-        self.clean_stopped_xfrm(guard, receipt)
+        self.clean_stopped_xfrm(guard, receipt, evidence)
     }
 
     pub(super) fn clean_interface(
@@ -1628,6 +2116,7 @@ impl Network {
         &self,
         _guard: &NetworkGuard,
         receipt: &Receipt,
+        evidence: Option<&witness::Witness>,
     ) -> io::Result<()> {
         let ids = self.xfrm_ids()?;
         if !ids.0.contains(&receipt.if_id) {
@@ -1636,7 +2125,7 @@ impl Network {
         self.delete_orphaned_esp(receipt)?;
         let bytes = self.ip(&["-s", "xfrm", "policy", "list", "nosock"])?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid("invalid XFRM policy dump"))?;
-        for key in xfrm_policy_keys(text, receipt)? {
+        for key in xfrm_policy_keys(text, receipt, evidence)? {
             // The kernel matches if_id under its policy lock, even if the
             // policy disappeared or its index was reused after the dump.
             let index = key.index.to_string();
@@ -1771,6 +2260,7 @@ fn run_command(
         Some(cancel) => cancel.start(|| command.spawn()),
         None => command.spawn(),
     }?;
+    let cancellation_flag = cancel.map(|cancel| cancel.flag());
     let result = (|| {
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
@@ -1783,6 +2273,15 @@ fn run_command(
         let mut output = Vec::new();
         let mut diagnostics = Vec::new();
         loop {
+            if cancellation_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "client canceled setup",
+                ));
+            }
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -1835,6 +2334,52 @@ fn run_command(
 mod cancellation_tests {
     use super::*;
     use std::sync::{TryLockError, mpsc};
+
+    #[test]
+    fn cancellation_during_a_running_child_aborts_and_reaps_it() {
+        let fixture = super::post_install_proof_tests::FixtureRoot::new();
+        let started = fixture.0.join("child-pid");
+        let path = started.to_str().unwrap();
+        let cancel = SetupCancellation::default();
+        let deadline = Instant::now() + Duration::from_secs(4);
+
+        let (result, pid) = thread::scope(|scope| {
+            let cancelling = scope.spawn(|| {
+                loop {
+                    // A PID written by the child proves spawn has returned.
+                    if let Ok(value) = fs::read_to_string(&started)
+                        && let Ok(pid) = value.trim().parse::<u32>()
+                    {
+                        cancel.cancel();
+                        break pid;
+                    }
+                    assert!(Instant::now() < deadline, "the fixture child did not start");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let result = run_command(
+                "/bin/sh",
+                &[
+                    "-c",
+                    r#"printf '%s\n' "$$" > "$1"; exec /bin/sleep 30"#,
+                    "vpnt-cancellation-fixture",
+                    path,
+                ],
+                Some(&cancel),
+                Some(deadline),
+            );
+            (result, cancelling.join().unwrap())
+        });
+        assert_eq!(
+            result.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted,
+            "a running child must observe cancellation"
+        );
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "the runner must reap the fixture child before returning"
+        );
+    }
 
     #[test]
     fn cancel_orders_with_the_start_of_network_effects() {
@@ -2331,7 +2876,7 @@ pub(super) mod coexistence_tests {
             Some(connected("10.20.0.0/24", "eth-lan")),
         );
         result.unwrap();
-        assert_eq!(probes(&ops), ["10.20.1.0"]);
+        assert_eq!(probes(&ops), ["10.20.1.0", "10.20.1.0 mark 524288"]);
     }
 
     #[test]
@@ -2424,6 +2969,102 @@ pub(super) mod coexistence_tests {
         );
     }
 
+    /// The additional table routes the scenario serves: the fixture boundary
+    /// and the late destination that appears with the route add.
+    fn scenario_extra_routes(late_destination: Option<&str>) -> Vec<Value> {
+        [Some("100.64.0.0/10"), late_destination]
+            .into_iter()
+            .flatten()
+            .map(|dst| json!({"dst":dst,"table":"52","dev":"tailscale0"}))
+            .collect()
+    }
+
+    /// The rows the scenario serves in the table-all dump: the single
+    /// default, the additional table routes, the existing rows, the appearing
+    /// route (once the route has been added) and the runtime tunnel route.
+    fn scenario_rows(
+        existing: &[Value],
+        appearing: Option<&Value>,
+        late_destination: Option<&str>,
+        route_added: bool,
+        route_present: bool,
+    ) -> Vec<Value> {
+        let mut rows = defaults("eth-fixture");
+        rows.truncate(1);
+        rows.extend(scenario_extra_routes(late_destination));
+        rows.extend(existing.iter().cloned());
+        if route_added {
+            rows.extend(appearing.cloned());
+        }
+        if route_present {
+            rows.push(json!({
+                "dst":"10.20.0.0/16","dev":"vpnti1","type":"unicast","table":"main",
+                "scope":"link","protocol":"boot"
+            }));
+        }
+        rows
+    }
+
+    /// The simple tunnel answer: the longest-prefix route the scenario proves
+    /// for the destination, or the tunnel device when none does. Strict on the
+    /// candidate set: a query for a connected, local-host or broadcast
+    /// candidate is answered by the fibmatch form, so it panics here.
+    fn tunnel_answer(rows: &[Value], existing: &[Value], tunnel_device: &str, dst: &str) -> Value {
+        let address: Ipv4Addr = dst.parse().unwrap();
+        let decoded: Vec<Route> = rows
+            .iter()
+            .map(|row| serde_json::from_value(row.clone()).unwrap())
+            .collect();
+        let Some((_, kind)) = marked_route_proof::candidate_for(&decoded, address) else {
+            panic!("no candidate for simple route get {dst}");
+        };
+        if kind != marked_route_proof::CandidateKind::Other {
+            panic!("simple route get {dst}: candidate is not a plain route");
+        }
+        // The longest prefix wins, as the kernel picks.
+        let address_key = (u32::from(address), 32);
+        let other = existing
+            .iter()
+            .map(|row| (prefix(row["dst"].as_str().unwrap()).unwrap(), row))
+            .filter(|(key, _)| key.1 >= 16 && overlaps(*key, address_key))
+            .max_by_key(|(key, _)| key.1);
+        match other {
+            Some((_, row)) => json!([{"dev":row["dev"]}]),
+            None => json!([{"dev":tunnel_device}]),
+        }
+    }
+
+    /// The fibmatch answer: the raw binding the kernel lists for the
+    /// connected, local-host and broadcast candidates the scenario's rows
+    /// prove. Any other candidate is not answered — the scenario has no
+    /// local or connected prefix for the query.
+    fn fibmatch_answer(rows: &[Value], dst: &str) -> Value {
+        let address: Ipv4Addr = dst.parse().unwrap();
+        let decoded: Vec<Route> = rows
+            .iter()
+            .map(|row| serde_json::from_value(row.clone()).unwrap())
+            .collect();
+        let Some((candidate, kind)) = marked_route_proof::candidate_for(&decoded, address) else {
+            panic!("no candidate for fibmatch {dst}");
+        };
+        if !matches!(
+            kind,
+            marked_route_proof::CandidateKind::Connected
+                | marked_route_proof::CandidateKind::LocalHost
+                | marked_route_proof::CandidateKind::Broadcast
+        ) {
+            panic!("fibmatch {dst}: candidate is not a local or connected route");
+        }
+        json!([{
+            "dst": candidate.dst,
+            "dev": candidate.dev,
+            "type": candidate.kind,
+            "protocol": candidate.protocol,
+            "scope": candidate.scope,
+            "table": candidate.table,
+        }])
+    }
+
     /// Plan and install 10.20.0.0/16 beside the host's existing routes, and
     /// prove that the receipt and the kernel agree with the outcome.
     fn install_beside(
@@ -2465,30 +3106,55 @@ pub(super) mod coexistence_tests {
         let network = Network::fake(move |_, args| {
             let mut state = state.lock().unwrap();
             state.ops.push(args.join(" "));
-            let extra_routes = || {
-                [Some("100.64.0.0/10"), state.late_destination.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .map(|dst| json!({"dst":dst,"table":"52","dev":"tailscale0"}))
-                    .collect::<Vec<_>>()
-            };
+            // The rows the scenario serves, whichever arm asks for them. The
+            // appearing route stays listed after the rollback removes the
+            // tunnel route, exactly as the dump arm has always listed it.
+            let rows = scenario_rows(
+                &existing,
+                appearing.as_ref(),
+                state.late_destination.as_deref(),
+                state.ops.iter().any(|op| op.starts_with("-4 route add ")),
+                state.route,
+            );
+            let extra_routes = scenario_extra_routes(state.late_destination.as_deref());
             let data = match args {
                 ["-4", "-j", "route", "get", "192.0.2.20"] => json!([
                     {"dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
                 ]),
+                [
+                    "-4",
+                    "-j",
+                    "-d",
+                    "route",
+                    "get",
+                    "192.0.2.20",
+                    "mark",
+                    _mark,
+                ] => json!([
+                    {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
+                ]),
                 ["-4", "-j", "route", "get", dst] if state.route && dst.starts_with("10.20.") => {
-                    // The longest prefix wins, as the kernel picks.
-                    let address = (prefix(dst).unwrap().0, 32);
-                    let other = existing
-                        .iter()
-                        .map(|row| (prefix(row["dst"].as_str().unwrap()).unwrap(), row))
-                        .filter(|(key, _)| key.1 >= 16 && overlaps(*key, address))
-                        .max_by_key(|(key, _)| key.1);
-                    match other {
-                        Some((_, row)) => json!([{"dev":row["dev"]}]),
-                        None => json!([{"dev":tunnel_device}]),
-                    }
+                    tunnel_answer(&rows, &existing, &tunnel_device, dst)
                 }
+                ["-4", "-j", "route", "get", dst, "mark", _mark]
+                    if state.route && dst.starts_with("10.20.") =>
+                {
+                    tunnel_answer(&rows, &existing, &tunnel_device, dst)
+                }
+                ["-4", "-j", "-d", "route", "get", "fibmatch", dst] if state.route => {
+                    fibmatch_answer(&rows, dst)
+                }
+                [
+                    "-4",
+                    "-j",
+                    "-d",
+                    "route",
+                    "get",
+                    "fibmatch",
+                    dst,
+                    "mark",
+                    _mark,
+                ] if state.route => fibmatch_answer(&rows, dst),
                 ["-j", "-d", "link", "show"] => {
                     let mut links =
                         vec![json!({"ifname":"eth-fixture","ifindex":2,"flags":["UP"]})];
@@ -2501,24 +3167,8 @@ pub(super) mod coexistence_tests {
                     json!(links)
                 }
                 ["-4", "-j", "rule", "show"] => json!(tailscale_rules()),
-                ["-4", "-j", "route", "show", "table", "52"] => json!(extra_routes()),
-                ["-4", "-j", "-d", "route", "show", "table", "all"] => {
-                    let mut rows = defaults("eth-fixture");
-                    rows.truncate(1);
-                    rows.extend(extra_routes());
-                    rows.extend(existing.iter().cloned());
-                    // It stays after the rollback removes the tunnel route.
-                    if state.ops.iter().any(|op| op.starts_with("-4 route add ")) {
-                        rows.extend(appearing.iter().cloned());
-                    }
-                    if state.route {
-                        rows.push(json!({
-                            "dst":"10.20.0.0/16","dev":"vpnti1","type":"unicast","table":"main",
-                            "scope":"link","protocol":"boot"
-                        }));
-                    }
-                    json!(rows)
-                }
+                ["-4", "-j", "route", "show", "table", "52"] => json!(extra_routes),
+                ["-4", "-j", "-d", "route", "show", "table", "all"] => json!(rows),
                 ["-6", "-j", "-d", "route", "show", "table", "all"] => json!([]),
                 ["-j", "addr", "show", "dev", "vpnti1"] => {
                     let addresses = if state.address {
@@ -2645,11 +3295,13 @@ pub(super) mod coexistence_tests {
         (result, state.ops.clone())
     }
 
-    /// The tunnel destinations looked up after the routes were installed.
+    /// The simple tunnel lookups taken after the routes were installed — the
+    /// tunnel destinations with the mark suffix kept; fibmatch lookups and the
+    /// egress (zero or marked) are not tunnel probes.
     fn probes(ops: &[String]) -> Vec<&str> {
         ops.iter()
             .filter_map(|op| op.strip_prefix("-4 -j route get "))
-            .filter(|dst| *dst != "192.0.2.20")
+            .filter(|dst| dst.split_whitespace().next() != Some("192.0.2.20"))
             .collect()
     }
 
@@ -2664,7 +3316,7 @@ pub(super) mod coexistence_tests {
             ],
         );
         result.unwrap();
-        assert_eq!(probes(&ops), ["10.20.2.0"]);
+        assert_eq!(probes(&ops), ["10.20.2.0", "10.20.2.0 mark 524288"]);
     }
 
     #[test]
@@ -2764,3 +3416,2098 @@ pub(super) mod coexistence_tests {
         assert!(plan(standard_rules(), vec![], defaults("other-device")).is_err());
     }
 }
+
+#[cfg(test)]
+mod post_install_proof_tests {
+    use super::coexistence_tests::{defaults, tailscale_rules};
+    use super::*;
+    use crate::netlease::NetworkLock;
+    use serde_json::{Value, json};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+    const APPROVED: &[Ipv4Addr] = &[REMOTE, Ipv4Addr::new(192, 0, 2, 21)];
+    const VIP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
+
+    /// Holds the temporary root so a failed install never leaks the fixture.
+    pub(super) struct FixtureRoot(pub(super) PathBuf);
+
+    impl FixtureRoot {
+        pub(super) fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "vpnt-post-install-proof-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for FixtureRoot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct SessionKernel {
+        alias: Option<String>,
+        link: bool,
+        address: bool,
+        route: bool,
+        route_protocol: Option<&'static str>,
+        egress_override: Option<Value>,
+        tunnel_dev_override: Option<String>,
+    }
+
+    /// A fully installed session and a fake runner that records every read
+    /// attempt and every command that actually ran, so the proof cannot hide a
+    /// read outside the deadline.
+    struct SessionFixture {
+        network: Network,
+        receipt: Receipt,
+        _guard: NetworkGuard,
+        _root: FixtureRoot,
+        kernel: Arc<Mutex<SessionKernel>>,
+        reads: Arc<Mutex<Vec<(String, Option<Instant>)>>>,
+        spawned: Arc<Mutex<Vec<String>>>,
+        cancels: Arc<Mutex<Vec<bool>>>,
+        blocked: Arc<AtomicBool>,
+        entered_rx: mpsc::Receiver<()>,
+    }
+
+    impl SessionFixture {
+        fn new() -> Self {
+            let root = FixtureRoot::new();
+            let directory = root.0.join(GENERATION);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let guard = NetworkLock::acquire_test(&root.0, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            let kernel = Arc::new(Mutex::new(SessionKernel::default()));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let spawned = Arc::new(Mutex::new(Vec::new()));
+            let cancels = Arc::new(Mutex::new(Vec::new()));
+            let blocked = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let state = kernel.clone();
+            let recorded = reads.clone();
+            let out = spawned.clone();
+            let recorded_cancels = cancels.clone();
+            let blocked_for_run = blocked.clone();
+            let entered_for_run = entered_tx.clone();
+            let network = Network(Box::new(move |_, args, cancel, deadline| {
+                recorded.lock().unwrap().push((args.join(" "), deadline));
+                recorded_cancels.lock().unwrap().push(cancel.is_some());
+                check_deadline(deadline)?;
+                out.lock().unwrap().push(args.join(" "));
+                if blocked_for_run.load(Ordering::SeqCst)
+                    && matches!(args, ["-j", "-d", "link", "show"])
+                {
+                    // Wait in flight, the way the real `ip` command does under
+                    // a cancellation; the caller cancels from the test.
+                    let _ = entered_for_run.send(());
+                    let bound = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "client canceled setup",
+                            ));
+                        }
+                        if Instant::now() >= bound {
+                            panic!("cancel was not honored within the bound");
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                let run = || {
+                    let mut kernel = state.lock().unwrap();
+                    let data = match args {
+                        ["-4", "-j", "route", "get", "192.0.2.20"] => kernel
+                            .egress_override
+                            .clone()
+                            .unwrap_or_else(|| {
+                                json!([
+                                    {"dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
+                                ])
+                            }),
+                        ["-4", "-j", "-d", "route", "get", "192.0.2.20", "mark", _] => kernel
+                            .egress_override
+                            .clone()
+                            .unwrap_or_else(|| {
+                                json!([
+                                    {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}
+                                ])
+                            }),
+                        ["-4", "-j", "route", "get", dst] if kernel.route && dst.starts_with("10.20.") => {
+                            let dev = kernel.tunnel_dev_override.as_deref().unwrap_or("vpnti1");
+                            json!([{"dev":dev}])
+                        }
+                        ["-4", "-j", "route", "get", dst, "mark", _] if kernel.route && dst.starts_with("10.20.") => {
+                            let dev = kernel.tunnel_dev_override.as_deref().unwrap_or("vpnti1");
+                            json!([{"dev":dev}])
+                        }
+                        ["-j", "-d", "link", "show"] => {
+                            let mut links =
+                                vec![json!({"ifname":"eth-fixture","ifindex":2,"flags":["UP"]})];
+                            if kernel.link {
+                                links.push(json!({
+                                    "ifname":"vpnti1","ifindex":3,"flags":["UP"],"link":"eth-fixture",
+                                    "ifalias":kernel.alias,
+                                    "linkinfo":{"info_kind":"xfrm","info_data":{"if_id":"0x1"}}
+                                }));
+                            }
+                            json!(links)
+                        }
+                        ["-4", "-j", "rule", "show"] => json!(tailscale_rules()),
+                        ["-4", "-j", "route", "show", "table", "52"] => json!([]),
+                        ["-4", "-j", "-d", "route", "show", "table", "all"] => {
+                            let mut rows = defaults("eth-fixture");
+                            rows.truncate(1);
+                            if kernel.route {
+                                rows.push(json!({
+                                    "dst":"10.20.0.0/16","dev":"vpnti1","type":"unicast","table":"main",
+                                    "scope":"link","protocol":kernel.route_protocol.unwrap_or(PROTOCOL)
+                                }));
+                            }
+                            json!(rows)
+                        }
+                        ["-6", "-j", "-d", "route", "show", "table", "all"] => json!([]),
+                        ["-j", "addr", "show", "dev", "vpnti1"] => {
+                            let addresses = if kernel.address {
+                                vec![json!({"family":"inet","local":"10.99.0.2","prefixlen":32})]
+                            } else {
+                                vec![]
+                            };
+                            json!([{"ifindex":3,"addr_info":addresses}])
+                        }
+                        ["xfrm", "state", "list", "nokeys"] | ["xfrm", "policy", "list"] => {
+                            return Ok(vec![]);
+                        }
+                        [
+                            "link", "add", "name", "vpnti1", "type", "xfrm", "dev", "eth-fixture",
+                            "if_id", "1",
+                        ] => {
+                            kernel.link = true;
+                            return Ok(vec![]);
+                        }
+                        ["link", "set", "dev", "vpnti1", "alias", alias] => {
+                            kernel.alias = Some((*alias).into());
+                            return Ok(vec![]);
+                        }
+                        ["link", "set", "dev", "vpnti1", "addrgenmode", "none"]
+                        | ["link", "set", "dev", "vpnti1", "up"] => return Ok(vec![]),
+                        [
+                            "-4", "addr", "add", "10.99.0.2/32", "dev", "vpnti1", "noprefixroute",
+                        ] => {
+                            kernel.address = true;
+                            return Ok(vec![]);
+                        }
+                        [
+                            "-4", "route", "add", "10.20.0.0/16", "dev", "vpnti1", "table", "main",
+                            "proto", "boot", "scope", "link",
+                        ] => {
+                            kernel.route = true;
+                            return Ok(vec![]);
+                        }
+                        ["link", "del", "dev", "vpnti1"] if !kernel.route && !kernel.address => {
+                            kernel.link = false;
+                            return Ok(vec![]);
+                        }
+                        _ => panic!("unexpected command: {args:?}"),
+                    };
+                    Ok(serde_json::to_vec(&data).unwrap())
+                };
+                match cancel {
+                    Some(cancel) => cancel.start(run),
+                    None => run(),
+                }
+            }));
+            let mut receipt = network
+                .plan(
+                    &guard,
+                    GENERATION,
+                    REMOTE,
+                    APPROVED,
+                    vec![parse_cidr("10.20.0.0/16").unwrap()],
+                )
+                .unwrap();
+            network
+                .install(&guard, &directory, &mut receipt, VIP, APPROVED)
+                .unwrap();
+            assert!(receipt.confirmed);
+            Self {
+                network,
+                receipt,
+                _guard: guard,
+                _root: root,
+                kernel,
+                reads,
+                spawned,
+                cancels,
+                blocked,
+                entered_rx,
+            }
+        }
+
+        /// Reads the proof issued since `mark`, pairs of (command, deadline).
+        fn reads_since(&self, mark: usize) -> Vec<(String, Option<Instant>)> {
+            self.reads.lock().unwrap()[mark..].to_vec()
+        }
+
+        /// Commands that actually left the runner since `mark`.
+        fn spawned_since(&self, mark: usize) -> Vec<String> {
+            self.spawned.lock().unwrap()[mark..].to_vec()
+        }
+
+        /// Whether each read issued since `mark` carried the cancellation.
+        fn cancels_since(&self, mark: usize) -> Vec<bool> {
+            self.cancels.lock().unwrap()[mark..].to_vec()
+        }
+    }
+
+    fn mark_and_spawned(fixture: &SessionFixture) -> (usize, usize) {
+        (
+            fixture.reads.lock().unwrap().len(),
+            fixture.spawned.lock().unwrap().len(),
+        )
+    }
+
+    /// The composed read-only proof the future revalidation passes deadline.
+    fn revalidate(
+        fixture: &SessionFixture,
+        deadline: Option<Instant>,
+    ) -> io::Result<PolicyInventory> {
+        fixture
+            .network
+            .prove_configured(&fixture.receipt, deadline, None)?;
+        fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, deadline, None)
+    }
+
+    fn assert_only_reads(spawned: &[String]) {
+        for op in spawned {
+            for verb in [
+                " link add ",
+                " link del ",
+                " link set ",
+                " alias ",
+                " addr add ",
+                " addr del ",
+                " route add ",
+                " route del ",
+                " xfrm policy ",
+                " xfrm state ",
+            ] {
+                assert!(!op.contains(verb), "{op} is a write, not a read");
+            }
+        }
+    }
+
+    #[test]
+    fn post_install_proof_passes_the_same_deadline_to_every_read() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let inventory = revalidate(&fixture, Some(deadline)).unwrap();
+
+        let reads = fixture.reads_since(marks.0);
+        assert!(!reads.is_empty(), "the proof must issue reads");
+        for (args, seen) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+        let spawned = fixture.spawned_since(marks.1);
+        assert_only_reads(&spawned);
+
+        // The accepted inventory is the same one the admission compared.
+        let admission = fixture
+            .network
+            .policy_inventory(
+                &fixture
+                    .receipt
+                    .routes
+                    .iter()
+                    .map(route_key)
+                    .collect::<Vec<_>>(),
+                Some(VIP),
+                APPROVED,
+                REMOTE,
+                &fixture.receipt.egress,
+            )
+            .unwrap();
+        inventory.require_unchanged(&admission).unwrap();
+    }
+
+    #[test]
+    fn post_install_proof_stops_without_a_command_when_the_deadline_expires() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let expired = Instant::now() - Duration::from_secs(1);
+        let result = revalidate(&fixture, Some(expired));
+        let error = match result {
+            Ok(_) => panic!("an expired deadline must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+
+        // The first read is attempted and refused inside the runner contract;
+        // no command leaves the runner and no spawned command accompanies it.
+        assert_eq!(fixture.reads.lock().unwrap().len(), marks.0 + 1);
+        assert_eq!(fixture.spawned.lock().unwrap().len(), marks.1);
+        assert!(fixture.spawned_since(marks.1).is_empty());
+    }
+
+    #[test]
+    fn post_install_proof_rejects_egress_conflict_after_configuration() {
+        let fixture = SessionFixture::new();
+        fixture.kernel.lock().unwrap().egress_override = Some(json!([
+            {"dev":"eth-fixture","gateway":"192.0.2.9","prefsrc":"192.0.2.2"}
+        ]));
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("egress conflict must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "network configuration confirmation failed"
+        );
+    }
+
+    #[test]
+    fn post_install_proof_rejects_a_conflicting_effective_route() {
+        let fixture = SessionFixture::new();
+        fixture.kernel.lock().unwrap().tunnel_dev_override = Some("eth-other".into());
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("effective route conflict must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "tunnel route lookup selected a different interface"
+        );
+    }
+
+    #[test]
+    fn post_install_proof_accepts_a_legitimate_inventory_after_configuration() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let inventory = revalidate(&fixture, Some(deadline)).unwrap();
+
+        for (args, seen) in fixture.reads_since(marks.0) {
+            assert_eq!(seen, Some(deadline), "read {args} lost the deadline");
+        }
+        assert_only_reads(&fixture.spawned_since(marks.1));
+        assert!(!inventory.rules.is_empty());
+        assert!(inventory.additional_tables.contains_key("52"));
+    }
+
+    #[test]
+    fn active_proof_threads_deadline_and_cancel_into_every_read() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        let cancel = SetupCancellation::default();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        fixture
+            .network
+            .prove_active_scope(
+                &fixture.receipt,
+                VIP,
+                APPROVED,
+                Some(deadline),
+                Some(&cancel),
+            )
+            .unwrap();
+        let reads = fixture.reads_since(marks.0);
+        assert!(!reads.is_empty(), "the active proof must issue reads");
+        for (args, seen) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+        let cancels = fixture.cancels_since(marks.0);
+        assert_eq!(
+            cancels.len(),
+            reads.len(),
+            "every read must carry the cancellation"
+        );
+        for (args, cancelled) in reads.iter().zip(&cancels) {
+            assert!(*cancelled, "read {} lost the cancellation", args.0);
+        }
+        assert_only_reads(&fixture.spawned_since(marks.1));
+    }
+
+    #[test]
+    fn active_proof_aborts_promptly_when_cancel_fires_during_a_read() {
+        let fixture = SessionFixture::new();
+        let marks = mark_and_spawned(&fixture);
+        fixture.blocked.store(true, Ordering::SeqCst);
+        let cancel = Arc::new(SetupCancellation::default());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let error = thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                fixture.network.prove_active_scope(
+                    &fixture.receipt,
+                    VIP,
+                    APPROVED,
+                    Some(deadline),
+                    Some(cancel.as_ref()),
+                )
+            });
+            // The first link read starts before the cancel fires.
+            fixture
+                .entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first read must start");
+            cancel.cancel();
+            handle.join().unwrap().unwrap_err()
+        });
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::ConnectionAborted,
+            "a cancel during a read must abort the proof promptly: {error}"
+        );
+        let spawned = fixture.spawned_since(marks.1);
+        assert_only_reads(&spawned);
+    }
+
+    #[test]
+    fn active_proof_refuses_a_route_with_the_wrong_installation_protocol() {
+        let fixture = SessionFixture::new();
+        // The effective lookup still selects the expected interface, but the
+        // installed row no longer has the protocol recorded by the writer.
+        fixture.kernel.lock().unwrap().route_protocol = Some("static");
+        let marks = mark_and_spawned(&fixture);
+        let error = fixture
+            .network
+            .prove_active_scope(&fixture.receipt, VIP, APPROVED, None, None)
+            .expect_err("the active proof must refuse a route outside its recorded ownership");
+        assert_eq!(error.to_string(), "unexpected IPv4 route on XFRM link");
+        // Nothing in the proof may write: the recorded runner calls are reads.
+        let spawned = fixture.spawned_since(marks.1);
+        assert!(!spawned.is_empty(), "the proof must issue reads");
+        assert_only_reads(&spawned);
+        assert!(
+            fixture
+                .spawned_since(marks.1)
+                .iter()
+                .all(|op| !op.contains("route del") && !op.contains("route add")),
+            "the proof must never touch the route table: {spawned:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) struct Admissible {
+    pub(super) receipt: Receipt,
+    /// The live namespace identity the fixture-created observers carry. The
+    /// receipt's own identity is a different (coherent) value: the refuted
+    /// twin diverges from it on purpose.
+    pub(super) netns: (u64, u64),
+}
+
+/// The positive fixture receipt for the active-proof path. The namespace
+/// identity is read from the live process so the production namespace guard
+/// compares two real identities; the routes, address, egress, link shape and
+/// all flags are synthetic in-memory data, coherent with a fully installed
+/// session. The live namespace is read, never created or mutated.
+#[cfg(test)]
+pub(super) fn admissible_fixture(
+    generation: &str,
+    remote: Ipv4Addr,
+    vip: Ipv4Addr,
+) -> io::Result<Admissible> {
+    let namespace = Namespace::current()?;
+    let routes = vec![
+        CidrV4::new(Ipv4Addr::new(10, 20, 0, 0), 16).expect("the fixture route is admissible"),
+    ];
+    Ok(Admissible {
+        receipt: Receipt {
+            generation: generation.to_owned(),
+            boot: namespace.boot,
+            netns: namespace.id,
+            reqid: 1,
+            if_id: 1,
+            remote,
+            egress: Egress {
+                dev: "eth-fixture".to_owned(),
+                prefsrc: Ipv4Addr::new(192, 0, 2, 2),
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                ifindex: 2,
+            },
+            routes: routes.clone(),
+            vip: Some(vip),
+            creating: false,
+            ifindex: Some(7),
+            routes_intended: routes.len(),
+            address_intended: true,
+            confirmed: true,
+            complete: false,
+        },
+        netns: namespace.id,
+    })
+}
+
+/// The refuted twin of `admissible_fixture`. The boot id stays identical to
+/// the live process, so exactly the namespace identity comparison is
+/// divergent: the production guard refuses the round on that comparison and
+/// the test can discriminate it from the boot check.
+#[cfg(test)]
+pub(super) fn refuted_fixture(
+    generation: &str,
+    remote: Ipv4Addr,
+    vip: Ipv4Addr,
+) -> io::Result<Admissible> {
+    let mut fixture = admissible_fixture(generation, remote, vip)?;
+    fixture.receipt.netns = (
+        fixture.receipt.netns.0,
+        fixture.receipt.netns.1.wrapping_add(1),
+    );
+    Ok(fixture)
+}
+
+#[cfg(test)]
+pub(super) struct FixtureNetwork {
+    pub(super) run: Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>,
+    pub(super) calls: Arc<Mutex<Vec<String>>>,
+}
+
+/// The read-only fixture network for one active-proof round. It answers
+/// exactly the active-proof's read-only calls, records every call so the test
+/// can assert the production guards ran, and never issues a write. A
+/// `missing_link` drops the XFRM link from the inventory so the round fails.
+#[cfg(test)]
+pub(super) fn fixture_network(receipt: &Receipt, missing_link: bool) -> FixtureNetwork {
+    let name = receipt.name();
+    let marker = receipt.marker();
+    let remote = receipt.remote.to_string();
+    let vip = receipt
+        .vip
+        .expect("the fixture receipt carries the virtual address");
+    let vip_string = vip.to_string();
+    let egress_json = serde_json::json!([{
+        "dev": receipt.egress.dev.as_str(),
+        "prefsrc": receipt.egress.prefsrc.to_string(),
+        "gateway": receipt.egress.gateway.map(|gateway| gateway.to_string()),
+    }])
+    .to_string()
+    .into_bytes();
+    let route_keys: Vec<(u32, u8)> = receipt.routes.iter().map(route_key).collect();
+    let route_rows = serde_json::json!(
+        receipt
+            .routes
+            .iter()
+            .map(|route| {
+                serde_json::json!({
+                    "dst": cidr_text(route),
+                    "dev": name.as_str(),
+                    "type": "unicast",
+                    "table": "main",
+                    "scope": "link",
+                    "protocol": "boot",
+                })
+            })
+            .collect::<Vec<_>>()
+    )
+    .to_string()
+    .into_bytes();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let run = Arc::new(move |_program: &str, args: &[&str]| {
+        recorded.lock().unwrap().push(args.join(" "));
+        let data = match args {
+            ["-4", "-j", "route", "get", dst] if *dst == remote.as_str() => egress_json.clone(),
+            ["-4", "-j", "route", "get", dst] => {
+                let probe: Ipv4Addr = dst
+                    .parse()
+                    .map_err(|_| io::Error::other("fixture network: route probe"))?;
+                let key = (u32::from(probe), 32);
+                if route_keys.iter().any(|&route| overlaps(route, key)) {
+                    serde_json::json!([{"dev": name.as_str(), "type": "unicast"}])
+                        .to_string()
+                        .into_bytes()
+                } else {
+                    return Err(io::Error::other(
+                        "fixture network: probe outside the tunnel scope",
+                    ));
+                }
+            }
+            ["-4", "-j", "-d", "route", "show", "table", "all"] => route_rows.clone(),
+            ["-6", "-j", "-d", "route", "show", "table", "all"] => br#"[]"#.to_vec(),
+            ["-j", "-d", "link", "show"] => {
+                let mut links = vec![serde_json::json!({
+                    "ifname": "eth-fixture",
+                    "ifindex": 2,
+                    "flags": ["UP"],
+                })];
+                if !missing_link {
+                    links.push(serde_json::json!({
+                        "ifname": name.as_str(),
+                        "ifindex": 7,
+                        "flags": ["UP"],
+                        "link": "eth-fixture",
+                        "ifalias": marker.as_str(),
+                        "linkinfo": {
+                            "info_kind": "xfrm",
+                            "info_data": {"if_id": "0x1"},
+                        },
+                    }));
+                }
+                serde_json::json!(links).to_string().into_bytes()
+            }
+            ["-j", "addr", "show", "dev", other] if *other == name.as_str() => {
+                serde_json::json!([{
+                    "ifindex": 7,
+                    "addr_info": [{"family": "inet", "local": vip_string.as_str(), "prefixlen": 32}],
+                }])
+                .to_string()
+                .into_bytes()
+            }
+            ["-4", "-j", "rule", "show"] => {
+                br#"[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"},{"priority":32767,"src":"all","table":"default"}]"#
+                    .to_vec()
+            }
+            args => {
+                return Err(io::Error::other(format!(
+                    "fixture network: unexpected call {args:?}"
+                )));
+            }
+        };
+        Ok(data)
+    });
+    FixtureNetwork { run, calls }
+}
+
+#[cfg(test)]
+mod confirmation_phase_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+
+    /// A receipt that never created anything: the cleanup domain is a no-op
+    /// and the confirmation errors stay observable.
+    fn fixture_receipt() -> Receipt {
+        Receipt {
+            generation: GENERATION.into(),
+            boot: "fixture-boot".into(),
+            netns: (1, 2),
+            reqid: 1,
+            if_id: 1,
+            remote: REMOTE,
+            egress: Egress {
+                dev: "eth-fixture".into(),
+                prefsrc: Ipv4Addr::new(192, 0, 2, 2),
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                ifindex: 2,
+            },
+            routes: vec![],
+            vip: None,
+            creating: false,
+            ifindex: None,
+            routes_intended: 0,
+            address_intended: false,
+            confirmed: false,
+            complete: false,
+        }
+    }
+
+    fn quiet_outcome() -> DrainOutcome {
+        DrainOutcome {
+            frames: 0,
+            loss: None,
+            capped: false,
+            interrupted: false,
+        }
+    }
+
+    fn frames_outcome(frames: u32) -> DrainOutcome {
+        DrainOutcome {
+            frames,
+            ..quiet_outcome()
+        }
+    }
+
+    fn eintr_outcome() -> DrainOutcome {
+        DrainOutcome {
+            interrupted: true,
+            ..quiet_outcome()
+        }
+    }
+
+    /// A scripted queue: each `drain_once` replays one batch, and an
+    /// invalidated batch bumps the sequence exactly as the real observer does.
+    struct ScriptedQueue {
+        script: VecDeque<DrainOutcome>,
+        generation: String,
+        sequence: u64,
+    }
+
+    impl ScriptedQueue {
+        fn new(script: Vec<DrainOutcome>) -> Self {
+            Self {
+                script: script.into(),
+                generation: GENERATION.into(),
+                sequence: 0,
+            }
+        }
+    }
+
+    impl ConfirmationQueue for ScriptedQueue {
+        fn drain_once(&mut self) -> DrainOutcome {
+            let outcome = self
+                .script
+                .pop_front()
+                .expect("one explicit batch per drain");
+            if outcome.invalidated() {
+                self.sequence += 1;
+            }
+            outcome
+        }
+
+        fn generation(&self) -> &str {
+            &self.generation
+        }
+
+        fn sequence(&self) -> u64 {
+            self.sequence
+        }
+    }
+
+    fn fixture_network() -> Network {
+        Network::fake(|_, _| Ok(Vec::new()))
+    }
+
+    #[test]
+    fn an_event_crossing_the_first_round_allows_the_second_under_a_new_stamp() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(vec![
+            // Attempt 1: quiet before the round; the event crosses the round
+            // and the post-round drain reports frames.
+            quiet_outcome(),
+            frames_outcome(3),
+            quiet_outcome(),
+            // Attempt 2: quiet again — a fresh stamp, a fresh round, accepted.
+            quiet_outcome(),
+            quiet_outcome(),
+        ]);
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            rounds, 2,
+            "the round must run once per attempt, fresh stamp per attempt"
+        );
+    }
+
+    #[test]
+    fn a_sequence_that_never_stabilizes_fails_at_the_aggregate_cap() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        // Every round is crossed by an invalidating event, so every stamp is
+        // discarded and the sequence never stabilizes.
+        let mut queue = ScriptedQueue::new(
+            (0..3)
+                .flat_map(|_| [quiet_outcome(), frames_outcome(1), quiet_outcome()])
+                .collect(),
+        );
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "network scope confirmation did not stabilize"
+        );
+        assert_eq!(
+            rounds, 3,
+            "every discarded attempt keeps its own round before the cap"
+        );
+    }
+
+    #[test]
+    fn eintr_crosses_a_pass_and_never_becomes_quiet() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(vec![
+            // Attempt 1: the pre-round drain is interruption-crossed; the
+            // pass is invalid and never authorizes — no round may start.
+            eintr_outcome(),
+            // Attempt 2: quiet before and after, accepted.
+            quiet_outcome(),
+            quiet_outcome(),
+        ]);
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            rounds, 1,
+            "the EINTR-crossed attempt never starts its round"
+        );
+    }
+
+    #[test]
+    fn a_round_failure_is_not_retried() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(vec![quiet_outcome()]);
+        let mut rounds = 0;
+        let mut round = || -> io::Result<()> {
+            rounds += 1;
+            Err(invalid("fixture round failure"))
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            None,
+            3,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "fixture round failure");
+        assert_eq!(rounds, 1, "a round failure is not retried");
+    }
+
+    #[test]
+    fn an_expired_deadline_is_refused_before_the_first_drain() {
+        let network = fixture_network();
+        let receipt = fixture_receipt();
+        let mut queue = ScriptedQueue::new(Vec::new());
+        let mut rounds = 0;
+        let mut round = || {
+            rounds += 1;
+            Ok(())
+        };
+        let result = network.confirmation_phase(
+            &receipt,
+            &mut queue,
+            &mut round,
+            &SetupCancellation::default(),
+            Some(Instant::now() - Duration::from_secs(1)),
+            3,
+        );
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "installation confirmation deadline elapsed"
+        );
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "the IPsec establishment keeps the baseline classification of the phase deadline"
+        );
+        assert_eq!(rounds, 0, "an expired deadline is refused before the drain");
+    }
+}
+
+#[cfg(test)]
+mod marked_route_proof_tests {
+    use super::coexistence_tests::{standard_rules, tailscale_rules};
+    use super::*;
+    use serde_json::{Value, json};
+
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+    const APPROVED: &[Ipv4Addr] = &[REMOTE, Ipv4Addr::new(192, 0, 2, 21)];
+    const VIP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
+
+    #[derive(Clone)]
+    struct ProofKernel {
+        rules: Vec<Value>,
+        dump: Vec<Value>,
+        table52: Vec<Value>,
+        egress_get: Value,
+        egress_marked: Value,
+        tunnel_zero: Value,
+        tunnel_marked: Value,
+        /// Keyed by the exact looked-up destination.
+        raw: std::collections::HashMap<String, Value>,
+        tunnel_route: String,
+    }
+
+    fn proof_kernel() -> ProofKernel {
+        let mut raw = std::collections::HashMap::new();
+        raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        raw.insert(
+            "10.20.8.7".into(),
+            json!([{
+                "dst": "10.20.8.7", "dev": "ens3-fixture", "type": "local",
+                "protocol": "kernel", "scope": "host", "table": "local", "flags": []
+            }]),
+        );
+        raw.insert(
+            "10.20.8.8".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        ProofKernel {
+            rules: tailscale_rules(),
+            dump: vec![
+                json!({"dst":"default","type":"unicast","table":"main","dev":"eth-fixture","gateway":"192.0.2.1","metric":100}),
+                json!({"dst":"10.20.0.0/16","dev":"vpnti1","type":"unicast","table":"main","scope":"link","protocol":"boot"}),
+            ],
+            table52: vec![],
+            egress_get: json!([{"dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}]),
+            egress_marked: json!([{"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}]),
+            tunnel_zero: json!([{"dev":"vpnti1"}]),
+            tunnel_marked: json!([{"dev":"vpnti1"}]),
+            raw,
+            tunnel_route: "10.20.0.0/16".into(),
+        }
+    }
+
+    struct ProofFixture {
+        network: Network,
+        receipt: Receipt,
+        kernel: Arc<Mutex<ProofKernel>>,
+        reads: Arc<Mutex<Vec<(String, Option<Instant>)>>>,
+        spawned: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProofFixture {
+        fn new(kernel: ProofKernel) -> Self {
+            let kernel = Arc::new(Mutex::new(kernel));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let spawned = Arc::new(Mutex::new(Vec::new()));
+            let state = kernel.clone();
+            let recorded = reads.clone();
+            let out = spawned.clone();
+            let network = Network(Box::new(move |_, args, cancel, deadline| {
+                recorded.lock().unwrap().push((args.join(" "), deadline));
+                check_deadline(deadline)?;
+                out.lock().unwrap().push(args.join(" "));
+                let run = || {
+                    let kernel = state.lock().unwrap();
+                    let data = match args {
+                        ["-4", "-j", "route", "get", "192.0.2.20"] => kernel.egress_get.clone(),
+                        ["-4", "-j", "-d", "route", "get", "192.0.2.20", "mark", _] => {
+                            kernel.egress_marked.clone()
+                        }
+                        ["-4", "-j", "route", "get", dst] if dst.starts_with("10.20.") => {
+                            kernel.tunnel_zero.clone()
+                        }
+                        ["-4", "-j", "route", "get", dst, "mark", _]
+                            if dst.starts_with("10.20.") =>
+                        {
+                            kernel.tunnel_marked.clone()
+                        }
+                        ["-4", "-j", "-d", "route", "get", "fibmatch", dst] => kernel
+                            .raw
+                            .get(*dst)
+                            .cloned()
+                            .unwrap_or_else(|| panic!("no fibmatch response for {dst}")),
+                        ["-4", "-j", "-d", "route", "get", "fibmatch", dst, "mark", _] => kernel
+                            .raw
+                            .get(*dst)
+                            .cloned()
+                            .unwrap_or_else(|| panic!("no fibmatch response for {dst}")),
+                        ["-4", "-j", "rule", "show"] => json!(kernel.rules.clone()),
+                        ["-4", "-j", "route", "show", "table", "52"] => {
+                            json!(kernel.table52.clone())
+                        }
+                        ["-4", "-j", "-d", "route", "show", "table", "all"] => {
+                            json!(kernel.dump.clone())
+                        }
+                        ["-j", "-d", "link", "show"] => json!([
+                            {"ifname":"eth-fixture","ifindex":2,"flags":["UP"]},
+                            {"ifname":"vpnti1","ifindex":3,"flags":["UP"],"link":"eth-fixture",
+                             "linkinfo":{"info_kind":"xfrm","info_data":{"if_id":"0x1"}}}
+                        ]),
+                        _ => panic!("unexpected command: {args:?}"),
+                    };
+                    Ok(serde_json::to_vec(&data).unwrap())
+                };
+                match cancel {
+                    Some(cancel) => cancel.start(run),
+                    None => run(),
+                }
+            }));
+            let tunnel_route = kernel.lock().unwrap().tunnel_route.clone();
+            let receipt = Receipt {
+                generation: GENERATION.into(),
+                boot: "fixture-boot".into(),
+                netns: (1, 2),
+                reqid: 1,
+                if_id: 1,
+                remote: REMOTE,
+                egress: Egress {
+                    dev: "eth-fixture".into(),
+                    prefsrc: Ipv4Addr::new(192, 0, 2, 2),
+                    gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                    ifindex: 2,
+                },
+                routes: vec![parse_cidr(&tunnel_route).unwrap()],
+                vip: Some(VIP),
+                creating: false,
+                ifindex: Some(3),
+                routes_intended: 1,
+                address_intended: true,
+                confirmed: true,
+                complete: false,
+            };
+            Self {
+                network,
+                receipt,
+                kernel,
+                reads,
+                spawned,
+            }
+        }
+
+        fn reads_since(&self, mark: usize) -> Vec<(String, Option<Instant>)> {
+            self.reads.lock().unwrap()[mark..].to_vec()
+        }
+
+        fn spawned_since(&self, mark: usize) -> Vec<String> {
+            self.spawned.lock().unwrap()[mark..].to_vec()
+        }
+
+        fn spawned_ops(&self) -> Vec<String> {
+            self.spawned.lock().unwrap().clone()
+        }
+    }
+
+    fn mark_and_spawned(fixture: &ProofFixture) -> (usize, usize) {
+        (
+            fixture.reads.lock().unwrap().len(),
+            fixture.spawned.lock().unwrap().len(),
+        )
+    }
+
+    fn assert_read_only(spawned: &[String]) {
+        for op in spawned {
+            for verb in [
+                " link add ",
+                " link del ",
+                " link set ",
+                " alias ",
+                " addr add ",
+                " addr del ",
+                " route add ",
+                " route del ",
+                " xfrm policy ",
+                " xfrm state ",
+            ] {
+                assert!(!op.contains(verb), "{op} is a write, not a read");
+            }
+        }
+    }
+
+    fn connected_row(dst: &str, dev: &str) -> Value {
+        json!({"dst":dst,"dev":dev,"type":"unicast","table":"main","protocol":"kernel","scope":"link"})
+    }
+
+    fn local_host_row(dst: &str, dev: &str) -> Value {
+        json!({"dst":dst,"dev":dev,"type":"local","table":"local","protocol":"kernel","scope":"host"})
+    }
+
+    #[test]
+    fn marked_proof_accepts_a_multi_class_multi_destination_fixture() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        let fixture = ProofFixture::new(kernel);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let marks = mark_and_spawned(&fixture);
+        let inventory = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, Some(deadline), None)
+            .unwrap();
+        assert_eq!(inventory.marked_rules().len(), 3);
+        assert!(
+            inventory
+                .marked_rules()
+                .iter()
+                .all(|&(mask, value)| mask == 0xff0000 && value == 0x80000)
+        );
+        let spawned = fixture.spawned_since(marks.1);
+        // Tunnel witnesses on the boot route take the simple lookup; the
+        // connected candidate takes fibmatch.
+        assert!(
+            spawned.iter().any(|op| op == "-4 -j route get 10.20.0.0"),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned.iter().any(|op| op == "-4 -j route get 10.20.9.0"),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned
+                .iter()
+                .any(|op| op == "-4 -j -d route get fibmatch 10.20.8.0"),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned
+                .iter()
+                .any(|op| op == "-4 -j route get 10.20.0.0 mark 524288"),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned
+                .iter()
+                .any(|op| op == "-4 -j -d route get fibmatch 10.20.8.0 mark 524288"),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned
+                .iter()
+                .any(|op| op == "-4 -j route get 10.20.9.0 mark 524288"),
+            "{spawned:?}"
+        );
+        // Marked egress: same receipt, one query per class, asked in the
+        // detailed form so the kernel reports the type.
+        assert!(
+            spawned
+                .iter()
+                .any(|op| op == "-4 -j -d route get 192.0.2.20 mark 524288"),
+            "{spawned:?}"
+        );
+        // Unmarked egress exactly once — the zero-class admission check.
+        assert_eq!(
+            fixture
+                .spawned_since(marks.1)
+                .iter()
+                .filter(|op| *op == "-4 -j route get 192.0.2.20")
+                .count(),
+            1,
+            "{spawned:?}"
+        );
+        assert_read_only(&spawned);
+        let reads = fixture.reads_since(marks.0);
+        assert!(!reads.is_empty());
+        for (args, seen) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+    }
+
+    #[test]
+    fn marked_proof_proves_a_local_host_candidate_by_fibmatch() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel
+            .dump
+            .push(local_host_row("10.20.8.7", "ens3-fixture"));
+        let fixture = ProofFixture::new(kernel);
+        let marks = mark_and_spawned(&fixture);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, Some(deadline), None)
+            .unwrap();
+        let spawned = fixture.spawned_since(marks.1);
+        assert!(
+            spawned
+                .iter()
+                .any(|op| op == "-4 -j -d route get fibmatch 10.20.8.7"),
+            "{spawned:?}"
+        );
+        assert!(
+            spawned
+                .iter()
+                .any(|op| op == "-4 -j -d route get fibmatch 10.20.8.7 mark 524288"),
+            "{spawned:?}"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_terminal_class() {
+        let mut rules = standard_rules();
+        rules.push(json!({"priority":100,"src":"all","fwmark":"0x10000","fwmask":"0x10000","action":"unreachable"}));
+        let mut kernel = proof_kernel();
+        kernel.rules = rules;
+        kernel.tunnel_marked = json!([{
+            "type": "unicast", "dst": "10.20.0.0", "dev": "lo", "table": "main",
+            "flags": [], "cache": ["local"], "mark": 65536, "uid": 0
+        }]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a terminal class must refuse the tunnel"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "tunnel route lookup selected a different interface"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_forwarded_tunnel_path() {
+        let mut kernel = proof_kernel();
+        kernel.tunnel_zero = json!([{"dev":"vpnti1","gateway":"192.0.2.1"}]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a gateway on the tunnel path must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "tunnel route lookup carries a forwarding form"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_divergent_marked_egress() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([{"type":"unicast","dev":"eth-other","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a divergent marked egress must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked egress lost the receipt interface"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_route_entirely_covered() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.0.0/25", "ens3-fixture"));
+        kernel
+            .dump
+            .push(connected_row("10.20.0.128/25", "ens3-fixture"));
+        kernel.tunnel_route = "10.20.0.0/24".into();
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a route taken whole must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "VPN route /24 is entirely covered by local networks"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_before_the_first_query_when_the_budget_is_blown() {
+        let mut kernel = proof_kernel();
+        kernel.tunnel_route = "10.20.0.0/16".into();
+        for k in 0..=64 {
+            kernel
+                .dump
+                .push(connected_row(&format!("10.20.{k}.0/24"), "ens3-fixture"));
+        }
+        let fixture = ProofFixture::new(kernel);
+        let marks = mark_and_spawned(&fixture);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => {
+                panic!("an over-budget plan must refuse before the first query")
+            }
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "route probe destinations: too many probes"
+        );
+        // The admission reads are the only queries; no route get — tunnel,
+        // fibmatch, the zero-class egress or any marked egress — ran before
+        // the plan refused the round.
+        let spawned = fixture.spawned_since(marks.1);
+        for op in &spawned {
+            assert!(!op.contains("route get 10.20."), "a tunnel query ran: {op}");
+            assert!(
+                !op.contains("route get fibmatch"),
+                "a fibmatch query ran: {op}"
+            );
+            assert!(
+                !op.contains("route get 192.0.2.20"),
+                "an egress query ran: {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn marked_proof_refuses_an_expired_deadline_and_cancellation() {
+        let fixture = ProofFixture::new(proof_kernel());
+        let expired = Instant::now() - Duration::from_secs(1);
+        let result =
+            fixture
+                .network
+                .revalidate_scope(&fixture.receipt, VIP, APPROVED, Some(expired), None);
+        let error = match result {
+            Ok(_) => panic!("an expired deadline must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+        let cancel = SetupCancellation::default();
+        cancel.cancel();
+        let result =
+            fixture
+                .network
+                .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, Some(&cancel));
+        let error = match result {
+            Ok(_) => panic!("a canceled setup must refuse the proof"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(error.to_string(), "client canceled setup");
+    }
+
+    #[test]
+    fn marked_proof_refuses_an_absent_or_ambiguous_tunnel_answer() {
+        let mut kernel = proof_kernel();
+        kernel.tunnel_zero = json!([]);
+        let fixture = ProofFixture::new(kernel.clone());
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("an absent tunnel answer must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "ambiguous tunnel route lookup");
+
+        kernel.tunnel_zero = json!([{"dev":"vpnti1"},{"dev":"vpnti1"}]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("an ambiguous tunnel answer must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "ambiguous tunnel route lookup");
+    }
+
+    #[test]
+    fn marked_proof_preserves_egress_identity_source_and_gateway_without_renewing_the_deadline() {
+        let fixture = ProofFixture::new(proof_kernel());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let marks = mark_and_spawned(&fixture);
+        fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, Some(deadline), None)
+            .unwrap();
+        let spawned = fixture.spawned_since(marks.1);
+        let egress_marked: Vec<_> = spawned
+            .iter()
+            .filter(|op| op.starts_with("-4 -j -d route get 192.0.2.20 mark "))
+            .collect();
+        let reads = fixture.reads_since(marks.0);
+        assert!(!reads.is_empty());
+        for (args, seen) in &reads {
+            assert_eq!(*seen, Some(deadline), "read {args} lost the deadline");
+        }
+        assert_eq!(
+            egress_marked.len(),
+            1,
+            "one marked egress query, no renewal"
+        );
+        assert!(
+            spawned.iter().any(|op| op == "-4 -j route get 192.0.2.20"),
+            "the unmarked admission check ran once"
+        );
+    }
+
+    #[test]
+    fn marked_route_proof_rejects_an_insufficient_local_or_broadcast_line() {
+        let address = Ipv4Addr::new(10, 20, 8, 7);
+        use super::marked_route_proof::candidate_for;
+
+        // Eligible local shapes remain the candidate.
+        let eligible = json!({"dst":"10.20.8.7","dev":"ens3-fixture","table":"local","type":"local","protocol":"kernel","scope":"host"});
+        let rows: Vec<Route> = vec![serde_json::from_value::<Route>(eligible).unwrap()];
+        let (row, kind) =
+            candidate_for(&rows, address).expect("an eligible local line is a candidate");
+        assert_eq!(row.dst, "10.20.8.7");
+        assert_eq!(kind, super::marked_route_proof::CandidateKind::LocalHost);
+
+        // Empty device, wrong kernel scope, a non-host prefix for a local
+        // route and a forwarding form are all ineligible.
+        let ineligible = [
+            json!({"dst":"10.20.8.7","dev":"","table":"local","type":"local","protocol":"kernel","scope":"host"}),
+            json!({"dst":"10.20.8.7","dev":"ens3-fixture","table":"local","type":"local","protocol":"kernel","scope":"link"}),
+            json!({"dst":"10.20.8.0/24","dev":"ens3-fixture","table":"local","type":"local","protocol":"kernel","scope":"host"}),
+            json!({"dst":"10.20.8.7","dev":"ens3-fixture","table":"local","type":"local","protocol":"kernel","scope":"host","gateway":"192.0.2.1"}),
+            json!({"dst":"10.20.8.7","dev":"ens3-fixture","table":"local","type":"local","protocol":"other","scope":"host"}),
+        ];
+        for row in ineligible {
+            let rows: Vec<Route> = vec![serde_json::from_value::<Route>(row.clone()).unwrap()];
+            assert!(
+                candidate_for(&rows, address).is_none(),
+                "an insufficient local line is not a candidate: {row}"
+            );
+        }
+
+        // A broadcast row of the expected kernel form stays a candidate; an
+        // empty device, a wrong scope, a forwarding form, or a missing
+        // kernel protocol is not eligible.
+        let broadcast = json!({"dst":"10.20.8.255","dev":"ens3-fixture","table":"local","type":"broadcast","protocol":"kernel","scope":"link"});
+        let rows: Vec<Route> = vec![serde_json::from_value::<Route>(broadcast).unwrap()];
+        let (row, kind) = candidate_for(&rows, Ipv4Addr::new(10, 20, 8, 255))
+            .expect("an eligible broadcast line is a candidate");
+        assert_eq!(row.dst, "10.20.8.255");
+        assert_eq!(kind, super::marked_route_proof::CandidateKind::Broadcast);
+
+        let ineligible = [
+            json!({"dst":"10.20.8.255","dev":"","table":"local","type":"broadcast","protocol":"kernel","scope":"link"}),
+            json!({"dst":"10.20.8.255","dev":"ens3-fixture","table":"local","type":"broadcast","protocol":"kernel","scope":"host"}),
+            json!({"dst":"10.20.8.255","dev":"ens3-fixture","table":"local","type":"broadcast","protocol":"kernel","scope":"link","gateway":"192.0.2.1"}),
+            json!({"dst":"10.20.8.255","dev":"ens3-fixture","table":"local","type":"broadcast","protocol":"boot","scope":"link"}),
+        ];
+        for row in ineligible {
+            let rows: Vec<Route> = vec![serde_json::from_value::<Route>(row.clone()).unwrap()];
+            assert!(
+                candidate_for(&rows, Ipv4Addr::new(10, 20, 8, 255)).is_none(),
+                "an insufficient broadcast line is not a candidate: {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn marked_proof_refuses_an_ineligible_local_candidate_in_the_round() {
+        let mut kernel = proof_kernel();
+        kernel.dump = vec![json!({
+            "dst":"10.20.8.7","dev":"","table":"local","type":"local",
+            "protocol":"kernel","scope":"host"
+        })];
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("an ineligible local candidate must refuse the round"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route proof: no candidate covers the witness"
+        );
+    }
+
+    #[test]
+    fn marked_proof_accepts_a_fibmatch_response_with_an_unexpected_table_field() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel
+            .dump
+            .push(local_host_row("10.20.8.7", "ens3-fixture"));
+        // The raw response reports the table the route took — the row the
+        // kernel listed is in the local table; the fibmatch response is
+        // not allowed to deduce the table.
+        kernel.raw.insert(
+            "10.20.8.7".into(),
+            json!([{
+                "dst": "10.20.8.7", "dev": "ens3-fixture", "type": "local",
+                "protocol": "kernel", "scope": "host", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, Some(deadline), None)
+            .unwrap();
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_on_a_different_device() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "eth-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup on another device must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup selected a different device"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_an_inconsistent_type() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "broadcast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup of another type must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has inconsistent type"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_an_inconsistent_protocol() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "boot", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup of another protocol must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has inconsistent protocol"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_an_inconsistent_scope() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "host", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup in another scope must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has inconsistent scope"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_with_a_different_prefix() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/25", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup of another prefix must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup has a different prefix"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_raw_lookup_carrying_a_forwarding_form() {
+        let mut kernel = proof_kernel();
+        kernel
+            .dump
+            .push(connected_row("10.20.8.0/24", "ens3-fixture"));
+        kernel.raw.insert(
+            "10.20.8.0".into(),
+            json!([{
+                "dst": "10.20.8.0/24", "dev": "ens3-fixture", "type": "unicast",
+                "protocol": "kernel", "scope": "link", "table": "main",
+                "gateway": "10.20.8.1", "flags": []
+            }]),
+        );
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a raw lookup with a gateway must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "marked route lookup carries a forwarding form"
+        );
+    }
+
+    #[test]
+    fn expect_raw_refuses_a_local_route_of_another_address() {
+        use super::marked_route_proof::{RawLookup, expect_raw};
+
+        // The round cannot reach this divergence through revalidate_scope:
+        // a local-host candidate is a /32 row covering the witness, and the
+        // prefix guard already ties the response to the row, so a fibmatch
+        // answer of "local" type always carries the very witness address.
+        // The guard is the defense behind that selection, so it is held at
+        // its own boundary, with the accepted pairing as control.
+        let row: Route =
+            serde_json::from_value(local_host_row("10.20.8.7", "ens3-fixture")).unwrap();
+        let selected: RawLookup = serde_json::from_value(json!({
+            "dst": "10.20.8.7", "dev": "ens3-fixture", "type": "local",
+            "protocol": "kernel", "scope": "host", "table": "local", "flags": []
+        }))
+        .unwrap();
+        expect_raw(&selected, &row, Ipv4Addr::new(10, 20, 8, 7))
+            .expect("the local route of the very witness must be accepted");
+        let error = expect_raw(&selected, &row, Ipv4Addr::new(10, 20, 8, 8))
+            .expect_err("a local route of another address must refuse");
+        assert_eq!(
+            error.to_string(),
+            "marked local route has a different address"
+        );
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_multipath_or_non_unicast_marked_egress_answer() {
+        let cases = [
+            (
+                json!([{"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2","nhid":3}]),
+                "marked egress carries a forwarding form",
+            ),
+            (
+                json!([{"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2","nexthops":[{"nexthop":"192.0.2.1"}]}]),
+                "marked egress carries a forwarding form",
+            ),
+            (
+                json!([{"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2","via":"192.0.2.1"}]),
+                "marked egress carries a forwarding form",
+            ),
+            (
+                json!([{"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2","encap":{"typ":"vxlan"}}]),
+                "marked egress carries a forwarding form",
+            ),
+            (
+                json!([{"dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}]),
+                "marked egress is not a unicast path",
+            ),
+            (
+                json!([{"type":"not-unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.2"}]),
+                "marked egress is not a unicast path",
+            ),
+        ];
+        for (case, (shape, message)) in cases.into_iter().enumerate() {
+            let mut kernel = proof_kernel();
+            kernel.egress_marked = shape;
+            let fixture = ProofFixture::new(kernel);
+            let result =
+                fixture
+                    .network
+                    .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+            let error = match result {
+                Ok(_) => panic!("a multipath or non-unicast marked egress must refuse"),
+                Err(error) => error,
+            };
+            assert_eq!(error.to_string(), message, "egress fixture case {case}");
+        }
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_non_ipv4_marked_egress_source() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"fe80::1"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("an IPv6 marked egress source must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress source is not IPv4");
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_marked_egress_without_the_receipt_source() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.1","prefsrc":"192.0.2.99"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a marked egress of another source must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress lost the receipt source");
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_non_ipv4_marked_egress_gateway() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"fe80::2","prefsrc":"192.0.2.2"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("an IPv6 marked egress gateway must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress gateway is not IPv4");
+    }
+
+    #[test]
+    fn marked_proof_refuses_a_marked_egress_without_the_receipt_gateway() {
+        let mut kernel = proof_kernel();
+        kernel.egress_marked = json!([
+            {"type":"unicast","dev":"eth-fixture","gateway":"192.0.2.99","prefsrc":"192.0.2.2"}
+        ]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a marked egress through another gateway must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "marked egress lost the receipt gateway");
+    }
+
+    #[test]
+    fn marked_proof_refuses_an_nhid_on_the_tunnel_path() {
+        let mut kernel = proof_kernel();
+        kernel.tunnel_marked = json!([{"type":"unicast","dev":"vpnti1","nhid":3}]);
+        let fixture = ProofFixture::new(kernel);
+        let result = fixture
+            .network
+            .revalidate_scope(&fixture.receipt, VIP, APPROVED, None, None);
+        let error = match result {
+            Ok(_) => panic!("a tunnel path with nhid must refuse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.to_string(),
+            "tunnel route lookup carries a forwarding form"
+        );
+    }
+
+    #[test]
+    fn marked_route_proof_normalizes_main_local_aliases_identically() {
+        use super::marked_route_proof::{CandidateKind, candidate_for, protected_others};
+
+        let interface = "vpnti1";
+        let routes = [parse_cidr("10.20.0.0/16").unwrap()];
+        let route_path: &[CidrV4] = &routes;
+
+        // Named "main" and numeric "254" are the same decision: a foreign
+        // main-table row that shadows the approved route and is not a
+        // connected network refuses identically.
+        let named_rows = vec![
+            serde_json::from_value::<Route>(json!({
+                "table":"main","dst":"10.20.8.0/24","dev":"ens3-fixture",
+                "type":"unicast","protocol":"static","scope":"link"
+            }))
+            .unwrap(),
+        ];
+        let numeric_rows = vec![
+            serde_json::from_value::<Route>(json!({
+                "table":"254","dst":"10.20.8.0/24","dev":"ens3-fixture",
+                "type":"unicast","protocol":"static","scope":"link"
+            }))
+            .unwrap(),
+        ];
+        let error_main = protected_others(&named_rows, route_path, interface)
+            .err()
+            .expect("named main must refuse the non-connected shadow");
+        let error_numeric = protected_others(&numeric_rows, route_path, interface)
+            .err()
+            .expect("numeric 254 must refuse the non-connected shadow");
+        assert_eq!(error_main.to_string(), error_numeric.to_string());
+
+        // A connected pair (named/numeric) passes the same shadow check.
+        let connected_named = vec![
+            serde_json::from_value::<Route>(json!({
+                "table":"main","dst":"10.20.8.0/24","dev":"ens3-fixture",
+                "type":"unicast","protocol":"kernel","scope":"link"
+            }))
+            .unwrap(),
+        ];
+        let connected_numeric = vec![
+            serde_json::from_value::<Route>(json!({
+                "table":"254","dst":"10.20.8.0/24","dev":"ens3-fixture",
+                "type":"unicast","protocol":"kernel","scope":"link"
+            }))
+            .unwrap(),
+        ];
+        assert!(
+            protected_others(&connected_named, route_path, interface).is_ok(),
+            "named main connected row must pass"
+        );
+        assert!(
+            protected_others(&connected_numeric, route_path, interface).is_ok(),
+            "numeric 254 connected row must pass"
+        );
+
+        // Named "local" and numeric "255" land in the same `others` list
+        // and never in `attached`.
+        let local_named = vec![
+            serde_json::from_value::<Route>(json!({
+                "table":"local","dst":"10.20.8.7","dev":"ens3-fixture",
+                "type":"local","protocol":"kernel","scope":"host"
+            }))
+            .unwrap(),
+        ];
+        let local_numeric = vec![
+            serde_json::from_value::<Route>(json!({
+                "table":"255","dst":"10.20.8.7","dev":"ens3-fixture",
+                "type":"local","protocol":"kernel","scope":"host"
+            }))
+            .unwrap(),
+        ];
+        let (others_local, attached_local) =
+            protected_others(&local_named, route_path, interface).unwrap();
+        let (others_numeric, attached_numeric) =
+            protected_others(&local_numeric, route_path, interface).unwrap();
+        assert_eq!(others_local, others_numeric);
+        assert_eq!(attached_local, attached_numeric);
+        assert_eq!(
+            others_local,
+            vec![(u32::from(Ipv4Addr::new(10, 20, 8, 7)), 32)]
+        );
+        assert!(attached_local.is_empty());
+
+        // The two default forms are the projection border: neither enters
+        // the protected domain.
+        for shape in [
+            json!({"table":"default","dst":"default","dev":"ens3-fixture","type":"unicast","protocol":"kernel","scope":"none"}),
+            json!({"table":"253","dst":"0.0.0.0/0","dev":"ens3-fixture","type":"unicast","protocol":"kernel","scope":"none"}),
+        ] {
+            let rows: Vec<Route> = vec![serde_json::from_value::<Route>(shape).unwrap()];
+            let (others, attached) = protected_others(&rows, route_path, interface).unwrap();
+            assert!(others.is_empty(), "a default-form row is never protected");
+            assert!(attached.is_empty(), "a default-form row is never attached");
+        }
+
+        // Table 253 gains no exception: it is neither a foreign main route
+        // nor a local route, and it is no exceptions candidate.
+        let rows_253 = vec![
+            serde_json::from_value::<Route>(json!({
+                "table":"253","dst":"10.20.8.7","dev":"ens3-fixture",
+                "type":"local","protocol":"kernel","scope":"host"
+            }))
+            .unwrap(),
+        ];
+        let (others_253, attached_253) =
+            protected_others(&rows_253, route_path, interface).unwrap();
+        assert!(others_253.is_empty());
+        assert!(attached_253.is_empty());
+        let (row, kind) = candidate_for(&rows_253, Ipv4Addr::new(10, 20, 8, 7))
+            .expect("a 253 candidate must be selected");
+        assert_eq!(kind, CandidateKind::Other);
+        assert_eq!(row.dst, "10.20.8.7");
+    }
+}
+
+#[cfg(test)]
+mod evidence_gate_tests {
+    //! Pure controls for the XFRM delete gate: the pre-effect evidence
+    //! narrows the gate, the compatible path deletes nothing, and the
+    //! durable receipt governs alone once it carries effect signals.
+    use super::*;
+
+    const GENERATION: &str = "0123456789abcdef0123456789abcdef";
+    const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
+    const LOCAL: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+    const VIP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
+
+    fn fixture(routes: Vec<CidrV4>) -> Receipt {
+        let namespace = Namespace::current().unwrap();
+        Receipt {
+            generation: GENERATION.into(),
+            boot: namespace.boot.clone(),
+            netns: namespace.id,
+            reqid: 1,
+            if_id: 1,
+            remote: REMOTE,
+            egress: Egress {
+                dev: "eth-fixture".into(),
+                prefsrc: LOCAL,
+                gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+                ifindex: 2,
+            },
+            routes,
+            vip: None,
+            creating: false,
+            ifindex: None,
+            routes_intended: 0,
+            address_intended: false,
+            confirmed: false,
+            complete: false,
+        }
+    }
+
+    /// The pre-effect plan is wider than the selection the instance accepted:
+    /// the receipt keeps 10.20.0.0/15, the witness narrows to 10.20.0.0/24.
+    const PLAN_ROUTE: &str = "10.20.0.0/15";
+    const ACCEPTED_ROUTE: &str = "10.20.0.0/24";
+
+    /// A synthetic XFRM policy dump: one policy for the accepted selector,
+    /// one for the wider route the receipt keeps apart from it, and one
+    /// independent policy bound to another generation's if_id.
+    const DUMP: &str = "src 10.99.0.2/32 dst 10.20.0.0/24\n\tdir out priority 1 index 11\n\ttmpl src 192.0.2.2 dst 192.0.2.20\n\t\tproto esp reqid 1 mode tunnel\n\tif_id 0x1\nsrc 10.99.0.2/32 dst 10.20.0.0/15\n\tdir out priority 1 index 15\n\ttmpl src 192.0.2.2 dst 192.0.2.20\n\t\tproto esp reqid 1 mode tunnel\n\tif_id 0x1\nsrc 10.99.0.2/32 dst 10.20.0.0/24\n\tdir out priority 1 index 99\n\ttmpl src 192.0.2.2 dst 192.0.2.20\n\t\tproto esp reqid 1 mode tunnel\n\tif_id 0x2\n";
+
+    #[test]
+    fn evidence_narrows_the_gate_and_the_receipt_governs_alone() {
+        let plan = vec![parse_cidr(PLAN_ROUTE).unwrap()];
+        let accepted = vec![parse_cidr(ACCEPTED_ROUTE).unwrap()];
+        let wide = fixture(plan);
+        let accepted_receipt = fixture(accepted);
+        let evidence = witness::build(&accepted_receipt, VIP).unwrap();
+        assert_eq!(evidence.vip(), VIP);
+        assert_eq!(
+            evidence.selectors(),
+            accepted_receipt.routes.as_slice(),
+            "the evidence carries exactly the accepted selection"
+        );
+
+        // Pre-effect receipt without VIP plus evidence: only the accepted
+        // selector is authorized. If the evidence were ignored, the wider
+        // plan route would be the gate and the accepted-selector policy
+        // would be preserved.
+        let keys = xfrm_policy_keys(DUMP, &wide, Some(&evidence)).unwrap();
+        assert_eq!(keys.len(), 1, "the evidence narrows the gate");
+        assert_eq!(keys[0].index, 11);
+        assert_eq!(keys[0].direction, "out");
+        assert_eq!(keys[0].if_id, 1);
+
+        // The same fixture without usable proof: the compatible path deletes
+        // nothing, so the wider route cannot widen the gate by itself.
+        assert!(xfrm_policy_keys(DUMP, &wide, None).unwrap().is_empty());
+
+        // The durable receipt governs alone whenever it carries effect
+        // signals: the evidence is never consulted, so the wider route is
+        // authorized and the narrow accepted-selector policy is preserved.
+        let mut durable = fixture(vec![parse_cidr(PLAN_ROUTE).unwrap()]);
+        durable.vip = Some(VIP);
+        durable.creating = true;
+        let keys = xfrm_policy_keys(DUMP, &durable, Some(&evidence)).unwrap();
+        assert_eq!(keys.len(), 1, "the receipt governs alone");
+        assert_eq!(keys[0].index, 15);
+        assert_eq!(keys[0].direction, "out");
+        assert_eq!(keys[0].if_id, 1);
+    }
+}
+
+#[cfg(test)]
+#[path = "network/witness_tests.rs"]
+mod witness_tests;

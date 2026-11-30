@@ -10,6 +10,7 @@ pub mod handshake;
 pub mod instance_protocol;
 pub mod ipsec_instance;
 mod network;
+mod observer;
 pub mod policy;
 pub mod protocol;
 pub mod server;

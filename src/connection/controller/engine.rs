@@ -269,6 +269,8 @@ struct RunOptions {
     deadline: Deadline,
     #[cfg(target_os = "macos")]
     sign_replies: Option<Arc<RemoteSigners>>,
+    #[cfg(test)]
+    sink: Option<std::sync::Arc<crate::diagnostic_sink::StderrSink>>,
 }
 
 impl RunOptions {
@@ -278,6 +280,8 @@ impl RunOptions {
             deadline: Deadline::process(Arc::new(ExitRequested::new(worker::CLEANUP_BUDGET))),
             #[cfg(target_os = "macos")]
             sign_replies: None,
+            #[cfg(test)]
+            sink: None,
         }
     }
 }
@@ -295,12 +299,21 @@ fn run_with_exit<F: Factory>(
         deadline,
         #[cfg(target_os = "macos")]
         sign_replies,
+        #[cfg(test)]
+        sink,
     } = options;
     let exit = &deadline.exit;
     if uid == 0 {
         return Err(ErrorCode::UntrustedConfiguration);
     }
     let profiles = metadata::map(profiles)?;
+    // Prime the diagnostic sink after uid and configuration validation,
+    // before the engine serves requests.
+    #[cfg(test)]
+    let sink = sink.as_deref().unwrap_or(&crate::diagnostic_sink::ENGINE);
+    #[cfg(not(test))]
+    let sink = &crate::diagnostic_sink::ENGINE;
+    sink.prepare(std::io::stderr);
     // The controller-wide preference; each slot starts from it and `Connect`
     // may set that generation's clock. `SetProbeInterval` updates the default
     // and every existing slot clock, so queued and live generations follow it.

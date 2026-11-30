@@ -6,7 +6,7 @@ use std::{fmt, io, net::Ipv4Addr, str::FromStr};
 
 pub(super) const MAX_SNAPSHOT: usize = 16 * 1024;
 pub(super) const MAX_POLICY: usize = 1024 * 1024;
-pub(super) const MAX_IPSEC_ROUTES: usize = 64;
+pub(super) use super::network::MAX_IPSEC_ROUTES;
 const MAX_ENTRIES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
