@@ -5,8 +5,8 @@ name: Arch package
 # developer machine. A manual workflow_dispatch builds the artifact on
 # demand; a pull request on the packaging paths builds it only when the
 # request is a ready release PR from this repository (base main, head
-# release/*, draft false), and a push to main on the same paths validates
-# the package.
+# release/*, draft false). A push to main builds nothing: the release PR is
+# the last gate.
 on:
   workflow_dispatch:
     inputs:
@@ -16,15 +16,6 @@ on:
         type: string
   pull_request:
     types: [opened, synchronize, ready_for_review, converted_to_draft, reopened]
-    paths:
-      - packaging/**
-      - Cargo.toml
-      - Cargo.lock
-      - scripts/linux/**
-      - scripts/macos/patches/**
-      - .github/workflows/arch-package.yml
-  push:
-    branches: [main]
     paths:
       - packaging/**
       - Cargo.toml

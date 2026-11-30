@@ -1,14 +1,12 @@
 name: Checks
 
 # Light focused checks on every pull request; the full heavy gate only on a
-# push to main or on a ready release PR from this repository (base main, head
-# release/*, head repo == this repository, draft false). The heavy gate is
-# never triggered by a tag push.
+# ready release PR from this repository (base main, head release/*, head repo
+# == this repository, draft false). That PR is the last gate: a push to main
+# and a tag push run no checks.
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, converted_to_draft, reopened]
-  push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -168,8 +166,7 @@ jobs:
 
   linux-desktop:
     if: >-
-      !cancelled() && (github.event_name == 'push' ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
+      !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -214,8 +211,7 @@ jobs:
 
   linux-openfortivpn:
     if: >-
-      !cancelled() && (github.event_name == 'push' ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
+      !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     # The Linux package ships openfortivpn built with the vpnt patches; this job
     # builds the same client and runs its behavioral checks against loopback.
     runs-on: ubuntu-24.04
@@ -256,8 +252,7 @@ jobs:
 
   macos:
     if: >-
-      !cancelled() && (github.event_name == 'push' ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
+      !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     runs-on: macos-15
     timeout-minutes: 180
     env:
@@ -346,8 +341,7 @@ jobs:
     needs: [macos]
     if: >-
       !cancelled() && needs.macos.result == 'success' &&
-      (github.event_name == 'push' ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
+      (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     runs-on: macos-15
     timeout-minutes: 180
     strategy:
@@ -459,8 +453,7 @@ jobs:
 
   runtime-handoff:
     if: >-
-      !cancelled() && (github.event_name == 'push' ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
+      !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -520,8 +513,7 @@ jobs:
 
   core:
     if: >-
-      !cancelled() && (github.event_name == 'push' ||
-        (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false))
+      !cancelled() && (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

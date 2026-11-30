@@ -21,10 +21,15 @@ manual no PR da release para a `main`.
 
 Os PRs usam lint, tipagem e testes focados nos caminhos alterados. A CI
 reserva a matriz completa, os oráculos nativos por host e os gates de
-runtime para o PR de release pronto para revisão e para o push na
-`main`. Cada execução valida o SHA do head correspondente. A geração
-automática do pacote Arch segue esses gatilhos quando os caminhos de
-empacotamento mudam. O workflow também gera artefatos sob demanda.
+runtime para o PR de release pronto para revisão. Esse PR é o último
+gate: o push na `main` e a tag não rodam testes. Cada execução valida o
+SHA do head correspondente, e o merge na `main` exige que esse head
+contenha a `main` atual. Enquanto a `main` não tiver proteção de branch,
+confira com `git merge-base --is-ancestor origin/main <head>` antes do
+merge; se falhar, atualize o branch da release e espere a CI do head
+novo. A geração automática do pacote Arch segue o mesmo gatilho quando os
+caminhos de empacotamento mudam. O workflow também gera artefatos sob
+demanda.
 
 Abra o PR de release para a `main` em draft enquanto as issues entram.
 Volte para draft durante mudanças de escopo. Para retirar uma issue já
