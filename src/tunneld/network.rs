@@ -162,12 +162,23 @@ impl Receipt {
         Ok(())
     }
 
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         format!("vpnti{}", self.reqid)
     }
 
     pub(super) fn vip(&self) -> Option<Ipv4Addr> {
         self.vip
+    }
+
+    /// A lease records the virtual host address alongside destination routes.
+    /// Only a VIP that is exclusively local can be shared with another tunnel.
+    pub(super) fn shareable_vip(&self) -> Option<Ipv4Addr> {
+        self.vip.filter(|vip| {
+            !self
+                .routes
+                .iter()
+                .any(|route| overlaps(route_key(route), ((*vip).into(), 32)))
+        })
     }
 
     fn marker(&self) -> String {

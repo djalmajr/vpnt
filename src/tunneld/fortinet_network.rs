@@ -21,7 +21,7 @@ use super::{
     policy::Entry,
     protocol::{CidrV4, Generation, ProbeBinding},
 };
-use crate::netlease::{LeaseClaim, LeaseScope, NetworkGuard};
+use crate::netlease::{LeaseClaim, LeaseKind, LeaseScope, NetworkGuard};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(test)]
 use std::sync::Mutex;
@@ -279,6 +279,37 @@ fn valid_ifname(name: &str) -> bool {
     })
 }
 
+/// An address already installed on the confirmed XFRM link of a sibling.
+/// Its identity is captured from the IPsec receipt and rechecked against the
+/// kernel before accepting the sibling's local host route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SharedVip {
+    pub address: Ipv4Addr,
+    pub interface: String,
+    pub ifindex: u32,
+    pub generation: String,
+}
+
+impl SharedVip {
+    fn owns_local_route(&self, route: &Route) -> bool {
+        route.dev.as_deref() == Some(self.interface.as_str())
+            && route.table.as_deref() == Some("local")
+            && route.kind.as_deref() == Some("local")
+            && route.scope.as_deref() == Some("host")
+            && route.protocol.as_deref() == Some("kernel")
+            && route.prefsrc == Some(self.address)
+            && route.direct()
+            && fib_destination(&route.dst).ok() == Some((self.address.into(), 32))
+    }
+
+    fn owns_host_address(&self, ifindex: u32, address: &Address) -> bool {
+        ifindex == self.ifindex
+            && address.local == self.address
+            && address.prefixlen == 32
+            && address.address.is_none()
+    }
+}
+
 /// Projection of the canonical policy entry (the entry's own fields are private).
 #[derive(Debug, Deserialize)]
 pub(super) struct Grant {
@@ -288,6 +319,8 @@ pub(super) struct Grant {
     pub certificate_sha256: String,
     #[serde(deserialize_with = "deserialize_local_scope")]
     pub fortinet_local_cidr: CidrV4,
+    #[serde(skip)]
+    pub(super) shared_vip: Option<SharedVip>,
     route_cidrs: Vec<String>,
     pub dns_domains: Vec<String>,
     pub dns_servers: Vec<Ipv4Addr>,
@@ -300,17 +333,52 @@ impl Grant {
             .map_err(|_| invalid("unreadable policy entry"))
     }
 
-    /// The scope a Fortinet admission protects: the policy route set, the
-    /// approved local scope and the fixed PPP peer are all written before
-    /// the session serves traffic, and the transports plus fixed DNS servers
-    /// are the physical endpoints no established claim may capture.
+    pub(super) fn pin_shared_vip(&mut self, shared: SharedVip) -> io::Result<()> {
+        if !contains(&self.fortinet_local_cidr, shared.address) {
+            return Err(invalid(
+                "IPsec address is outside the approved Fortinet scope",
+            ));
+        }
+        self.fortinet_local_cidr =
+            CidrV4::new(shared.address, 32).map_err(|_| invalid("invalid shared address"))?;
+        self.shared_vip = Some(shared);
+        Ok(())
+    }
+
+    pub(super) fn conflicts_with_sibling(
+        &self,
+        candidate: &LeaseScope,
+        sibling: &LeaseClaim,
+    ) -> bool {
+        let Some(shared) = self
+            .shared_vip
+            .as_ref()
+            .filter(|shared| sibling.kind == LeaseKind::Ipsec && sibling.name == shared.generation)
+        else {
+            return candidate.conflicts(&sibling.scope);
+        };
+        let mut other = sibling.scope.clone();
+        other
+            .routes
+            .retain(|route| route.prefix() != 32 || route.network() != shared.address);
+        candidate.conflicts(&other)
+    }
+
+    /// Protect the PPP peer, local scope, transports and fixed DNS servers
+    /// before starting the client. For a standalone attempt also reserve the
+    /// approved destinations up front.
     pub(super) fn admission_scope(&self) -> io::Result<LeaseScope> {
         let mut routes: Vec<(Ipv4Addr, u8)> = Vec::new();
-        for text in &self.route_cidrs {
-            let route: CidrV4 = text
-                .parse()
-                .map_err(|_| invalid("invalid policy route in grant"))?;
-            routes.push((route.network(), route.prefix()));
+        // A pinned IPCP address and the fixed peer are the only network
+        // effects of the instance. Check its accepted split routes before
+        // applying them, once the gateway has supplied the exact selection.
+        if self.shared_vip.is_none() {
+            for text in &self.route_cidrs {
+                let route: CidrV4 = text
+                    .parse()
+                    .map_err(|_| invalid("invalid policy route in grant"))?;
+                routes.push((route.network(), route.prefix()));
+            }
         }
         routes.push((
             self.fortinet_local_cidr.network(),
@@ -472,6 +540,7 @@ pub(super) struct Scope<'a> {
 pub(super) struct ActiveScope {
     local_cidr: CidrV4,
     route_cidrs: Vec<(u32, u8)>,
+    shared_vip: Option<SharedVip>,
 }
 
 impl ActiveScope {
@@ -487,6 +556,7 @@ impl ActiveScope {
         Ok(Self {
             local_cidr: grant.fortinet_local_cidr,
             route_cidrs,
+            shared_vip: grant.shared_vip.clone(),
         })
     }
 }
@@ -791,6 +861,26 @@ impl FortinetNetwork {
         self.json_until(&["-j", "-d", "link", "show"], deadline, cancel, mode)
     }
 
+    fn shared_link_is_live(
+        &self,
+        shared: &SharedVip,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+        mode: RunMode,
+    ) -> io::Result<bool> {
+        let links = self.links(deadline, cancel, mode)?;
+        let mut possible = links
+            .iter()
+            .filter(|link| link.ifname == shared.interface || link.ifindex == shared.ifindex);
+        let marker = format!("vpnt:{}", shared.generation);
+        Ok(possible.next().is_some_and(|link| {
+            link.ifname == shared.interface
+                && link.ifindex == shared.ifindex
+                && link.ifalias.as_deref() == Some(marker.as_str())
+                && link.flags.iter().any(|flag| flag == "UP")
+        }) && possible.next().is_none())
+    }
+
     fn egress(&self, remote: Ipv4Addr) -> io::Result<Egress> {
         self.egress_until(remote, None, None, RunMode::Protected)
     }
@@ -886,13 +976,22 @@ impl FortinetNetwork {
             return Err(invalid("Fortinet local scope overlaps protected addresses"));
         }
         let addresses: Vec<AddressList> = self.json(&["-j", "-4", "addr", "show"])?;
-        for address in addresses.into_iter().flat_map(|link| link.addr_info) {
-            if address.family != "inet" || address.prefixlen > 32 {
-                return Err(invalid("invalid host address inventory"));
-            }
-            if contains(&scope, address.local)
-                || address.address.is_some_and(|ip| contains(&scope, ip))
-            {
+        for link in addresses {
+            for address in link.addr_info {
+                if address.family != "inet" || address.prefixlen > 32 {
+                    return Err(invalid("invalid host address inventory"));
+                }
+                if !contains(&scope, address.local)
+                    && !address.address.is_some_and(|ip| contains(&scope, ip))
+                {
+                    continue;
+                }
+                if let Some(shared) = &grant.shared_vip
+                    && shared.owns_host_address(link.ifindex, &address)
+                    && self.shared_link_is_live(shared, None, None, RunMode::Protected)?
+                {
+                    continue;
+                }
                 return Err(invalid("Fortinet local scope overlaps a host address"));
             }
         }
@@ -1089,6 +1188,12 @@ impl FortinetNetwork {
         )?;
         let bytes = self.routes_bytes_until(deadline, cancel, mode)?;
         let routes: Vec<Route> = decode(&bytes)?;
+        let shared = match &scope.shared_vip {
+            Some(shared) if routes.iter().any(|route| shared.owns_local_route(route)) => self
+                .shared_link_is_live(shared, deadline, cancel, mode)?
+                .then_some(shared),
+            _ => None,
+        };
         // Planning has no PPP link. Once identified, the technical peer
         // and all intended routes must be present in this same snapshot.
         let applied = Self::applied(receipt, &routes)?;
@@ -1106,6 +1211,9 @@ impl FortinetNetwork {
             .iter()
             .filter(|r| r.dev.as_deref() != Some(&receipt.ifname))
         {
+            if shared.is_some_and(|shared| shared.owns_local_route(existing)) {
+                continue;
+            }
             if matches!(existing.dst.as_str(), "default" | "0.0.0.0/0") {
                 if !existing.is_simple_default() {
                     return Err(invalid("nonstandard default route"));
@@ -1454,6 +1562,14 @@ impl FortinetNetwork {
                 _ => refused += 1,
             }
         }
+        if scope
+            .grant
+            .shared_vip
+            .as_ref()
+            .is_some_and(|shared| accepted.iter().any(|route| contains(route, shared.address)))
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         if receipt
             .protected_transport()
             .any(|ip| accepted.iter().any(|route| contains(route, ip)))
@@ -1509,7 +1625,7 @@ impl FortinetNetwork {
         if scope
             .siblings
             .iter()
-            .any(|sibling| effect.conflicts(&sibling.scope))
+            .any(|sibling| scope.grant.conflicts_with_sibling(&effect, sibling))
         {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
@@ -2483,6 +2599,135 @@ mod tests {
         let reloaded = Receipt::load(&fixture.directory, &fixture.guard()).unwrap();
         assert_eq!(reloaded.ifname, NAME);
         assert!(!reloaded.complete);
+    }
+
+    fn add_shared_ipsec_address(fixture: &mut Fixture, trusted: bool) -> SharedVip {
+        let shared = SharedVip {
+            address: LOCAL.parse().unwrap(),
+            interface: "vpnti1".into(),
+            ifindex: 8,
+            generation: "fedcba9876543210fedcba9876543210".into(),
+        };
+        let address = json!({"ifindex": shared.ifindex, "addr_info": [
+            {"family": "inet", "local": shared.address, "prefixlen": 32}
+        ]});
+        let alias = if trusted {
+            format!("vpnt:{}", shared.generation)
+        } else {
+            "foreign".into()
+        };
+        let link = json!({"ifname": shared.interface, "ifindex": shared.ifindex,
+            "ifalias": alias, "flags": ["UP"]});
+        let base = fixture.network.clone();
+        fixture.network =
+            FortinetNetwork(Arc::new(move |program, args, cancel, deadline, mode| {
+                let data = (base.0)(program, args, cancel, deadline, mode)?;
+                let row = match args {
+                    ["-j", "-4", "addr", "show"] if program == IP => &address,
+                    ["-j", "-d", "link", "show"] if program == IP => &link,
+                    _ => return Ok(data),
+                };
+                let mut rows: Vec<Value> = decode(&data)?;
+                rows.push(row.clone());
+                Ok(serde_json::to_vec(&rows)?)
+            }));
+        fixture.kernel.lock().unwrap().foreign.push(json!({
+            "dst": LOCAL, "dev": shared.interface, "table": "local", "type": "local",
+            "protocol": "kernel", "scope": "host", "prefsrc": LOCAL
+        }));
+        shared
+    }
+
+    #[test]
+    fn a_proven_shared_vip_only_exempts_its_own_local_host_route() {
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, true);
+        let entry = entry(
+            &[
+                "10.20.0.0/16",
+                "10.50.0.0/16",
+                "10.99.0.0/24",
+                "192.0.2.21/32",
+            ],
+            &[],
+            &[],
+        );
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.pin_shared_vip(shared.clone()).unwrap();
+        let guard = fixture.guard();
+        let mut receipt = fixture
+            .network
+            .plan(&guard, GENERATION, REMOTE, &grant)
+            .unwrap();
+        let sibling = LeaseClaim {
+            name: shared.generation,
+            kind: LeaseKind::Ipsec,
+            scope: lease_scope(
+                [(shared.address, 32), ("10.50.0.0".parse().unwrap(), 16)],
+                ["192.0.2.21".parse().unwrap()],
+                vec![],
+            ),
+        };
+        let scope = Scope {
+            entry: &entry,
+            grant: &grant,
+            siblings: &[sibling],
+        };
+        let cancel = SetupCancellation::default();
+        up(&fixture);
+        for conflicting in [("10.99.0.0", 24), ("10.50.0.0", 16), ("192.0.2.21", 32)] {
+            let error = fixture
+                .network
+                .apply(
+                    &guard,
+                    &fixture.directory,
+                    &mut receipt,
+                    &ready(&[conflicting], &[]),
+                    &scope,
+                    &cancel,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists,
+                "{conflicting:?}"
+            );
+            assert!(fixture.writes().is_empty());
+        }
+
+        fixture
+            .network
+            .apply(
+                &guard,
+                &fixture.directory,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16)], &[]),
+                &scope,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(fixture.kernel.lock().unwrap().routes, ["10.20.0.0/16"]);
+        let active = ActiveScope::from_grant(&grant).unwrap();
+        fixture.network.fib_clear(&receipt, &active).unwrap();
+        fixture.kernel.lock().unwrap().foreign[0]["dev"] = json!("vpnti2");
+        assert!(fixture.network.fib_clear(&receipt, &active).is_err());
+    }
+
+    #[test]
+    fn a_shared_vip_cannot_authorize_an_unmarked_foreign_link() {
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, false);
+        let mut grant = fixture.grant();
+        grant.pin_shared_vip(shared).unwrap();
+        let error = fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Fortinet local scope overlaps a host address"
+        );
+        assert!(fixture.writes().is_empty());
     }
 
     #[test]

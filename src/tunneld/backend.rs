@@ -464,7 +464,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     fn bring_up(
         &self,
         attempt: &mut Attempt,
-        setup: Option<Setup>,
+        mut setup: Option<Setup>,
         entry: Option<&Entry>,
         authorization: Option<File>,
         channel: &mut Option<AuthenticatedChannel>,
@@ -512,7 +512,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                         "a tunnel lease is present",
                     ));
                 }
-                self.admit_beside(attempt, setup.as_ref(), &state.ready, &inventory)?;
+                self.admit_beside(&guard, attempt, setup.as_mut(), &state.ready, &inventory)?;
             }
         } else if inventory.iter().any(|entry| entry.owned) {
             return Err(Failure::new(ErrorCode::Busy, "an OVPN tunnel is present"));
@@ -712,8 +712,9 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     /// check runs before any effect of this admission.
     fn admit_beside(
         &self,
+        guard: &NetworkGuard,
         attempt: &Attempt,
-        setup: Option<&Setup>,
+        setup: Option<&mut Setup>,
         ready: &[LeaseClaim],
         inventory: &[Existing],
     ) -> Result<(), Failure> {
@@ -738,7 +739,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 "a tunnel lease is present",
             ));
         };
-        let scope = match setup {
+        let scope = match &*setup {
             Setup::Ipsec(start) => self
                 .xfrm
                 .admission_scope(
@@ -752,16 +753,71 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 .admission_scope()
                 .map_err(|e| Failure::io("network admission", &e))?,
         };
-        if siblings
+        if !siblings
             .iter()
             .any(|sibling| scope.conflicts(&sibling.scope))
         {
-            return Err(Failure::new(
-                ErrorCode::TunnelLeasePresent,
-                "a tunnel lease is present",
-            ));
+            return Ok(());
+        }
+
+        let conflict = || Failure::new(ErrorCode::TunnelLeasePresent, "a tunnel lease is present");
+        let Setup::Fortinet(start) = setup else {
+            return Err(conflict());
+        };
+        let mut ipsec = siblings
+            .iter()
+            .filter(|claim| claim.kind == LeaseKind::Ipsec);
+        let sibling = ipsec.next().ok_or_else(conflict)?;
+        if ipsec.next().is_some() {
+            return Err(conflict());
+        }
+        let shared = self
+            .established_ipsec_vip(guard, sibling)
+            .map_err(|_| conflict())?;
+        start.grant.pin_shared_vip(shared).map_err(|_| conflict())?;
+        let scope = start
+            .grant
+            .admission_scope()
+            .map_err(|e| Failure::io("network admission", &e))?;
+        if siblings
+            .iter()
+            .any(|sibling| start.grant.conflicts_with_sibling(&scope, sibling))
+        {
+            return Err(conflict());
         }
         Ok(())
+    }
+
+    fn established_ipsec_vip(
+        &self,
+        guard: &NetworkGuard,
+        sibling: &LeaseClaim,
+    ) -> io::Result<fortinet_network::SharedVip> {
+        if !valid_generation(&sibling.name) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let directory = self.runtime.join(INSTANCE_DIRECTORY).join(&sibling.name);
+        require_private(&directory)?;
+        let receipt = Receipt::load(&directory, guard)?;
+        let address = receipt
+            .shareable_vip()
+            .filter(|&vip| {
+                sibling
+                    .scope
+                    .routes
+                    .iter()
+                    .any(|route| route.prefix() == 32 && route.network() == vip)
+            })
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let binding =
+            self.xfrm
+                .probe_binding(guard, &receipt, Instant::now() + self.limits.lock)?;
+        Ok(fortinet_network::SharedVip {
+            address,
+            interface: receipt.name(),
+            ifindex: binding.ifindex().get(),
+            generation: sibling.name.clone(),
+        })
     }
 
     /// The second look, under the lock the install effects run under: claims
@@ -6581,6 +6637,91 @@ mod tests {
                 &["10.20.0.0/16"],
                 ErrorCode::TunnelLeasePresent,
             );
+        }
+
+        #[test]
+        fn fortinet_admission_pins_an_established_ipsec_virtual_address() {
+            use crate::tunneld::fortinet_network::fixture;
+            if !namespaced_in(
+                "fortinet_admission_pins_an_established_ipsec_virtual_address",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|threads| {
+                let worker = threads.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                command(&mut client, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                let candidate = || {
+                    let entry = fixture::entry(&["10.20.0.0/15"], &[], &[]);
+                    let mut grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+                    grant.fortinet_local_cidr = parse_cidr("10.99.0.0/24").unwrap();
+                    Setup::Fortinet(FortinetStart {
+                        host: grant.hostname.clone(),
+                        port: grant.port,
+                        username: "fixture".into(),
+                        certificate_sha256: grant.certificate_sha256.clone(),
+                        remote: grant.transport_ipv4[0],
+                        grant,
+                        credentials: zeroize::Zeroizing::new(Vec::new()),
+                    })
+                };
+                {
+                    let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+                    let state = guard.lease_state().unwrap();
+                    let attempt = Attempt::new(Backend::Fortinet, "fixture".into());
+                    let mut setup = candidate();
+                    assert!(
+                        launcher
+                            .admit_beside(&guard, &attempt, Some(&mut setup), &state.ready, &[])
+                            .is_ok()
+                    );
+                    let Setup::Fortinet(setup) = setup else {
+                        unreachable!()
+                    };
+                    assert_eq!(
+                        setup.grant.fortinet_local_cidr,
+                        parse_cidr("10.99.0.2/32").unwrap()
+                    );
+                    assert!(setup.grant.shared_vip.is_some());
+
+                    // A lease payload alone cannot authorize the exception.
+                    kernel.lock().unwrap().address = false;
+                    let refusal = launcher.admit_beside(
+                        &guard,
+                        &attempt,
+                        Some(&mut candidate()),
+                        &state.ready,
+                        &[],
+                    );
+                    kernel.lock().unwrap().address = true;
+                    assert!(matches!(
+                        refusal,
+                        Err(Failure {
+                            code: ErrorCode::TunnelLeasePresent,
+                            ..
+                        })
+                    ));
+                }
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(client);
+                assert!(matches!(
+                    worker.join().unwrap(),
+                    Ok(()) | Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                ));
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(harness.leases().is_empty());
         }
 
         /// A Fortinet admission compares its grant (configured routes, the
