@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::Write,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -131,6 +131,7 @@ impl<W: Write + Send> Sink for Memory<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use std::sync::Arc;
 
     /// Holds the queue lock while a producer tries to record and a prepare
