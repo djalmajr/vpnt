@@ -297,3 +297,97 @@ fn only_tun_with_exact_alias_is_owned() {
         [true, false, false, false]
     );
 }
+
+#[test]
+fn transport_egress_parses_kernel_shapes() {
+    let destination: std::net::Ipv4Addr = "198.51.100.7".parse().unwrap();
+    assert_eq!(
+        route_get_args(destination),
+        ["-j", "-4", "route", "get", "198.51.100.7"]
+    );
+    // Routed destination: egress device plus the next hop to compare against.
+    assert_eq!(
+        parse_route_get(
+            br#"[{"from":"192.0.2.1","to":"198.51.100.7","via":"192.0.2.2","dev":"wlan0"}]"#
+        )
+        .unwrap(),
+        Some(Egress {
+            dev: "wlan0".to_string(),
+            via: Some("192.0.2.2".parse().unwrap()),
+            src: None,
+        })
+    );
+    // The current iproute2 JSON names the same next hop `gateway` and adds
+    // the IPv4 preferred source: both are physical facts to protect.
+    assert_eq!(
+        parse_route_get(
+            br#"[{"dst":"198.51.100.7","gateway":"10.66.0.2","dev":"vpnt7","prefsrc":"10.66.0.1","flags":[]}]"#
+        )
+        .unwrap(),
+        Some(Egress {
+            dev: "vpnt7".to_string(),
+            via: Some("10.66.0.2".parse().unwrap()),
+            src: Some("10.66.0.1".parse().unwrap()),
+        })
+    );
+    // On-link: device only, no next hop.
+    assert_eq!(
+        parse_route_get(br#"[{"to":"198.51.100.7","dev":"lo"}]"#).unwrap(),
+        Some(Egress {
+            dev: "lo".to_string(),
+            via: None,
+            src: None,
+        })
+    );
+    // No route entry, or output without a device, proves nothing.
+    assert_eq!(parse_route_get(b"[]").unwrap(), None);
+    assert_eq!(
+        parse_route_get(br#"[{"to":"198.51.100.7"}]"#).unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_route_get(br#"[{"to":"198.51.100.7","dev":""}]"#).unwrap(),
+        None
+    );
+    // More than one answer is an ambiguous observation, never proof.
+    assert_eq!(
+        parse_route_get(
+            br#"[{"to":"198.51.100.7","dev":"eth0"},{"to":"198.51.100.7","dev":"eth1"}]"#
+        )
+        .unwrap(),
+        None
+    );
+    // Hostile next-hop or source text is a failure, never trusted metadata.
+    assert!(parse_route_get(br#"[{"to":"198.51.100.7","via":"not-an-ip","dev":"lo"}]"#).is_err());
+    assert!(parse_route_get(br#"[{"to":"198.51.100.7","dev":"lo","prefsrc":"nope"}]"#).is_err());
+    assert!(parse_route_get(br#"{"dev":"lo"}"#).is_err());
+    assert!(parse_route_get(b"not json").is_err());
+}
+
+#[test]
+fn transport_egress_maps_command_outcomes() {
+    // A nonzero status (no route/unreachable) proves nothing but is not a
+    // backend failure.
+    let failing = IpRoute::with_paths(
+        "/usr/bin/false".into(),
+        "/usr/bin/false".into(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        failing
+            .transport_egress("198.51.100.7".parse().unwrap())
+            .unwrap(),
+        None
+    );
+    // A missing binary stays a backend failure, never an absent proof.
+    let missing = IpRoute::with_paths(
+        "/nonexistent/vpnt-ip".into(),
+        "/nonexistent/vpnt-resolvectl".into(),
+        Duration::from_secs(5),
+    );
+    assert!(
+        missing
+            .transport_egress("198.51.100.7".parse().unwrap())
+            .is_err()
+    );
+}

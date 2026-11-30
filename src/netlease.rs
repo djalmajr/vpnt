@@ -1,8 +1,27 @@
 //! Linux coordination between the writers of VPN network state.
+//!
+//! Every entry in the registry is named by its claim key: the generation
+//! that created it, or the helper-owned `TunName` for OpenVPN. Entries are
+//! created, published, suspended and withdrawn under the writer lock. An
+//! empty entry is pending or legacy state: it always blocks new setup. A
+//! payload that validates against the private `vpnt-lease` schema is a
+//! ready claim carrying the tunnel kind and the effective route/DNS scope
+//! of that installation (see [`scope`]). Any other non-empty payload is
+//! malformed state and also blocks new setup. Payloads are evidence only
+//! for the validated filename they are stored under: they carry no owner
+//! identity and never establish liveness. A ready claim is persisted
+//! state, so a restart cannot treat it as live: the caller must first pair
+//! every claim with one of its own live sessions and withdraw stale
+//! generations under the lock. Before admitting a sibling over a ready
+//! claim, the caller must prove under the same guard that no live local
+//! session owns the claim's key, that [`LeaseScope::conflicts`] is false
+//! against that claim's scope (the under-lock route and DNS protection the
+//! scope exists to feed), and that [`LeaseState::blocks_setup`] is false:
+//! a pending, legacy or malformed entry always blocks admission.
 use std::{
     ffi::{CStr, CString},
     fs::{File, OpenOptions},
-    io,
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -12,10 +31,81 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::netd::protocol::TunName;
+
+#[path = "netlease/scope.rs"]
+mod scope;
+
+use scope::PAYLOAD_LIMIT;
+pub use scope::{LeaseScope, RouteRange};
+#[cfg(test)]
+use scope::{MAX_DNS_DOMAINS, MAX_GATEWAYS, MAX_ROUTES};
+
 const DIRECTORY: &str = "/run/vpnt";
 const LOCK: &CStr = c"network-write.lock";
 const REGISTRY: &CStr = c"tunnel-leases";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Tunnel kind carried by a published claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LeaseKind {
+    /// IPsec (XFRM interface) tunnel planned by `vpnt-tunneld`.
+    Ipsec,
+    /// Fortinet (pppd) tunnel planned by `vpnt-tunneld`.
+    Fortinet,
+    /// OpenVPN tun device owned by the `vpnt-helper` netd.
+    Openvpn,
+}
+
+impl LeaseKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipsec => "ipsec",
+            Self::Fortinet => "fortinet",
+            Self::Openvpn => "openvpn",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ipsec" => Some(Self::Ipsec),
+            "fortinet" => Some(Self::Fortinet),
+            "openvpn" => Some(Self::Openvpn),
+            _ => None,
+        }
+    }
+}
+
+/// Validated typed claim published under one lease key. The claim is
+/// evidence only for that filename and never establishes liveness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseClaim {
+    /// Lease key (registry filename) the payload was validated under.
+    pub name: String,
+    /// Kind of tunnel that published the claim.
+    pub kind: LeaseKind,
+    /// Effective route and DNS scope of the installation.
+    pub scope: LeaseScope,
+}
+
+/// Registry snapshot taken while holding the writer lock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeaseState {
+    /// Validated ready claims, ascending by name.
+    pub ready: Vec<LeaseClaim>,
+    /// Empty (pending or legacy) markers, ascending by name.
+    pub pending: Vec<String>,
+    /// Entries whose payload failed validation, ascending by name.
+    pub malformed: Vec<String>,
+}
+
+impl LeaseState {
+    /// Whether any entry must still block new setup: pending, legacy or
+    /// malformed state never became a demonstrable claim.
+    pub fn blocks_setup(&self) -> bool {
+        !(self.pending.is_empty() && self.malformed.is_empty())
+    }
+}
 
 pub struct NetworkLock;
 
@@ -126,6 +216,128 @@ impl NetworkGuard {
         self.directory.sync_all()
     }
 
+    /// Enumerate the registry under the lock: ready claims, pending or
+    /// legacy markers and malformed entries. Unsafe filesystem state (a
+    /// link, a foreign owner, loose modes, an unexpected file kind) fails
+    /// closed like `tunnels_present`. The result is persisted state only:
+    /// pairing a claim with a live session, and any coexistence decision over
+    /// ready claims, belongs to the caller (see the module docs).
+    pub fn lease_state(&self) -> io::Result<LeaseState> {
+        let Some(dir) = self.registry(false)? else {
+            return Ok(LeaseState::default());
+        };
+        let mut entries = DirectoryEntries::new(&dir)?;
+        let mut state = LeaseState::default();
+        while let Some(name) = entries.next()? {
+            if name == c"." || name == c".." {
+                continue;
+            }
+            require(valid_name(name))?;
+            self.validate_entry(&dir, name)?;
+            let mut file = open_at(&dir, name, libc::O_RDONLY, 0)?;
+            validate_file(&file, self.owner, true)?;
+            let key = lease_key(name)?;
+            let mut payload = Vec::new();
+            io::Read::by_ref(&mut file)
+                .take(PAYLOAD_LIMIT as u64 + 1)
+                .read_to_end(&mut payload)?;
+            if payload.is_empty() {
+                state.pending.push(key);
+            } else if payload.len() > PAYLOAD_LIMIT {
+                state.malformed.push(key);
+            } else {
+                match scope::decode(&payload, &key) {
+                    Some((kind, scope)) => state.ready.push(LeaseClaim {
+                        name: key,
+                        kind,
+                        scope,
+                    }),
+                    None => state.malformed.push(key),
+                }
+            }
+        }
+        state.ready.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        state.pending.sort_unstable();
+        state.malformed.sort_unstable();
+        Ok(state)
+    }
+
+    /// Turn this key's existing pending marker into a typed claim carrying
+    /// the effective scope. The marker must already exist (`register`
+    /// first): the protective entry is never absent while a setup is in
+    /// flight. The payload is written in place under the lock, so the marker
+    /// is never removed or replaced: a crash between the first byte and the
+    /// sync leaves an empty or partial entry, and both keep blocking
+    /// admission (fail closed). An OpenVPN claim additionally requires a
+    /// validated `TunName` key and a nonzero `tun_ifindex`; the other kinds
+    /// forbid one. Recovery is `withdraw` of the stale key plus a fresh
+    /// registration; publish refuses to overwrite a valid foreign claim
+    /// (`AlreadyExists`) or malformed state (`PermissionDenied`) and
+    /// converges on `Ok` when a retry meets the very payload it wrote.
+    pub fn publish(&self, name: &str, kind: LeaseKind, scope: &LeaseScope) -> io::Result<()> {
+        let name = lease_name(name)?;
+        if kind == LeaseKind::Openvpn
+            && TunName::parse(name.to_str().map_err(|_| invalid())?).is_err()
+        {
+            return Err(invalid());
+        }
+        let payload = scope::encode(kind, scope)?;
+        let dir = self.registry(false)?.ok_or(io::ErrorKind::NotFound)?;
+        self.validate_entry(&dir, &name)?;
+        let mut file = open_at(&dir, &name, libc::O_RDWR, 0)?;
+        validate_file(&file, self.owner, true)?;
+        let mut current = Vec::new();
+        io::Read::by_ref(&mut file)
+            .take(PAYLOAD_LIMIT as u64 + 1)
+            .read_to_end(&mut current)?;
+        if !current.is_empty() {
+            return if current == payload {
+                Ok(())
+            } else if scope::decode(&current, lease_key(&name)?.as_str()).is_some() {
+                Err(io::ErrorKind::AlreadyExists.into())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            };
+        }
+        file.write_all(&payload)?;
+        file.sync_all()
+    }
+
+    /// Return this key's validated claim to the pending empty state, before
+    /// any teardown or reconfiguration write. The entry is never removed:
+    /// `set_len(0)` leaves the same validated marker, whose empty payload
+    /// keeps blocking admission, so no crash window shows a missing marker.
+    /// A missing entry is an idempotent no-op (matching `withdraw`, whose
+    /// completed-withdrawal repeat is safe); the caller owns the
+    /// missing-marker policy of its own flow. Malformed state is not a
+    /// validated claim and is refused, never silently erased: recovery of
+    /// unvalidated content stays withdraw plus re-registration by name.
+    pub fn suspend(&self, name: &str) -> io::Result<()> {
+        let name = lease_name(name)?;
+        let Some(dir) = self.registry(false)? else {
+            return Ok(());
+        };
+        match self.validate_entry(&dir, &name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let mut file = open_at(&dir, &name, libc::O_RDWR, 0)?;
+        validate_file(&file, self.owner, true)?;
+        let mut current = Vec::new();
+        io::Read::by_ref(&mut file)
+            .take(PAYLOAD_LIMIT as u64 + 1)
+            .read_to_end(&mut current)?;
+        if current.is_empty() {
+            return Ok(());
+        }
+        if scope::decode(&current, lease_key(&name)?.as_str()).is_none() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        file.set_len(0)?;
+        file.sync_all()
+    }
+
     /// Withdraw only a validated entry. Repeating a completed withdrawal is safe.
     pub fn withdraw(&self, name: &str) -> io::Result<()> {
         let name = lease_name(name)?;
@@ -184,6 +396,10 @@ fn require(valid: bool) -> io::Result<()> {
     }
 }
 
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidInput.into()
+}
+
 fn validate_file(file: &File, owner: u32, lease: bool) -> io::Result<()> {
     let meta = file.metadata()?;
     let mode = meta.mode() & 0o7777;
@@ -207,7 +423,11 @@ fn lease_name(name: &str) -> io::Result<CString> {
     CString::new(name)
         .ok()
         .filter(|name| valid_name(name))
-        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+        .ok_or_else(invalid)
+}
+
+fn lease_key(name: &CStr) -> io::Result<String> {
+    Ok(name.to_str().map_err(|_| invalid())?.to_owned())
 }
 
 fn open_at(parent: &File, name: &CStr, flags: libc::c_int, mode: libc::c_uint) -> io::Result<File> {

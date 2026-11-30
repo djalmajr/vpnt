@@ -12,6 +12,8 @@ use std::{
 };
 
 // Compile the same writer without exposing runtime internals as public APIs.
+use vpnt::netd;
+
 #[allow(dead_code)]
 #[path = "../src/netlease.rs"]
 mod netlease;

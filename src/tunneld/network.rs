@@ -11,7 +11,7 @@ mod route_proof_inventory;
 mod route_proof_plan;
 use super::observer::{DrainOutcome, Observer};
 use super::protocol::{CidrV4, Generation, ProbeBinding};
-use crate::netlease::NetworkGuard;
+use crate::netlease::{LeaseScope, NetworkGuard, RouteRange};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -58,6 +58,35 @@ struct Egress {
     prefsrc: Ipv4Addr,
     gateway: Option<Ipv4Addr>,
     ifindex: u32,
+}
+
+/// Assemble the complete claim without counting repeated routes or endpoints.
+pub(super) fn lease_scope(
+    routes: impl IntoIterator<Item = (Ipv4Addr, u8)>,
+    gateways: impl IntoIterator<Item = Ipv4Addr>,
+    dns_domains: Vec<String>,
+) -> LeaseScope {
+    let mut seen: Vec<RouteRange> = Vec::new();
+    for (address, prefix) in routes {
+        // Every caller passes already-validated prefixes (1..=32).
+        let range = RouteRange::new(address, prefix).expect("validated prefix");
+        if !seen.contains(&range) {
+            seen.push(range);
+        }
+    }
+    let mut ports: Vec<Ipv4Addr> = Vec::new();
+    for gateway in gateways {
+        if !ports.contains(&gateway) {
+            ports.push(gateway);
+        }
+    }
+    LeaseScope {
+        routes: seen,
+        gateways: ports,
+        dns_domains,
+        default_dns: false,
+        tun_ifindex: None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1287,6 +1316,56 @@ impl Network {
         )
     }
 
+    /// The candidate scope a new IPsec admission must show before any effect:
+    /// the policy routes it will protect and the physical endpoints its
+    /// egress will use, so an established claim capturing the transport or a
+    /// destination is refused before the first write. Read-only: the probe is
+    /// the same route lookup the plan performs later under the same lock.
+    pub(super) fn admission_scope(
+        &self,
+        remote: Ipv4Addr,
+        approved: &[Ipv4Addr],
+        routes: &[CidrV4],
+    ) -> io::Result<LeaseScope> {
+        let egress = self.egress(remote)?;
+        Ok(lease_scope(
+            routes.iter().map(|route| (route.network(), route.prefix())),
+            [Some(remote), Some(egress.prefsrc), egress.gateway]
+                .into_iter()
+                .flatten()
+                .chain(approved.iter().copied()),
+            Vec::new(),
+        ))
+    }
+
+    /// The exact effect scope of this installation: the accepted selection,
+    /// the virtual IPv4 and the proved physical endpoints. The published
+    /// claim names exactly this scope, nothing more: attempted-but-uninstalled
+    /// routes never entered `receipt.routes` before installation completed.
+    pub(super) fn effect_scope(
+        &self,
+        receipt: &Receipt,
+        vip: Ipv4Addr,
+        approved: &[Ipv4Addr],
+    ) -> io::Result<LeaseScope> {
+        Ok(lease_scope(
+            receipt
+                .routes
+                .iter()
+                .map(|route| (route.network(), route.prefix()))
+                .chain([(vip, 32)]),
+            [
+                Some(receipt.remote),
+                Some(receipt.egress.prefsrc),
+                receipt.egress.gateway,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(approved.iter().copied()),
+            Vec::new(),
+        ))
+    }
+
     fn egress(&self, remote: Ipv4Addr) -> io::Result<Egress> {
         self.egress_until(remote, None, None)
     }
@@ -2444,6 +2523,18 @@ pub(super) mod coexistence_tests {
     const GENERATION: &str = "0123456789abcdef0123456789abcdef";
     const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
     const APPROVED: &[Ipv4Addr] = &[REMOTE, Ipv4Addr::new(192, 0, 2, 21)];
+
+    #[test]
+    fn lease_scope_keeps_every_protected_address_from_a_full_policy() {
+        let gateways: Vec<_> = (1..=23)
+            .map(|host| Ipv4Addr::new(192, 0, 2, host))
+            .collect();
+        let scope = lease_scope([], gateways.iter().copied(), Vec::new());
+        let conflicting = lease_scope([(gateways[22], 32)], [], Vec::new());
+
+        assert!(scope.conflicts(&conflicting));
+        assert_eq!(scope.gateways, gateways);
+    }
 
     pub(super) fn standard_rules() -> Vec<Value> {
         vec![

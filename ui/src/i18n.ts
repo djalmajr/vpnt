@@ -233,8 +233,7 @@ const en = {
   addressDeniedHint:
     "The gateway assigned an address outside the approved range. Verify the new local range and approve the policy again.",
   leaseHint:
-    "Another tunnel holds the reservation. Linux supports one tunnel at a time.",
-  leaseConnectedHint: "{name} is connected. Disconnect it before trying again.",
+    "Another VPN is using or updating reserved network resources. Check the active connections and try again.",
   routeConflictHint:
     "A VPN route or DNS server conflicts with a local network. Check the routes for the VPN, LAN, Wi-Fi or containers.",
   "step.profile": "profile",
@@ -505,9 +504,7 @@ const pt: Record<MessageKey, string> = {
   addressDeniedHint:
     "O gateway atribuiu um endereço fora da faixa aprovada. Confira a nova faixa local e aprove a política novamente.",
   leaseHint:
-    "Outro túnel já ocupa a reserva. O Linux permite um túnel por vez.",
-  leaseConnectedHint:
-    "A VPN {name} está ligada. Desconecte-a antes de tentar novamente.",
+    "Outra VPN está usando ou atualizando recursos de rede reservados. Confira as conexões ativas e tente novamente.",
   routeConflictHint:
     "Uma rota ou um servidor DNS da VPN conflita com uma rede local. Confira as rotas da VPN, da LAN, do Wi-Fi ou de contêineres.",
   "step.profile": "perfil",

@@ -5,6 +5,7 @@ use std::{
     error::Error,
     fmt,
     io::{self, Read},
+    net::Ipv4Addr,
     num::NonZeroU32,
     os::fd::AsRawFd,
     path::PathBuf,
@@ -18,6 +19,14 @@ pub trait Backend: Send + Sync {
     fn configure(&self, config: &Config) -> io::Result<()>;
     fn delete_tun(&self, name: &TunName) -> io::Result<()>;
     fn existing(&self) -> io::Result<Vec<Existing>>;
+    /// Bounded read-only kernel route lookup proving the egress for one
+    /// destination. `Ok(None)` means the kernel proved nothing usable (no
+    /// route); a real command failure surfaces so the caller can keep it
+    /// apart from an absent proof. The default proves nothing, so a backend
+    /// that never opted in can only ever keep the singleton path.
+    fn transport_egress(&self, _destination: Ipv4Addr) -> io::Result<Option<Egress>> {
+        Ok(None)
+    }
     fn retry_wait(&self) -> Duration {
         Duration::from_secs(5)
     }
@@ -28,6 +37,17 @@ pub struct Existing {
     pub owned: bool,
     pub ifindex: NonZeroU32,
     pub is_tun: bool,
+}
+
+/// The egress a read-only kernel route lookup proved for a destination:
+/// the egress interface name, the IPv4 next hop when the route names one,
+/// and the IPv4 preferred source the kernel will use. Metadata for an
+/// admission decision; never an authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Egress {
+    pub dev: String,
+    pub via: Option<Ipv4Addr>,
+    pub src: Option<Ipv4Addr>,
 }
 
 #[derive(Debug)]
@@ -255,6 +275,56 @@ fn alias_args(name: &TunName) -> Vec<String> {
 fn exact_route_args(prefix: &str) -> Vec<String> {
     strings(&["-j", "route", "show", "exact", prefix, "table", "main"])
 }
+fn route_get_args(destination: Ipv4Addr) -> Vec<String> {
+    strings(&["-j", "-4", "route", "get", &destination.to_string()])
+}
+/// A failing `ip` run carries its exit status in the bounded diagnostic. A
+/// route lookup with no matching route fails this way (for example
+/// `Network is unreachable`); it proves absence, not a broken backend.
+fn is_no_route(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<CommandFailure>())
+        .is_some_and(|failure| failure.detail.starts_with("status "))
+}
+fn parse_route_get(bytes: &[u8]) -> io::Result<Option<Egress>> {
+    #[derive(Deserialize)]
+    struct RouteGet {
+        dev: Option<String>,
+        // iproute2 spelled the next hop `via` in older releases and
+        // `gateway` in current JSON; accept both, trust neither alone.
+        via: Option<String>,
+        gateway: Option<String>,
+        prefsrc: Option<String>,
+    }
+    let routes: Vec<RouteGet> = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ip: invalid route JSON"))?;
+    // More than one answer (for example multipath) is an ambiguous
+    // observation: it can never authorize sharing.
+    let Ok(route) = <[RouteGet; 1]>::try_from(routes) else {
+        return Ok(None);
+    };
+    let route = route.into_iter().next().expect("one entry");
+    let Some(dev) = route.dev.filter(|dev| !dev.is_empty()) else {
+        return Ok(None);
+    };
+    let parse = |text: &str, what: &str| {
+        text.parse::<Ipv4Addr>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("ip: invalid {what}")))
+    };
+    let via = route
+        .via
+        .as_deref()
+        .or(route.gateway.as_deref())
+        .map(|via| parse(via, "route gateway"))
+        .transpose()?;
+    let src = route
+        .prefsrc
+        .as_deref()
+        .map(|src| parse(src, "route source"))
+        .transpose()?;
+    Ok(Some(Egress { dev, via, src }))
+}
 struct NetworkCommand {
     dns: bool,
     args: Vec<String>,
@@ -422,6 +492,13 @@ impl Backend for IpRoute {
     }
     fn existing(&self) -> io::Result<Vec<Existing>> {
         parse_existing(&self.run(false, &existing_args())?)
+    }
+    fn transport_egress(&self, destination: Ipv4Addr) -> io::Result<Option<Egress>> {
+        match self.run(false, &route_get_args(destination)) {
+            Ok(output) => parse_route_get(&output),
+            Err(error) if is_no_route(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
     fn retry_wait(&self) -> Duration {
         self.deadline

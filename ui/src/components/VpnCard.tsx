@@ -63,7 +63,6 @@ export function VpnCard({
   secrets,
   dismissed = false,
   dismiss,
-  otherConnectedName,
 }: {
   vpn: VpnView;
   t: T;
@@ -72,9 +71,6 @@ export function VpnCard({
   secrets: () => void;
   dismissed?: boolean;
   dismiss?: () => void;
-  // Name of the one other IPsec/SSL profile connected in this snapshot;
-  // renders only when a single candidate proves the identity of the other VPN.
-  otherConnectedName?: string;
 }) {
   const { profile, cleaning } = vpn;
   const isOvpn = profile.kind === "ovpn";
@@ -150,9 +146,7 @@ export function VpnCard({
       : linuxCode === "fortinet_local_address_denied"
         ? "addressDeniedHint"
         : linuxCode === "tunnel_lease_present"
-          ? otherConnectedName
-            ? "leaseConnectedHint"
-            : "leaseHint"
+          ? "leaseHint"
           : linuxCode === "fortinet_route_conflict"
             ? "routeConflictHint"
             : state === "cleanup_unconfirmed"
@@ -172,14 +166,11 @@ export function VpnCard({
                       : state === "missing_program"
                         ? "programHint"
                         : null;
-  const hintValues: Record<string, string | number> =
-    linuxCode === "tunnel_lease_present" && otherConnectedName
-      ? { name: otherConnectedName }
-      : linuxCode
-        ? {}
-        : vpn.failure
-          ? { step: t(`step.${vpn.failure.step}`) }
-          : {};
+  const hintValues: Record<string, string | number> = linuxCode
+    ? {}
+    : vpn.failure
+      ? { step: t(`step.${vpn.failure.step}`) }
+      : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {

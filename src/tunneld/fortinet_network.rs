@@ -15,13 +15,13 @@ use super::{
         ConfirmationQueue, MAX_CONFIRMATION_ATTEMPTS, MarkedRouteProof, PolicyInventory,
         RouteRefusal, SetupCancellation, bounded_confirmation, check_deadline, check_ipv4_rules,
         check_shadow, cidr_text, collision, fib_destination, holder, is_connected_network,
-        overlaps, prefix, probe_addresses, refusal_error, rollback_error, route_key,
+        lease_scope, overlaps, prefix, probe_addresses, refusal_error, rollback_error, route_key,
         valid_generation, verify_tunnel_routes,
     },
     policy::Entry,
     protocol::{CidrV4, Generation, ProbeBinding},
 };
-use crate::netlease::NetworkGuard;
+use crate::netlease::{LeaseClaim, LeaseScope, NetworkGuard};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(test)]
 use std::sync::Mutex;
@@ -229,6 +229,37 @@ impl Receipt {
             refused_dns: self.refused_dns,
         }
     }
+
+    /// The exact effect scope of this installation: the accepted routes, the
+    /// approved local scope, the fixed PPP peer, the protected endpoints and,
+    /// only when resolver state was published, the DNS domains. The claim
+    /// published for the generation names exactly this scope, so a sibling
+    /// admission compares against what was really installed, never against
+    /// what was attempted or refused.
+    pub(super) fn published_scope(&self, grant: &Grant) -> LeaseScope {
+        lease_scope(
+            self.routes
+                .iter()
+                .map(|route| (route.network(), route.prefix()))
+                .chain([(
+                    grant.fortinet_local_cidr.network(),
+                    grant.fortinet_local_cidr.prefix(),
+                )])
+                .chain([(PPP_PEER, 32)]),
+            self.protected_transport()
+                .chain(grant.transport_ipv4.iter().copied())
+                .chain(
+                    self.dns
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|dns| dns.servers.iter().copied()),
+                ),
+            self.dns
+                .as_ref()
+                .map(|dns| dns.domains.clone())
+                .unwrap_or_default(),
+        )
+    }
 }
 
 /// Counts only: nothing the gateway printed reaches it.
@@ -267,6 +298,33 @@ impl Grant {
         serde_json::to_value(entry)
             .and_then(serde_json::from_value)
             .map_err(|_| invalid("unreadable policy entry"))
+    }
+
+    /// The scope a Fortinet admission protects: the policy route set, the
+    /// approved local scope and the fixed PPP peer are all written before
+    /// the session serves traffic, and the transports plus fixed DNS servers
+    /// are the physical endpoints no established claim may capture.
+    pub(super) fn admission_scope(&self) -> io::Result<LeaseScope> {
+        let mut routes: Vec<(Ipv4Addr, u8)> = Vec::new();
+        for text in &self.route_cidrs {
+            let route: CidrV4 = text
+                .parse()
+                .map_err(|_| invalid("invalid policy route in grant"))?;
+            routes.push((route.network(), route.prefix()));
+        }
+        routes.push((
+            self.fortinet_local_cidr.network(),
+            self.fortinet_local_cidr.prefix(),
+        ));
+        routes.push((PPP_PEER, 32));
+        Ok(lease_scope(
+            routes,
+            self.transport_ipv4
+                .iter()
+                .copied()
+                .chain(self.dns_servers.iter().copied()),
+            self.dns_domains.clone(),
+        ))
     }
 }
 
@@ -397,11 +455,12 @@ pub(super) fn validate_receipt(receipt: &Receipt, directory: &Path) -> io::Resul
     Ok(namespace.id)
 }
 
-/// The policy as the writer enforces it: the entry's own decisions plus the
-/// projection that carries its DNS fields.
+/// The approved policy, its DNS settings and the established sibling claims
+/// read under the writer guard.
 pub(super) struct Scope<'a> {
     pub entry: &'a Entry,
     pub grant: &'a Grant,
+    pub siblings: &'a [LeaseClaim],
 }
 
 /// The minimal projection of the approved policy a read-only active proof
@@ -1442,6 +1501,19 @@ impl FortinetNetwork {
         }
         receipt.save(directory, guard)?;
 
+        // Established siblings are rechecked against the exact accepted
+        // scope before the first protected write: a claim published during
+        // the window between the admission checks and this lock acquisition
+        // is refused here, before any route, address or resolver change.
+        let effect = receipt.published_scope(scope.grant);
+        if scope
+            .siblings
+            .iter()
+            .any(|sibling| effect.conflicts(&sibling.scope))
+        {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+
         for (index, route) in accepted.iter().enumerate() {
             receipt.routes_intended = index + 1;
             receipt.save(directory, guard)?;
@@ -2355,6 +2427,7 @@ mod tests {
             &Scope {
                 entry,
                 grant: &grant,
+                siblings: &[],
             },
             &SetupCancellation::default(),
         )
@@ -2506,6 +2579,7 @@ mod tests {
                 &Scope {
                     entry: &entry,
                     grant: &grant,
+                    siblings: &[],
                 },
                 &SetupCancellation::default(),
             )

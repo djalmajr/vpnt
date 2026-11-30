@@ -5,11 +5,12 @@ import type { Root } from "react-dom/client";
 import type { Command, Snapshot, VpnView } from "./model";
 import { defaultPreferences } from "./settings";
 
-/* Mounts the real App to prove the two sides of the Linux notices: that the
-   panel computes the one other IPsec/SSL VPN that provably proves identity,
-   and that the card renders the specific notice. Locale is pt-BR and en-US,
-   identity cases are absent, ambiguous, transitioning and OVPN. A dismissed
-   notice hides, reads off, and comes back when the failure identity changes. */
+/* Mounts the real App to prove the Linux lease notice: the backend never
+   identifies which lease caused tunnel_lease_present, so the card renders
+   the generic hint for every shape of competing-active snapshot (one, two,
+   transitioning or OVPN others, or none) and never names a VPN. Locale is
+   pt-BR and en-US. A dismissed notice hides, reads off, and comes back when
+   the failure identity changes. */
 
 const scope = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean;
@@ -145,10 +146,17 @@ function noticeText(): string {
   return document.querySelector(".vpn-card .notice")?.textContent ?? "";
 }
 
-test("en-US: the one connected IPsec/SSL profile is named", async () => {
+// The generic lease hint is asserted as a literal, not through the catalog,
+// so a mistranslation or a reintroduced name-inference fails here.
+const genericEn =
+  "Another VPN is using or updating reserved network resources. Check the active connections and try again.";
+const genericPt =
+  "Outra VPN está usando ou atualizando recursos de rede reservados. Confira as conexões ativas e tente novamente.";
+
+test("en-US: one connected IPsec/SSL profile keeps the generic notice", async () => {
   await mount("en-US", [dropped, other("other-1", "Alpha VPN", "connected")]);
-  expect(noticeText()).toContain("Alpha VPN is connected");
-  expect(noticeText()).not.toContain("Another tunnel holds the reservation");
+  expect(noticeText()).toContain(genericEn);
+  expect(noticeText()).not.toContain("Alpha VPN");
 });
 
 test("en-US: two connected IPsec/SSL profiles stay generic", async () => {
@@ -157,37 +165,41 @@ test("en-US: two connected IPsec/SSL profiles stay generic", async () => {
     other("other-1", "Alpha VPN", "connected"),
     other("other-2", "Beta VPN", "connected", "ipsec"),
   ]);
-  expect(noticeText()).toContain("Another tunnel holds the reservation");
+  expect(noticeText()).toContain(genericEn);
+  expect(noticeText()).not.toContain("Alpha VPN");
+  expect(noticeText()).not.toContain("Beta VPN");
 });
 
 test("en-US: transitioning and OVPN others stay generic", async () => {
   await mount("en-US", [dropped, other("other-1", "Alpha VPN", "connecting")]);
-  expect(noticeText()).toContain("Another tunnel holds the reservation");
+  expect(noticeText()).toContain(genericEn);
   await mount("en-US", [
     dropped,
     other("other-1", "Alpha VPN", "connected", "ovpn"),
   ]);
-  expect(noticeText()).toContain("Another tunnel holds the reservation");
+  expect(noticeText()).toContain(genericEn);
+  expect(noticeText()).not.toContain("Alpha VPN");
 });
 
 test("en-US: no other connected profile is generic", async () => {
   await mount("en-US", [dropped]);
-  expect(noticeText()).toContain("Another tunnel holds the reservation");
+  expect(noticeText()).toContain(genericEn);
 });
 
-test("pt-BR: the one connected IPsec/SSL profile is named and the generic notice is in Portuguese", async () => {
+test("pt-BR: the generic lease notice is in Portuguese and names nobody", async () => {
   await mount("pt-BR", [dropped, other("other-1", "Alpha VPN", "connected")]);
-  expect(noticeText()).toContain("Alpha VPN");
-  expect(noticeText()).toContain("A VPN Alpha VPN está ligada");
-  expect(noticeText()).not.toContain("Outro túnel já ocupa a reserva");
+  expect(noticeText()).toContain(genericPt);
+  expect(noticeText()).not.toContain("Alpha VPN");
+  expect(noticeText()).not.toContain("Another VPN is using");
   await mount("pt-BR", [dropped]);
-  expect(noticeText()).toContain("Outro túnel já ocupa a reserva");
+  expect(noticeText()).toContain(genericPt);
 });
 
-test("the notice identity updates when the snapshot changes", async () => {
+test("the notice stays generic when the snapshot changes", async () => {
   await mount("en-US", [dropped]);
-  expect(noticeText()).toContain("Another tunnel holds the reservation");
-  // A fresh snapshot that adds one other connected VPN must identify it.
+  expect(noticeText()).toContain(genericEn);
+  // A fresh snapshot that adds one other connected VPN names nobody: the
+  // backend does not identify the lease holder.
   currentSnapshot = snapshotWith([
     dropped,
     other("other-1", "Gamma VPN", "connected"),
@@ -195,8 +207,8 @@ test("the notice identity updates when the snapshot changes", async () => {
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 600));
   });
-  expect(noticeText()).toContain("Gamma VPN is connected");
-  expect(noticeText()).not.toContain("Another tunnel holds the reservation");
+  expect(noticeText()).toContain(genericEn);
+  expect(noticeText()).not.toContain("Gamma VPN");
 });
 
 test("the dropped card keeps its notice with a new snapshot while cleaning", async () => {
@@ -204,7 +216,7 @@ test("the dropped card keeps its notice with a new snapshot while cleaning", asy
     { ...dropped, cleaning: true },
     other("other-1", "Alpha VPN", "connected"),
   ]);
-  expect(noticeText()).toContain("Alpha VPN is connected");
+  expect(noticeText()).toContain(genericEn);
   expect(noticeText()).toContain("Cleaning up the previous attempt");
 });
 
@@ -214,7 +226,7 @@ test("en-US: dismissing a typed notice hides it and the card reads off", async (
     ".vpn-card .notice-dismiss",
   );
   expect(close).not.toBeNull();
-  expect(noticeText()).toContain("Alpha VPN is connected");
+  expect(noticeText()).toContain(genericEn);
   await act(async () => close?.click());
   // The Notice stays hidden; only the switch and the chevron remain.
   expect(document.querySelector(".vpn-card .notice")).toBeNull();
@@ -272,6 +284,6 @@ test("en-US: the dismissed typed notice reappears when the failure identity chan
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 600));
   });
-  expect(noticeText()).toContain("Alpha VPN is connected");
+  expect(noticeText()).toContain(genericEn);
   expect(document.querySelector(".vpn-card .notice-dismiss")).not.toBeNull();
 });

@@ -20,13 +20,16 @@ use super::{
         self, CidrV4, Credentials, ErrorCode, FortinetRequest, Prepare, ProbeBinding, State,
     },
 };
+#[cfg(test)]
+use crate::netlease::{self as netlease, LeaseScope, RouteRange};
 use crate::{
     helper::local_socket::Budget,
-    netd::{iproute::Backend as NetworkBackend, server::ovpn_present},
-    netlease::{NetworkGuard, NetworkLock},
+    netd::iproute::{Backend as NetworkBackend, Existing},
+    netlease::{LeaseClaim, LeaseKind, NetworkGuard, NetworkLock},
 };
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     fs::{self, DirBuilder, File},
     io,
@@ -166,6 +169,61 @@ pub(super) fn retry_cleanup(mut attempt: impl FnMut() -> bool) -> bool {
     false
 }
 
+fn lease_kind(backend: Backend) -> LeaseKind {
+    match backend {
+        Backend::Ipsec => LeaseKind::Ipsec,
+        Backend::Fortinet => LeaseKind::Fortinet,
+    }
+}
+
+/// Split READY claims into established siblings. Every OpenVPN claim names a
+/// helper-owned TUN, so the same inventory read under the lock must show
+/// exactly one link carrying its kernel index and exactly one owned TUN under
+/// the claim's name with that index; a missing, ambiguous or replaced
+/// identity is not an established tunnel and keeps the legacy Busy refusal.
+/// An owned helper link that no claim establishes keeps the legacy Busy rule
+/// unchanged: it is helper state this daemon cannot prove anything about.
+fn corroborated_siblings<'a>(
+    ready: &'a [LeaseClaim],
+    inventory: &[Existing],
+) -> Result<Vec<&'a LeaseClaim>, Failure> {
+    let busy = || Failure::new(ErrorCode::Busy, "an OVPN tunnel is present");
+    let mut siblings = Vec::with_capacity(ready.len());
+    let mut corroborated: Vec<&str> = Vec::new();
+    for claim in ready {
+        if claim.kind == LeaseKind::Openvpn {
+            let index = claim.scope.tun_ifindex.ok_or_else(busy)?;
+            // Ambiguity is refusal: when more than one link carries the
+            // index, no kernel identity can be trusted for the claim.
+            let carriers = inventory
+                .iter()
+                .filter(|entry| entry.ifindex.get() == index)
+                .count();
+            let matched = inventory
+                .iter()
+                .filter(|entry| {
+                    entry.owned
+                        && entry.is_tun
+                        && entry.ifindex.get() == index
+                        && entry.name.as_str() == claim.name
+                })
+                .count();
+            if carriers != 1 || matched != 1 {
+                return Err(busy());
+            }
+            corroborated.push(claim.name.as_str());
+        }
+        siblings.push(claim);
+    }
+    if inventory
+        .iter()
+        .any(|entry| entry.owned && !corroborated.contains(&entry.name.as_str()))
+    {
+        return Err(busy());
+    }
+    Ok(siblings)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub lock: Duration,
@@ -193,7 +251,7 @@ pub(super) struct Launcher<N, A> {
     xfrm: Network,
     fortinet: FortinetNetwork,
     lock: AcquireLock,
-    pending_cleanup: Mutex<Option<PendingCleanup>>,
+    pending_cleanup: Mutex<BTreeMap<String, PendingCleanup>>,
     cleanup: Option<Arc<Store>>,
     limits: Limits,
     /// Test-only one-shot fault planted between the build and the write of
@@ -203,8 +261,10 @@ pub(super) struct Launcher<N, A> {
     pub(super) witness_write_fault: AtomicBool,
 }
 
+/// One generation's unproven cleanup, kept in `Launcher::pending_cleanup`
+/// under the generation it belongs to: the map key is the only generation
+/// identity, so an entry can never disagree with the generation it proves.
 struct PendingCleanup {
-    generation: String,
     allowed: bool,
     network_recovered: bool,
     /// Shared with the Attempt that registered this pending: set only by a
@@ -419,24 +479,43 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 Failure::io("network write lock", &error)
             }
         })?;
-        if ovpn_present(&self.network).map_err(|e| Failure::io("network inventory", &e))? {
-            return Err(Failure::new(ErrorCode::Busy, "an OVPN tunnel is present"));
-        }
-        let tunnels_present = || {
-            guard
-                .tunnels_present()
-                .map_err(|e| Failure::io("lease registry", &e))
-        };
-        let present = tunnels_present()?;
+        // The helper inventory is read once under the lock, exactly as the
+        // blanket check did. The blanket refusal is now scoped: an owned
+        // helper link only keeps the legacy Busy rule when no corroborated
+        // OpenVPN claim establishes it as a sibling.
+        let inventory = self
+            .network
+            .existing()
+            .map_err(|e| Failure::io("network inventory", &e))?;
+        let mut state = guard
+            .lease_state()
+            .map_err(|e| Failure::io("lease registry", &e))?;
+        let present = !state.ready.is_empty() || state.blocks_setup();
         let recovered = self.retry_pending_generation(&guard).map_err(|error| {
             eprintln!("vpnt-tunneld: pending generation cleanup is unproven: {error}");
             Failure::new(ErrorCode::Busy, "pending generation cleanup is unproven")
         })?;
-        if present && (!recovered || tunnels_present()?) {
-            return Err(Failure::new(
-                ErrorCode::TunnelLeasePresent,
-                "a tunnel lease is present",
-            ));
+        if present {
+            if recovered {
+                // The cleanup pass may have retired entries: the claims are
+                // refreshed under the same guard before anything is admitted.
+                state = guard
+                    .lease_state()
+                    .map_err(|e| Failure::io("lease registry", &e))?;
+            }
+            if !recovered || state.blocks_setup() || !state.ready.is_empty() {
+                if state.blocks_setup() {
+                    // Pending, legacy and malformed entries never became a
+                    // demonstrable claim: they keep failing closed.
+                    return Err(Failure::new(
+                        ErrorCode::TunnelLeasePresent,
+                        "a tunnel lease is present",
+                    ));
+                }
+                self.admit_beside(attempt, setup.as_ref(), &state.ready, &inventory)?;
+            }
+        } else if inventory.iter().any(|entry| entry.owned) {
+            return Err(Failure::new(ErrorCode::Busy, "an OVPN tunnel is present"));
         }
         cancel
             .check()
@@ -622,6 +701,128 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         witness::write(directory, witness, deadline, cancel)
     }
 
+    /// A registry holding only READY claims is admitted beside them: an
+    /// OpenVPN claim establishes a sibling only when the same inventory read
+    /// under the lock corroborates its device, a same-kind claim keeps
+    /// failing closed, a session without a proved production setup stays
+    /// conservative next to any sibling, and a proved session is admitted
+    /// only while its candidate scope and every sibling's scope stay
+    /// disjoint — `LeaseScope::conflicts` compares reciprocally (route
+    /// overlap both ways, gateway capture both ways, DNS collision) and the
+    /// check runs before any effect of this admission.
+    fn admit_beside(
+        &self,
+        attempt: &Attempt,
+        setup: Option<&Setup>,
+        ready: &[LeaseClaim],
+        inventory: &[Existing],
+    ) -> Result<(), Failure> {
+        let siblings = corroborated_siblings(ready, inventory)?;
+        if ready
+            .iter()
+            .any(|claim| claim.kind == lease_kind(attempt.backend))
+        {
+            // Same-protocol coexistence is not proved production: distinct
+            // kernel identifiers (reqid, PPP unit) are trusted across kinds,
+            // never within one.
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
+        }
+        // A session without a proved production setup cannot show disjoint
+        // scopes: any established sibling keeps blocking it.
+        let Some(setup) = setup else {
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
+        };
+        let scope = match setup {
+            Setup::Ipsec(start) => self
+                .xfrm
+                .admission_scope(
+                    start.order.remote_ipv4,
+                    &start.approved,
+                    &start.order.remote_ts,
+                )
+                .map_err(|e| Failure::io("network admission", &e))?,
+            Setup::Fortinet(start) => start
+                .grant
+                .admission_scope()
+                .map_err(|e| Failure::io("network admission", &e))?,
+        };
+        if siblings
+            .iter()
+            .any(|sibling| scope.conflicts(&sibling.scope))
+        {
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The second look, under the lock the install effects run under: claims
+    /// published, demoted or replaced in the window between the admission
+    /// checks and this acquisition must not be walked over. This attempt's
+    /// own marker is never a sibling; an OpenVPN claim that lost its device
+    /// in the window keeps failing closed.
+    fn recheck_siblings(
+        &self,
+        guard: &NetworkGuard,
+        generation: &str,
+        backend: Backend,
+    ) -> Result<Vec<LeaseClaim>, Failure> {
+        let state = guard
+            .lease_state()
+            .map_err(|e| Failure::io("lease registry", &e))?;
+        if !state.malformed.is_empty() {
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
+        }
+        let foreign: Vec<LeaseClaim> = state
+            .ready
+            .into_iter()
+            .filter(|claim| claim.name != generation)
+            .collect();
+        if foreign
+            .iter()
+            .any(|claim| claim.kind == lease_kind(backend))
+        {
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
+        }
+        let inventory = if foreign.iter().any(|claim| claim.kind == LeaseKind::Openvpn) {
+            self.network
+                .existing()
+                .map_err(|e| Failure::io("network inventory", &e))?
+        } else {
+            Vec::new()
+        };
+        corroborated_siblings(&foreign, &inventory)
+            .map(|siblings| siblings.into_iter().cloned().collect::<Vec<LeaseClaim>>())
+    }
+
+    /// Demote this generation's claim to the empty pending marker before its
+    /// own teardown writes: while effects are being undone the scope is not
+    /// established, so admissions must treat it as pending cleanup. The
+    /// marker is never removed here; a missing one (never published) is an
+    /// idempotent no-op and a malformed one stays the registry's fail-closed
+    /// problem, refused by `suspend` and left to recovery.
+    fn mark_pending(&self, guard: &NetworkGuard, generation: &str) {
+        if let Err(error) = guard.suspend(generation)
+            && error.kind() != io::ErrorKind::PermissionDenied
+        {
+            eprintln!("vpnt-tunneld: claim demotion is unproven: {error}");
+        }
+    }
+
     fn establish(
         &self,
         attempt: &mut Attempt,
@@ -689,6 +890,23 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         publication.map_err(|e| Failure::io("witness publication", &e))?;
         let guard = (self.lock)(Instant::now() + self.limits.lock)
             .map_err(|e| Failure::io("network write lock", &e))?;
+        // The window between the admission checks and this acquisition may
+        // have established a sibling: compare the exact effect scope against
+        // the refreshed claims reciprocally before the first install write.
+        let siblings = self.recheck_siblings(&guard, &attempt.generation, attempt.backend)?;
+        let scope = self
+            .xfrm
+            .effect_scope(receipt, vip, &setup.approved)
+            .map_err(|e| Failure::io("lease scope", &e))?;
+        if siblings
+            .iter()
+            .any(|sibling| scope.conflicts(&sibling.scope))
+        {
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
+        }
         let observer = self
             .xfrm
             .install_checked(
@@ -701,6 +919,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 Some(deadline),
             )
             .map_err(|e| Failure::io("configure XFRM network", &e))?;
+        // The generation publishes exactly the scope it installed, under its
+        // own key: later admissions compare against what it really holds.
+        guard
+            .publish(&attempt.generation, LeaseKind::Ipsec, &scope)
+            .map_err(|e| Failure::io("lease publication", &e))?;
         attempt.approved = setup.approved.clone();
         attempt.observer = observer;
         Ok(())
@@ -807,13 +1030,25 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             (self.lock)(lock_deadline).map_err(|e| Failure::io("network write lock", &e))?;
         super::network::check_deadline(Some(deadline))
             .map_err(|e| Failure::io("configure PPP network", &e))?;
+        // The window between the admission checks and this acquisition may
+        // have established a sibling: the claims are refreshed here and the
+        // accepted scope is compared inside `apply`, before the first
+        // protected write.
+        let siblings = self.recheck_siblings(&guard, &attempt.generation, attempt.backend)?;
         let scope = fortinet_network::Scope {
             entry,
             grant: &setup.grant,
+            siblings: &siblings,
         };
         self.fortinet
             .apply(&guard, directory, receipt, &delivered, &scope, cancel)
-            .map_err(|e| fortinet_failure("configure PPP network", &e))?;
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    Failure::new(ErrorCode::TunnelLeasePresent, "a tunnel lease is present")
+                } else {
+                    fortinet_failure("configure PPP network", &e)
+                }
+            })?;
         if attempt.managed_cleanup {
             super::network::check_deadline(Some(deadline))
                 .map_err(|e| Failure::io("mark PPP probe link", &e))?;
@@ -835,6 +1070,13 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .map_err(|e| Failure::io("configure PPP network", &e))?;
         let active_scope = fortinet_network::ActiveScope::from_grant(&setup.grant)
             .map_err(|e| Failure::io("configure PPP network", &e))?;
+        // The generation publishes exactly the scope it confirmed, under its
+        // own key: later admissions compare against what it really holds,
+        // never against what was attempted or refused.
+        let published = receipt.published_scope(&setup.grant);
+        guard
+            .publish(&attempt.generation, LeaseKind::Fortinet, &published)
+            .map_err(|e| Failure::io("lease publication", &e))?;
         attempt.observer = Some(observer);
         attempt.active_scope = Some(active_scope);
         let report = receipt.report();
@@ -1001,10 +1243,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .pending_cleanup
             .lock()
             .expect("pending tunnel cleanup")
-            .as_ref()
-            .is_some_and(|pending| pending.generation == generation)
+            .contains_key(generation)
         {
-            // A generation the retry is still proving keeps its proof.
+            // A generation the retry is still proving keeps its proof. A
+            // sibling's presence in the map never exposes this receipt, and
+            // this generation's presence never protects a sibling's.
             return;
         }
         if let Err(error) = require_private(directory) {
@@ -1133,6 +1376,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .as_deref()
             .is_some_and(|pending| pending.managed_cleanup);
         require_private(directory)?;
+        // A generation under recovery never presents its scope as
+        // established: its claim is demoted to the pending marker before any
+        // cleanup effect, exactly as the live teardown does.
+        self.mark_pending(guard, generation);
         let ipsec = absent_receipt(Receipt::load(directory, guard))?;
         let fortinet = absent_receipt(fortinet_network::Receipt::load(directory, guard))?;
         // An unreadable cleanup record cannot establish a staged plan.
@@ -1228,69 +1475,77 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         Ok(())
     }
 
-    /// Prove and publish the pending generation. The publication is separated
-    /// from the proof: a deferred final write leaves the retry registered in
-    /// the Store with the observer attached, and the confirmation is marked
-    /// only once Stopped is durable. v1 attempts carry their own confirmation
-    /// directly off the network proof.
+    /// Prove and publish every pending generation, each on its own entry.
+    /// The publication is separated from the proof: a deferred final write
+    /// leaves the retry registered in the Store with the observer attached,
+    /// and the confirmation is marked only once Stopped is durable. v1
+    /// attempts carry their own confirmation directly off the network proof.
+    /// The pass is fail-closed: an entry whose proof fails stays registered
+    /// and the error aborts the admission, exactly as the single pending did;
+    /// entries already proved keep their release. The result reports whether
+    /// any pending generation still held its lease at the retry, the value
+    /// the single-pending pass returned.
     fn retry_pending_generation(&self, guard: &NetworkGuard) -> io::Result<bool> {
         let mut pending = self.pending_cleanup.lock().expect("pending tunnel cleanup");
-        let Some(retry) = pending.as_mut() else {
-            return Ok(false);
-        };
-        let generation = retry.generation.clone();
-        let confirmation = retry.confirmation.clone();
-        // The distinction is per attempt, not per retrying admission: only a
-        // v2 pending consults the Store. A v1 pending confirms off the network
-        // proof alone, with no record consulted.
-        let cleanup = if retry.managed_cleanup {
-            self.cleanup.as_deref()
-        } else {
-            None
-        };
-        let present = self.recovery_lease_present(guard, &generation)?;
-        let outcome = if present {
-            let parent = self.runtime.join(INSTANCE_DIRECTORY);
-            require_private(&parent)?;
-            let outcome = self.recover_generation(
-                guard,
-                &parent.join(&generation),
-                &generation,
-                cleanup,
-                Some(retry),
-            )?;
-            if self.recovery_lease_present(guard, &generation)? {
-                return Err(io::Error::other(
-                    "pending generation lacks a network receipt",
-                ));
-            }
-            outcome
-        } else if retry.network_recovered {
-            // Retry the lease directory sync and publication without touching
-            // XFRM. The completed network receipt was saved before withdrawal.
-            guard.withdraw(&generation)?;
-            if let Some(cleanup) = cleanup {
-                Some(cleanup.recovered(&generation, Some(&confirmation), true)?)
+        let mut present = false;
+        for generation in pending.keys().cloned().collect::<Vec<_>>() {
+            let Some(retry) = pending.get_mut(&generation) else {
+                continue;
+            };
+            // The distinction is per attempt, not per retrying admission: only a
+            // v2 pending consults the Store. A v1 pending confirms off the network
+            // proof alone, with no record consulted.
+            let cleanup = if retry.managed_cleanup {
+                self.cleanup.as_deref()
             } else {
                 None
-            }
-        } else {
-            // The lease is gone and no recovery was attempted: keep the
-            // existing refusal-path behavior — never confirm anything.
-            *pending = None;
-            return Ok(present);
-        };
-        match outcome {
-            Some(_) => {
-                // The Store holds the observer (or the write succeeded): the
-                // slot is released only once the proof closed.
-                *pending = None;
-            }
-            None => {
-                // No Store: the confirmation is derived from the network
-                // proof alone, as before.
-                confirmation.store(true, Ordering::Release);
-                *pending = None;
+            };
+            let confirmation = retry.confirmation.clone();
+            let lease_present = self.recovery_lease_present(guard, &generation)?;
+            present |= lease_present;
+            let outcome = if lease_present {
+                let parent = self.runtime.join(INSTANCE_DIRECTORY);
+                require_private(&parent)?;
+                let outcome = self.recover_generation(
+                    guard,
+                    &parent.join(&generation),
+                    &generation,
+                    cleanup,
+                    Some(retry),
+                )?;
+                if self.recovery_lease_present(guard, &generation)? {
+                    return Err(io::Error::other(
+                        "pending generation lacks a network receipt",
+                    ));
+                }
+                outcome
+            } else if retry.network_recovered {
+                // Retry the lease directory sync and publication without touching
+                // XFRM. The completed network receipt was saved before withdrawal.
+                guard.withdraw(&generation)?;
+                if let Some(cleanup) = cleanup {
+                    Some(cleanup.recovered(&generation, Some(&confirmation), true)?)
+                } else {
+                    None
+                }
+            } else {
+                // The lease is gone and no recovery was attempted: keep the
+                // existing refusal-path behavior — never confirm anything.
+                pending.remove(&generation);
+                continue;
+            };
+            match outcome {
+                Some(_) => {
+                    // The Store holds the observer (or the write succeeded): the
+                    // entry is released only once this proof closed.
+                    pending.remove(&generation);
+                }
+                None => {
+                    // No Store: the confirmation is derived from the network
+                    // proof alone, as before.
+                    confirmation.store(true, Ordering::Release);
+                    pending.remove(&generation);
+                }
             }
         }
         Ok(present)
@@ -1334,23 +1589,26 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         if result.is_err() && attempt.registered && !attempt.started {
             // Reuse the same confirmation when this attempt repeats the failure
             // and registers the same pending again: the one the attempt shares
-            // with the pending stays the one the retry will mark.
+            // with the pending stays the one the retry will mark. Keyed by
+            // generation, so registering this attempt never overwrites a
+            // sibling's pending proof.
             let confirmation = attempt
                 .confirmation
                 .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
                 .clone();
-            *pending = Some(PendingCleanup {
-                generation: attempt.generation.clone(),
-                allowed: attempt.allowed,
-                network_recovered: false,
-                confirmation,
-                managed_cleanup: attempt.managed_cleanup,
-            });
-        } else if pending
-            .as_ref()
-            .is_some_and(|pending| pending.generation == attempt.generation)
-        {
-            *pending = None;
+            pending.insert(
+                attempt.generation.clone(),
+                PendingCleanup {
+                    allowed: attempt.allowed,
+                    network_recovered: false,
+                    confirmation,
+                    managed_cleanup: attempt.managed_cleanup,
+                },
+            );
+        } else {
+            // A proven cleanup releases only its own generation's entry; a
+            // sibling's pending proof is never consumed here.
+            pending.remove(&attempt.generation);
         }
         result
     }
@@ -1415,6 +1673,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             None => false,
         };
         self.with_cleanup_guard(attempt, |attempt, guard| {
+            // The claim is demoted to the pending marker before the first
+            // teardown effect: while the effects are being undone the scope
+            // is not established, and a failed settlement must leave it
+            // pending, never ready and never missing.
+            self.mark_pending(guard, &attempt.generation);
             if attempt.started && !stopped {
                 self.stop_unit(attempt)?;
                 attempt.started = false;
@@ -1483,6 +1746,9 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             }
         }
         self.with_cleanup_guard(attempt, |attempt, guard| {
+            // The claim is demoted to the pending marker before the first
+            // teardown effect, exactly as in the IPsec settlement.
+            self.mark_pending(guard, &attempt.generation);
             // The unit is stopped even when the instance confirmed: that is what
             // proves no client or pppd outlives the attempt.
             if attempt.started {
@@ -2601,10 +2867,16 @@ mod tests {
         false
     }
 
+    type FixtureLink = (String, u32, bool);
+
     #[derive(Default)]
     struct FakeNetwork {
         ovpn: Arc<AtomicBool>,
         inventories: Arc<AtomicUsize>,
+        /// Replaces the whole helper inventory when set (name, ifindex,
+        /// is_tun); the sibling-claim fixtures pair a published claim with
+        /// the device it names.
+        inventory: Arc<Mutex<Option<Vec<FixtureLink>>>>,
     }
 
     impl NetworkBackend for FakeNetwork {
@@ -2619,6 +2891,17 @@ mod tests {
         }
         fn existing(&self) -> io::Result<Vec<Existing>> {
             self.inventories.fetch_add(1, Ordering::SeqCst);
+            if let Some(entries) = &*self.inventory.lock().unwrap() {
+                return Ok(entries
+                    .iter()
+                    .map(|(name, ifindex, is_tun)| Existing {
+                        name: TunName::parse(name).unwrap(),
+                        owned: true,
+                        ifindex: std::num::NonZeroU32::new(*ifindex).unwrap(),
+                        is_tun: *is_tun,
+                    })
+                    .collect());
+            }
             Ok(if self.ovpn.load(Ordering::SeqCst) {
                 vec![Existing {
                     name: TunName::parse("vpnt0").unwrap(),
@@ -2630,6 +2913,68 @@ mod tests {
                 Vec::new()
             })
         }
+    }
+
+    /// Publishes a typed claim exactly as a daemon publishes it under the
+    /// lock: an empty marker registered first, then the payload.
+    fn publish_claim(runtime: &Path, name: &str, kind: LeaseKind, scope: &LeaseScope) {
+        let guard =
+            NetworkLock::acquire_test(runtime, Instant::now() + Duration::from_secs(2)).unwrap();
+        guard.register(name).unwrap();
+        guard.publish(name, kind, scope).unwrap();
+    }
+
+    /// The registry's classified state, read under a fresh lock acquisition.
+    fn lease_records(runtime: &Path) -> netlease::LeaseState {
+        NetworkLock::acquire_test(runtime, Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .lease_state()
+            .unwrap()
+    }
+
+    fn range(text: &str) -> RouteRange {
+        let (network, prefix) = text.split_once('/').unwrap();
+        RouteRange::new(network.parse().unwrap(), prefix.parse().unwrap()).unwrap()
+    }
+
+    fn claim_scope(
+        routes: &[&str],
+        gateways: &[&str],
+        domains: &[&str],
+        tun_ifindex: Option<u32>,
+    ) -> LeaseScope {
+        LeaseScope {
+            routes: routes.iter().map(|route| range(route)).collect(),
+            gateways: gateways
+                .iter()
+                .map(|gateway| gateway.parse().unwrap())
+                .collect(),
+            dns_domains: domains.iter().map(|domain| (*domain).to_owned()).collect(),
+            default_dns: false,
+            tun_ifindex,
+        }
+    }
+
+    /// The sibling OpenVPN claim every coexistence fixture pairs with the
+    /// `vpnt0` device: disjoint routes, its own physical gateway, its own DNS
+    /// suffix and the kernel index of the helper-owned TUN it names.
+    fn disjoint_openvpn_claim() -> LeaseScope {
+        claim_scope(
+            &["10.98.0.0/16"],
+            &["192.168.9.1"],
+            &["sibling.example"],
+            Some(7),
+        )
+    }
+
+    /// The helper-owned TUNs the fixture's next inventory read reports.
+    fn set_inventory(network: &FakeNetwork, entries: &[(&str, u32)]) {
+        *network.inventory.lock().unwrap() = Some(
+            entries
+                .iter()
+                .map(|(name, ifindex)| ((*name).to_owned(), *ifindex, true))
+                .collect(),
+        );
     }
 
     /// Attests the unit that the fake systemctl was asked to start.
@@ -2994,6 +3339,123 @@ mod tests {
         assert_eq!(inventories.load(Ordering::SeqCst), 0);
         harness.assert_no_effect(&[]);
         drop(held);
+    }
+
+    #[test]
+    fn a_bare_session_stays_conservative_next_to_a_ready_claim() {
+        if !namespaced("a_bare_session_stays_conservative_next_to_a_ready_claim") {
+            return;
+        }
+        let harness = Harness::new();
+        publish_claim(
+            &harness.runtime,
+            "vpnt0",
+            LeaseKind::Openvpn,
+            &disjoint_openvpn_claim(),
+        );
+        let network = FakeNetwork::default();
+        set_inventory(&network, &[("vpnt0", 7)]);
+        let launcher = harness.launcher_with(network, false, harness.lock(), Limits::default());
+        // A session without a proved production setup cannot show disjoint
+        // scopes: any established sibling keeps blocking it.
+        assert_eq!(
+            refused(launcher.launch(Backend::Ipsec)),
+            ErrorCode::TunnelLeasePresent
+        );
+        harness.assert_no_effect(&["vpnt0"]);
+    }
+
+    #[test]
+    fn a_malformed_registry_entry_stays_blocking() {
+        if !namespaced("a_malformed_registry_entry_stays_blocking") {
+            return;
+        }
+        let harness = Harness::new();
+        let registry = harness.runtime.join("tunnel-leases");
+        fs::create_dir_all(&registry).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            registry.join("bad-payload"),
+            b"not a vpnt-lease/1 payload\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            registry.join("bad-payload"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let launcher = harness.launcher(false);
+        assert_eq!(
+            refused(launcher.launch(Backend::Ipsec)),
+            ErrorCode::TunnelLeasePresent
+        );
+        harness.assert_no_effect(&["bad-payload"]);
+    }
+
+    #[test]
+    fn a_same_kind_ready_claim_stays_blocking() {
+        if !namespaced("a_same_kind_ready_claim_stays_blocking") {
+            return;
+        }
+        let harness = Harness::new();
+        // Disjoint in scope, yet the same protocol kind: distinct-kernel-id
+        // reuse is not proven production, so it keeps failing closed.
+        publish_claim(
+            &harness.runtime,
+            "other-generation",
+            LeaseKind::Ipsec,
+            &claim_scope(&["10.98.0.0/16"], &["192.168.9.1"], &[], None),
+        );
+        let launcher = harness.launcher(false);
+        assert_eq!(
+            refused(launcher.launch(Backend::Ipsec)),
+            ErrorCode::TunnelLeasePresent
+        );
+        harness.assert_no_effect(&["other-generation"]);
+    }
+
+    #[test]
+    fn an_openvpn_claim_without_its_device_stays_blocking() {
+        exercise_unmatched_openvpn_identity(
+            "an_openvpn_claim_without_its_device_stays_blocking",
+            &[],
+        );
+    }
+
+    #[test]
+    fn an_openvpn_claim_with_a_replaced_device_stays_blocking() {
+        exercise_unmatched_openvpn_identity(
+            "an_openvpn_claim_with_a_replaced_device_stays_blocking",
+            &[("vpnt0", 8)],
+        );
+    }
+
+    #[test]
+    fn an_openvpn_claim_behind_an_ambiguous_device_stays_blocking() {
+        exercise_unmatched_openvpn_identity(
+            "an_openvpn_claim_behind_an_ambiguous_device_stays_blocking",
+            &[("vpnt0", 7), ("vpnt1", 7)],
+        );
+    }
+
+    /// A ready OpenVPN claim is only established when the same inventory
+    /// shows exactly one helper-owned TUN under its name and kernel index.
+    fn exercise_unmatched_openvpn_identity(name: &str, inventory: &[(&str, u32)]) {
+        if !namespaced(name) {
+            return;
+        }
+        let harness = Harness::new();
+        publish_claim(
+            &harness.runtime,
+            "vpnt0",
+            LeaseKind::Openvpn,
+            &disjoint_openvpn_claim(),
+        );
+        let network = FakeNetwork::default();
+        set_inventory(&network, inventory);
+        let launcher = harness.launcher_with(network, false, harness.lock(), Limits::default());
+        assert_eq!(refused(launcher.launch(Backend::Ipsec)), ErrorCode::Busy);
+        harness.assert_no_effect(&["vpnt0"]);
     }
 
     #[test]
@@ -5939,6 +6401,449 @@ mod tests {
         }
 
         #[test]
+        fn a_disjoint_openvpn_claim_admits_a_sibling_and_survives_its_stop() {
+            use crate::tunneld::server::serve_cleanup_fixture;
+            let name = "a_disjoint_openvpn_claim_admits_a_sibling_and_survives_its_stop";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            publish_claim(
+                &harness.runtime,
+                "vpnt0",
+                LeaseKind::Openvpn,
+                &disjoint_openvpn_claim(),
+            );
+            let sibling = harness.runtime.join("tunnel-leases").join("vpnt0");
+            let sibling_before = fs::read(&sibling).unwrap();
+            let network = FakeNetwork::default();
+            set_inventory(&network, &[("vpnt0", 7)]);
+            let mut launcher =
+                harness.launcher_with(network, false, harness.lock(), Limits::default());
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Store::open(&harness.runtime).unwrap();
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, &launcher, &cleanup)
+                });
+                let id = v2_prepare(&mut client);
+                client_credentials(&mut client);
+                v2_ready(&mut client);
+                // The session was admitted beside the established sibling and
+                // published its own exact effect scope.
+                let records = lease_records(&harness.runtime);
+                assert!(
+                    records.pending.is_empty() && records.malformed.is_empty(),
+                    "{records:?}"
+                );
+                let names: Vec<&str> = records
+                    .ready
+                    .iter()
+                    .map(|claim| claim.name.as_str())
+                    .collect();
+                assert_eq!(names, [id.as_str(), "vpnt0"]);
+                let own = records
+                    .ready
+                    .iter()
+                    .find(|claim| claim.kind == LeaseKind::Ipsec)
+                    .expect("the session publishes its own claim");
+                assert!(
+                    own.scope.routes.contains(&range("10.20.0.0/16")),
+                    "{:?}",
+                    own.scope.routes
+                );
+                assert!(
+                    own.scope.routes.contains(&range("10.99.0.2/32")),
+                    "{:?}",
+                    own.scope.routes
+                );
+                assert_eq!(own.scope.tun_ifindex, None);
+                assert!(!own.scope.default_dns && own.scope.dns_domains.is_empty());
+                for gateway in ["192.0.2.20", "192.0.2.2", "192.0.2.1"] {
+                    assert!(
+                        own.scope.gateways.contains(&gateway.parse().unwrap()),
+                        "{:?}",
+                        own.scope.gateways
+                    );
+                }
+                assert_eq!(kernel.lock().unwrap().routes, ["10.20.0.0/16"]);
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopping);
+                drop(client);
+                worker.join().unwrap().unwrap();
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(harness.root.join("instance-stopped").is_file());
+            // Stopping the generation released only its own claim; the
+            // sibling's established scope is byte-identical.
+            let records = lease_records(&harness.runtime);
+            assert_eq!(
+                records
+                    .ready
+                    .iter()
+                    .map(|claim| claim.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["vpnt0"]
+            );
+            assert_eq!(
+                fs::read(&sibling).unwrap(),
+                sibling_before,
+                "tearing one generation down must not unprotect a sibling"
+            );
+            let kernel = kernel.lock().unwrap();
+            assert!(kernel.routes.is_empty() && !kernel.link && !kernel.address);
+            assert_eq!(harness.leases(), ["vpnt0"]);
+        }
+
+        #[test]
+        fn a_destination_route_overlapping_an_established_claim_is_refused_before_effects() {
+            exercise_scope_refusal_before_effects(
+                "a_destination_route_overlapping_an_established_claim_is_refused_before_effects",
+                "10.20.0.0/16",
+            );
+        }
+
+        #[test]
+        fn a_claim_capturing_the_transport_is_refused_before_effects() {
+            exercise_scope_refusal_before_effects(
+                "a_claim_capturing_the_transport_is_refused_before_effects",
+                "192.0.2.0/24",
+            );
+        }
+
+        /// The candidate and the established claim are compared in both
+        /// directions before any effect: a shared destination and a claim
+        /// that captures the transport both refuse with nothing written.
+        fn exercise_scope_refusal_before_effects(name: &str, claim_route: &str) {
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            publish_claim(
+                &harness.runtime,
+                "vpnt0",
+                LeaseKind::Openvpn,
+                &claim_scope(
+                    &[claim_route, "10.98.0.0/16"],
+                    &["192.168.9.1"],
+                    &["sibling.example"],
+                    Some(7),
+                ),
+            );
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let network = FakeNetwork::default();
+            set_inventory(&network, &[("vpnt0", 7)]);
+            let mut launcher =
+                harness.launcher_with(network, false, harness.lock(), Limits::default());
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                assert!(
+                    matches!(
+                        response(&client),
+                        Response::Error {
+                            code: ErrorCode::TunnelLeasePresent
+                        }
+                    ),
+                    "the overlap must refuse before any effect"
+                );
+                worker.join().unwrap().unwrap();
+            });
+            assert!(harness.log().is_empty(), "{:?}", harness.log());
+            assert_eq!(harness.leases(), ["vpnt0"]);
+            assert_no_install(&kernel.lock().unwrap());
+            assert!(!harness.root.join("instance-stopped").is_file());
+        }
+
+        #[test]
+        fn a_disjoint_ready_claim_passes_the_fortinet_gate() {
+            exercise_fortinet_gate(
+                "a_disjoint_ready_claim_passes_the_fortinet_gate",
+                &["10.98.0.0/16"],
+                ErrorCode::Backend,
+            );
+        }
+
+        #[test]
+        fn an_overlapping_ready_claim_refuses_at_the_fortinet_gate() {
+            exercise_fortinet_gate(
+                "an_overlapping_ready_claim_refuses_at_the_fortinet_gate",
+                &["10.20.0.0/16"],
+                ErrorCode::TunnelLeasePresent,
+            );
+        }
+
+        /// A Fortinet admission compares its grant (configured routes, the
+        /// approved local scope, the fixed PPP peer and the approved
+        /// transports) with every established claim before any effect. The
+        /// one-shot `fail-set-property` fault marks the end of the effectful
+        /// admission: passing the gate surfaces as that unit-setup failure,
+        /// refusing at the gate surfaces as `TunnelLeasePresent`.
+        fn exercise_fortinet_gate(name: &str, claim_routes: &[&str], expected: ErrorCode) {
+            use crate::tunneld::{
+                fortinet_network::fixture, policy::Policy, protocol::FortinetRequest,
+                server::serve_cleanup_fixture,
+            };
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            let bytes = fs::read(policy.path()).unwrap();
+            let mut grants = Policy::from_disk(&bytes).unwrap();
+            grants
+                .apply(fixture::entry(&["10.20.0.0/15"], &[], &[]))
+                .unwrap();
+            fs::write(policy.path(), grants.bytes().unwrap()).unwrap();
+            publish_claim(
+                &harness.runtime,
+                "vpnt0",
+                LeaseKind::Openvpn,
+                &claim_scope(claim_routes, &["192.168.9.1"], &[], Some(7)),
+            );
+            harness.flag("fail-set-property", true);
+            let fkernel = Arc::new(Mutex::new(fixture::Kernel::default()));
+            let network = FakeNetwork::default();
+            set_inventory(&network, &[("vpnt0", 7)]);
+            let mut launcher =
+                harness.launcher_with(network, false, harness.lock(), Limits::default());
+            launcher.xfrm = fake_network(
+                harness.runtime.clone(),
+                Arc::new(Mutex::new(Kernel::default())),
+            );
+            launcher.fortinet = fixture::network(fkernel.clone(), Some(harness.runtime.clone()));
+            let cleanup = Store::open(&harness.runtime).unwrap();
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, &launcher, &cleanup)
+                });
+                v2_hello(&mut client);
+                let offer = Prepare::Fortinet(
+                    FortinetRequest::new(
+                        protocol::Endpoint::new("vpn.example".into(), 443).unwrap(),
+                        "alice".into(),
+                        [0xab; 32],
+                    )
+                    .unwrap(),
+                );
+                protocol::write_control(&mut client, &protocol::Request::from(offer)).unwrap();
+                let Response::Prepared {
+                    generation: Some(_),
+                } = response(&client)
+                else {
+                    panic!("Fortinet preparation failed");
+                };
+                Credentials::fortinet("fixture-password")
+                    .unwrap()
+                    .write(&mut client)
+                    .unwrap();
+                let reply = response(&client);
+                assert!(
+                    matches!(&reply, Response::Error { code } if *code == expected),
+                    "{reply:?}"
+                );
+                worker.join().unwrap().unwrap();
+            });
+            let ops = fkernel.lock().unwrap().ops.clone();
+            assert!(
+                !ops.iter()
+                    .any(|op| op.contains("route add") || op.contains("addr add")),
+                "{ops:?}"
+            );
+        }
+
+        #[test]
+        fn a_conflicting_claim_published_before_the_install_is_refused_before_writes() {
+            use crate::tunneld::server::serve_cleanup_fixture;
+            let name = "a_conflicting_claim_published_before_the_install_is_refused_before_writes";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let network = FakeNetwork::default();
+            let inventory = network.inventory.clone();
+            let mut launcher =
+                harness.launcher_with(network, false, harness.lock(), Limits::default());
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            // A competing writer establishes its OpenVPN claim in the window
+            // between this admission's gate checks and the install lock
+            // second acquisition: the recheck must refuse before the first
+            // write, against the exact negotiated install scope.
+            let acquisitions = Arc::new(AtomicUsize::new(0));
+            let runtime = harness.runtime.clone();
+            launcher.lock = Box::new(move |deadline| {
+                if acquisitions.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let guard = NetworkLock::acquire_test(&runtime, deadline)?;
+                    guard.register("vpnt0")?;
+                    guard.publish(
+                        "vpnt0",
+                        LeaseKind::Openvpn,
+                        &claim_scope(
+                            &["10.20.0.0/16"],
+                            &["192.168.9.1"],
+                            &["sibling.example"],
+                            Some(7),
+                        ),
+                    )?;
+                    drop(guard);
+                    *inventory.lock().unwrap() = Some(vec![("vpnt0".to_owned(), 7, true)]);
+                }
+                NetworkLock::acquire_test(&runtime, deadline)
+            });
+            let cleanup = Store::open(&harness.runtime).unwrap();
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            let generation = thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, &launcher, &cleanup)
+                });
+                let id = v2_prepare(&mut client);
+                client_credentials(&mut client);
+                assert!(
+                    matches!(
+                        response(&client),
+                        Response::Error {
+                            code: ErrorCode::TunnelLeasePresent
+                        }
+                    ),
+                    "the recheck must refuse before any install write"
+                );
+                drop(client);
+                worker.join().unwrap().unwrap();
+                id
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(
+                harness.root.join("instance-stopped").is_file(),
+                "the started producer is stopped on the refusal"
+            );
+            assert_no_install(&kernel.lock().unwrap());
+            // The refusal released only its own marker; the sibling's claim,
+            // established during the window, remains ready.
+            assert_eq!(harness.leases(), ["vpnt0"]);
+            let records = lease_records(&harness.runtime);
+            assert!(records.pending.is_empty() && records.malformed.is_empty());
+            assert!(
+                !records
+                    .ready
+                    .iter()
+                    .any(|claim| claim.name == generation.as_str())
+            );
+            assert_eq!(
+                records
+                    .ready
+                    .iter()
+                    .map(|claim| claim.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["vpnt0"]
+            );
+        }
+
+        #[test]
+        fn a_failed_teardown_demotes_its_own_claim_and_keeps_the_sibling() {
+            use crate::tunneld::server::serve_cleanup_fixture;
+            let name = "a_failed_teardown_demotes_its_own_claim_and_keeps_the_sibling";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            harness.flag("fail-revert", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            publish_claim(
+                &harness.runtime,
+                "vpnt0",
+                LeaseKind::Openvpn,
+                &disjoint_openvpn_claim(),
+            );
+            let sibling = harness.runtime.join("tunnel-leases").join("vpnt0");
+            let sibling_before = fs::read(&sibling).unwrap();
+            let network = FakeNetwork::default();
+            set_inventory(&network, &[("vpnt0", 7)]);
+            let mut launcher =
+                harness.launcher_with(network, false, harness.lock(), Limits::default());
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let cleanup = Arc::new(Store::open(&harness.runtime).unwrap());
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            let generation = thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, &launcher, &cleanup)
+                });
+                let id = v2_prepare(&mut client);
+                client_credentials(&mut client);
+                v2_ready(&mut client);
+                assert!(
+                    !fs::read(harness.runtime.join("tunnel-leases").join(id.as_str()))
+                        .unwrap()
+                        .is_empty(),
+                    "an established generation carries a typed claim"
+                );
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopping);
+                drop(client);
+                worker.join().unwrap().unwrap();
+                id
+            });
+            assert!(process.0.wait().unwrap().success());
+            // The failed settlement left its own claim marked pending (the
+            // typed payload demoted to the empty marker): never ready, never
+            // removed, while cleanup is unproven. The sibling was untouched.
+            assert_eq!(harness.leases(), [generation.as_str(), "vpnt0"]);
+            let records = lease_records(&harness.runtime);
+            assert_eq!(
+                records.pending,
+                [generation.as_str()],
+                "the teardown marks only its own claim pending"
+            );
+            assert_eq!(records.malformed, Vec::<String>::new());
+            assert_eq!(
+                records
+                    .ready
+                    .iter()
+                    .map(|claim| claim.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["vpnt0"]
+            );
+            assert_eq!(
+                fs::read(&sibling).unwrap(),
+                sibling_before,
+                "an unproven teardown must not unprotect a sibling"
+            );
+            harness.flag("fail-revert", false);
+            launcher.recover_with(Some(&cleanup)).unwrap();
+            assert_eq!(harness.leases(), ["vpnt0"]);
+            let records = lease_records(&harness.runtime);
+            assert_eq!(
+                records
+                    .ready
+                    .iter()
+                    .map(|claim| claim.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["vpnt0"]
+            );
+            let kernel = kernel.lock().unwrap();
+            assert!(kernel.routes.is_empty() && !kernel.link && !kernel.address);
+        }
+
+        #[test]
         fn policy_routes_reach_network_ready_and_stop() {
             exercise("policy_routes_reach_network_ready_and_stop", false, false);
         }
@@ -6311,34 +7216,28 @@ mod tests {
                 ));
                 second_worker.join().unwrap().unwrap();
                 assert_eq!(harness.leases(), [generation.as_str()]);
-                let pending = launcher
-                    .pending_cleanup
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|pending| {
-                        (
-                            pending.generation.clone(),
-                            pending.confirmation.load(Ordering::Acquire),
-                        )
-                    });
-                assert_eq!(pending, Some((generation.clone(), false)));
+                let pending = launcher.pending_cleanup.lock().unwrap();
+                assert_eq!(pending.len(), 1, "only the pending generation is held");
+                assert_eq!(
+                    pending
+                        .get(&generation)
+                        .map(|pending| pending.confirmation.load(Ordering::Acquire)),
+                    Some(false)
+                );
+                drop(pending);
 
                 // The old dialogue still errors: no confirmation, and the
                 // pending proof is kept for a later retry.
                 command(&mut first, b"{\"op\":\"stop\"}\n", State::CleanupPending);
-                let pending = launcher
-                    .pending_cleanup
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|pending| {
-                        (
-                            pending.generation.clone(),
-                            pending.confirmation.load(Ordering::Acquire),
-                        )
-                    });
-                assert_eq!(pending, Some((generation.clone(), false)));
+                let pending = launcher.pending_cleanup.lock().unwrap();
+                assert_eq!(pending.len(), 1, "only the pending generation is held");
+                assert_eq!(
+                    pending
+                        .get(&generation)
+                        .map(|pending| pending.confirmation.load(Ordering::Acquire)),
+                    Some(false)
+                );
+                drop(pending);
                 drop(first);
                 let result = first_worker.join().unwrap();
                 assert!(
@@ -6403,7 +7302,7 @@ mod tests {
                         .pending_cleanup
                         .lock()
                         .unwrap()
-                        .as_ref()
+                        .get(generation.as_str())
                         .expect("a failed teardown registers the pending")
                         .confirmation,
                 );
@@ -6444,7 +7343,7 @@ mod tests {
                 let enqueued = cleanup.pending_generations();
                 assert_eq!(enqueued, [generation.as_str()]);
                 assert!(
-                    launcher.pending_cleanup.lock().unwrap().is_none(),
+                    launcher.pending_cleanup.lock().unwrap().is_empty(),
                     "the slot is released once the observer continues in the queue"
                 );
 
@@ -6567,9 +7466,10 @@ mod tests {
                     .pending_cleanup
                     .lock()
                     .unwrap()
-                    .as_ref()
-                    .map(|pending| pending.generation.clone());
-                assert_eq!(pending_b, Some(generation_b[0].clone()));
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert_eq!(pending_b, vec![generation_b[0].clone()]);
 
                 // A's publication concludes without altering B.
                 fs::remove_dir(&staging).unwrap();
@@ -6613,6 +7513,169 @@ mod tests {
         }
 
         #[test]
+        fn a_second_pending_generation_never_evicts_or_settles_the_first() {
+            if !namespaced_in(
+                "a_second_pending_generation_never_evicts_or_settles_the_first",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            // Two generations whose teardowns failed after the lease
+            // registration and before the cleanup proof. Each one must keep
+            // its pending cleanup independently of the other.
+            let mut attempt_a = Attempt::new(Backend::Ipsec, generation().unwrap());
+            let mut attempt_b = Attempt::new(Backend::Ipsec, generation().unwrap());
+            attempt_a.registered = true;
+            attempt_b.registered = true;
+            let short = || {
+                NetworkLock::acquire_test(&harness.runtime, Instant::now() + Duration::from_secs(1))
+                    .unwrap()
+            };
+
+            // A's teardown fails unproven while its lease is still registered.
+            short().register(&attempt_a.generation).unwrap();
+            let unproven = launcher
+                .with_cleanup_guard(&mut attempt_a, |_, _| {
+                    Err(io::Error::other("leftover state"))
+                })
+                .expect_err("the teardown is unproven");
+            assert_eq!(unproven.to_string(), "leftover state");
+            let confirmation_a = launcher
+                .pending_cleanup
+                .lock()
+                .unwrap()
+                .get(&attempt_a.generation)
+                .expect("a failed teardown registers the pending")
+                .confirmation
+                .clone();
+
+            // A repeated failure of the same attempt re-registers the same
+            // generation on the same confirmation: the retry the attempt
+            // shares is the retry a later admission must mark.
+            launcher
+                .with_cleanup_guard(&mut attempt_a, |_, _| {
+                    Err(io::Error::other("still unproven"))
+                })
+                .expect_err("the teardown is still unproven");
+            let pending = launcher.pending_cleanup.lock().unwrap();
+            assert_eq!(
+                pending.len(),
+                1,
+                "the repeated failure re-registers the same generation, never a duplicate"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    &pending
+                        .get(&attempt_a.generation)
+                        .expect("the same generation stays registered")
+                        .confirmation,
+                    &confirmation_a
+                ),
+                "the re-registration reuses the confirmation of the same generation"
+            );
+            drop(pending);
+
+            // A's lease is withdrawn by a later network proof whose publication
+            // stayed open: only the pending proof keeps its receipt alive.
+            short().withdraw(&attempt_a.generation).unwrap();
+
+            // B's teardown fails too and registers its own pending cleanup.
+            short().register(&attempt_b.generation).unwrap();
+            launcher
+                .with_cleanup_guard(&mut attempt_b, |_, _| {
+                    Err(io::Error::other("leftover state"))
+                })
+                .expect_err("the second teardown is unproven");
+            let pending = launcher.pending_cleanup.lock().unwrap();
+            assert_eq!(
+                pending.len(),
+                2,
+                "a second pending generation must not evict the first"
+            );
+            assert!(
+                pending.contains_key(&attempt_a.generation),
+                "the first pending generation keeps its entry"
+            );
+            assert!(
+                pending.contains_key(&attempt_b.generation),
+                "the second pending generation is registered on its own"
+            );
+            drop(pending);
+
+            // Pruning must keep the receipt of every pending generation and
+            // still remove an aged, complete, eligible control.
+            let directory_a = aged_receipt(&launcher, &harness, &attempt_a.generation, true);
+            let directory_b = aged_receipt(&launcher, &harness, &attempt_b.generation, true);
+            let control = generation().unwrap();
+            let directory_c = aged_receipt(&launcher, &harness, &control, true);
+            launcher.prune_completed_receipts(&short(), None, None);
+            assert!(
+                directory_a.join(crate::tunneld::network::RECEIPT).is_file(),
+                "the first pending generation's receipt is kept while its proof is pending"
+            );
+            assert!(
+                directory_b.join(crate::tunneld::network::RECEIPT).is_file(),
+                "the second pending generation's receipt is kept"
+            );
+            assert!(!directory_c.exists(), "the eligible control is pruned");
+
+            // B's cleanup is proven: settling B must consume only B's proof.
+            launcher
+                .with_cleanup_guard(&mut attempt_b, |attempt, guard| {
+                    guard.withdraw(&attempt.generation)
+                })
+                .expect("the second cleanup is proven");
+            assert!(
+                harness.leases().is_empty(),
+                "B's lease withdrew with its proof"
+            );
+            assert!(
+                !confirmation_a.load(Ordering::Acquire),
+                "settling a sibling never confirms another generation's cleanup"
+            );
+            let pending = launcher.pending_cleanup.lock().unwrap();
+            assert_eq!(
+                pending.keys().cloned().collect::<Vec<_>>(),
+                vec![attempt_a.generation.clone()],
+                "settling the sibling leaves exactly the first pending"
+            );
+            assert!(
+                Arc::ptr_eq(
+                    &pending
+                        .get(&attempt_a.generation)
+                        .expect("the first pending survived the sibling's settlement")
+                        .confirmation,
+                    &confirmation_a
+                ),
+                "the surviving entry keeps its own confirmation"
+            );
+            drop(pending);
+
+            // The surviving pending generation is proved by the ordinary
+            // retry: same generation, same confirmation, nothing else consumed.
+            short().register(&attempt_a.generation).unwrap();
+            let guard = short();
+            assert!(
+                launcher.retry_pending_generation(&guard).unwrap(),
+                "the retry reports the pending generation's lease"
+            );
+            drop(guard);
+            assert!(
+                confirmation_a.load(Ordering::Acquire),
+                "the retry marks the confirmation the attempt shares"
+            );
+            assert!(
+                launcher.pending_cleanup.lock().unwrap().is_empty(),
+                "the proved generation releases its pending"
+            );
+            assert!(harness.leases().is_empty(), "the proved lease withdrew");
+        }
+
+        #[test]
         fn a_v1_retry_with_a_store_installed_confirms_without_touching_the_store() {
             if !namespaced_in(
                 "a_v1_retry_with_a_store_installed_confirms_without_touching_the_store",
@@ -6648,7 +7711,7 @@ mod tests {
                     .pending_cleanup
                     .lock()
                     .unwrap()
-                    .as_ref()
+                    .get(&generation)
                     .expect("a failed teardown registers the pending")
                     .confirmation
                     .clone();
@@ -6656,7 +7719,7 @@ mod tests {
                     .pending_cleanup
                     .lock()
                     .unwrap()
-                    .as_ref()
+                    .get(&generation)
                     .expect("a failed teardown registers the pending")
                     .managed_cleanup;
                 assert!(!managed, "a v1 admission must register a v1 pending");
@@ -6679,7 +7742,7 @@ mod tests {
                     "the v1 confirmation is derived from the network proof"
                 );
                 assert!(
-                    launcher.pending_cleanup.lock().unwrap().is_none(),
+                    launcher.pending_cleanup.lock().unwrap().is_empty(),
                     "the slot is released after the proof"
                 );
                 assert!(
@@ -6780,7 +7843,7 @@ mod tests {
                 let confirmation = {
                     let pending = launcher.pending_cleanup.lock().unwrap();
                     pending
-                        .as_ref()
+                        .get(&generation)
                         .expect("a failed teardown registers the pending")
                         .confirmation
                         .clone()
@@ -6849,7 +7912,7 @@ mod tests {
                     .pending_cleanup
                     .lock()
                     .unwrap()
-                    .as_ref()
+                    .get(generation.as_str())
                     .expect("a failed teardown registers the pending")
                     .confirmation
                     .clone();
@@ -6882,11 +7945,11 @@ mod tests {
                     .pending_cleanup
                     .lock()
                     .unwrap()
-                    .as_ref()
-                    .map(|pending| (pending.generation.clone(), pending.managed_cleanup));
+                    .get(generation.as_str())
+                    .map(|pending| pending.managed_cleanup);
                 assert_eq!(
                     pending,
-                    Some((generation.as_str().to_owned(), true)),
+                    Some(true),
                     "the failed v2 retry keeps the pending slot"
                 );
                 assert!(
@@ -8036,13 +9099,15 @@ printf '%s\n' "$*" >> '{log}'
             let eligible_generation = generation().unwrap();
             let eligible_directory = aged_receipt(&launcher, &harness, &eligible_generation, true);
             let mut slot = launcher.pending_cleanup.lock().unwrap();
-            *slot = Some(PendingCleanup {
-                generation: pending_generation.clone(),
-                allowed: false,
-                network_recovered: false,
-                confirmation: Arc::new(AtomicBool::new(false)),
-                managed_cleanup: false,
-            });
+            slot.insert(
+                pending_generation.clone(),
+                PendingCleanup {
+                    allowed: false,
+                    network_recovered: false,
+                    confirmation: Arc::new(AtomicBool::new(false)),
+                    managed_cleanup: false,
+                },
+            );
             drop(slot);
             let guard = NetworkLock::acquire_test(
                 &harness.runtime,
