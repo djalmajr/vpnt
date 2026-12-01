@@ -65,20 +65,33 @@ CONFNAK_MODERN_ZERO = bytes.fromhex("8021 03 30 000a 0306 00000000")  # local 0.
 CONFNAK_LEGACY_IN = bytes.fromhex("8021 03 31 000e 010a 0a630002 a9fe0201")  # local at ciaddr1 10.99.0.2
 CONFNAK_LEGACY_OUT = bytes.fromhex("8021 03 32 000e 010a cb007109 0a630002")  # peer 10.99.0.2 in, local at ciaddr1 203.0.113.9 out
 
+# VPT-56 pinned-scope frames. The client's reader pins its scope to the /32
+# of the first accepted ConfAck (here IPCP_IN, 10.99.0.2), so every later
+# frame must carry that address to pass. 10.99.0.3 is inside the admin range
+# 10.99.0.0/24 the cases run with but outside the pinned /32: a recharter,
+# refused in every encoding, while the pinned address keeps passing (the
+# compatible renegotiation). Each case mirrors the production sequence
+# check, confirm, check of tests/fixtures/openfortivpn/local_ipcp_scope.c.
+IPCP_RENEGOTIATE_SAME = bytes.fromhex("8021 02 0a 000a 0306 0a630002")  # re-ack of 10.99.0.2
+CONFACK_LEGACY_SAME = bytes.fromhex("8021 02 0b 000e 010a 0a630002 a9fe0201")  # legacy re-ack, ciaddr1 10.99.0.2
+CONFACK_MODERN_RECHARTER = bytes.fromhex("8021 02 0c 000a 0306 0a630003")  # 10.99.0.3: in range, outside the /32
+CONFNAK_RECHARTER = bytes.fromhex("8021 03 33 000a 0306 0a630003")  # ConfNak may not move the address either
+CONFACK_LEGACY_RECHARTER = bytes.fromhex("8021 02 34 000e 010a 0a630003 a9fe0201")  # legacy ciaddr1 10.99.0.3
+
 # VPT-38 B state-up oracle. The fixture build (see
 # scripts/linux/check-openfortivpn-local-cidr.sh) gives the compiled client,
-# only in the two opted-in cases, a synthetic, controlled observation of a
+# only in the STATE_UP cases, a synthetic, controlled observation of a
 # ready interface (only after the client obtained an approved local address)
 # and marks the real STATE_UP transition right after the assignment, with a
 # local, address-free file in the case directory (VPNT_FAKE_PPPD_DIR). The
-# 17 pre-existing cases run in the same build without the opt-in and keep the
+# other cases run in the same build without the opt-in and keep the
 # previous real interface read. The oracle waits, bounded and verifiable, for
 # that marker before scoring a nominal attempt or a scope decision during
 # renegotiation: anything else is a setup failure, never a PASS.
 STATE_UP_MARKER = "state-up"
 STATE_UP_MARKER_CONTENT = b"up\n"
 STATE_UP_WAIT = 10.0  # bound on the STATE_UP marker, in seconds
-STATE_UP_OPT_IN = {"VPNT_FIXTURE_STATE_UP": "1"}  # opt-in env for the two STATE_UP cases
+STATE_UP_OPT_IN = {"VPNT_FIXTURE_STATE_UP": "1"}
 
 # (label, frames the gateway sends, frames pppd must read, the client must be
 # denied). A frame the client refuses ends the attempt: nothing after it counts.
@@ -119,6 +132,19 @@ CASES = [
      [LCP_A, CONFNAK_LEGACY_IN], [LCP_A, CONFNAK_LEGACY_IN], False),
     ("IPCP Configure-Nak (legacy CI_ADDRS): peer inside / explicit local at ciaddr1 outside is refused",
      [LCP_A, CONFNAK_LEGACY_OUT], [LCP_A], True),
+    # VPT-56: after the first accepted ConfAck pins the reader to 10.99.0.2/32,
+    # another local address is refused before the pty even inside the initial
+    # range, in every encoding; the pinned address keeps passing.
+    ("After the first ack, a re-ack of the same local (modern CI_ADDR) stays allowed",
+     [LCP_A, IPCP_IN, IPCP_RENEGOTIATE_SAME], [LCP_A, IPCP_IN, IPCP_RENEGOTIATE_SAME], False),
+    ("After the first ack, a re-ack of the same local (legacy CI_ADDRS at ciaddr1) stays allowed",
+     [LCP_A, IPCP_IN, CONFACK_LEGACY_SAME], [LCP_A, IPCP_IN, CONFACK_LEGACY_SAME], False),
+    ("After the first ack, another local inside the range (modern ConfAck) is refused before the pty",
+     [LCP_A, IPCP_IN, CONFACK_MODERN_RECHARTER], [LCP_A, IPCP_IN], True),
+    ("After the first ack, another local inside the range (modern ConfNak) is refused before the pty",
+     [LCP_A, IPCP_IN, CONFNAK_RECHARTER], [LCP_A, IPCP_IN], True),
+    ("After the first ack, another local inside the range (legacy ConfAck) is refused before the pty",
+     [LCP_A, IPCP_IN, CONFACK_LEGACY_RECHARTER], [LCP_A, IPCP_IN], True),
 ]
 
 # Options pppd must receive: compression off, so the kernel never decompresses,
@@ -468,11 +494,16 @@ def main():
         # (label, pre-transition frames the gateway sends, frames pppd must
         # have read, post-transition frames the gateway sends once the marker
         # appears, the client must be denied). The marker is required for
-        # both cases; a marker the case itself did not earn is not a pass.
+        # all three cases; a marker the case itself did not earn is not a
+        # pass.
         ("STATE_UP: nominal attempt — the client transitions before the verdict",
          [LCP_A, IPCP_IN, LCP_B], [LCP_A, IPCP_IN, LCP_B], (), False),
         ("STATE_UP: renegotiation — a refused scope decision is scored after the transition",
          [LCP_A, IPCP_IN], [LCP_A, IPCP_IN], [IPCP_OUT], True),
+        # The pin from the first accepted ack survives the real transition:
+        # an in-range recharter sent after STATE_UP is still refused.
+        ("STATE_UP: recharter — an in-range ConfAck with another local is refused after the transition",
+         [LCP_A, IPCP_IN], [LCP_A, IPCP_IN], [CONFACK_MODERN_RECHARTER], True),
     ]
     state_up_failures = 0
     for number, (label, frames, expected, post_frames, denied) in enumerate(STATE_UP_CASES, 1):

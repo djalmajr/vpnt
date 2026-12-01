@@ -317,8 +317,9 @@ struct Attempt {
     approved: Vec<Ipv4Addr>,
     /// Passive netlink observer transferred from setup to the dialogue.
     observer: Option<Observer>,
-    /// The minimal in-memory ActiveScope derived from the grant, transferred
-    /// to the session for the Fortinet proof. Never read back from disk.
+    /// The minimal in-memory ActiveScope derived from the proven session,
+    /// transferred to the session for the Fortinet proof. Never read back
+    /// from disk.
     active_scope: Option<fortinet_network::ActiveScope>,
     /// Validated evidence of the accepted selection, retained in memory by
     /// the owner for the cleanup path. Never promoted into the receipt.
@@ -428,6 +429,16 @@ fn fortinet_failure(step: &str, error: &io::Error) -> Failure {
     Failure::io(step, error)
 }
 
+/// An admission that kept the whole approved range on top of the one proven
+/// shared /32: the exact pin the behavior had before stays armed as the
+/// protected fallback, together with the siblings the range was compared
+/// against, so a planning that finds the range taken can recheck the pinned
+/// scope under the same lock without a fresh inventory read.
+struct SharedVipAdmission {
+    shared: fortinet_network::SharedVip,
+    siblings: Vec<LeaseClaim>,
+}
+
 /// What an attempt ended with, in the codes the writer's clients know.
 fn fatal_code(fatal: &fortinet_network::Fatal) -> ErrorCode {
     use fortinet_instance::Failure as Reported;
@@ -491,6 +502,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .lease_state()
             .map_err(|e| Failure::io("lease registry", &e))?;
         let present = !state.ready.is_empty() || state.blocks_setup();
+        let mut shared_admission = None;
         let recovered = self.retry_pending_generation(&guard).map_err(|error| {
             eprintln!("vpnt-tunneld: pending generation cleanup is unproven: {error}");
             Failure::new(ErrorCode::Busy, "pending generation cleanup is unproven")
@@ -512,7 +524,8 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                         "a tunnel lease is present",
                     ));
                 }
-                self.admit_beside(&guard, attempt, setup.as_mut(), &state.ready, &inventory)?;
+                shared_admission =
+                    self.admit_beside(&guard, attempt, setup.as_mut(), &state.ready, &inventory)?;
             }
         } else if inventory.iter().any(|entry| entry.owned) {
             return Err(Failure::new(ErrorCode::Busy, "an OVPN tunnel is present"));
@@ -527,7 +540,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .create_directory(&attempt.generation)
             .map_err(|e| Failure::io("generation directory", &e))?;
         attempt.directory = true;
-        match setup.as_ref() {
+        match setup.as_mut() {
             Some(Setup::Ipsec(setup)) => {
                 let receipt = self
                     .xfrm
@@ -550,10 +563,12 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 attempt.receipt = Some(receipt);
             }
             Some(Setup::Fortinet(setup)) => {
-                let receipt = self
-                    .fortinet
-                    .plan(&guard, &attempt.generation, setup.remote, &setup.grant)
-                    .map_err(|e| fortinet_failure("network admission", &e))?;
+                let receipt = self.plan_fortinet(
+                    &guard,
+                    &attempt.generation,
+                    setup,
+                    shared_admission.take(),
+                )?;
                 cancel.check().map_err(|e| Failure::io("lease setup", &e))?;
                 receipt
                     .save(&directory, &guard)
@@ -709,7 +724,13 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     /// only while its candidate scope and every sibling's scope stay
     /// disjoint — `LeaseScope::conflicts` compares reciprocally (route
     /// overlap both ways, gateway capture both ways, DNS collision) and the
-    /// check runs before any effect of this admission.
+    /// check runs before any effect of this admission. A Fortinet attempt
+    /// that conflicts only on one IPsec sibling's /32, whose shareability is
+    /// proved from the sibling's receipt and kernel, is admitted over its
+    /// whole approved range with that one /32 taken from the sibling's
+    /// claim, and the exact pin stays armed as the fallback; on every other
+    /// conflict the range itself narrows to the pin, as before. The armed
+    /// fallback is returned for the planning under the same lock.
     fn admit_beside(
         &self,
         guard: &NetworkGuard,
@@ -717,7 +738,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         setup: Option<&mut Setup>,
         ready: &[LeaseClaim],
         inventory: &[Existing],
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<SharedVipAdmission>, Failure> {
         let siblings = corroborated_siblings(ready, inventory)?;
         if ready
             .iter()
@@ -757,7 +778,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .iter()
             .any(|sibling| scope.conflicts(&sibling.scope))
         {
-            return Ok(());
+            return Ok(None);
         }
 
         let conflict = || Failure::new(ErrorCode::TunnelLeasePresent, "a tunnel lease is present");
@@ -771,9 +792,36 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         if ipsec.next().is_some() {
             return Err(conflict());
         }
+        // The address is shareable only as this identity: the sibling's own
+        // receipt declares it, its claim names it as a /32, and the kernel
+        // binding is read now, under the same lock. A lease payload alone
+        // proves nothing.
         let shared = self
             .established_ipsec_vip(guard, sibling)
             .map_err(|_| conflict())?;
+        // The first authorization keeps the approved range: the whole
+        // initial scope — approved destinations, the range, the peer, the
+        // transports and the fixed DNS — passes the normal comparison, and
+        // the only prefix taken from the sibling is its proven /32.
+        start
+            .grant
+            .share_proven_vip(shared.clone())
+            .map_err(|_| conflict())?;
+        let scope = start
+            .grant
+            .admission_scope()
+            .map_err(|e| Failure::io("network admission", &e))?;
+        if !siblings
+            .iter()
+            .any(|sibling| start.grant.conflicts_with_sibling(&scope, sibling))
+        {
+            return Ok(Some(SharedVipAdmission {
+                shared,
+                siblings: siblings.into_iter().cloned().collect(),
+            }));
+        }
+        // The range overlaps beyond the proven /32: keep the behavior the
+        // exact pin already had, and refuse when even that fails.
         start.grant.pin_shared_vip(shared).map_err(|_| conflict())?;
         let scope = start
             .grant
@@ -785,7 +833,59 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         {
             return Err(conflict());
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// The Fortinet planning under the admission's lock. A grant admitted
+    /// over the whole approved range is planned over it; when the host
+    /// inventory takes another part of the range, the exact pin the
+    /// admission proved admissible takes over — the pinned scope is checked
+    /// against the same siblings once more and the plan runs again, all of
+    /// it before any receipt is saved, registered or launched. Any other
+    /// refusal keeps its refusal.
+    fn plan_fortinet(
+        &self,
+        guard: &NetworkGuard,
+        generation: &str,
+        setup: &mut FortinetStart,
+        admission: Option<SharedVipAdmission>,
+    ) -> Result<fortinet_network::Receipt, Failure> {
+        let error = match self
+            .fortinet
+            .plan(guard, generation, setup.remote, &setup.grant)
+        {
+            Ok(receipt) => return Ok(receipt),
+            Err(error) => error,
+        };
+        let Some(admission) = admission.filter(|_| fortinet_network::local_scope_overlap(&error))
+        else {
+            return Err(fortinet_failure("network admission", &error));
+        };
+        // The whole range is not clear on this host: narrow to the shared
+        // /32 and re-run the admission's own check on the pinned scope
+        // before the retry. The claims are the ones compared under this
+        // same lock; the rerun keeps the ordering the rule demands.
+        setup
+            .grant
+            .pin_shared_vip(admission.shared)
+            .map_err(|e| Failure::io("network admission", &e))?;
+        let scope = setup
+            .grant
+            .admission_scope()
+            .map_err(|e| Failure::io("network admission", &e))?;
+        if admission
+            .siblings
+            .iter()
+            .any(|sibling| setup.grant.conflicts_with_sibling(&scope, sibling))
+        {
+            return Err(Failure::new(
+                ErrorCode::TunnelLeasePresent,
+                "a tunnel lease is present",
+            ));
+        }
+        self.fortinet
+            .plan(guard, generation, setup.remote, &setup.grant)
+            .map_err(|e| fortinet_failure("network admission", &e))
     }
 
     fn established_ipsec_vip(
@@ -1116,7 +1216,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         // the aggregate attempt limit. Only after a successful confirmation and
         // with the establishment deadline still valid: the session inherits the
         // observer descriptor, the generation identity, the in-memory receipt
-        // and the minimal ActiveScope derived from the grant.
+        // and the minimal ActiveScope derived from the proven session.
         self.fortinet
             .confirm_setup(receipt, &setup.grant, &mut observer, cancel, Some(deadline))
             .map_err(|e| fortinet_failure("configure PPP network", &e))?;
@@ -1124,12 +1224,15 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .check()
             .and_then(|()| super::network::check_deadline(Some(deadline)))
             .map_err(|e| Failure::io("configure PPP network", &e))?;
-        let active_scope = fortinet_network::ActiveScope::from_grant(&setup.grant)
+        let active_scope = fortinet_network::ActiveScope::from_proven(receipt, &setup.grant)
             .map_err(|e| Failure::io("configure PPP network", &e))?;
         // The generation publishes exactly the scope it confirmed, under its
-        // own key: later admissions compare against what it really holds,
-        // never against what was attempted or refused.
-        let published = receipt.published_scope(&setup.grant);
+        // own key: the /32 the session proved, not the approved range that
+        // authorized it. Later admissions compare against what it really
+        // holds, never against what was attempted or refused.
+        let published = receipt
+            .published_scope(&setup.grant)
+            .map_err(|e| Failure::io("lease publication", &e))?;
         guard
             .publish(&attempt.generation, LeaseKind::Fortinet, &published)
             .map_err(|e| Failure::io("lease publication", &e))?;
@@ -4207,20 +4310,24 @@ mod tests {
             let launcher = rig.launcher(false);
             let entry = policy(&[]);
             let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
-            let expected_scope = fortinet_network::ActiveScope::from_grant(&grant).unwrap();
             let mut running = rig.launch(&launcher, &entry).unwrap();
             assert_eq!(running.state(), State::NetworkReady);
-            assert_eq!(
-                running.fortinet_proof_scope(),
-                Some(&expected_scope),
-                "the worker's session must hold the approved local scope and route ceilings"
-            );
             let generation = generation_of(&started_unit(&rig.harness.log).unwrap());
             let guard = NetworkLock::acquire_test(
                 &rig.harness.runtime,
                 Instant::now() + Duration::from_secs(2),
             )
             .unwrap();
+            // The worker's scope is the projection of the proven session: the
+            // receipt's address as a /32, not the approved range behind it.
+            let loaded =
+                fortinet_network::Receipt::load(&rig.harness.directory(&generation), &guard)
+                    .unwrap();
+            assert_eq!(
+                running.fortinet_proof_scope(),
+                Some(&fortinet_network::ActiveScope::from_proven(&loaded, &grant).unwrap()),
+                "the worker's session must hold the proven /32 and the route ceilings"
+            );
             let ops_before = rig.kernel.lock().unwrap().ops.len();
             let now = Instant::now();
             assert!(
@@ -6662,10 +6769,10 @@ mod tests {
                 client_prepare(&mut client);
                 client_credentials(&mut client);
                 command(&mut client, b"{\"op\":\"status\"}\n", State::NetworkReady);
-                let candidate = || {
-                    let entry = fixture::entry(&["10.20.0.0/15"], &[], &[]);
+                let candidate_with = |routes: &[&str], dns: &[&str], local: &str| {
+                    let entry = fixture::entry(routes, dns, &[]);
                     let mut grant = fortinet_network::Grant::from_entry(&entry).unwrap();
-                    grant.fortinet_local_cidr = parse_cidr("10.99.0.0/24").unwrap();
+                    grant.fortinet_local_cidr = parse_cidr(local).unwrap();
                     Setup::Fortinet(FortinetStart {
                         host: grant.hostname.clone(),
                         port: grant.port,
@@ -6676,6 +6783,10 @@ mod tests {
                         credentials: zeroize::Zeroizing::new(Vec::new()),
                     })
                 };
+                // The approved destinations are disjoint from the sibling: what
+                // overlaps is the approved local range itself, which covers the
+                // sibling's negotiated route beside the shared /32.
+                let candidate = || candidate_with(&["10.21.0.0/16"], &[], "10.0.0.0/8");
                 {
                     let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
                     let state = guard.lease_state().unwrap();
@@ -6684,7 +6795,12 @@ mod tests {
                     assert!(
                         launcher
                             .admit_beside(&guard, &attempt, Some(&mut setup), &state.ready, &[])
-                            .is_ok()
+                            .unwrap_or_else(|failure| {
+                                panic!("Fortinet admission failed: {:?}", failure.code)
+                            })
+                            .is_none(),
+                        "a local range that overlaps the sibling beyond the shared \
+                         /32 pins at once, whatever the approved destinations say"
                     );
                     let Setup::Fortinet(setup) = setup else {
                         unreachable!()
@@ -6694,6 +6810,41 @@ mod tests {
                         parse_cidr("10.99.0.2/32").unwrap()
                     );
                     assert!(setup.grant.shared_vip.is_some());
+
+                    // A protected destination the sibling's tunnel really
+                    // covers is not a ceiling: the pre-PPP cut leaves it in, the
+                    // pin cannot dissolve it, so the attempt is refused.
+                    let refusal = launcher.admit_beside(
+                        &guard,
+                        &attempt,
+                        Some(&mut candidate_with(
+                            &["10.21.0.0/16"],
+                            &["10.20.1.1"],
+                            "10.99.0.0/24",
+                        )),
+                        &state.ready,
+                        &[],
+                    );
+                    assert!(matches!(
+                        refusal,
+                        Err(Failure {
+                            code: ErrorCode::TunnelLeasePresent,
+                            ..
+                        })
+                    ));
+                    // Control: the same attempt with the fixed server outside
+                    // every sibling route keeps the approved range.
+                    let mut setup =
+                        candidate_with(&["10.21.0.0/16"], &["10.21.1.1"], "10.99.0.0/24");
+                    assert!(
+                        launcher
+                            .admit_beside(&guard, &attempt, Some(&mut setup), &state.ready, &[])
+                            .unwrap_or_else(|failure| {
+                                panic!("Fortinet admission failed: {:?}", failure.code)
+                            })
+                            .is_some(),
+                        "a clear range stays authorized with the pin armed"
+                    );
 
                     // A lease payload alone cannot authorize the exception.
                     kernel.lock().unwrap().address = false;
@@ -6712,6 +6863,284 @@ mod tests {
                             ..
                         })
                     ));
+                }
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(client);
+                assert!(matches!(
+                    worker.join().unwrap(),
+                    Ok(()) | Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                ));
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn fortinet_admission_keeps_the_range_beside_a_disjoint_ipsec_sibling() {
+            use crate::tunneld::fortinet_network::fixture;
+            if !namespaced_in(
+                "fortinet_admission_keeps_the_range_beside_a_disjoint_ipsec_sibling",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|threads| {
+                let worker = threads.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                command(&mut client, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                let candidate = || {
+                    // The approved ceiling covers the sibling's negotiated
+                    // route and the approved range covers its shared /32:
+                    // neither is an effect this attempt can produce before the
+                    // daemon reads the selection, so the range stays authorized.
+                    let entry = fixture::entry(&["10.20.0.0/15"], &[], &[]);
+                    let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+                    Setup::Fortinet(FortinetStart {
+                        host: grant.hostname.clone(),
+                        port: grant.port,
+                        username: "fixture".into(),
+                        certificate_sha256: grant.certificate_sha256.clone(),
+                        remote: grant.transport_ipv4[0],
+                        grant,
+                        credentials: zeroize::Zeroizing::new(Vec::new()),
+                    })
+                };
+                {
+                    let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+                    let state = guard.lease_state().unwrap();
+                    let attempt = Attempt::new(Backend::Fortinet, "fixture".into());
+                    let mut setup = candidate();
+                    let admission = launcher
+                        .admit_beside(&guard, &attempt, Some(&mut setup), &state.ready, &[])
+                        .unwrap_or_else(|failure| {
+                            panic!("Fortinet admission failed: {:?}", failure.code)
+                        });
+                    assert!(
+                        admission.is_some(),
+                        "the range stays authorized with the pin armed as fallback"
+                    );
+                    let Setup::Fortinet(setup) = setup else {
+                        unreachable!()
+                    };
+                    assert_eq!(
+                        setup.grant.fortinet_local_cidr,
+                        parse_cidr("10.99.0.0/24").unwrap()
+                    );
+                    assert!(setup.grant.shared_vip.is_some());
+
+                    // The exception still rests on the kernel proof: without
+                    // the address on the sibling's link there is no sharing.
+                    kernel.lock().unwrap().address = false;
+                    let refusal = launcher.admit_beside(
+                        &guard,
+                        &attempt,
+                        Some(&mut candidate()),
+                        &state.ready,
+                        &[],
+                    );
+                    kernel.lock().unwrap().address = true;
+                    assert!(matches!(
+                        refusal,
+                        Err(Failure {
+                            code: ErrorCode::TunnelLeasePresent,
+                            ..
+                        })
+                    ));
+                }
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(client);
+                assert!(matches!(
+                    worker.join().unwrap(),
+                    Ok(()) | Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                ));
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn fortinet_planning_falls_back_to_the_pin_when_the_range_is_taken() {
+            use crate::tunneld::fortinet_network::fixture;
+            if !namespaced_in(
+                "fortinet_planning_falls_back_to_the_pin_when_the_range_is_taken",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let fkernel = Arc::new(Mutex::new(fixture::Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            launcher.fortinet = fixture::network(fkernel.clone(), Some(harness.runtime.clone()));
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|threads| {
+                let worker = threads.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                command(&mut client, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                {
+                    let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+                    let state = guard.lease_state().unwrap();
+                    let attempt = Attempt::new(Backend::Fortinet, "fixture".into());
+                    let entry = fixture::entry(&["10.21.0.0/16"], &[], &[]);
+                    let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+                    let mut setup = Setup::Fortinet(FortinetStart {
+                        host: grant.hostname.clone(),
+                        port: grant.port,
+                        username: "fixture".into(),
+                        certificate_sha256: grant.certificate_sha256.clone(),
+                        remote: grant.transport_ipv4[0],
+                        grant,
+                        credentials: zeroize::Zeroizing::new(Vec::new()),
+                    });
+                    let admission = launcher
+                        .admit_beside(&guard, &attempt, Some(&mut setup), &state.ready, &[])
+                        .unwrap_or_else(|failure| {
+                            panic!("Fortinet admission failed: {:?}", failure.code)
+                        });
+                    assert!(admission.is_some());
+                    // The host inventory takes one address of the range
+                    // after the admission's claim-level pass: the planning
+                    // refuses the typed overlap and the proven pin takes
+                    // over, all of it before any effect.
+                    fkernel.lock().unwrap().foreign.push(serde_json::json!({
+                        "dst": "10.99.0.7/32", "dev": "eth-fixture", "type": "unicast",
+                        "table": "main", "protocol": "static", "scope": "global", "flags": []
+                    }));
+                    let Setup::Fortinet(setup) = &mut setup else {
+                        unreachable!()
+                    };
+                    launcher
+                        .plan_fortinet(&guard, "fixture", setup, admission)
+                        .unwrap_or_else(|failure| {
+                            panic!("Fortinet plan failed: {:?}", failure.code)
+                        });
+                    assert_eq!(
+                        setup.grant.fortinet_local_cidr,
+                        parse_cidr("10.99.0.2/32").unwrap()
+                    );
+                    assert!(setup.grant.shared_vip.is_some());
+                    let ops = fkernel.lock().unwrap().ops.clone();
+                    assert!(
+                        !ops.iter().any(|op| {
+                            op.contains(" route add ")
+                                || op.contains(" addr add ")
+                                || op.contains(" link set ")
+                        }),
+                        "{ops:?}"
+                    );
+                }
+                command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopped);
+                drop(client);
+                assert!(matches!(
+                    worker.join().unwrap(),
+                    Ok(()) | Err(protocol::FrameError::Io(io::ErrorKind::UnexpectedEof))
+                ));
+            });
+            assert!(process.0.wait().unwrap().success());
+            assert!(harness.leases().is_empty());
+        }
+
+        #[test]
+        fn fortinet_fallback_refuses_when_the_pinned_scope_conflicts_again() {
+            use crate::netlease::LeaseState;
+            use crate::tunneld::fortinet_network::fixture;
+            use crate::tunneld::network::lease_scope;
+            if !namespaced_in(
+                "fortinet_fallback_refuses_when_the_pinned_scope_conflicts_again",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let policy = PolicyFixture::new();
+            policy.install();
+            harness.flag("negotiated-route", true);
+            let mut process = supervisor(&harness);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            let fkernel = Arc::new(Mutex::new(fixture::Kernel::default()));
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            launcher.fortinet = fixture::network(fkernel.clone(), Some(harness.runtime.clone()));
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            thread::scope(|threads| {
+                let worker = threads.spawn(|| serve_fixture(stream, &policy.store, &launcher));
+                client_prepare(&mut client);
+                client_credentials(&mut client);
+                command(&mut client, b"{\"op\":\"status\"}\n", State::NetworkReady);
+                {
+                    let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+                    let state: LeaseState = guard.lease_state().unwrap();
+                    let attempt = Attempt::new(Backend::Fortinet, "fixture".into());
+                    let entry = fixture::entry(&["10.21.0.0/16"], &[], &[]);
+                    let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+                    let mut setup = Setup::Fortinet(FortinetStart {
+                        host: grant.hostname.clone(),
+                        port: grant.port,
+                        username: "fixture".into(),
+                        certificate_sha256: grant.certificate_sha256.clone(),
+                        remote: grant.transport_ipv4[0],
+                        grant,
+                        credentials: zeroize::Zeroizing::new(Vec::new()),
+                    });
+                    let admission = launcher
+                        .admit_beside(&guard, &attempt, Some(&mut setup), &state.ready, &[])
+                        .unwrap_or_else(|failure| {
+                            panic!("Fortinet admission failed: {:?}", failure.code)
+                        });
+                    let Some(mut admission) = admission else {
+                        unreachable!()
+                    };
+                    fkernel.lock().unwrap().foreign.push(serde_json::json!({
+                        "dst": "10.99.0.7/32", "dev": "eth-fixture", "type": "unicast",
+                        "table": "main", "protocol": "static", "scope": "global", "flags": []
+                    }));
+                    // A reservation of the shared address itself, not tied
+                    // to the proven sibling's identity, also blocks the pin:
+                    // the fallback re-runs the admission's own comparison.
+                    admission.siblings.push(LeaseClaim {
+                        name: "not-the-sibling".into(),
+                        kind: LeaseKind::Ipsec,
+                        scope: lease_scope(
+                            [("10.99.0.2".parse::<Ipv4Addr>().unwrap(), 32)],
+                            [],
+                            vec![],
+                        ),
+                    });
+                    let Setup::Fortinet(setup) = &mut setup else {
+                        unreachable!()
+                    };
+                    assert!(matches!(
+                        launcher.plan_fortinet(&guard, "fixture", setup, Some(admission)),
+                        Err(Failure {
+                            code: ErrorCode::TunnelLeasePresent,
+                            ..
+                        })
+                    ));
+                    let ops = fkernel.lock().unwrap().ops.clone();
+                    assert!(
+                        !ops.iter().any(|op| {
+                            op.contains(" route add ")
+                                || op.contains(" addr add ")
+                                || op.contains(" link set ")
+                        }),
+                        "{ops:?}"
+                    );
                 }
                 command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopped);
                 drop(client);

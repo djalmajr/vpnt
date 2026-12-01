@@ -60,6 +60,35 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// The refusal of the local scope against the host inventory: an existing
+/// address or route inside the approved range that is not the proven
+/// sibling's identity. Narrowing the scope to the shared /32 dissolves the
+/// overlap, so the class is reported as a type: the caller weighs the exact
+/// pin fallback without reading the message text.
+#[derive(Debug)]
+pub(super) struct LocalScopeOverlap(&'static str);
+
+impl std::fmt::Display for LocalScopeOverlap {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LocalScopeOverlap {}
+
+fn scope_overlap(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, LocalScopeOverlap(message))
+}
+
+/// Whether a refusal is a local scope overlap that the exact shared /32 pin
+/// can dissolve, read from the typed error and not from its text.
+pub(super) fn local_scope_overlap(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<LocalScopeOverlap>())
+        .is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Egress {
@@ -234,20 +263,22 @@ impl Receipt {
     }
 
     /// The exact effect scope of this installation: the accepted routes, the
-    /// approved local scope, the fixed PPP peer, the protected endpoints and,
-    /// only when resolver state was published, the DNS domains. The claim
-    /// published for the generation names exactly this scope, so a sibling
-    /// admission compares against what was really installed, never against
-    /// what was attempted or refused.
-    pub(super) fn published_scope(&self, grant: &Grant) -> LeaseScope {
-        lease_scope(
+    /// session's proven local address as a /32, the fixed PPP peer, the
+    /// protected endpoints and, only when resolver state was published, the
+    /// DNS domains. The approved range authorizes an address; it is not an
+    /// effect itself. The claim published for the generation names exactly
+    /// this scope, so a sibling admission compares against what was really
+    /// installed, never against what was attempted or refused. A receipt
+    /// without an address proven inside the authorization (an older
+    /// pre-address state, or one whose address left the range) has no effect
+    /// scope to publish.
+    pub(super) fn published_scope(&self, grant: &Grant) -> io::Result<LeaseScope> {
+        let local = proven_local(self, grant)?;
+        Ok(lease_scope(
             self.routes
                 .iter()
                 .map(|route| (route.network(), route.prefix()))
-                .chain([(
-                    grant.fortinet_local_cidr.network(),
-                    grant.fortinet_local_cidr.prefix(),
-                )])
+                .chain([(local, 32)])
                 .chain([(PPP_PEER, 32)]),
             self.protected_transport()
                 .chain(grant.transport_ipv4.iter().copied())
@@ -261,7 +292,7 @@ impl Receipt {
                 .as_ref()
                 .map(|dns| dns.domains.clone())
                 .unwrap_or_default(),
-        )
+        ))
     }
 }
 
@@ -337,13 +368,24 @@ impl Grant {
     }
 
     pub(super) fn pin_shared_vip(&mut self, shared: SharedVip) -> io::Result<()> {
+        self.share_proven_vip(shared.clone())?;
+        self.fortinet_local_cidr =
+            CidrV4::new(shared.address, 32).map_err(|_| invalid("invalid shared address"))?;
+        Ok(())
+    }
+
+    /// The attempt shares the sibling's proven address without pinning to
+    /// it: the approved range stays the session's local scope and the
+    /// evidence is attached, so the sibling's own host rows stay exempt
+    /// while every other address of the range keeps the normal checks. The
+    /// exact pin remains the protected fallback for a range the host
+    /// inventory does not leave clear.
+    pub(super) fn share_proven_vip(&mut self, shared: SharedVip) -> io::Result<()> {
         if !contains(&self.fortinet_local_cidr, shared.address) {
             return Err(invalid(
                 "IPsec address is outside the approved Fortinet scope",
             ));
         }
-        self.fortinet_local_cidr =
-            CidrV4::new(shared.address, 32).map_err(|_| invalid("invalid shared address"))?;
         self.shared_vip = Some(shared);
         Ok(())
     }
@@ -368,13 +410,19 @@ impl Grant {
     }
 
     /// Protect the PPP peer, local scope, transports and fixed DNS servers
-    /// before starting the client. For a standalone attempt also reserve the
-    /// approved destinations up front.
+    /// before starting the client: those are the effects the client can
+    /// produce before the daemon ever reads the gateway's selection. A
+    /// standalone attempt also reserves the approved destinations up front.
+    /// An attempt with the sibling's identity proved does not: whatever the
+    /// local scope ends up being — the approved range or the pinned /32 — the
+    /// approved destinations are ceilings, not effects, and they are checked
+    /// as the routes the gateway really delivers, in `apply`, before the
+    /// first write.
     pub(super) fn admission_scope(&self) -> io::Result<LeaseScope> {
         let mut routes: Vec<(Ipv4Addr, u8)> = Vec::new();
-        // A pinned IPCP address and the fixed peer are the only network
-        // effects of the instance. Check its accepted split routes before
-        // applying them, once the gateway has supplied the exact selection.
+        // A proven sibling means the accepted split routes arrive later, as
+        // the gateway's exact selection: check them before applying them, not
+        // before the client starts.
         if self.shared_vip.is_none() {
             for text in &self.route_cidrs {
                 let route: CidrV4 = text
@@ -535,7 +583,7 @@ pub(super) struct Scope<'a> {
 }
 
 /// The minimal projection of the approved policy a read-only active proof
-/// retains in memory: the approved local scope and the parsed tunnel
+/// retains in memory: the session's local scope and the parsed tunnel
 /// destinations. Nothing else is kept — no hostname, port, certificate, raw
 /// policy text, transport addresses or DNS details. The proof reads it
 /// through `fib_clear`; the future revalidation keeps it across rounds.
@@ -547,9 +595,12 @@ pub(super) struct ActiveScope {
 }
 
 impl ActiveScope {
-    /// Parse the grant's approved destinations once, keeping the parsed form
-    /// that `fib_clear` consumes. The grant's routes are validated before the
-    /// receipt is saved; a malformed one still surfaces here, as before.
+    /// The planning projection, before PPP: the approved local range still
+    /// stands for an address the session has not observed yet, so the plan
+    /// protects the whole of it. Parse the grant's approved destinations once,
+    /// keeping the parsed form that `fib_clear` consumes. The grant's routes
+    /// are validated before the receipt is saved; a malformed one still
+    /// surfaces here, as before.
     pub(super) fn from_grant(grant: &Grant) -> io::Result<Self> {
         let route_cidrs = grant
             .route_cidrs
@@ -561,6 +612,22 @@ impl ActiveScope {
             route_cidrs,
             shared_vip: grant.shared_vip.clone(),
         })
+    }
+
+    /// The projection of the established session: the same tunnel ceilings,
+    /// with the approved range narrowed to the /32 the receipt proved on the
+    /// PPP link. The confirmation and the continuous proof protect only the
+    /// address the session really holds: the rest of the range is the
+    /// authorization, not an effect, so a route of an established sibling
+    /// elsewhere in the range keeps the proof standing. A missing address, or
+    /// one outside the authorization, is refused.
+    pub(super) fn from_proven(receipt: &Receipt, grant: &Grant) -> io::Result<Self> {
+        let mut scope = Self::from_grant(grant)?;
+        let local = proven_local(receipt, grant)?;
+        scope.local_cidr = CidrV4::new(local, 32).map_err(|_| {
+            invalid("published scope has no local address proven inside the approved range")
+        })?;
+        Ok(scope)
     }
 }
 
@@ -757,6 +824,21 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
 
 fn contains(route: &CidrV4, ip: Ipv4Addr) -> bool {
     overlaps(route_key(route), (ip.into(), 32))
+}
+
+/// The session's effective local address: the address the receipt proved on
+/// the PPP link, checked against the approved range. The range authorizes the
+/// address and protects the plan before PPP; it only becomes an effect once
+/// the session holds the address. A receipt without a proven address, or one
+/// whose address is not inside the authorization, has no effect scope: no
+/// state without a proven address is accepted.
+fn proven_local(receipt: &Receipt, grant: &Grant) -> io::Result<Ipv4Addr> {
+    receipt
+        .local
+        .filter(|&local| contains(&grant.fortinet_local_cidr, local))
+        .ok_or_else(|| {
+            invalid("published scope has no local address proven inside the approved range")
+        })
 }
 
 /// The path to a tunnel DNS server must be the tunnel: `destination` may not
@@ -1039,7 +1121,9 @@ impl FortinetNetwork {
             .chain([PPP_PEER])
             .any(|ip| contains(&scope, ip))
         {
-            return Err(invalid("Fortinet local scope overlaps protected addresses"));
+            return Err(scope_overlap(
+                "Fortinet local scope overlaps protected addresses",
+            ));
         }
         let addresses: Vec<AddressList> = self.json(&["-j", "-4", "addr", "show"])?;
         for link in addresses {
@@ -1058,9 +1142,13 @@ impl FortinetNetwork {
                 {
                     continue;
                 }
-                return Err(invalid("Fortinet local scope overlaps a host address"));
+                return Err(scope_overlap(
+                    "Fortinet local scope overlaps a host address",
+                ));
             }
         }
+        // Pre-PPP: the approved range still stands for the address the
+        // session has not observed yet, so the plan protects the whole of it.
         self.fib_clear(&receipt, &ActiveScope::from_grant(grant)?)?;
         Ok(receipt)
     }
@@ -1303,7 +1391,9 @@ impl FortinetNetwork {
                     .into_iter()
                     .any(|ip| contains(&local_scope, ip))
                 {
-                    return Err(invalid("Fortinet local scope overlaps the default route"));
+                    return Err(scope_overlap(
+                        "Fortinet local scope overlaps the default route",
+                    ));
                 }
                 default_count += 1;
                 let same_device = existing.dev.as_deref() == Some(&receipt.egress.dev);
@@ -1328,7 +1418,7 @@ impl FortinetNetwork {
                 .into_iter()
                 .any(|ip| contains(&local_scope, ip))
             {
-                return Err(invalid("Fortinet local scope overlaps a host route"));
+                return Err(scope_overlap("Fortinet local scope overlaps a host route"));
             }
             let dst = fib_destination(&existing.dst)?;
             if overlaps(PPP_PEER_PREFIX, dst) {
@@ -1347,7 +1437,7 @@ impl FortinetNetwork {
                     helper_nests_local(dst, receipt.local, existing, helper_links.as_ref().unwrap())
                 })
             {
-                return Err(invalid("Fortinet local scope overlaps a host route"));
+                return Err(scope_overlap("Fortinet local scope overlaps a host route"));
             }
             // Broader routes coexist by longest prefix; the same destination
             // cannot be shared, and narrower ones are checked by their shape.
@@ -1689,8 +1779,10 @@ impl FortinetNetwork {
         let dns = (!domains.is_empty()).then_some(Dns { servers, domains });
         receipt.dns = dns.clone();
         // Before any write, the existing routes are checked against the
-        // accepted routes and against the path to each server to be published.
-        let active_scope = ActiveScope::from_grant(scope.grant)?;
+        // accepted routes and against the path to each server to be
+        // published. The address is proven on the link above, so the proof
+        // protects the session's /32, not the whole approved range.
+        let active_scope = ActiveScope::from_proven(receipt, scope.grant)?;
         let inventory = self.fib_clear(receipt, &active_scope)?;
         if unreachable {
             return Err(invalid("no reachable DNS server for policy domains"));
@@ -1701,7 +1793,7 @@ impl FortinetNetwork {
         // scope before the first protected write: a claim published during
         // the window between the admission checks and this lock acquisition
         // is refused here, before any route, address or resolver change.
-        let effect = receipt.published_scope(scope.grant);
+        let effect = receipt.published_scope(scope.grant)?;
         if scope
             .siblings
             .iter()
@@ -1824,8 +1916,8 @@ impl FortinetNetwork {
     /// attempt, a bounded drain observed quiet before and after the read-only
     /// round, no event, loss, cap or interruption crossing a round, the one
     /// establishment deadline and the aggregate attempt limit. The round
-    /// revalidates the confirmed session against the ephemeral scope the grant
-    /// projects and the receipt's recorded DNS; the rollback is left to the
+    /// revalidates the confirmed session against the ephemeral scope the
+    /// proven session projects and the receipt's recorded DNS; the rollback is left to the
     /// current teardown, which keeps the receipt and removes exactly what the
     /// attempt applied.
     pub(super) fn confirm_setup<Q: ConfirmationQueue>(
@@ -1837,7 +1929,7 @@ impl FortinetNetwork {
         deadline: Option<Instant>,
     ) -> io::Result<()> {
         let mut round = || -> io::Result<()> {
-            let scope = ActiveScope::from_grant(grant)?;
+            let scope = ActiveScope::from_proven(receipt, grant)?;
             self.prove_active_scope(receipt, &scope, deadline, Some(cancel))
         };
         let rollback = |error| error;
@@ -2797,10 +2889,90 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fixture.kernel.lock().unwrap().routes, ["10.20.0.0/16"]);
-        let active = ActiveScope::from_grant(&grant).unwrap();
+        let active = ActiveScope::from_proven(&receipt, &grant).unwrap();
         fixture.network.fib_clear(&receipt, &active).unwrap();
         fixture.kernel.lock().unwrap().foreign[0]["dev"] = json!("vpnti2");
         assert!(fixture.network.fib_clear(&receipt, &active).is_err());
+    }
+
+    /// The shared-range alternative keeps the approved range, so the ceiling
+    /// is no longer reserved before PPP: a route the gateway really delivers
+    /// is what meets the sibling. A delivered destination over the sibling's
+    /// tunnel is still refused before the first write, and only the sibling's
+    /// proven /32 is excused.
+    #[test]
+    fn a_shared_range_refuses_a_delivered_route_over_the_sibling_before_any_write() {
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, true);
+        let entry = entry(
+            &[
+                "10.20.0.0/16",
+                "10.50.0.0/16",
+                "10.99.0.0/24",
+                "192.0.2.21/32",
+            ],
+            &[],
+            &[],
+        );
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        // The range stays the local scope: nothing was pinned.
+        grant.share_proven_vip(shared.clone()).unwrap();
+        assert_eq!(grant.fortinet_local_cidr.to_string(), "10.99.0.0/24");
+        let guard = fixture.guard();
+        let mut receipt = fixture
+            .network
+            .plan(&guard, GENERATION, REMOTE, &grant)
+            .unwrap();
+        let sibling = LeaseClaim {
+            name: shared.generation.clone(),
+            kind: LeaseKind::Ipsec,
+            scope: lease_scope(
+                [(shared.address, 32), ("10.50.0.0".parse().unwrap(), 16)],
+                ["192.0.2.21".parse().unwrap()],
+                vec![],
+            ),
+        };
+        let scope = Scope {
+            entry: &entry,
+            grant: &grant,
+            siblings: &[sibling],
+        };
+        let cancel = SetupCancellation::default();
+        up(&fixture);
+        for conflicting in [("10.50.0.0", 16), ("192.0.2.21", 32)] {
+            let error = fixture
+                .network
+                .apply(
+                    &guard,
+                    &fixture.directory,
+                    &mut receipt,
+                    &ready(&[conflicting], &[]),
+                    &scope,
+                    &cancel,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists,
+                "delivered {conflicting:?}"
+            );
+            assert!(fixture.writes().is_empty());
+        }
+        // Control: the delivered destination the sibling does not hold is
+        // installed, and the sibling's own /32 stays excused.
+        fixture
+            .network
+            .apply(
+                &guard,
+                &fixture.directory,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16)], &[]),
+                &scope,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(fixture.kernel.lock().unwrap().routes, ["10.20.0.0/16"]);
+        assert!(fixture.writes().iter().any(|op| op.contains("route add")));
     }
 
     #[test]
@@ -2817,7 +2989,396 @@ mod tests {
             error.to_string(),
             "Fortinet local scope overlaps a host address"
         );
+        assert!(local_scope_overlap(&error));
         assert!(fixture.writes().is_empty());
+    }
+
+    #[test]
+    fn sharing_a_proven_address_reserves_the_range_and_leaves_the_ceiling_behind() {
+        let shared = SharedVip {
+            address: LOCAL.parse().unwrap(),
+            interface: "vpnti1".into(),
+            ifindex: 8,
+            generation: "fedcba9876543210fedcba9876543210".into(),
+        };
+        let entry = entry(&["10.20.0.0/16"], &["198.51.100.53"], &["vpn.example"]);
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.share_proven_vip(shared.clone()).unwrap();
+        // The evidence is attached and the approved range stays the scope:
+        // no /32 narrowing happens here.
+        assert!(grant.shared_vip.is_some());
+        assert_eq!(grant.fortinet_local_cidr.to_string(), "10.99.0.0/24");
+        // Pre-PPP the shared attempt reserves only what the client can
+        // produce before the daemon reads the selection: the approved range,
+        // the fixed peer, the transport and the fixed DNS. The approved
+        // destinations are ceilings, so they arrive as delivered routes.
+        let scope = grant.admission_scope().unwrap();
+        let routes: Vec<(Ipv4Addr, u8)> = scope
+            .routes
+            .iter()
+            .map(|route| (route.network(), route.prefix()))
+            .collect();
+        assert!(
+            routes.contains(&("10.99.0.0".parse().unwrap(), 24)),
+            "{routes:?}"
+        );
+        assert!(routes.contains(&(PPP_PEER, 32)), "{routes:?}");
+        assert!(
+            !routes.contains(&("10.20.0.0".parse().unwrap(), 16)),
+            "the ceiling is not a pre-PPP effect: {routes:?}"
+        );
+        // Every other pre-PPP check of the initial scope survives the cut.
+        let expected: [Ipv4Addr; 2] = [
+            "192.0.2.20".parse().unwrap(),
+            "198.51.100.53".parse().unwrap(),
+        ];
+        assert_eq!(scope.gateways, expected);
+        assert_eq!(scope.dns_domains, ["vpn.example".to_string()]);
+        // The session keeps the whole route policy: the planning projection
+        // and the delivered-selection comparison still hold the ceiling.
+        let active = ActiveScope::from_grant(&grant).unwrap();
+        assert_eq!(
+            active.route_cidrs,
+            [(u32::from("10.20.0.0".parse::<Ipv4Addr>().unwrap()), 16)]
+        );
+        // The sibling's own proven /32 is the only prefix taken from it.
+        let sibling = sibling_ipsec_reservation(LOCAL);
+        assert!(!grant.conflicts_with_sibling(&grant.admission_scope().unwrap(), &sibling));
+        // Any other address of the range stays a conflict of the range.
+        let sibling = sibling_ipsec_reservation("10.99.0.5");
+        assert!(grant.conflicts_with_sibling(&grant.admission_scope().unwrap(), &sibling));
+        // An address outside the authorization is refused as itself, not
+        // as a scope overlap: no pin fallback can dissolve that.
+        let mut outside = shared.clone();
+        outside.address = "10.50.0.9".parse().unwrap();
+        let error = grant.share_proven_vip(outside).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "IPsec address is outside the approved Fortinet scope"
+        );
+        assert!(!local_scope_overlap(&error));
+        assert_eq!(grant.fortinet_local_cidr.to_string(), "10.99.0.0/24");
+        // The other authorized alternative — the exact pin — carries the same
+        // pre-PPP cut: the /32, the peer and the protected endpoints stay, the
+        // ceiling is still left for the delivered selection.
+        grant.pin_shared_vip(shared).unwrap();
+        let pinned = grant.admission_scope().unwrap();
+        let routes: Vec<(Ipv4Addr, u8)> = pinned
+            .routes
+            .iter()
+            .map(|route| (route.network(), route.prefix()))
+            .collect();
+        assert!(
+            routes.contains(&("10.99.0.2".parse().unwrap(), 32)),
+            "{routes:?}"
+        );
+        assert!(routes.contains(&(PPP_PEER, 32)), "{routes:?}");
+        assert!(
+            !routes.contains(&("10.20.0.0".parse().unwrap(), 16)),
+            "{routes:?}"
+        );
+        assert_eq!(pinned.gateways, expected);
+        assert_eq!(pinned.dns_domains, ["vpn.example".to_string()]);
+    }
+
+    #[test]
+    fn a_protected_destination_the_sibling_route_captures_stays_a_conflict() {
+        let shared = SharedVip {
+            address: LOCAL.parse().unwrap(),
+            interface: "vpnti1".into(),
+            ifindex: 8,
+            generation: "fedcba9876543210fedcba9876543210".into(),
+        };
+        // The sibling's claim: the shared /32 (excused by the proof), its own
+        // tunnel network, and the physical endpoint its transport uses.
+        let sibling = |routes: &[(&str, u8)], endpoint: &str| LeaseClaim {
+            name: shared.generation.clone(),
+            kind: LeaseKind::Ipsec,
+            scope: lease_scope(
+                routes.iter().map(|(dst, len)| (dst.parse().unwrap(), *len)),
+                [endpoint.parse().unwrap()],
+                vec![],
+            ),
+        };
+        let tunnel = [("10.99.0.2", 32), ("10.20.0.0", 16)];
+        let conflicts = |grant: &Grant, claim: &LeaseClaim| {
+            let scope = grant.admission_scope().unwrap();
+            grant.conflicts_with_sibling(&scope, claim)
+        };
+        let grant_for = |server: &str, pin: bool| {
+            let entry = entry(&["10.21.0.0/16"], &[server], &["vpn.example"]);
+            let mut grant = Grant::from_entry(&entry).unwrap();
+            if pin {
+                grant.pin_shared_vip(shared.clone()).unwrap();
+            } else {
+                grant.share_proven_vip(shared.clone()).unwrap();
+            }
+            grant
+        };
+        for (pin, label) in [(false, "shared range"), (true, "pinned /32")] {
+            // A fixed DNS server the sibling's tunnel really covers is not a
+            // ceiling: cutting the ceilings does not release it, and the pin
+            // cannot dissolve it either. The attempt is refused, not pinned.
+            let claim = sibling(&tunnel, "192.0.2.21");
+            assert!(
+                conflicts(&grant_for("10.20.1.1", pin), &claim),
+                "{label}: a DNS server inside the sibling's route must conflict"
+            );
+            // Control: the same shape with the server outside every route of
+            // the sibling is the plain shared case the range keeps.
+            assert!(
+                !conflicts(&grant_for("10.21.1.1", pin), &claim),
+                "{label}: control"
+            );
+        }
+        // The sibling's own transport endpoint inside the approved range is
+        // the same class of protection: the range captures it, so the range
+        // overlaps beyond the shared address and the exact pin takes over.
+        let claim = sibling(&[("10.99.0.2", 32), ("10.30.0.0", 16)], "10.99.0.1");
+        let mut grant = grant_for("10.21.1.1", false);
+        assert!(
+            conflicts(&grant, &claim),
+            "the approved range captures the sibling's endpoint"
+        );
+        grant.pin_shared_vip(shared).unwrap();
+        assert!(
+            !conflicts(&grant, &claim),
+            "the pin releases the sibling's endpoint"
+        );
+    }
+
+    #[test]
+    fn planning_a_shared_range_exempts_only_the_live_sibling_rows() {
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, true);
+        let entry = entry(&["10.20.0.0/16"], &[], &[]);
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.share_proven_vip(shared).unwrap();
+        let receipt = fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+            .unwrap();
+        // The sibling's host rows are the only rows of the range excused;
+        // the plan runs over the whole approved range, not a /32.
+        assert!(receipt.local.is_none());
+        assert!(fixture.writes().is_empty());
+        // Without the kernel proof the sibling rows stop being exempt, and
+        // the refusal names the class the pin can dissolve.
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, false);
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.share_proven_vip(shared).unwrap();
+        let error = fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Fortinet local scope overlaps a host address"
+        );
+        assert!(local_scope_overlap(&error));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(fixture.writes().is_empty());
+    }
+
+    #[test]
+    fn a_typed_scope_overlap_falls_back_to_the_pin_that_clears_it() {
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, true);
+        // Another host owns one more address of the approved range.
+        let row = json!({"ifindex": 2, "addr_info": [
+            {"family": "inet", "local": "10.99.0.7", "prefixlen": 32}
+        ]});
+        let base = fixture.network.clone();
+        fixture.network =
+            FortinetNetwork(Arc::new(move |program, args, cancel, deadline, mode| {
+                let data = (base.0)(program, args, cancel, deadline, mode)?;
+                if !matches!(args, ["-j", "-4", "addr", "show"]) || program != IP {
+                    return Ok(data);
+                }
+                let mut rows: Vec<Value> = decode(&data)?;
+                rows.push(row.clone());
+                Ok(serde_json::to_vec(&rows)?)
+            }));
+        let entry = entry(&["10.20.0.0/16"], &[], &[]);
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.share_proven_vip(shared.clone()).unwrap();
+        let error = fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Fortinet local scope overlaps a host address"
+        );
+        assert!(local_scope_overlap(&error));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // The exact pin dissolves the overlap: the host's other address
+        // leaves the narrowed scope, and nothing was written meanwhile.
+        assert!(fixture.writes().is_empty());
+        grant.pin_shared_vip(shared).unwrap();
+        fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+            .unwrap();
+        assert!(fixture.writes().is_empty());
+    }
+
+    /// The reservation of an IPsec sibling established after the connection:
+    /// another address of the Fortinet's approved range, its own disjoint
+    /// tunnel network and its own physical gateway.
+    fn sibling_ipsec_reservation(address: &str) -> LeaseClaim {
+        LeaseClaim {
+            name: "fedcba9876543210fedcba9876543210".into(),
+            kind: LeaseKind::Ipsec,
+            scope: lease_scope(
+                [
+                    (address.parse().unwrap(), 32),
+                    ("10.30.0.0".parse().unwrap(), 16),
+                ],
+                ["192.0.2.21".parse().unwrap()],
+                vec![],
+            ),
+        }
+    }
+
+    /// The kernel's host row for an address installed on a sibling's XFRM
+    /// link, as the IPsec writer's session leaves it.
+    fn ipsec_local_route(address: &str) -> Value {
+        json!({
+            "dst": address, "dev": "vpnti1", "table": "local", "type": "local",
+            "protocol": "kernel", "scope": "host", "prefsrc": address, "flags": []
+        })
+    }
+
+    #[test]
+    fn the_published_claim_names_the_proven_address_not_the_approved_range() {
+        let (_fixture, receipt, grant) = proof_fixture();
+        let published = receipt.published_scope(&grant).unwrap();
+        let routes: Vec<(Ipv4Addr, u8)> = published
+            .routes
+            .iter()
+            .map(|route| (route.network(), route.prefix()))
+            .collect();
+        assert!(routes.contains(&(LOCAL.parse().unwrap(), 32)), "{routes:?}");
+        assert!(routes.contains(&(PPP_PEER, 32)), "{routes:?}");
+        assert!(
+            routes.contains(&("10.20.0.0".parse().unwrap(), 16)),
+            "{routes:?}"
+        );
+        // The approved range authorized the address: it is not itself an
+        // effect of this installation.
+        assert!(
+            !routes.contains(&("10.99.0.0".parse().unwrap(), 24)),
+            "{routes:?}"
+        );
+    }
+
+    #[test]
+    fn an_ipsec_reservation_with_another_address_in_the_range_coexists_after_the_connection() {
+        // t7rx: the fixture is approved over a /24 and observes one of its
+        // IPv4s. A reservation with another /32 of the same range, with a
+        // disjoint network and egress, does not conflict with what the
+        // installation really publishes after the connection — and the
+        // kernel's row for that address keeps the active proof standing.
+        let (fixture, receipt, grant) = proof_fixture();
+        let published = receipt.published_scope(&grant).unwrap();
+        let sibling = sibling_ipsec_reservation("10.99.0.5");
+        assert!(
+            !grant.conflicts_with_sibling(&published, &sibling),
+            "the published /32 must not hold the sibling's address"
+        );
+        assert!(!sibling.scope.conflicts(&published));
+        fixture
+            .kernel
+            .lock()
+            .unwrap()
+            .foreign
+            .push(ipsec_local_route("10.99.0.5"));
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, None).unwrap();
+    }
+
+    #[test]
+    fn apply_admits_an_established_ipsec_reservation_with_another_address_in_the_range() {
+        // The sibling established within the window between admission and
+        // the write lock is rechecked against the proven effect: a /32
+        // elsewhere in the approved range does not refuse this installation.
+        let fixture = Fixture::new();
+        let entry = entry(&["10.20.0.0/16"], &[], &[]);
+        let grant = Grant::from_entry(&entry).unwrap();
+        let sibling = sibling_ipsec_reservation("10.99.0.5");
+        let guard = fixture.guard();
+        let mut receipt = fixture
+            .network
+            .plan(&guard, GENERATION, REMOTE, &grant)
+            .unwrap();
+        up(&fixture);
+        fixture
+            .network
+            .apply(
+                &guard,
+                &fixture.directory,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16)], &[]),
+                &Scope {
+                    entry: &entry,
+                    grant: &grant,
+                    siblings: &[sibling],
+                },
+                &SetupCancellation::default(),
+            )
+            .unwrap();
+        assert!(receipt.confirmed);
+    }
+
+    #[test]
+    fn an_ipsec_reservation_equal_to_the_proven_address_still_conflicts() {
+        // A possible reverse sharing of the identical IPv4 is not taken as
+        // proven: without the shared-VIP proof, the reservation and the
+        // kernel's row for the session's own address keep conflicting.
+        let (fixture, receipt, grant) = proof_fixture();
+        let published = receipt.published_scope(&grant).unwrap();
+        let sibling = sibling_ipsec_reservation(LOCAL);
+        assert!(grant.conflicts_with_sibling(&published, &sibling));
+        fixture
+            .kernel
+            .lock()
+            .unwrap()
+            .foreign
+            .push(ipsec_local_route(LOCAL));
+        let _guard = fixture.guard();
+        let error = active_proof(&fixture, &receipt, &grant, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Fortinet local scope overlaps a host route"
+        );
+    }
+
+    #[test]
+    fn a_state_without_a_proven_address_publishes_no_scope_and_proves_nothing() {
+        let fixture = Fixture::new();
+        let grant = fixture.grant();
+        let mut receipt = fixture.plan();
+        // Before PPP the receipt holds no address: there is no effect scope.
+        assert_eq!(
+            receipt.published_scope(&grant).unwrap_err().to_string(),
+            "published scope has no local address proven inside the approved range"
+        );
+        assert_eq!(
+            ActiveScope::from_proven(&receipt, &grant)
+                .unwrap_err()
+                .to_string(),
+            "published scope has no local address proven inside the approved range"
+        );
+        // An older receipt whose address left the authorization is refused.
+        receipt.local = Some("10.98.0.1".parse().unwrap());
+        assert!(receipt.published_scope(&grant).is_err());
+        assert!(ActiveScope::from_proven(&receipt, &grant).is_err());
+        // Control: the address proven inside the range is enough for both.
+        receipt.local = Some(LOCAL.parse().unwrap());
+        assert!(receipt.published_scope(&grant).is_ok());
+        assert!(ActiveScope::from_proven(&receipt, &grant).is_ok());
     }
 
     #[test]
@@ -3693,7 +4254,7 @@ mod tests {
                 .links
                 .push(helper_link("vpnt3", 12, Some("vpnt-helper"), true));
         }
-        let active = ActiveScope::from_grant(&grant).unwrap();
+        let active = ActiveScope::from_proven(&receipt, &grant).unwrap();
         fixture.network.fib_clear(&receipt, &active).unwrap();
         // The Cluster disconnects: its local route for the shared address is
         // gone from the snapshot. Only the Appliance's own proof remains.
@@ -4351,7 +4912,10 @@ mod tests {
 
     #[test]
     fn extra_policy_tables_refuse_default_and_protected_destinations() {
-        for dst in ["default", "192.0.2.20", "10.20.1.0/24", PEER, "10.99.0.8"] {
+        for dst in ["default", "192.0.2.20", "10.20.1.0/24", PEER, LOCAL] {
+            // An established table only conflicts with the addresses the
+            // session publishes: the approved range beyond the proven /32
+            // belongs to whoever holds it, not to this claim.
             let fixture = Fixture::new();
             let mut receipt = fixture.plan();
             up(&fixture);
@@ -4565,8 +5129,11 @@ mod tests {
 
     #[test]
     fn apply_refuses_a_local_scope_holding_the_default_route_next_hop_or_source() {
-        for (key, address) in [("gateway", "10.99.0.7"), ("prefsrc", "10.99.0.9")] {
-            // The default route changes after planning: apply() sees it first.
+        // The default route changes after planning: apply() sees it first.
+        // The refusal now names the address the session holds: an address of
+        // the approved range that the session did not get belongs to someone
+        // else and may lawfully be a hop.
+        for (key, address) in [("gateway", LOCAL), ("prefsrc", LOCAL)] {
             let fixture = Fixture::new();
             let mut receipt = fixture.plan();
             up(&fixture);
@@ -4586,6 +5153,21 @@ mod tests {
             );
             assert_no_network_effects(&fixture);
         }
+        // Control: a hop elsewhere in the approved range keeps the session.
+        for (key, address) in [("gateway", "10.99.0.7"), ("prefsrc", "10.99.0.9")] {
+            let fixture = Fixture::new();
+            let mut receipt = fixture.plan();
+            up(&fixture);
+            fixture.kernel.lock().unwrap().default_override = Some(onlink_default(key, address));
+            let entry = entry(&["10.20.0.0/15"], &[], &[]);
+            apply(
+                &fixture,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16)], &[]),
+                &entry,
+            )
+            .unwrap();
+        }
     }
 
     fn routed_through(key: &str, value: Value) -> Value {
@@ -4599,19 +5181,31 @@ mod tests {
 
     #[test]
     fn a_specific_route_naming_a_local_scope_address_is_refused_by_plan_and_apply() {
-        for (label, route) in [
-            ("gateway", routed_through("gateway", json!("10.99.0.9"))),
-            ("prefsrc", routed_through("prefsrc", json!("10.99.0.9"))),
-            (
-                "multipath hop",
-                routed_through(
-                    "nexthops",
-                    json!([{"gateway": "10.99.0.9", "dev": "eth-fixture"}]),
-                ),
-            ),
+        // Planning protects the whole approved range; the established session
+        // is held only to the address it proved. The same shapes name, per
+        // stage, the address that stage must refuse.
+        for (label, key) in [
+            ("gateway", "gateway"),
+            ("prefsrc", "prefsrc"),
+            ("multipath hop", "nexthops"),
         ] {
+            let hopped = |address: &str| {
+                if key == "nexthops" {
+                    routed_through(
+                        "nexthops",
+                        json!([{"gateway": address, "dev": "eth-fixture"}]),
+                    )
+                } else {
+                    routed_through(key, json!(address))
+                }
+            };
             let fixture = Fixture::new();
-            fixture.kernel.lock().unwrap().foreign.push(route.clone());
+            fixture
+                .kernel
+                .lock()
+                .unwrap()
+                .foreign
+                .push(hopped("10.99.0.9"));
             let error = fixture
                 .network
                 .plan(&fixture.guard(), GENERATION, REMOTE, &fixture.grant())
@@ -4627,7 +5221,7 @@ mod tests {
             let fixture = Fixture::new();
             let mut receipt = fixture.plan();
             up(&fixture);
-            fixture.kernel.lock().unwrap().foreign.push(route);
+            fixture.kernel.lock().unwrap().foreign.push(hopped(LOCAL));
             let entry = entry(&["10.20.0.0/15"], &[], &[]);
             let error = apply(
                 &fixture,
@@ -4642,6 +5236,25 @@ mod tests {
                 "apply, {label}"
             );
             assert_no_network_effects(&fixture);
+
+            // Control: the same shape naming another address of the range
+            // (a sibling's) no more conflicts with the proven /32.
+            let fixture = Fixture::new();
+            let mut receipt = fixture.plan();
+            up(&fixture);
+            fixture
+                .kernel
+                .lock()
+                .unwrap()
+                .foreign
+                .push(hopped("10.99.0.9"));
+            apply(
+                &fixture,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16)], &[]),
+                &entry,
+            )
+            .unwrap();
         }
     }
 
@@ -5215,7 +5828,7 @@ mod tests {
         grant: &Grant,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
-        let scope = ActiveScope::from_grant(grant).unwrap();
+        let scope = ActiveScope::from_proven(receipt, grant).unwrap();
         fixture
             .network
             .prove_active_scope(receipt, &scope, deadline, None)
@@ -5497,7 +6110,7 @@ mod tests {
             Some(fixture.reads.clone()),
         );
         let _guard = fixture.guard();
-        let scope = ActiveScope::from_grant(&grant).unwrap();
+        let scope = ActiveScope::from_proven(&receipt, &grant).unwrap();
         let error = proof_network
             .prove_active_scope(&receipt, &scope, Some(deadline), Some(cancel.as_ref()))
             .expect_err("cancellation after the first read must refuse the proof");
