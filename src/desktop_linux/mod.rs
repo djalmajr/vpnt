@@ -264,11 +264,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Event::UserEvent(UserEvent::Ipc(body, received)) => {
-                if let Ok(request) = parse_request(&body) {
-                    if matches!(request.command, Command::Quit {}) {
-                        placement::advance(&generation);
-                        *control_flow = ControlFlow::Exit;
-                    }
+                if let Ok(mut request) = parse_request(&body) {
+                    // A legacy Quit from a WebView is a selection query, never
+                    // an automatic confirmation: normalize it before anything
+                    // else sees the request.
+                    request.command = crate::bridge::normalize_legacy_quit(request.command);
                     if matches!(request.command, Command::Hide {}) {
                         placement::advance(&generation);
                         open = false;
@@ -309,7 +309,17 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            Event::UserEvent(UserEvent::Reply(reply)) => send_reply(&webview, &reply),
+            Event::UserEvent(UserEvent::Reply(reply)) => {
+                // The reply is dispatched first; only the typed exit mark,
+                // with no error, authorizes the close. The pending placement
+                // generation is invalidated before the loop exits.
+                let exit = crate::bridge::exit_authorized(&reply);
+                send_reply(&webview, &reply);
+                if exit {
+                    placement::advance(&generation);
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
             Event::UserEvent(UserEvent::Theme(theme)) => {
                 let _ = webview.evaluate_script(&omarchy::script(&theme));
             }
