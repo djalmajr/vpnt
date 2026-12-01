@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { Icon } from "./components/common";
-import { VpnCard } from "./components/VpnCard";
+import { VpnCardBody } from "./components/VpnCard";
 import { translate } from "./i18n";
 import {
   active,
@@ -43,8 +43,9 @@ type Props = Record<string, unknown> & { children?: ReactNode };
 
 const props = (element: ReactElement): Props => element.props as Props;
 
-/** Typed traversal of the returned elements: VpnCard is a pure function
- * component, so its handlers are executable without a DOM renderer. */
+/** Typed traversal of the returned elements: VpnCardBody is the pure render
+ * of the card (the connected VpnCard only adds the approval-wait timer), so
+ * its handlers are executable without a DOM renderer. */
 function walk(node: ReactNode, visit: (element: ReactElement) => void) {
   if (Array.isArray(node)) {
     for (const child of node) walk(child, visit);
@@ -92,6 +93,7 @@ function card(
   cleaning = false,
   locale: "pt-BR" | "en-US" = "pt-BR",
   dismissed = false,
+  approvalVisible = false,
 ) {
   const commands: Command[] = [];
   const routes: unknown[] = [];
@@ -100,7 +102,7 @@ function card(
     commands.push(command);
     return true;
   };
-  const tree = VpnCard({
+  const tree = VpnCardBody({
     vpn: { ...view(state), cleaning },
     dismissed,
     dismiss: () => {},
@@ -112,6 +114,7 @@ function card(
     secrets: () => {
       secretRequests += 1;
     },
+    approvalVisible,
   });
   return { tree, commands, routes, secretRequests: () => secretRequests };
 }
@@ -164,8 +167,11 @@ for (const locale of ["pt-BR", "en-US"] as const) {
           expect(control.type).toBe("button");
           expect(props(control).disabled).toBe(disabled);
           expect(props(control)["aria-pressed"]).toBe(active(state));
+          // During the approval wait under the threshold the switch name is
+          // the neutral connecting label, matching the status line.
+          const shown = state === "awaiting_approval" ? "connecting" : state;
           expect(props(control)["aria-label"]).toBe(
-            `${profile.name}: ${translate(locale, `state.${state}`)}`,
+            `${profile.name}: ${translate(locale, `state.${shown}`)}`,
           );
           click(control);
           expect(s.routes).toEqual([]);
@@ -305,6 +311,34 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         });
         expect(muted).toHaveLength(1);
       }
+    });
+    test("espera de aprovação: rótulo neutro antes do limiar; rótulo e aviso depois", () => {
+      const early = card("awaiting_approval", false, locale, false, false);
+      const late = card("awaiting_approval", false, locale, false, true);
+      expect(textOf(statusLine(early.tree))).toContain(
+        translate(locale, "state.connecting"),
+      );
+      expect(textOf(early.tree)).not.toContain(
+        translate(locale, "state.awaiting_approval"),
+      );
+      expect(textOf(early.tree)).not.toContain(
+        translate(locale, "ovpnApprovalHint"),
+      );
+      expect(props(principal(early.tree))["aria-label"]).toBe(
+        `${profile.name}: ${translate(locale, "state.connecting")}`,
+      );
+      expect(textOf(statusLine(late.tree))).toContain(
+        translate(locale, "state.awaiting_approval"),
+      );
+      expect(textOf(late.tree)).toContain(
+        translate(locale, "ovpnApprovalHint"),
+      );
+      expect(props(principal(late.tree))["aria-label"]).toBe(
+        `${profile.name}: ${translate(locale, "state.awaiting_approval")}`,
+      );
+      // Same tree shape in both phases: Cancel with the only spinner, always.
+      expect(loaders(late.tree)).toHaveLength(1);
+      expect(loaders(statusLine(late.tree))).toHaveLength(0);
     });
     test("senha pendente só oferece o switch e detalhes, sem aviso extra", () => {
       const s = card("missing_secret", false, locale);

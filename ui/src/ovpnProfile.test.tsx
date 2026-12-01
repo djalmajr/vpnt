@@ -52,6 +52,7 @@ let App: typeof import("./App").App;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 let commands: Command[];
+let snapshot: Snapshot;
 let replyFor: (command: Command) => Omit<Reply, "id"> | undefined;
 const originalFetch = globalThis.fetch;
 
@@ -98,7 +99,7 @@ async function mount(vpns: VpnView[] = [], locale = "en-US") {
     if (command.type === "list_certificates")
       return { certificates: [certificate] };
   };
-  let snapshot: Snapshot = {
+  snapshot = {
     version: "0.1.0",
     demo: false,
     helper: "installed",
@@ -127,6 +128,83 @@ async function mount(vpns: VpnView[] = [], locale = "en-US") {
   document.body.append(container);
   root = createRoot(container);
   await act(async () => root?.render(createElement(App)));
+}
+
+/** Replaces the snapshot the fake backend answers with, so the next command
+ * reply republishes these views to the live app. */
+function pushVpns(vpns: VpnView[]) {
+  snapshot = { ...snapshot, vpns };
+}
+
+type Held = {
+  id: number;
+  delay: number;
+  at: number;
+  run: () => void;
+  cleared: boolean;
+  fired: boolean;
+};
+
+/**
+ * Test-controlled clock: the approval hold is the only timer the app is
+ * expected to arm at one second or more, so shorter scheduler and flush
+ * timers keep the real clock. `restore` always returns the globals.
+ */
+function installClock() {
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const passthrough = realSet as unknown as (
+    callback: TimerHandler,
+    ms: number,
+    ...args: unknown[]
+  ) => ReturnType<typeof setTimeout>;
+  const held: Held[] = [];
+  const ids = new Map<number, Held>();
+  let now = 0;
+  globalThis.setTimeout = ((
+    callback: TimerHandler,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    const delay = ms ?? 0;
+    if (delay < 1000) return passthrough(callback, delay, ...args);
+    const timer: Held = {
+      id: ids.size + 1,
+      delay,
+      at: now + delay,
+      run: callback as () => void,
+      cleared: false,
+      fired: false,
+    };
+    held.push(timer);
+    ids.set(timer.id, timer);
+    return timer.id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((handle?: ReturnType<typeof setTimeout>) => {
+    const timer = ids.get(handle as unknown as number);
+    if (timer) {
+      timer.cleared = true;
+      return;
+    }
+    return realClear(handle);
+  }) as typeof clearTimeout;
+  return {
+    holds: () =>
+      held.map((timer) => ({ delay: timer.delay, cleared: timer.cleared })),
+    async advance(ms: number) {
+      now += ms;
+      for (const timer of held) {
+        if (!timer.cleared && !timer.fired && timer.at <= now) {
+          timer.fired = true;
+          await act(async () => timer.run());
+        }
+      }
+    },
+    restore() {
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+    },
+  };
 }
 
 function button(text: string): HTMLButtonElement {
@@ -382,33 +460,260 @@ test("Editing OVPN without importing omits the config and never prompts for secr
   expect(save).not.toHaveProperty("ovpn_config");
 });
 
-for (const [locale, status, detail, cancel] of [
+for (const [
+  locale,
+  connecting,
+  status,
+  detail,
+  cancel,
+  off,
+  connected,
+  rejected,
+  refused,
+  detailsLabel,
+  backLabel,
+] of [
   [
     "en-US",
+    "Connecting…",
     "Waiting for approval",
     "Approve the request in your certificate app",
     "Cancel",
+    "Disconnected",
+    "Connected",
+    "Could not connect",
+    "Certificate authentication was rejected.",
+    "Details for Example OVPN",
+    "Back",
   ],
   [
     "pt-BR",
+    "Conectando…",
     "Aguardando aprovação",
     "Aprove o acesso no app do seu certificado",
     "Cancelar",
+    "Desligado",
+    "Conectado",
+    "Não conectou",
+    "A autenticação por certificado foi recusada.",
+    "Detalhes de Example OVPN",
+    "Voltar",
   ],
-]) {
-  test(`OVPN approval is visible and cancelable in ${locale}`, async () => {
-    await mount([{ ...existing, state: "awaiting_approval" }], locale);
-    expect(document.body.textContent).toContain(status);
-    expect(document.body.textContent).toContain(detail);
-    expect(button(`Example OVPN: ${status}`).disabled).toBe(true);
-    const cancelButton = button(cancel);
-    expect(cancelButton.querySelector("svg")).not.toBeNull();
-    await click(cancelButton);
-    expect(commands).toContainEqual({
-      type: "disconnect",
-      id: existing.profile.id,
+] as const) {
+  test(`OVPN approval waits with the connecting label and an immediate Cancel in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      // Fast signatures never deserve the guidance: at the first instant the
+      // card keeps the neutral connecting label and shows no approval text.
+      expect(document.body.textContent).toContain(connecting);
+      expect(document.body.textContent).not.toContain(status);
+      expect(document.body.textContent).not.toContain(detail);
+      expect(button(`Example OVPN: ${connecting}`).disabled).toBe(true);
+      // The hold is armed once, for exactly two seconds.
+      expect(clock.holds()).toEqual([{ delay: 2000, cleared: false }]);
+      const cancelButton = button(cancel);
+      expect(cancelButton.querySelector("svg")).not.toBeNull();
+      await click(cancelButton);
+      expect(commands).toContainEqual({
+        type: "disconnect",
+        id: existing.profile.id,
+      });
+      expect(document.querySelector("dialog")).toBeNull();
+    } finally {
+      clock.restore();
+    }
+  });
+  test(`OVPN approval guidance arrives exactly after the two-second hold in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      await clock.advance(1999);
+      expect(document.body.textContent).not.toContain(status);
+      expect(document.body.textContent).not.toContain(detail);
+      await clock.advance(1);
+      expect(document.body.textContent).toContain(status);
+      expect(document.body.textContent).toContain(detail);
+      expect(button(`Example OVPN: ${status}`).disabled).toBe(true);
+      expect(button(cancel).querySelector("svg")).not.toBeNull();
+    } finally {
+      clock.restore();
+    }
+  });
+  test(`OVPN fast signature never shows the guidance and leaving discards the hold in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      await clock.advance(1999);
+      expect(document.body.textContent).not.toContain(detail);
+      pushVpns([{ ...existing, state: "off" }]);
+      await click(button(cancel));
+      expect(commands).toContainEqual({
+        type: "disconnect",
+        id: existing.profile.id,
+      });
+      expect(document.body.textContent).toContain(off);
+      expect(document.body.textContent).not.toContain(detail);
+      expect(document.body.textContent).not.toContain(status);
+      expect(clock.holds()).toEqual([{ delay: 2000, cleared: true }]);
+    } finally {
+      clock.restore();
+    }
+  });
+  test(`OVPN approval hold survives a republication of the same state in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      await clock.advance(1000);
+      pushVpns([
+        {
+          ...existing,
+          state: "awaiting_approval",
+          log: [{ timestamp: 1764597000000, state: "awaiting_approval" }],
+        },
+      ]);
+      await click(button(cancel));
+      // The republication reached the card but did not rearm the wait: the
+      // guidance still arrives at the original two-second boundary.
+      expect(clock.holds()).toEqual([{ delay: 2000, cleared: false }]);
+      expect(document.body.textContent).not.toContain(detail);
+      await clock.advance(1000);
+      expect(document.body.textContent).toContain(status);
+      expect(document.body.textContent).toContain(detail);
+    } finally {
+      clock.restore();
+    }
+  });
+  test(`OVPN a new approval wait starts from scratch in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      await clock.advance(2000);
+      expect(document.body.textContent).toContain(detail);
+      pushVpns([
+        {
+          ...existing,
+          state: "off",
+          log: [{ timestamp: 1764597000000, state: "awaiting_approval" }],
+        },
+      ]);
+      await click(button(cancel));
+      expect(document.body.textContent).not.toContain(detail);
+      expect(document.body.textContent).not.toContain(status);
+      pushVpns([
+        {
+          ...existing,
+          state: "awaiting_approval",
+          log: [{ timestamp: 1764597000001, state: "awaiting_approval" }],
+        },
+      ]);
+      await click(button(`Example OVPN: ${off}`));
+      expect(
+        commands.filter((command) => command.type === "connect"),
+      ).toHaveLength(1);
+      expect(document.body.textContent).toContain(connecting);
+      expect(document.body.textContent).not.toContain(detail);
+      expect(clock.holds()).toEqual([
+        { delay: 2000, cleared: true },
+        { delay: 2000, cleared: false },
+      ]);
+      await clock.advance(2000);
+      expect(document.body.textContent).toContain(detail);
+    } finally {
+      clock.restore();
+    }
+  });
+  test(`OVPN no approval hold is armed while connecting without approval in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "connecting" }], locale);
+      expect(clock.holds()).toEqual([]);
+      expect(document.body.textContent).toContain(connecting);
+      expect(document.body.textContent).not.toContain(detail);
+      expect(button(cancel).querySelector("svg")).not.toBeNull();
+    } finally {
+      clock.restore();
+    }
+  });
+  // Post-limit matrix over the states the Linux backend really emits after
+  // an approval wait (src/connection/ovpn/session.rs, controller/linux/
+  // ovpn.rs): success -> connected, cancel -> off; a refusal and a window
+  // expiration both surface as SignError::Canceled and reach the UI as
+  // credentials_rejected with failure invalid_secret/tunnel, so the two
+  // rows below are the same snapshot reached through different backends —
+  // the card cannot tell them apart and must not pretend to.
+  for (const [outcome, next, label, notice] of [
+    ["a connected tunnel", { state: "connected" }, connected, null],
+    ["a cancellation", { state: "off" }, off, null],
+    [
+      "a refusal",
+      {
+        state: "credentials_rejected",
+        failure: { code: "invalid_secret", step: "tunnel" },
+      },
+      rejected,
+      refused,
+    ],
+    [
+      "an expired approval window",
+      {
+        state: "credentials_rejected",
+        failure: { code: "invalid_secret", step: "tunnel" },
+      },
+      rejected,
+      refused,
+    ],
+  ] as const) {
+    test(`OVPN the shown guidance disappears when the wait ends with ${outcome} in ${locale}`, async () => {
+      const clock = installClock();
+      try {
+        await mount([{ ...existing, state: "awaiting_approval" }], locale);
+        await clock.advance(2000);
+        expect(document.body.textContent).toContain(detail);
+        pushVpns([{ ...existing, ...next }]);
+        await click(button(cancel));
+        expect(document.body.textContent).not.toContain(detail);
+        expect(document.body.textContent).not.toContain(status);
+        // The switch keeps carrying the state in its accessible name; with a
+        // Notice the card shows no status line, so that name is the only
+        // place the state label is audible.
+        expect(button(`Example OVPN: ${label}`)).toBeDefined();
+        expect(clock.holds()).toEqual([{ delay: 2000, cleared: true }]);
+        if (notice) {
+          // The refusal or expiry surfaces as the card's own Notice; the
+          // status line is gone with the wait, the notice carries the state.
+          expect(document.querySelector(".notice")?.textContent).toContain(
+            notice,
+          );
+        } else {
+          expect(document.body.textContent).toContain(label);
+        }
+      } finally {
+        clock.restore();
+      }
     });
-    expect(document.querySelector("dialog")).toBeNull();
+  }
+  test(`OVPN closing the card discards the approval clock and a reopened card waits from scratch in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      expect(clock.holds()).toEqual([{ delay: 2000, cleared: false }]);
+      await click(button(detailsLabel));
+      // The card is unmounted with the panel view: its clock dies with it.
+      expect(clock.holds()).toEqual([{ delay: 2000, cleared: true }]);
+      await click(button(backLabel));
+      // Same profile, same wait, fresh card: the hold is armed again and
+      // the guidance only returns after the full two seconds.
+      expect(clock.holds()).toEqual([
+        { delay: 2000, cleared: true },
+        { delay: 2000, cleared: false },
+      ]);
+      expect(document.body.textContent).not.toContain(detail);
+      await clock.advance(2000);
+      expect(document.body.textContent).toContain(detail);
+    } finally {
+      clock.restore();
+    }
   });
 }
 
