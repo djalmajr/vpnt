@@ -8657,10 +8657,10 @@ mod tests {
             // accepted the scope is told apart from one that refused it by whether
             // the unit was reached.
             ///
-            /// A destination the helper publishes inside the approved ceiling is no
-            /// longer one of these refusals: the attempt is admitted, the ceiling
-            /// stays reserved in the claim this session publishes, and the apply is
-            /// where a delivered route sharing that destination is refused.
+            /// A helper destination inside the approved ceiling does not block
+            /// admission. The grant keeps the ceiling for validation; the claim
+            /// records the effective scope. Apply rejects a delivered route that
+            /// shares that destination.
             fn admit(label: &str, routes: &[&str]) {
                 let harness = Harness::new();
                 publish_claim(
