@@ -76,6 +76,11 @@ package() {
     install -Dm644 packaging/linux/vpnt.sysusers "$pkgdir/usr/lib/sysusers.d/vpnt.conf"
     install -Dm644 packaging/linux/vpnt.desktop "$pkgdir/usr/share/applications/vpnt.desktop"
     install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vpnt.svg"
+    # Same art under the freedesktop symbolic name: the Omarchy bar paints an icon
+    # whose name ends in "-symbolic" with its own foreground, so the theme decides
+    # how the tray icon looks. hicolor/symbolic/apps is the context a theme lookup
+    # falls back to, and the app only asks for it when the file is installed.
+    install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg"
     if [[ -f LICENSE ]]; then
         install -Dm644 LICENSE "$pkgdir/usr/share/licenses/vpnt/LICENSE"
     fi

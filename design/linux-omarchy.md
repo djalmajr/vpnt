@@ -27,6 +27,31 @@ em todos os hosts. Sem geometria do monitor (posicionador ausente ou com falha),
 o host não sabe a altura disponível e mantém o teto de 720 px
 (`placement::unplaced_height`). No macOS nada muda: o teto de 720 px continua.
 
+## Ícone simbólico na bandeja
+
+Por indicação do Djalma em 2026-12-01, a bandeja sob o Omarchy segue o padrão da
+bandeja do Omarchy: o mesmo ícone do produto e a aparência determinada pelo tema.
+O mecanismo é o do próprio shell, sem paleta nem arte especial do Omarchy.
+
+- O recurso é o cadeado do vpnt: `packaging/linux/vpnt.svg`, a mesma arte do
+  lançador. Rasterizado em 32×32, sua máscara alpha coincide pixel a pixel com os
+  1.024 pixels que `icon::open_lock_rgba` desenha (347 opacos, sem semi-transparência),
+  então o desenho preservado é o mesmo nos dois caminhos.
+- O PKGBUILD instala essa arte em `usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg`.
+  Hicolor é o tema de reserva de toda busca por nome, inclusive a do provedor de
+  imagens da barra.
+- Quando `omarchy::detect` reconhece o Omarchy, o tray procura o `hicolor/index.theme`
+  e o SVG em `symbolic/apps`. Com os dois arquivos presentes e não vazios, registra
+  `vpnt-symbolic` por `with_native_icon`. A versão travada (`tray-icon 0.26.1`, KSNI)
+  publica `IconName` e esvazia o `IconPixmap`. Nos demais casos, publica o pixmap RGBA.
+- O `Tray.qml` da barra reconhece o sufixo `-symbolic` (`iconIsSymbolic`) e pinta
+  `root.foreground` — o texto da barra, `[bar].text` — através da máscara alpha do
+  ícone (`TrayIcon`). Cor, contraste e opacidade ficam com o tema e se refazem na
+  troca de tema sem reabrir o app.
+- Invariantes nos dois caminhos: identificação `TRAY_ID` (`vpnt`), alvo de clique,
+  tooltip, título e o clique que abre o painel. Nenhum token novo entra aqui; as
+  janelas, os catálogos, os perfis e o estado dos túneis não mudam.
+
 ## Mapa de cores
 
 `<original>` representa o último fallback da coluna à direita (claro / escuro). Valores iguais em ambos são repetidos. Os nomes são os tokens de cor de `styles.css`.

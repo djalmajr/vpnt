@@ -72,11 +72,16 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             .map(std::path::Path::new),
         std::path::Path::new("/usr/share/omarchy"),
     );
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    // The Omarchy bar tints the symbolic name the package installs, so under it the
+    // theme owns the icon's color and contrast, live across theme changes. Without
+    // the detector or without the installed resource the app keeps publishing its
+    // own pixmap. Chosen once at startup; see icon::tray_art.
+    let tray_art = icon::tray_art(detected, detected && icon::symbolic_installed(&home));
     let initial_theme = if detected {
         let theme_proxy = event_loop.create_proxy();
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
         omarchy::start(omarchy::Paths::new(&home), move |theme| {
             let _ = theme_proxy.send_event(UserEvent::Theme(theme));
         })?
@@ -177,19 +182,8 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         *control_flow = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let result = icon::open_lock()
-                    .map_err(|error| error.to_string())
-                    .and_then(|icon| {
-                        TrayIconBuilder::new()
-                            .with_id(TRAY_ID)
-                            .with_icon(icon)
-                            .with_tooltip(PRODUCT_NAME)
-                            .with_title(PRODUCT_NAME)
-                            .with_menu_on_left_click(false)
-                            .with_menu_on_right_click(false)
-                            .build()
-                            .map_err(|error| error.to_string())
-                    });
+                let result = tray_builder(tray_art)
+                    .and_then(|builder| builder.build().map_err(|error| error.to_string()));
                 match result {
                     Ok(icon) => tray = Some(icon),
                     Err(error) => {
@@ -504,6 +498,28 @@ fn apply_placed(
 ) {
     if let Some(height) = accept_placement(current, placed, height, anchor, used_anchor) {
         fix_height(window, height);
+    }
+}
+
+/// The tray identity for the chosen art. Both branches keep `TRAY_ID`, the tooltip,
+/// the title and the plain click (no menu on either button); only the icon payload
+/// changes. In the locked tray-icon 0.26.1 KSNI backend `with_native_icon` is the
+/// `IconName` path: it publishes the freedesktop name and clears the pixmap, which
+/// is what lets the Omarchy bar mask the icon with the bar's foreground.
+fn tray_builder(art: icon::TrayArt) -> Result<TrayIconBuilder, String> {
+    let builder = TrayIconBuilder::new()
+        .with_id(TRAY_ID)
+        .with_tooltip(PRODUCT_NAME)
+        .with_title(PRODUCT_NAME)
+        .with_menu_on_left_click(false)
+        .with_menu_on_right_click(false);
+    match art {
+        icon::TrayArt::Symbolic(name) => {
+            Ok(builder.with_native_icon(tray_icon::NativeIcon::from_name(name)))
+        }
+        icon::TrayArt::Pixmap => {
+            Ok(builder.with_icon(icon::open_lock().map_err(|error| error.to_string())?))
+        }
     }
 }
 

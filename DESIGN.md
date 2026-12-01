@@ -313,6 +313,16 @@ em Opções → Ver log. Avisos de
 `cleanup_unconfirmed`, `unresponsive`, helper, componente e diálogos
 permanecem visíveis.
 
+### Ícone da bandeja no Linux
+
+Por indicação do Djalma em 2026-12-01, a bandeja sob o Omarchy usa o padrão da
+bandeja do Omarchy: o mesmo cadeado do vpnt e a aparência dada pelo tema. O app
+registra o nome simbólico `vpnt-symbolic` quando o shell Omarchy está presente e o
+recurso está instalado no tema; sem um ou outro, publica o pixmap RGBA atual.
+`TRAY_ID`, alvo de clique, tooltip e clique são os mesmos nos dois caminhos, e
+nenhum token novo entra aí. Mecanismo, empacotamento e escolha estão em
+[design/linux-omarchy.md](design/linux-omarchy.md#ícone-simbólico-na-bandeja).
+
 ## Do's and Don'ts
 
 Preservar o fluxo aprovado, os tokens e os catálogos de texto da interface.

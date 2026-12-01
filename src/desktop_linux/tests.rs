@@ -582,6 +582,149 @@ fn icon_is_rgba_with_transparent_corners_and_opaque_white() {
 }
 
 #[test]
+fn tray_art_takes_the_symbolic_name_only_under_omarchy_with_the_resource() {
+    assert_eq!(
+        icon::tray_art(true, true),
+        icon::TrayArt::Symbolic("vpnt-symbolic")
+    );
+    // Omarchy without the packaged resource, and any other desktop with it:
+    // the current pixmap keeps the icon visible and the click working.
+    assert_eq!(icon::tray_art(true, false), icon::TrayArt::Pixmap);
+    assert_eq!(icon::tray_art(false, true), icon::TrayArt::Pixmap);
+    assert_eq!(icon::tray_art(false, false), icon::TrayArt::Pixmap);
+}
+
+#[test]
+fn symbolic_name_is_the_packaged_file_and_the_published_icon_name() {
+    assert_eq!(icon::SYMBOLIC_NAME, "vpnt-symbolic");
+    // The rule the Omarchy bar applies to decide whether to tint an icon.
+    assert!(icon::SYMBOLIC_NAME.ends_with("-symbolic"));
+    // The same art the launcher already ships, installed under the symbolic name.
+    let pkgbuild = include_str!("../../packaging/arch/PKGBUILD");
+    assert!(pkgbuild.contains(
+        "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg\""
+    ));
+    // The locked tray-icon backend publishes this string as IconName untouched.
+    assert_eq!(
+        tray_icon::NativeIcon::from_name(icon::SYMBOLIC_NAME).freedesktop_name(),
+        icon::SYMBOLIC_NAME
+    );
+}
+
+#[test]
+fn theme_icon_dirs_follow_xdg_and_the_spec_fallbacks() {
+    let home = std::path::Path::new("/home/u");
+    let default = [
+        std::path::PathBuf::from("/home/u/.local/share/icons"),
+        std::path::PathBuf::from("/usr/local/share/icons"),
+        std::path::PathBuf::from("/usr/share/icons"),
+    ];
+    assert_eq!(icon::theme_icon_dirs(home, None, None), default);
+    assert_eq!(
+        icon::theme_icon_dirs(
+            home,
+            Some(std::ffi::OsStr::new("rel/nope")),
+            Some(std::ffi::OsStr::new(""))
+        ),
+        default
+    );
+    assert_eq!(
+        icon::theme_icon_dirs(
+            home,
+            Some(std::ffi::OsStr::new("/home/u/other")),
+            Some(std::ffi::OsStr::new("/app/share:/usr/share"))
+        ),
+        [
+            std::path::PathBuf::from("/home/u/other/icons"),
+            std::path::PathBuf::from("/app/share/icons"),
+            std::path::PathBuf::from("/usr/share/icons"),
+        ]
+    );
+}
+
+#[test]
+fn symbolic_lookup_finds_only_the_installed_hicolor_resource() {
+    let root = std::env::temp_dir().join(format!(
+        "vpnt-icon-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dirs = [root.join("icons")];
+    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
+    let installed = dirs[0]
+        .join("hicolor/symbolic/apps")
+        .join("vpnt-symbolic.svg");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dirs[0].join("hicolor/apps")).unwrap();
+    std::fs::write(&installed, include_bytes!("../../packaging/linux/vpnt.svg")).unwrap();
+    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
+    std::fs::write(
+        dirs[0].join("hicolor/index.theme"),
+        "[Icon Theme]\nName=Fixture\nDirectories=symbolic/apps\n",
+    )
+    .unwrap();
+    assert!(icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
+    // Another theme's symbolic icon is not ours, and the plain apps context is
+    // not a symbolic one.
+    assert!(!icon::symbolic_present(&dirs, "changes-prevent-symbolic"));
+    std::fs::rename(&installed, dirs[0].join("hicolor/apps/vpnt-symbolic.svg")).unwrap();
+    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
+    std::fs::write(&installed, "").unwrap();
+    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn symbolic_lookup_reads_the_process_xdg_data_dirs() {
+    const PROBE_HOME: &str = "VPNT_TEST_SYMBOLIC_PROBE_HOME";
+    if let Some(home) = std::env::var_os(PROBE_HOME) {
+        assert!(icon::symbolic_installed(std::path::Path::new(&home)));
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("vpnt-icon-xdg-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let data = root.join("package");
+    let theme = data.join("icons/hicolor");
+    std::fs::create_dir_all(theme.join("symbolic/apps")).unwrap();
+    std::fs::write(
+        theme.join("index.theme"),
+        "[Icon Theme]\nName=Fixture\nDirectories=symbolic/apps\n",
+    )
+    .unwrap();
+    std::fs::write(
+        theme.join("symbolic/apps/vpnt-symbolic.svg"),
+        include_bytes!("../../packaging/linux/vpnt.svg"),
+    )
+    .unwrap();
+    let search = std::env::join_paths([root.join("empty"), data]).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::symbolic_lookup_reads_the_process_xdg_data_dirs",
+        ])
+        .env(PROBE_HOME, root.join("home"))
+        .env("XDG_DATA_HOME", root.join("user"))
+        .env("XDG_DATA_DIRS", search)
+        .output();
+    std::fs::remove_dir_all(&root).unwrap();
+    let output = output.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn tray_builder_registers_the_same_identity_with_either_art() {
+    let symbolic = super::tray_builder(icon::TrayArt::Symbolic(icon::SYMBOLIC_NAME)).unwrap();
+    let pixmap = super::tray_builder(icon::TrayArt::Pixmap).unwrap();
+    assert_eq!(symbolic.id(), pixmap.id());
+    assert_eq!(*symbolic.id(), super::TRAY_ID);
+}
+
+#[test]
 fn backend_demo_preserves_demo_snapshot() {
     let (tx, rx) = mpsc::channel();
     let backend = Backend::new(true, move |reply| {
