@@ -12,6 +12,8 @@ use std::{
 };
 
 // Compile the same writer without exposing runtime internals as public APIs.
+use vpnt::netd;
+
 #[allow(dead_code)]
 #[path = "../src/netlease.rs"]
 mod netlease;
@@ -404,6 +406,235 @@ fn enter_namespace(test_name: &str) -> bool {
     let mapping: Vec<_> = mapping.split_whitespace().collect();
     assert!(matches!(mapping.as_slice(), ["0", _, "1"]), "{mapping:?}");
     true
+}
+
+#[test]
+fn isolated_openvpn_broad_route_preserves_proven_xfrm_destinations() {
+    use vpnt::netd::{
+        iproute::{Backend, IpRoute},
+        protocol::{Config, Dns, Route, TunName},
+    };
+    use vpnt::netlease::{LeaseClaim, LeaseKind, LeaseScope, RouteRange};
+
+    if !enter_namespace("isolated_openvpn_broad_route_preserves_proven_xfrm_destinations") {
+        return;
+    }
+    let generation = "0123456789abcdef0123456789abcdef";
+    ip(&["link", "set", "lo", "up"]);
+    ip(&["link", "add", "vpnti1", "type", "xfrm", "if_id", "1"]);
+    ip(&[
+        "link",
+        "set",
+        "vpnti1",
+        "alias",
+        &format!("vpnt:{generation}"),
+    ]);
+    ip(&["link", "set", "vpnti1", "up"]);
+    ip(&[
+        "addr",
+        "add",
+        "10.99.0.2/32",
+        "dev",
+        "vpnti1",
+        "noprefixroute",
+    ]);
+    ip(&[
+        "route",
+        "add",
+        "10.50.60.0/24",
+        "dev",
+        "vpnti1",
+        "proto",
+        "boot",
+        "scope",
+        "link",
+    ]);
+
+    let routes = [
+        RouteRange::new("10.50.60.0".parse().unwrap(), 24).unwrap(),
+        RouteRange::new("10.99.0.2".parse().unwrap(), 32).unwrap(),
+    ];
+    let partner = LeaseClaim {
+        name: generation.into(),
+        kind: LeaseKind::Ipsec,
+        scope: LeaseScope {
+            routes: routes.to_vec(),
+            ..LeaseScope::default()
+        },
+    };
+    let backend = IpRoute::with_paths(
+        "/usr/bin/ip".into(),
+        "/usr/bin/true".into(),
+        Duration::from_secs(2),
+    );
+    assert!(backend.proves_partner_routes(&partner, &routes).unwrap());
+    let name = TunName::parse("vpnt0").unwrap();
+    let config = Config {
+        name: name.clone(),
+        address: "10.200.0.2".parse().unwrap(),
+        prefix: 24,
+        mtu: 1500,
+        routes: vec![Route {
+            network: "10.0.0.0".parse().unwrap(),
+            prefix: 8,
+        }],
+        dns: Dns {
+            servers: vec![],
+            domains: vec![],
+        },
+        transport: None,
+    };
+    let lookup = |destination| -> serde_json::Value {
+        serde_json::from_slice(&ip(&["-j", "route", "get", destination]).stdout).unwrap()
+    };
+    backend.create_tun(&name, 0).unwrap();
+    backend.configure(&config).unwrap();
+    assert!(backend.proves_partner_routes(&partner, &routes).unwrap());
+    assert_eq!(lookup("10.50.60.8")[0]["dev"], "vpnti1");
+    assert_eq!(lookup("10.70.80.8")[0]["dev"], "vpnt0");
+    assert_eq!(lookup("10.99.0.2")[0]["type"], "local");
+
+    backend.delete_tun(&name).unwrap();
+    assert_eq!(lookup("10.50.60.8")[0]["dev"], "vpnti1");
+    backend.create_tun(&name, 0).unwrap();
+    backend.configure(&config).unwrap();
+    ip(&["link", "del", "vpnti1"]);
+    assert_eq!(lookup("10.50.60.8")[0]["dev"], "vpnt0");
+    assert!(!backend.proves_partner_routes(&partner, &routes).unwrap());
+    backend.delete_tun(&name).unwrap();
+}
+
+/// The premise the Fortinet nesting exception rests on, proved in an isolated
+/// namespace with the production writer: a helper TUN the daemon really created
+/// and configured shows in the kernel exactly in the row and the link shape the
+/// planning requires, and the kernel's own longest-prefix rule keeps a session's
+/// host route above that broad route. The control is the same superprefix over
+/// an interface no claim names, which carries no helper mark at all.
+#[test]
+fn isolated_helper_route_leaves_the_fortinet_host_route_on_top() {
+    use vpnt::netd::{
+        iproute::{Backend, IpRoute},
+        protocol::{Config, Dns, Route as Pushed, TunName},
+    };
+    if !enter_namespace("isolated_helper_route_leaves_the_fortinet_host_route_on_top") {
+        return;
+    }
+    ip(&["link", "set", "lo", "up"]);
+    let backend = IpRoute::with_paths(
+        "/usr/bin/ip".into(),
+        "/usr/bin/true".into(),
+        Duration::from_secs(2),
+    );
+    let name = TunName::parse("vpnt0").unwrap();
+    backend.create_tun(&name, 0).unwrap();
+    backend
+        .configure(&Config {
+            name: name.clone(),
+            address: "10.200.0.2".parse().unwrap(),
+            prefix: 24,
+            mtu: 1500,
+            routes: vec![Pushed {
+                network: "10.0.0.0".parse().unwrap(),
+                prefix: 8,
+            }],
+            dns: Dns {
+                servers: vec![],
+                domains: vec![],
+            },
+            transport: None,
+        })
+        .unwrap();
+    let rows = |args: &[&str]| -> Vec<serde_json::Value> {
+        serde_json::from_slice(&ip(args).stdout).expect("iproute2 JSON")
+    };
+    // Every field the planning reads off the row, as the kernel reports it for
+    // the route the helper's own writer added: direct, link scope, the protocol
+    // of the routes the writers add, in the main table, no source address that
+    // would tie it to one of the tunnel's own addresses.
+    let broad = rows(&["-j", "-d", "route", "show", "table", "main"])
+        .into_iter()
+        .find(|row| row["dst"] == "10.0.0.0/8")
+        .expect("the broad route the helper writer added");
+    assert_eq!(broad["dev"], "vpnt0");
+    assert_eq!(broad["type"], "unicast");
+    assert_eq!(broad["protocol"], "boot");
+    assert_eq!(broad["scope"], "link");
+    assert!(broad.get("gateway").is_none(), "{broad}");
+    assert!(broad.get("prefsrc").is_none(), "{broad}");
+    // And off the link the corroborated claim has to name: a tun the inventory
+    // reports under the helper mark, with the index the claim carries.
+    let tun = rows(&["-j", "-d", "link", "show"])
+        .into_iter()
+        .find(|link| link["ifname"] == "vpnt0")
+        .expect("the helper tun");
+    assert_eq!(tun["linkinfo"]["info_kind"], "tun");
+    assert_eq!(tun["ifalias"], "vpnt-helper");
+    assert!(
+        tun["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|flag| flag == "UP"),
+        "{tun}"
+    );
+    let ifindex = tun["ifindex"].as_u64().unwrap() as u32;
+    let reported = backend
+        .existing()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name.as_str() == "vpnt0")
+        .expect("the tun the inventory reports");
+    assert_eq!(reported.ifindex.get(), ifindex);
+    assert!(reported.is_tun && reported.owned, "{reported:?}");
+    // The session's own host route, installed the way the planning installs it,
+    // wins over the helper's broader route, and the rest of the broad
+    // destination keeps going through the helper tunnel.
+    ip(&["link", "add", "vpntd1", "type", "dummy"]);
+    ip(&["link", "set", "vpntd1", "up"]);
+    ip(&[
+        "route",
+        "add",
+        "10.20.5.5/32",
+        "dev",
+        "vpntd1",
+        "proto",
+        "boot",
+        "scope",
+        "link",
+    ]);
+    let lookup = |destination: &str| -> serde_json::Value {
+        serde_json::from_slice(&ip(&["-4", "-j", "route", "get", destination]).stdout).unwrap()
+    };
+    assert_eq!(lookup("10.20.5.5")[0]["dev"], "vpntd1");
+    assert_eq!(lookup("10.70.80.8")[0]["dev"], "vpnt0");
+    // Removing the session's own effect leaves the helper route standing: the
+    // address goes back to the broad route and the helper keeps its own path.
+    ip(&["route", "del", "10.20.5.5/32", "dev", "vpntd1"]);
+    assert_eq!(lookup("10.20.5.5")[0]["dev"], "vpnt0");
+    assert_eq!(lookup("10.200.0.2")[0]["type"], "local");
+    // Control: the same superprefix over an interface no claim names, which the
+    // inventory reports with neither the tun kind nor the helper mark.
+    ip(&["link", "add", "vpnt9", "type", "dummy"]);
+    ip(&["link", "set", "vpnt9", "up"]);
+    ip(&[
+        "route",
+        "add",
+        "11.0.0.0/8",
+        "dev",
+        "vpnt9",
+        "proto",
+        "boot",
+        "scope",
+        "link",
+    ]);
+    let foreign = backend
+        .existing()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name.as_str() == "vpnt9")
+        .expect("the interface no claim names");
+    assert!(!foreign.is_tun && !foreign.owned, "{foreign:?}");
+    backend.delete_tun(&name).unwrap();
 }
 
 /// An isolated positive control of the IPsec path per mark class: the same

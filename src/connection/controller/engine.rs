@@ -137,6 +137,18 @@ impl Slot<'_> {
             worker.signals.canceled.store(true, Ordering::Release);
         }
     }
+    /// Hold sibling launches during setup or cleanup. A scoped Linux
+    /// connection reports Verifying only after its daemon publishes the
+    /// claim. Connected and Unresponsive follow that same transition.
+    fn holds_launch(&self) -> bool {
+        self.worker.is_some()
+            && !matches!(
+                self.state,
+                ConnectionState::Verifying
+                    | ConnectionState::Connected
+                    | ConnectionState::Unresponsive
+            )
+    }
     fn worker_progress(&self) -> Option<Progress> {
         let worker = self.worker.as_ref()?;
         let mut latest = worker
@@ -267,6 +279,9 @@ pub(super) fn run_native<F: Factory>(
 struct RunOptions {
     timing: Timing,
     deadline: Deadline,
+    /// Serialize Linux setup across profiles until the pending network claim
+    /// is published or cleanup finishes.
+    queue_launches: bool,
     #[cfg(target_os = "macos")]
     sign_replies: Option<Arc<RemoteSigners>>,
     #[cfg(test)]
@@ -278,6 +293,9 @@ impl RunOptions {
         Self {
             timing,
             deadline: Deadline::process(Arc::new(ExitRequested::new(worker::CLEANUP_BUDGET))),
+            // `engine::run` is the Linux helper's entry (`run_linux`); the
+            // native entry owns its own initialization.
+            queue_launches: cfg!(not(target_os = "macos")),
             #[cfg(target_os = "macos")]
             sign_replies: None,
             #[cfg(test)]
@@ -297,6 +315,7 @@ fn run_with_exit<F: Factory>(
     let RunOptions {
         timing,
         deadline,
+        queue_launches,
         #[cfg(target_os = "macos")]
         sign_replies,
         #[cfg(test)]
@@ -427,6 +446,9 @@ fn run_with_exit<F: Factory>(
                     scope.spawn(move || watch(deadline, returned, || factory.unjournaled()));
                 }
             }
+            // Use the states from the previous pass. This pass can start at
+            // most one worker even when several slots have queued requests.
+            let mut holding = queue_launches && slots.values().any(Slot::holds_launch);
             for slot in slots.values_mut() {
                 if !closing && let Some(progress) = slot.worker_progress() {
                     slot.state = progress.state;
@@ -500,6 +522,12 @@ fn run_with_exit<F: Factory>(
                         // The app admits signing only after it sees this
                         // acknowledgement. A signer sends directly to output.
                         continue;
+                    }
+                    if holding {
+                        continue;
+                    }
+                    if queue_launches {
+                        holding = true;
                     }
                     launch(scope, &factory, uid, slot, timing, exit);
                 }

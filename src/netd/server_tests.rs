@@ -1,6 +1,8 @@
 use super::*;
-use crate::netd::iproute::Existing;
+use crate::netd::iproute::{Egress, Existing};
 use crate::netd::protocol::{Config, decode_response};
+use crate::netlease::{LeaseKind, LeaseScope, LeaseState, RouteRange};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 type Pause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
@@ -22,11 +24,28 @@ pub(in crate::netd) struct Fake {
     conflict: AtomicBool,
     fail_create: AtomicBool,
     fail_configure: AtomicBool,
+    egress_dev: Mutex<Option<String>>,
+    egress_via: Mutex<Option<Ipv4Addr>>,
+    egress_src: Mutex<Option<Ipv4Addr>>,
+    fail_egress: AtomicBool,
+    break_egress_after_configure: AtomicBool,
+    partner_proof_budget: AtomicUsize,
+    partner_proofs: Mutex<Vec<Vec<RouteRange>>>,
+    owned_ifindex: Mutex<HashMap<TunName, NonZeroU32>>,
     pause_create: Mutex<Option<Pause>>,
     pause_inventory: Mutex<Option<Pause>>,
     pause_delete: Mutex<Option<Pause>>,
 }
 impl Backend for Arc<Fake> {
+    fn proves_partner_routes(
+        &self,
+        _partner: &LeaseClaim,
+        routes: &[RouteRange],
+    ) -> io::Result<bool> {
+        let mut proofs = self.partner_proofs.lock().unwrap();
+        proofs.push(routes.to_vec());
+        Ok(proofs.len() <= self.partner_proof_budget.load(Ordering::SeqCst))
+    }
     fn create_tun(&self, name: &TunName, owner: u32) -> io::Result<()> {
         self.events
             .lock()
@@ -109,12 +128,13 @@ impl Backend for Arc<Fake> {
         }
         let owned = self.names.lock().unwrap().clone();
         let foreign = self.foreign.lock().unwrap().clone();
+        let overrides = self.owned_ifindex.lock().unwrap().clone();
         Ok(owned
             .into_iter()
             .map(|name| Existing {
+                ifindex: overrides.get(&name).copied().unwrap_or(NonZeroU32::MIN),
                 name,
                 owned: true,
-                ifindex: NonZeroU32::MIN,
                 is_tun: true,
             })
             .chain(foreign.into_iter().map(|name| Existing {
@@ -136,6 +156,56 @@ impl Backend for Arc<Fake> {
                     }),
             )
             .collect())
+    }
+    fn transport_egress(&self, destination: Ipv4Addr) -> io::Result<Option<Egress>> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("egress {destination}"));
+        if self.fail_egress.load(Ordering::SeqCst) {
+            return Err(io::Error::other("egress lookup failed"));
+        }
+        let configured = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.starts_with("configure"));
+        if self.break_egress_after_configure.load(Ordering::SeqCst) && configured {
+            return Ok(None);
+        }
+        let via = *self.egress_via.lock().unwrap();
+        let src = *self.egress_src.lock().unwrap();
+        Ok(self
+            .egress_dev
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|dev| Egress { dev, via, src }))
+    }
+}
+impl Fake {
+    fn set_egress(&self, dev: &str, via: Option<&str>) {
+        *self.egress_dev.lock().unwrap() = Some(dev.to_string());
+        *self.egress_via.lock().unwrap() = via.map(|via| via.parse().unwrap());
+    }
+    fn set_egress_src(&self, src: &str) {
+        *self.egress_src.lock().unwrap() = Some(src.parse().unwrap());
+    }
+    fn set_owned_ifindex(&self, name: &str, ifindex: NonZeroU32) {
+        self.owned_ifindex
+            .lock()
+            .unwrap()
+            .insert(TunName::parse(name).unwrap(), ifindex);
+    }
+    fn configure_events(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.starts_with("configure"))
+            .cloned()
+            .collect()
     }
 }
 
@@ -176,6 +246,14 @@ impl Fixture {
         self.server
             .network_lock(self.server.lock_deadline())
             .unwrap()
+    }
+    fn leases(&self) -> LeaseState {
+        self.network_lock().lease_state().unwrap()
+    }
+    fn publish_partner(&self, key: &str, kind: LeaseKind, scope: &LeaseScope) {
+        let lock = self.network_lock();
+        lock.register(key).unwrap();
+        lock.publish(key, kind, scope).unwrap();
     }
     pub(in crate::netd) fn accept(&self, uid: u32) -> Option<thread::JoinHandle<()>> {
         self.server
@@ -220,6 +298,13 @@ fn assert_waiting(wire: &mut Wire) {
 fn hello(wire: &mut Wire) {
     assert!(matches!(exchange(wire, HELLO), Response::Version(1)));
 }
+/// Negotiate version two: only such a session may carry scope metadata.
+fn hello_v2(wire: &mut Wire) {
+    assert!(matches!(
+        exchange(wire, "{\"op\":\"hello\",\"version\":2}\n"),
+        Response::Version(2)
+    ));
+}
 fn open(wire: &mut Wire, expected: &str) {
     let Response::Opened(name) = exchange(wire, OPEN) else {
         panic!("expected opened")
@@ -231,13 +316,96 @@ pub(in crate::netd) fn configure(name: &str) -> String {
         "{{\"op\":\"configure\",\"ifname\":\"{name}\",\"address\":\"10.1.2.3\",\"prefix\":24,\"routes\":[],\"dns\":{{\"servers\":[],\"domains\":[]}}}}\n"
     )
 }
+fn configure_extended(name: &str, transport: &str) -> String {
+    format!(
+        "{{\"op\":\"configure\",\"ifname\":\"{name}\",\"address\":\"10.1.2.3\",\"prefix\":24,\"routes\":[],\"dns\":{{\"servers\":[],\"domains\":[]}},\"transport\":\"{transport}\"}}\n"
+    )
+}
+#[test]
+fn hello_echoes_exactly_the_accepted_version() {
+    for (offer, echo) in [
+        (
+            "{\"op\":\"hello\",\"version\":1}\n",
+            "{\"ok\":true,\"version\":1}\n",
+        ),
+        (
+            "{\"op\":\"hello\",\"version\":2}\n",
+            "{\"ok\":true,\"version\":2}\n",
+        ),
+    ] {
+        let f = Fixture::new(HELLO_TIMEOUT);
+        let (mut wire, thread) = f.connection(1000);
+        wire.get_mut().write_all(offer.as_bytes()).unwrap();
+        // The reply names exactly the version the session may use.
+        assert_eq!(read_line(&mut wire).unwrap(), echo.as_bytes());
+        drop(wire);
+        thread.unwrap().join().unwrap();
+    }
+}
+#[test]
+fn legacy_version_refuses_scope_metadata_before_effects() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, thread) = f.connection(1000);
+    hello(&mut wire);
+    open(&mut wire, "vpnt0");
+    // A session on the legacy version never carries scope metadata: the
+    // field belongs to version two's schema, so it is refused with the
+    // same pre-effect shape answer the old parser gave, and no configure
+    // ever reaches the backend.
+    assert!(matches!(
+        exchange(&mut wire, &configure_extended("vpnt0", "203.0.113.7")),
+        Response::Error(ErrorCode::BadRequest)
+    ));
+    assert_eq!(*f.fake.events.lock().unwrap(), ["create vpnt0 1000"]);
+    // The refusal is a schema answer, not a session end: the same session
+    // still delivers the legacy shape it negotiated.
+    assert!(matches!(
+        exchange(&mut wire, &configure("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(
+        *f.fake.events.lock().unwrap(),
+        ["create vpnt0 1000", "configure vpnt0"]
+    );
+    drop(wire);
+    thread.unwrap().join().unwrap();
+}
+#[test]
+fn version_two_session_carries_scope_metadata_without_extra_license() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, thread) = f.connection(1000);
+    assert!(matches!(
+        exchange(&mut wire, "{\"op\":\"hello\",\"version\":2}\n"),
+        Response::Version(2)
+    ));
+    open(&mut wire, "vpnt0");
+    assert!(matches!(
+        exchange(&mut wire, &configure_extended("vpnt0", "203.0.113.7")),
+        Response::Ok
+    ));
+    // The integrated helper reads the (read-only) transport egress proof
+    // before writing, so the lookup appears ahead of the configure.
+    assert_eq!(
+        *f.fake.events.lock().unwrap(),
+        ["create vpnt0 1000", "egress 203.0.113.7", "configure vpnt0"]
+    );
+    // The accepted version only authorizes its schema: ownership checks
+    // stay exactly as strict.
+    assert!(matches!(
+        exchange(&mut wire, &configure("vpnt1")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    drop(wire);
+    thread.unwrap().join().unwrap();
+}
 #[test]
 fn hello_is_mandatory_and_version_checked() {
     let f = Fixture::new(HELLO_TIMEOUT);
     for (request, code) in [
         (OPEN, ErrorCode::BadRequest),
         (
-            "{\"op\":\"hello\",\"version\":2}\n",
+            // Outside the accepted range 1..=2.
+            "{\"op\":\"hello\",\"version\":3}\n",
             ErrorCode::UnsupportedVersion,
         ),
     ] {
@@ -663,9 +831,11 @@ fn failed_alias_and_rollback(f: &Fixture, ifindex: NonZeroU32) -> TunName {
     worker.unwrap().join().unwrap();
     let name = TunName::parse("vpnt0").unwrap();
     assert!(f.server.reserved.lock().unwrap().contains(&name));
-    assert!(
-        matches!(f.server.pending.lock().unwrap().get(&name), Some(CleanupProof::Created { ifindex: actual }) if *actual == ifindex)
-    );
+    assert!(matches!(
+        f.server.pending.lock().unwrap().get(&name),
+        Some(PendingCleanup { proof: CleanupProof::Created { ifindex: actual }, .. })
+            if *actual == ifindex
+    ));
     name
 }
 
@@ -992,9 +1162,14 @@ fn creation_during_tunnel_admission_wait_blocks_registration() {
         assert!(admitted.recv_timeout(Duration::from_secs(1)).unwrap());
     });
     assert!(matches!(response(&mut wire), Response::Opened(name) if name.as_str() == "vpnt0"));
-    assert!(!f.network_lock().tunnels_present().unwrap());
+    // The opened tunnel carries its own seeded protective marker; the blocked
+    // contender never landed its generation marker.
+    let state = f.leases();
+    assert_eq!(state.pending, ["vpnt0"]);
+    assert!(state.ready.is_empty() && state.malformed.is_empty());
     drop(wire);
     worker.unwrap().join().unwrap();
+    assert_eq!(f.leases(), LeaseState::default());
 }
 
 #[test]
@@ -1341,7 +1516,13 @@ fn inline_retry_stops_before_deleting_after_its_own_budget() {
         ]
     );
     assert!(pending.iter().all(|name| {
-        matches!(retained.get(name), Some(CleanupProof::Marked)) && names.contains(name)
+        matches!(
+            retained.get(name),
+            Some(PendingCleanup {
+                proof: CleanupProof::Marked,
+                ..
+            })
+        ) && names.contains(name)
     }));
     assert!(f.server.pending.lock().unwrap().is_empty());
     assert!(f.fake.names.lock().unwrap().is_empty());
@@ -1355,4 +1536,1431 @@ fn cleanup_retry_delays_increase_and_then_stay_at_five_seconds() {
         delays,
         [250, 500, 1000, 2000, 5000, 5000, 5000].map(Duration::from_millis)
     );
+}
+
+// --- scoped coexistence (VPT-56 netd wiring) --------------------------------
+
+fn range(address: &str, prefix: u8) -> RouteRange {
+    RouteRange::new(address.parse().unwrap(), prefix).unwrap()
+}
+fn sorted(mut routes: Vec<RouteRange>) -> Vec<RouteRange> {
+    routes.sort();
+    routes
+}
+fn partner(
+    routes: Vec<RouteRange>,
+    gateways: &[&str],
+    domains: &[&str],
+    default_dns: bool,
+) -> LeaseScope {
+    LeaseScope {
+        routes,
+        gateways: gateways.iter().map(|g| g.parse().unwrap()).collect(),
+        dns_domains: domains.iter().map(|d| (*d).to_string()).collect(),
+        default_dns,
+        tun_ifindex: None,
+    }
+}
+fn published_scope(
+    routes: Vec<RouteRange>,
+    gateway: &str,
+    domains: &[&str],
+    default_dns: bool,
+) -> LeaseScope {
+    LeaseScope {
+        tun_ifindex: Some(1),
+        ..partner(routes, std::slice::from_ref(&gateway), domains, default_dns)
+    }
+}
+fn scoped_configure(
+    name: &str,
+    routes: serde_json::Value,
+    dns: serde_json::Value,
+    transport: Option<&str>,
+) -> String {
+    let mut request = serde_json::json!({
+        "op": "configure",
+        "ifname": name,
+        "address": "10.1.2.3",
+        "prefix": 24,
+        "routes": routes,
+        "dns": dns,
+    });
+    if let Some(transport) = transport {
+        request["transport"] = serde_json::Value::String(transport.to_string());
+    }
+    format!("{request}\n")
+}
+fn our_dns() -> serde_json::Value {
+    serde_json::json!({"servers":["10.200.0.1"],"domains":["vpn.example"]})
+}
+fn our_routes() -> serde_json::Value {
+    serde_json::json!([{"network":"10.20.0.0","prefix":16}])
+}
+fn our_configure(name: &str, transport: Option<&str>) -> String {
+    scoped_configure(name, our_routes(), our_dns(), transport)
+}
+fn our_published_scope() -> LeaseScope {
+    // Physical facts and the resolver are protected as endpoints. The scope
+    // carries only pushed and connected networks as ranges.
+    LeaseScope {
+        routes: sorted(vec![range("10.1.2.0", 24), range("10.20.0.0", 16)]),
+        gateways: vec![
+            "10.200.0.1".parse().unwrap(),
+            "192.0.2.1".parse().unwrap(),
+            "198.51.100.7".parse().unwrap(),
+        ],
+        dns_domains: vec!["vpn.example".to_string()],
+        default_dns: false,
+        tun_ifindex: Some(1),
+    }
+}
+fn standard_partner() -> LeaseScope {
+    partner(
+        vec![range("10.30.0.0", 16)],
+        &["192.0.2.1"],
+        &["corp.example"],
+        false,
+    )
+}
+fn close_tun(name: &str) -> String {
+    format!("{{\"op\":\"close_tun\",\"ifname\":\"{name}\"}}\n")
+}
+
+#[test]
+fn configure_alone_publishes_the_verified_scope_and_close_withdraws_it() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    // OpenTun seeded a protective marker before the (inert) TUN creation.
+    let state = f.leases();
+    assert_eq!(state.pending, ["vpnt0"]);
+    assert!(state.ready.is_empty() && state.malformed.is_empty());
+
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    let state = f.leases();
+    assert!(state.pending.is_empty() && state.malformed.is_empty());
+    let claim = state
+        .ready
+        .iter()
+        .find(|claim| claim.name == "vpnt0")
+        .expect("published claim");
+    assert_eq!(claim.kind, LeaseKind::Openvpn);
+    assert_eq!(claim.scope, our_published_scope());
+    assert_eq!(f.fake.configure_events(), ["configure vpnt0"]);
+
+    assert!(matches!(
+        exchange(&mut wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(f.leases(), LeaseState::default());
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn configure_alone_without_transport_keeps_the_protective_pending_marker() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello(&mut wire);
+    open(&mut wire, "vpnt0");
+    // The old wire shape (no transport metadata) keeps working unchanged,
+    // but nothing is proven, so the claim stays pending and blocking.
+    assert!(matches!(
+        exchange(&mut wire, &configure("vpnt0")),
+        Response::Ok
+    ));
+    let state = f.leases();
+    assert_eq!(state.pending, ["vpnt0"]);
+    assert!(state.ready.is_empty());
+    assert!(
+        !f.fake
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.starts_with("egress"))
+    );
+    drop(wire);
+    worker.unwrap().join().unwrap();
+    assert_eq!(f.leases(), LeaseState::default());
+}
+
+#[test]
+fn open_and_configure_share_verified_partner_scopes() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let ipsec = standard_partner();
+    let fortinet = partner(vec![range("172.16.0.0", 12)], &["192.0.2.1"], &[], false);
+    f.publish_partner("gen-f", LeaseKind::Fortinet, &fortinet);
+    f.publish_partner("gen-i", LeaseKind::Ipsec, &ipsec);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    // Established disjoint partner scopes permit the (effect-free) open.
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    let state = f.leases();
+    let names: Vec<_> = state
+        .ready
+        .iter()
+        .map(|claim| claim.name.as_str())
+        .collect();
+    assert_eq!(names, ["gen-f", "gen-i", "vpnt0"]);
+    assert!(state.pending.is_empty() && state.malformed.is_empty());
+    // Closing withdraws only the owned link's lease.
+    assert!(matches!(
+        exchange(&mut wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    let state = f.leases();
+    assert_eq!(state.ready[0].scope, fortinet);
+    assert_eq!(state.ready[1].scope, ipsec);
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_broad_openvpn_route_requires_narrower_partner_routes_before_and_after_configure() {
+    let vip = range("10.99.0.2", 32);
+    let narrow = range("10.50.60.0", 24);
+    for budget in [0, 2, 4] {
+        let f = Fixture::new(HELLO_TIMEOUT);
+        f.fake.partner_proof_budget.store(budget, Ordering::SeqCst);
+        f.fake.set_egress("eth0", Some("192.0.2.1"));
+        let ipsec = partner(vec![vip], &["192.0.2.1"], &[], false);
+        let fortinet = partner(vec![vip, narrow], &["192.0.2.1"], &["corp.example"], false);
+        f.publish_partner("gen-f", LeaseKind::Fortinet, &fortinet);
+        f.publish_partner("gen-i", LeaseKind::Ipsec, &ipsec);
+        let (mut wire, worker) = f.connection(1000);
+        hello_v2(&mut wire);
+        open(&mut wire, "vpnt0");
+        let response = exchange(
+            &mut wire,
+            &scoped_configure(
+                "vpnt0",
+                serde_json::json!([{"network": "10.0.0.0", "prefix": 8}]),
+                our_dns(),
+                Some("198.51.100.7"),
+            ),
+        );
+        match budget {
+            0 => {
+                assert!(matches!(
+                    response,
+                    Response::Error(ErrorCode::RouteConflict)
+                ));
+                assert!(f.fake.configure_events().is_empty());
+            }
+            2 => {
+                assert!(matches!(response, Response::Error(ErrorCode::Backend)));
+                assert_eq!(f.fake.configure_events(), ["configure vpnt0"]);
+                assert!(
+                    !f.leases()
+                        .ready
+                        .iter()
+                        .any(|claim| claim.kind == LeaseKind::Openvpn)
+                );
+            }
+            _ => {
+                assert!(matches!(response, Response::Ok));
+                assert_eq!(f.fake.configure_events(), ["configure vpnt0"]);
+                assert!(
+                    f.leases()
+                        .ready
+                        .iter()
+                        .any(|claim| claim.kind == LeaseKind::Openvpn
+                            && claim.scope.routes.contains(&range("10.0.0.0", 8)))
+                );
+                assert!(matches!(
+                    exchange(&mut wire, &close_tun("vpnt0")),
+                    Response::Ok
+                ));
+                let proofs = f.fake.partner_proofs.lock().unwrap();
+                assert_eq!(
+                    proofs.as_slice(),
+                    [vec![narrow, vip], vec![vip], vec![narrow, vip], vec![vip]]
+                );
+            }
+        }
+        drop(wire);
+        worker.unwrap().join().unwrap();
+        let state = f.leases();
+        assert_eq!(
+            state.ready,
+            [
+                LeaseClaim {
+                    name: "gen-f".into(),
+                    kind: LeaseKind::Fortinet,
+                    scope: LeaseScope {
+                        routes: sorted(fortinet.routes),
+                        ..fortinet
+                    }
+                },
+                LeaseClaim {
+                    name: "gen-i".into(),
+                    kind: LeaseKind::Ipsec,
+                    scope: ipsec
+                },
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_pushed_copy_of_the_openvpn_connected_range_still_conflicts() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    f.fake.partner_proof_budget.store(2, Ordering::SeqCst);
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    let fortinet = partner(vec![range("10.1.2.128", 25)], &["192.0.2.1"], &[], false);
+    f.publish_partner("gen-f", LeaseKind::Fortinet, &fortinet);
+
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    let response = exchange(
+        &mut wire,
+        &scoped_configure(
+            "vpnt0",
+            serde_json::json!([{"network": "10.1.2.0", "prefix": 24}]),
+            our_dns(),
+            Some("198.51.100.7"),
+        ),
+    );
+
+    assert!(matches!(
+        response,
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+    assert!(f.fake.partner_proofs.lock().unwrap().is_empty());
+    assert!(f.fake.configure_events().is_empty());
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn narrower_partner_routes_never_excuse_connected_transport_or_dns_conflicts() {
+    let wire = scoped_configure(
+        "vpnt0",
+        serde_json::json!([{"network": "10.0.0.0", "prefix": 8}]),
+        our_dns(),
+        Some("198.51.100.7"),
+    );
+    let Request::Configure(config) = parse_request(wire.as_bytes()).unwrap() else {
+        panic!()
+    };
+    let config = config.validate().unwrap();
+    let candidate =
+        scope_from(&config, &["198.51.100.7".parse().unwrap()], NonZeroU32::MIN).unwrap();
+    let mut claim = LeaseClaim {
+        name: "gen-f".into(),
+        kind: LeaseKind::Fortinet,
+        scope: partner(
+            vec![range("10.50.60.0", 24)],
+            &["192.0.2.1"],
+            &["corp.example"],
+            false,
+        ),
+    };
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_some());
+    claim.scope.routes.push(range("10.1.2.7", 32));
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_none());
+    claim.scope.routes.pop();
+    claim.scope.gateways.push("10.50.60.1".parse().unwrap());
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_none());
+    claim.scope.gateways.pop();
+    claim.scope.dns_domains.push("example".into());
+    assert!(preserved_partner_routes(&config, &candidate, &claim).is_none());
+}
+
+#[test]
+fn sharing_without_transport_proof_refuses_and_writes_nothing() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let ipsec = standard_partner();
+    f.publish_partner("gen-i", LeaseKind::Ipsec, &ipsec);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+
+    // (a) configure without transport metadata: nothing can be proven.
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", None)),
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+    // (b) transport present, kernel proves no usable egress.
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+    assert!(
+        f.fake
+            .events
+            .lock()
+            .unwrap()
+            .contains(&"egress 198.51.100.7".to_string())
+    );
+    // (c) lookup itself failed: never treated as proof.
+    f.fake.fail_egress.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+
+    assert!(f.fake.configure_events().is_empty());
+    let state = f.leases();
+    assert_eq!(
+        state.pending,
+        ["vpnt0"],
+        "refusal must not suspend or publish"
+    );
+    assert_eq!(state.ready[0].scope, ipsec);
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn scope_conflicts_refuse_before_backend_writes() {
+    struct Case {
+        name: &'static str,
+        partner: LeaseScope,
+        routes: serde_json::Value,
+        dns: serde_json::Value,
+        egress_dev: &'static str,
+        egress_via: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "route-overlap",
+            partner: partner(
+                vec![range("10.30.0.0", 16)],
+                &["192.0.2.1"],
+                &["corp.example"],
+                false,
+            ),
+            routes: serde_json::json!([{"network":"10.30.0.0","prefix":16}]),
+            dns: our_dns(),
+            egress_dev: "eth0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "route-captures-partner-gateway",
+            partner: standard_partner(),
+            routes: serde_json::json!([{"network":"192.0.2.0","prefix":24}]),
+            dns: our_dns(),
+            egress_dev: "eth0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "partner-route-captures-our-egress-gateway",
+            partner: partner(
+                vec![range("192.0.2.0", 24)],
+                &["203.0.113.1"],
+                &["corp.example"],
+                false,
+            ),
+            routes: our_routes(),
+            dns: our_dns(),
+            egress_dev: "eth0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "partner-route-captures-our-resolver",
+            partner: partner(
+                vec![range("10.200.0.0", 24)],
+                &["203.0.113.1"],
+                &["corp.example"],
+                false,
+            ),
+            routes: our_routes(),
+            dns: our_dns(),
+            egress_dev: "eth0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "dns-suffix-collision",
+            partner: partner(
+                vec![range("10.30.0.0", 16)],
+                &["192.0.2.1"],
+                &["example"],
+                false,
+            ),
+            routes: our_routes(),
+            dns: our_dns(),
+            egress_dev: "eth0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "our-global-dns-against-partner-dns",
+            partner: standard_partner(),
+            routes: our_routes(),
+            dns: serde_json::json!({"servers":["10.200.0.1"],"domains":[]}),
+            egress_dev: "eth0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "partner-global-dns-against-our-dns",
+            partner: partner(vec![range("10.30.0.0", 16)], &["192.0.2.1"], &[], true),
+            routes: our_routes(),
+            dns: our_dns(),
+            egress_dev: "eth0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "transport-egress-through-own-tun",
+            partner: standard_partner(),
+            routes: our_routes(),
+            dns: our_dns(),
+            egress_dev: "vpnt0",
+            egress_via: Some("192.0.2.1"),
+        },
+        Case {
+            name: "transport-egress-loopback-gateway",
+            partner: standard_partner(),
+            routes: our_routes(),
+            dns: our_dns(),
+            egress_dev: "eth0",
+            egress_via: Some("127.0.0.1"),
+        },
+    ];
+    for case in cases {
+        let f = Fixture::new(HELLO_TIMEOUT);
+        f.publish_partner("gen-i", LeaseKind::Ipsec, &case.partner);
+        let (mut wire, worker) = f.connection(1000);
+        hello_v2(&mut wire);
+        open(&mut wire, "vpnt0");
+        f.fake.set_egress(case.egress_dev, case.egress_via);
+        let response = exchange(
+            &mut wire,
+            &scoped_configure("vpnt0", case.routes, case.dns, Some("198.51.100.7")),
+        );
+        assert!(
+            matches!(response, Response::Error(ErrorCode::RouteConflict)),
+            "{}: {response:?}",
+            case.name
+        );
+        assert!(
+            f.fake.configure_events().is_empty(),
+            "{}: refused scope check must not reach the backend",
+            case.name
+        );
+        let state = f.leases();
+        assert_eq!(state.pending, ["vpnt0"], "{}", case.name);
+        assert_eq!(state.ready[0].scope, case.partner, "{}", case.name);
+        drop(wire);
+        worker.unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn preflight_refusal_preserves_the_ready_claim_and_failed_configure_suspends_it() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    f.publish_partner("gen-i", LeaseKind::Ipsec, &standard_partner());
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    assert_eq!(
+        f.leases()
+            .ready
+            .iter()
+            .find(|claim| claim.name == "vpnt0")
+            .expect("ready claim")
+            .scope,
+        our_published_scope()
+    );
+
+    // Preflight refusal: the previously published scope stays ready.
+    let capture = scoped_configure(
+        "vpnt0",
+        serde_json::json!([{"network":"192.0.2.0","prefix":24}]),
+        our_dns(),
+        Some("198.51.100.7"),
+    );
+    assert!(matches!(
+        exchange(&mut wire, &capture),
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+    assert_eq!(
+        f.leases()
+            .ready
+            .iter()
+            .find(|claim| claim.name == "vpnt0")
+            .expect("claim survived the preflight refusal")
+            .scope,
+        our_published_scope()
+    );
+
+    // A backend failure after the suspend leaves the pending blocker.
+    f.fake.fail_configure.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::Backend)
+    ));
+    let state = f.leases();
+    assert_eq!(state.pending, ["vpnt0"]);
+    assert!(!state.ready.iter().any(|claim| claim.name == "vpnt0"));
+
+    // A later successful configure publishes the actual scope again.
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    assert_eq!(
+        f.leases()
+            .ready
+            .iter()
+            .find(|claim| claim.name == "vpnt0")
+            .expect("republished claim")
+            .scope,
+        our_published_scope()
+    );
+    drop(wire);
+    worker.unwrap().join().unwrap();
+    assert_eq!(f.leases().ready.len(), 1);
+}
+
+#[test]
+fn disconnect_withdraws_only_the_helper_owned_leases() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let ipsec = standard_partner();
+    f.publish_partner("gen-i", LeaseKind::Ipsec, &ipsec);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    open(&mut wire, "vpnt1");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt1", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    drop(wire);
+    worker.unwrap().join().unwrap();
+    let state = f.leases();
+    assert_eq!(state.ready.len(), 1, "only the partner scope survives");
+    assert_eq!(state.ready[0].name, "gen-i");
+    assert_eq!(state.ready[0].scope, ipsec);
+    assert!(state.pending.is_empty() && state.malformed.is_empty());
+}
+
+#[test]
+fn configure_refuses_a_substituted_ifindex_before_any_write() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+
+    // The link behind the name was replaced (different ifindex) while a
+    // ready claim named the old one. That identity mismatch is a known
+    // conflict: Configure refuses before any lock-driven write, and the
+    // refusal does not suspend or otherwise damage the previous claim.
+    f.fake
+        .set_owned_ifindex("vpnt0", NonZeroU32::new(7).unwrap());
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+    let state = f.leases();
+    assert_eq!(
+        state
+            .ready
+            .iter()
+            .find(|claim| claim.name == "vpnt0")
+            .expect("the pre-write refusal left the prior claim intact")
+            .scope,
+        our_published_scope()
+    );
+    assert!(state.pending.is_empty());
+    assert_eq!(f.fake.configure_events(), ["configure vpnt0"]);
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn startup_sweep_withdraws_only_proven_stale_helper_markers() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let ipsec = standard_partner();
+    {
+        let lock = f.network_lock();
+        lock.register("gen-p").unwrap();
+        lock.register("gen-i").unwrap();
+        lock.publish("gen-i", LeaseKind::Ipsec, &ipsec).unwrap();
+        lock.register("vpnt8").unwrap();
+        lock.register("vpnt6").unwrap();
+        lock.publish(
+            "vpnt6",
+            LeaseKind::Openvpn,
+            &published_scope(vec![range("10.44.0.0", 16)], "192.0.2.1", &[], false),
+        )
+        .unwrap();
+    }
+    let registry = f.path.parent().unwrap().join("tunnel-leases");
+    fs::write(registry.join("vpnt5"), "junk").unwrap();
+    fs::set_permissions(registry.join("vpnt5"), fs::Permissions::from_mode(0o600)).unwrap();
+    let live = TunName::parse("vpnt1").unwrap();
+    {
+        let lock = f.network_lock();
+        f.fake.create_tun(&live, 1000).unwrap();
+        lock.register("vpnt1").unwrap();
+        lock.publish(
+            "vpnt1",
+            LeaseKind::Openvpn,
+            &published_scope(vec![range("10.40.0.0", 16)], "192.0.2.1", &[], false),
+        )
+        .unwrap();
+    }
+
+    f.server.startup().unwrap();
+
+    let state = f.leases();
+    assert_eq!(
+        state.pending,
+        ["gen-p"],
+        "tunneld legacy markers are preserved"
+    );
+    assert_eq!(state.ready.len(), 1);
+    assert_eq!(state.ready[0].name, "gen-i");
+    assert_eq!(state.ready[0].scope, ipsec);
+    assert!(state.malformed.is_empty());
+    assert!(
+        !f.fake.names.lock().unwrap().contains(&live),
+        "the marked link must still be deleted by startup cleanup"
+    );
+}
+
+#[test]
+fn startup_keeps_a_claim_whose_link_cleanup_was_not_proven() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let name = TunName::parse("vpnt0").unwrap();
+    {
+        let lock = f.network_lock();
+        f.fake.create_tun(&name, 1000).unwrap();
+        lock.register("vpnt0").unwrap();
+        lock.publish(
+            "vpnt0",
+            LeaseKind::Openvpn,
+            &published_scope(vec![range("10.40.0.0", 16)], "192.0.2.1", &[], false),
+        )
+        .unwrap();
+    }
+    f.fake.fail_delete.store(true, Ordering::SeqCst);
+    f.server.startup().unwrap();
+    let state = f.leases();
+    assert!(
+        state
+            .ready
+            .iter()
+            .any(|claim| claim.name == "vpnt0" && claim.kind == LeaseKind::Openvpn),
+        "uncertain ownership keeps the claim: {state:?}"
+    );
+}
+
+#[test]
+fn open_refuses_unproven_openvpn_generations() {
+    for case in ["pending", "ready", "malformed"] {
+        let f = Fixture::new(HELLO_TIMEOUT);
+        match case {
+            "pending" => {
+                f.network_lock().register("vpnt8").unwrap();
+            }
+            "ready" => f.publish_partner(
+                "vpnt9",
+                LeaseKind::Openvpn,
+                &published_scope(vec![range("10.50.0.0", 16)], "192.0.2.1", &[], false),
+            ),
+            _ => {
+                let registry = f.path.parent().unwrap().join("tunnel-leases");
+                DirBuilder::new().mode(0o700).create(&registry).unwrap();
+                fs::write(registry.join("vpnt5"), "junk").unwrap();
+                fs::set_permissions(registry.join("vpnt5"), fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+        }
+        let (mut wire, worker) = f.connection(1000);
+        hello(&mut wire);
+        assert!(
+            matches!(
+                exchange(&mut wire, OPEN),
+                Response::Error(ErrorCode::RouteConflict)
+            ),
+            "{case}"
+        );
+        assert!(f.fake.events.lock().unwrap().is_empty(), "{case}");
+        drop(wire);
+        worker.unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn open_rolls_the_seeded_marker_back_when_create_fails() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello(&mut wire);
+    f.fake.fail_create.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        exchange(&mut wire, OPEN),
+        Response::Error(ErrorCode::Backend)
+    ));
+    assert_eq!(f.leases(), LeaseState::default());
+    // The name and marker are fully released for the retry.
+    open(&mut wire, "vpnt0");
+    assert_eq!(f.leases().pending, ["vpnt0"]);
+    drop(wire);
+    worker.unwrap().join().unwrap();
+    assert_eq!(f.leases(), LeaseState::default());
+}
+
+#[test]
+fn shared_physical_endpoint_and_gateways_are_not_a_route_overlap() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    // The sibling reaches the same physical server: our endpoint and gateway
+    // appear in its gateway list. Gateways are physical facts and are never
+    // compared against each other across claims.
+    // Gateways are stored normalized (sorted), like the claim read back.
+    let shared = partner(
+        vec![range("10.30.0.0", 16)],
+        &["192.0.2.1", "198.51.100.7"],
+        &["corp.example"],
+        false,
+    );
+    f.publish_partner("gen-i", LeaseKind::Ipsec, &shared);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    let state = f.leases();
+    let names: Vec<_> = state
+        .ready
+        .iter()
+        .map(|claim| claim.name.as_str())
+        .collect();
+    assert_eq!(names, ["gen-i", "vpnt0"]);
+    assert_eq!(
+        state
+            .ready
+            .iter()
+            .find(|claim| claim.name == "vpnt0")
+            .expect("published claim")
+            .scope,
+        our_published_scope()
+    );
+    assert_eq!(
+        state
+            .ready
+            .iter()
+            .find(|claim| claim.name == "gen-i")
+            .expect("partner claim")
+            .scope,
+        shared
+    );
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn candidate_capturing_its_own_physical_facts_refuses_coexistence() {
+    // Routes that capture the tunnel's own server endpoint, preferred
+    // source, or connected range over its own gateway would blackhole the
+    // transport. That candidate is never offered for coexistence. The
+    // partner below cannot catch these cases itself: its routes and
+    // gateways are disjoint from every captured fact.
+    let detached = || {
+        partner(
+            vec![range("10.30.0.0", 16)],
+            &["192.0.3.1"],
+            &["corp.example"],
+            false,
+        )
+    };
+    for (name, routes, address, src) in [
+        (
+            "pushed-captures-endpoint",
+            serde_json::json!([{"network":"198.51.100.0","prefix":24}]),
+            "10.1.2.3",
+            None,
+        ),
+        (
+            "connected-captures-gateway",
+            serde_json::json!([]),
+            "192.0.2.50",
+            None,
+        ),
+        (
+            "pushed-captures-preferred-source",
+            serde_json::json!([{"network":"203.0.113.0","prefix":24}]),
+            "10.1.2.3",
+            Some("203.0.113.9"),
+        ),
+    ] {
+        let f = Fixture::new(HELLO_TIMEOUT);
+        f.publish_partner("gen-i", LeaseKind::Ipsec, &detached());
+        let (mut wire, worker) = f.connection(1000);
+        hello_v2(&mut wire);
+        open(&mut wire, "vpnt0");
+        f.fake.set_egress("eth0", Some("192.0.2.1"));
+        if let Some(src) = src {
+            f.fake.set_egress_src(src);
+        }
+        let request = serde_json::json!({
+            "op": "configure",
+            "ifname": "vpnt0",
+            "address": address,
+            "prefix": 24,
+            "routes": routes,
+            "dns": our_dns(),
+            "transport": "198.51.100.7",
+        });
+        assert!(
+            matches!(
+                exchange(&mut wire, &format!("{request}\n")),
+                Response::Error(ErrorCode::RouteConflict)
+            ),
+            "{name}"
+        );
+        assert!(f.fake.configure_events().is_empty(), "{name}");
+        let state = f.leases();
+        assert_eq!(state.pending, ["vpnt0"], "{name}");
+        assert_eq!(state.ready[0].scope, detached(), "{name}");
+        drop(wire);
+        worker.unwrap().join().unwrap();
+    }
+
+    // Control: the same partner and observation, with routes capturing no
+    // physical fact, publishes normally.
+    let f = Fixture::new(HELLO_TIMEOUT);
+    f.publish_partner("gen-i", LeaseKind::Ipsec, &detached());
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    f.fake.set_egress_src("203.0.113.9");
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    assert!(f.leases().ready.iter().any(|claim| claim.name == "vpnt0"));
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn egress_through_vpnt_managed_devices_refuses_coexistence() {
+    for dev in ["vpnti0", "vpntp1", "vpnt9"] {
+        let f = Fixture::new(HELLO_TIMEOUT);
+        f.publish_partner("gen-i", LeaseKind::Ipsec, &standard_partner());
+        let (mut wire, worker) = f.connection(1000);
+        hello_v2(&mut wire);
+        open(&mut wire, "vpnt0");
+        f.fake.set_egress(dev, Some("192.0.2.1"));
+        assert!(
+            matches!(
+                exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+                Response::Error(ErrorCode::RouteConflict)
+            ),
+            "{dev}"
+        );
+        assert!(f.fake.configure_events().is_empty(), "{dev}");
+        let state = f.leases();
+        assert_eq!(state.pending, ["vpnt0"], "{dev}");
+        assert_eq!(state.ready[0].scope, standard_partner(), "{dev}");
+        drop(wire);
+        worker.unwrap().join().unwrap();
+    }
+
+    // Alone, the same observation keeps the compatible singleton path but
+    // publishes nothing: an unproven egress never becomes a ready scope.
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("vpnti0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+    let state = f.leases();
+    assert_eq!(state.pending, ["vpnt0"]);
+    assert!(state.ready.is_empty());
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn own_malformed_marker_blocks_configure_until_proven_cleanup() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Ok
+    ));
+
+    // The own marker's content becomes unreadable. The next Configure must
+    // refuse without any backend write: a suspension that fails is never
+    // treated as done just because it was logged.
+    let registry = f.path.parent().unwrap().join("tunnel-leases");
+    fs::write(registry.join("vpnt0"), "junk").unwrap();
+    fs::set_permissions(registry.join("vpnt0"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(f.leases().malformed, ["vpnt0"]);
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+    assert_eq!(
+        f.fake.configure_events(),
+        ["configure vpnt0"],
+        "a failed suspension must not continue to writes"
+    );
+    let state = f.leases();
+    assert_eq!(state.malformed, ["vpnt0"], "the blocker must remain");
+
+    // Proven cleanup at disconnect (link deleted, marker unlinked) is what
+    // finally clears the path.
+    drop(wire);
+    worker.unwrap().join().unwrap();
+    assert_eq!(f.leases(), LeaseState::default());
+}
+
+#[test]
+fn publish_blocked_with_tunneld_partner_runs_cleanup_and_errors() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let ipsec = standard_partner();
+    f.publish_partner("gen-i", LeaseKind::Ipsec, &ipsec);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    // The transport proof exists before the write but not after: the actual
+    // identity cannot be re-verified, so no matching ready scope can be
+    // positively published. With a tunneld partner that is an error, and
+    // the existing per-link cleanup path must tear the link down.
+    f.fake
+        .break_egress_after_configure
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::Backend)
+    ));
+    assert!(matches!(
+        exchange(&mut wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+
+    // Deferred cleanup is asynchronous: wait (bounded) for the delete, then
+    // require convergence. The partner claim is never touched.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = f.fake.events.lock().unwrap().clone();
+        let withdrawn = f.leases().pending.is_empty();
+        let queued = !f.server.pending.lock().unwrap().is_empty();
+        if events.iter().any(|event| event == "delete vpnt0") && withdrawn && !queued {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cleanup never ran: {events:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The channel that opened the tunnel and took the scoped failure may end
+    // its worker now that the withdrawal is proven. Its close issues no write
+    // of its own, so the established partner claim has to stand.
+    assert!(matches!(
+        exchange(&mut wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    let state = f.leases();
+    assert!(
+        state.pending.is_empty() && state.malformed.is_empty(),
+        "{state:?}"
+    );
+    assert_eq!(state.ready.len(), 1, "{state:?}");
+    assert_eq!(state.ready[0].scope, ipsec);
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn scoped_configure_alone_cannot_report_ready_when_publication_fails() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    f.fake
+        .break_egress_after_configure
+        .store(true, Ordering::SeqCst);
+
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::Backend)
+    ));
+    assert!(matches!(
+        exchange(&mut wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+/// Bounded wait for the cleanup queue to prove one deferral: the named link
+/// went through a delete and the registry settled at `expected`. A queue that
+/// never converges fails naming the events and state it reached.
+fn await_cleanup_converged(f: &Fixture, name: &str, expected: &LeaseState) {
+    let want = format!("delete {name}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = f.fake.events.lock().unwrap().clone();
+        let state = f.leases();
+        let queued = !f.server.pending.lock().unwrap().is_empty();
+        if events.contains(&want) && !queued && &state == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cleanup never converged: {events:?} {state:?} queued: {queued}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn delete_events(f: &Fixture, name: &str) -> usize {
+    let want = format!("delete {name}");
+    f.fake
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| **event == want)
+        .count()
+}
+
+/// A version-two channel that opened `vpnt0` and got the post-write
+/// publication failure on its scoped Configure: the link is deferred to the
+/// cleanup queue by ifindex and left this session's ownership. `other` is a
+/// second channel of the same UID, which holds no token for that deferral.
+struct Deferred {
+    f: Fixture,
+    wire: Wire,
+    worker: Option<thread::JoinHandle<()>>,
+    other: Wire,
+    other_worker: Option<thread::JoinHandle<()>>,
+}
+
+fn deferred_open() -> Deferred {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    // The transport proof exists before the write and not after: the actual
+    // identity cannot be re-verified, so nothing can be published.
+    f.fake
+        .break_egress_after_configure
+        .store(true, Ordering::SeqCst);
+    let (mut other, other_worker) = f.connection(1000);
+    hello_v2(&mut other);
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::Backend)
+    ));
+    Deferred {
+        f,
+        wire,
+        worker,
+        other,
+        other_worker,
+    }
+}
+
+#[test]
+fn delegated_close_is_confirmed_by_the_queue_that_proved_the_withdrawal() {
+    let mut d = deferred_open();
+
+    // Another channel of the same UID holds no token for the deferral.
+    assert!(matches!(
+        exchange(&mut d.other, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    // The owning channel keeps refusing while that exact withdrawal is still
+    // queued: a doubtful cleanup never completes the worker.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+
+    // The other channel still cannot acknowledge a completed withdrawal.
+    assert!(matches!(
+        exchange(&mut d.other, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    // Deletion proven, marker withdrawn, reservation released: the channel
+    // that opened the tunnel may now end its worker.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    // The confirmation is single-use and never a license for the name.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    assert!(matches!(
+        exchange(&mut d.other, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    assert_eq!(d.f.leases(), LeaseState::default());
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn delegated_close_after_reuse_leaves_the_new_owner_and_claim_intact() {
+    let mut d = deferred_open();
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+
+    // The freed name is taken by another session, which seeds its own marker.
+    let (mut next, next_worker) = d.f.connection(1001);
+    hello_v2(&mut next);
+    open(&mut next, "vpnt0");
+
+    // The original channel's late close confirms only its own completed
+    // withdrawal: it reads and deletes nothing, so the new owner stands.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(d.f.leases().pending, ["vpnt0"], "the new marker stands");
+    assert_eq!(
+        delete_events(&d.f, "vpnt0"),
+        1,
+        "the close issued no delete of its own"
+    );
+
+    // The new owner still closes its own tunnel through the owned path.
+    assert!(matches!(
+        exchange(&mut next, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(delete_events(&d.f, "vpnt0"), 2);
+    assert_eq!(d.f.leases(), LeaseState::default());
+    drop(d.wire);
+    drop(d.other);
+    drop(next);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+    next_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_channel_cannot_reopen_a_name_until_it_confirms_its_delegated_close() {
+    let mut d = deferred_open();
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+
+    open(&mut d.wire, "vpnt1");
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(d.f.leases().pending, ["vpnt1"]);
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    assert_eq!(delete_events(&d.f, "vpnt1"), 0);
+
+    open(&mut d.wire, "vpnt0");
+    for name in ["vpnt0", "vpnt1"] {
+        assert!(matches!(
+            exchange(&mut d.wire, &close_tun(name)),
+            Response::Ok
+        ));
+    }
+    assert_eq!(d.f.leases(), LeaseState::default());
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn delegated_close_stays_refused_while_the_link_identity_conflicts() {
+    let mut d = deferred_open();
+    // From here no pass can prove a deletion of this link.
+    *d.f.fake.fail_delete_for.lock().unwrap() = Some(TunName::parse("vpnt0").unwrap());
+
+    // The kernel identity behind the proof is substituted and a delete could
+    // now succeed. The queued pass must refuse the replacement by ifindex, so
+    // the withdrawal never completes and the close keeps refusing.
+    d.f.fake
+        .set_owned_ifindex("vpnt0", NonZeroU32::new(7).unwrap());
+    *d.f.fake.fail_delete_for.lock().unwrap() = None;
+    let passes = d.f.fake.inventory_calls.load(Ordering::SeqCst);
+    let deletes = delete_events(&d.f, "vpnt0");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "the queue ran no further pass");
+        if d.f.fake.inventory_calls.load(Ordering::SeqCst) >= passes + 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    assert_eq!(
+        delete_events(&d.f, "vpnt0"),
+        deletes,
+        "a link that fails the proof is never deleted"
+    );
+    assert_eq!(d.f.leases().pending, ["vpnt0"], "the blocker must remain");
+    assert!(
+        Backend::existing(&d.f.fake)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name.as_str() == "vpnt0"),
+        "the substituted link is left alone"
+    );
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_session_that_never_closes_a_deferred_tunnel_converges_once() {
+    let d = deferred_open();
+    // The channel leaves without any close: the queue owns the deferral.
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+    drop(d.wire);
+    d.worker.unwrap().join().unwrap();
+
+    // Session Drop holds nothing of the deferred tunnel: the queue's proven
+    // pass stays the only deletion and nothing is deferred again.
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    assert_eq!(d.f.leases(), LeaseState::default());
+    drop(d.other);
+    d.other_worker.unwrap().join().unwrap();
+}
+
+/// The deletion alone does not conclude the cleanup: the queued pass must also
+/// withdraw the marker. While the registry refuses that withdrawal, the close
+/// of the owning channel stays refused, and converges once it can run.
+#[test]
+fn delegated_close_waits_for_the_marker_withdrawal_too() {
+    let mut d = deferred_open();
+    let registry = d.f.path.parent().unwrap().join("tunnel-leases");
+    // A lease this helper may not unlink: the withdrawal keeps failing.
+    fs::set_permissions(registry.join("vpnt0"), fs::Permissions::from_mode(0o644)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while delete_events(&d.f, "vpnt0") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the queue never deleted the link"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        matches!(
+            exchange(&mut d.wire, &close_tun("vpnt0")),
+            Response::Error(ErrorCode::NotOwned)
+        ),
+        "the link is gone while the claim still blocks the next generation"
+    );
+
+    fs::set_permissions(registry.join("vpnt0"), fs::Permissions::from_mode(0o600)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        assert!(Instant::now() < deadline, "the withdrawal never converged");
+        if matches!(exchange(&mut d.wire, &close_tun("vpnt0")), Response::Ok) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(d.f.leases(), LeaseState::default());
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_channel_can_confirm_all_of_its_outstanding_delegated_closes() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    f.fake
+        .break_egress_after_configure
+        .store(true, Ordering::SeqCst);
+    // Nothing can be deleted yet, so every deferral keeps its name reserved
+    // and each open is forced onto a new name.
+    f.fake.fail_all_deletes.store(true, Ordering::SeqCst);
+    let mut names: Vec<String> = Vec::new();
+    for _ in 0..5 {
+        // A failed scoped Configure leaves no owned tunnel, so the same
+        // channel may open the next one.
+        let Response::Opened(name) = exchange(&mut wire, OPEN) else {
+            panic!("expected opened");
+        };
+        // The publication proof is broken by the write itself, so the next
+        // Configure needs a log without one: the queue is kept from deleting
+        // anything by `fail_all_deletes`, never by a stale event.
+        f.fake.events.lock().unwrap().clear();
+        assert!(matches!(
+            exchange(
+                &mut wire,
+                &our_configure(name.as_str(), Some("198.51.100.7"))
+            ),
+            Response::Error(ErrorCode::Backend)
+        ));
+        names.push(name.as_str().to_string());
+    }
+    assert_eq!(
+        names.iter().collect::<HashSet<_>>().len(),
+        names.len(),
+        "each deferral must hold its own name: {names:?}"
+    );
+    f.fake.fail_all_deletes.store(false, Ordering::SeqCst);
+    for name in &names {
+        await_cleanup_converged(&f, name, &LeaseState::default());
+    }
+
+    for name in &names {
+        assert!(
+            matches!(exchange(&mut wire, &close_tun(name)), Response::Ok),
+            "{name}"
+        );
+    }
+    assert_eq!(f.leases(), LeaseState::default());
+    drop(wire);
+    worker.unwrap().join().unwrap();
 }

@@ -520,10 +520,21 @@ A validação revelou e corrigiu, nesta ordem:
 O tempo até o túnel pronto foi de cerca de 1 s no Cluster e de cerca de 9 s no
 Appliance, quase todo na negociação LCP/IPCP do `pppd`.
 
+Para o aceite da coexistência, conecte Serpro, Cluster e Appliance nas seis
+ordens possíveis e faça uma rodada com os três pedidos de conexão próximos.
+Em cada rodada, confirme o TCP pelos respectivos túneis e o DNS dos domínios
+configurados. Confira o egresso físico dos gateways, a precedência das rotas
+mais específicas e a rota local `/32` por interface. Desligue cada túnel com
+os outros ativos para conferir que continuam operando. Com todos desligados,
+compare rotas, regras e estado DNS com a referência anterior.
+
 ### Limites conhecidos
 
-- Só split tunnel IPv4. IPv6, rota padrão pelo túnel, OTP/2FA/SAML e
-  coexistência gerenciada com o OVPN ficam fora.
+- Só split tunnel IPv4. IPv6, rota padrão pelo túnel e OTP/2FA/SAML ficam
+  fora do backend `vpnt-tunneld`.
+- A coexistência com OpenVPN exige a publicação de um escopo comprovado pelo
+  helper. A ordem de conexão é livre quando as rotas, os transportes e o DNS
+  são compatíveis.
 - A admissão de rede aceita regras de política de terceiros só de dois tipos:
   com `fwmark` e ação `lookup main`/`default` ou terminal, como as do
   Tailscale; ou `lookup <tabela>` sem rota padrão e sem nada sobre o gateway,

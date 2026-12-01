@@ -572,6 +572,11 @@ struct Kernel {
     retired_pending: bool,
     retirement_observed: bool,
     test_shutdown: bool,
+    /// Profiles whose attempt its daemon refuses at `start` with the genuine
+    /// conflict of a marker that is still pending (VPT-56).
+    start_refusals: Vec<String>,
+    /// Profiles whose attempt thread is lost inside `start` (VPT-56).
+    start_panics: Vec<String>,
 }
 type Shared = Arc<Mutex<Kernel>>;
 struct Table(Shared);
@@ -696,8 +701,33 @@ impl FixtureAttempt {
 }
 impl Attempt for FixtureAttempt {
     fn start(&mut self, _: &AtomicBool, _: Instant) -> Result<(), Failure> {
+        if self
+            .kernel
+            .lock()
+            .unwrap()
+            .start_panics
+            .contains(&self.owner.profile)
+        {
+            panic!("fixture attempt lost while starting");
+        }
         let credentials = self.credentials.take().unwrap();
         assert_eq!(credentials.password.expose(), "fixture-password");
+        if self
+            .kernel
+            .lock()
+            .unwrap()
+            .start_refusals
+            .contains(&self.owner.profile)
+        {
+            // What the privileged daemon answers a sibling admitted over a
+            // pending marker: the refusal is the attempt's own, before any
+            // effect, and nothing here retries it.
+            return Err(Failure {
+                state: ConnectionState::Dropped,
+                error: ErrorCode::TunnelLeasePresent,
+                step: Step::Tunnel,
+            });
+        }
         self.child =
             Some(ManagedChild::spawn(ProcessCommand::new("/bin/sleep").arg("60")).unwrap());
         self.kernel
@@ -901,6 +931,39 @@ fn cleanup_verification_rejects_only_the_live_profile() {
     });
 }
 impl Harness {
+    /// The engine admitting one attempt's preflight at a time across profiles,
+    /// which is what the Linux helper runs (VPT-56). `connect` is the worker's
+    /// own budget, so a test can prove that a stalled preflight releases the
+    /// queue when it expires.
+    fn queued(profiles: Vec<Profile>, capacity: usize, connect: Duration) -> Self {
+        let kernel = Arc::new(Mutex::new(Kernel::default()));
+        let routes = Arc::new(Mutex::new(Coordinator::new(Table(kernel.clone())).unwrap()));
+        let fixture = Fixture {
+            uid: 501,
+            kernel: kernel.clone(),
+            routes,
+        };
+        let (input, requests) = mpsc::sync_channel(64);
+        let (output, receiver) = mpsc::sync_channel(capacity);
+        let mut options = RunOptions::new(Timing {
+            connect,
+            probe: Duration::from_secs(1),
+            interval: Duration::from_secs(60),
+            health: Duration::from_millis(2),
+            poll: Duration::from_millis(2),
+        });
+        options.queue_launches = true;
+        let worker =
+            thread::spawn(move || run_with_exit(fixture, 501, profiles, requests, output, options));
+        Self {
+            input: Some(input),
+            output: receiver,
+            kernel,
+            worker: Some(worker),
+            seen: vec![],
+            next_request: 0,
+        }
+    }
     fn new(profiles: Vec<Profile>, capacity: usize) -> Self {
         let kernel = Arc::new(Mutex::new(Kernel::default()));
         let routes = Arc::new(Mutex::new(Coordinator::new(Table(kernel.clone())).unwrap()));
@@ -992,6 +1055,19 @@ impl Harness {
             );
         }
     }
+    /// Whether that profile was reported in a state that only exists past the
+    /// publication step of its own attempt. The engine coalesces a state a
+    /// worker left before the queue was drained, so `Verifying` alone is not a
+    /// stable observation.
+    fn published(&self, id: &str, generation: u64) -> bool {
+        [
+            ConnectionState::Verifying,
+            ConnectionState::Connected,
+            ConnectionState::Unresponsive,
+        ]
+        .iter()
+        .any(|state| self.state(id, generation, *state))
+    }
     fn state(&self, id: &str, generation: u64, state: ConnectionState) -> bool {
         self.seen.iter().any(|message| matches!(message, Message::Changed { profile_id, generation: g, state: s, .. } if profile_id==id && *g==generation && *s==state))
     }
@@ -1015,6 +1091,18 @@ impl Harness {
                 .get(&(id.into(), generation))
                 .is_some_and(|c| c.started)
         });
+    }
+    /// Whether the engine created that attempt, which is what consumes the
+    /// credentials and the token of that click.
+    fn created(&self, id: &str, generation: u64) -> bool {
+        self.kernel
+            .lock()
+            .unwrap()
+            .attempts
+            .contains_key(&(id.into(), generation))
+    }
+    fn attempt_count(&self) -> usize {
+        self.kernel.lock().unwrap().attempts.len()
     }
     fn snapshot_states(&mut self) -> Vec<TunnelStatus> {
         let request = self.command(Command::Snapshot {});
@@ -1348,6 +1436,15 @@ fn profiles_run_concurrently_and_eof_waits_for_workers_leases_and_retirement() {
     h.connect("one", 1);
     h.connect("two", 1);
     h.started("one", 1);
+    // Driving the first attempt past its publication step releases the second
+    // where launches are admitted one preflight at a time, and changes nothing
+    // where they are not; both workers are live together either way, which is
+    // what this test is about.
+    h.control("one", 1, |c| {
+        c.ready = true;
+        c.hold_probe = true;
+    });
+    h.wait(|h| h.published("one", 1));
     h.started("two", 1);
     h.control("one", 1, |c| {
         c.ready = true;
@@ -1387,6 +1484,366 @@ fn profiles_run_concurrently_and_eof_waits_for_workers_leases_and_retirement() {
     assert!(!h.worker.as_ref().unwrap().is_finished());
     h.kernel.lock().unwrap().retired_pending = false;
     h.finish();
+}
+
+// VPT-56: two genuine clicks on different profiles must not cross the window
+// in which the first one keeps the registry marker pending. These run the
+// engine with `queue_launches`, which is what `run_linux` runs on Linux.
+#[test]
+fn a_second_profile_waits_while_a_sibling_holds_the_pending_marker() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_secs(5),
+    );
+    h.kernel.lock().unwrap().test_shutdown = true;
+    h.connect("one", 1);
+    h.started("one", 1);
+    h.connect("two", 1);
+    // Both clicks were answered in dispatch; the second one now sits in its own
+    // slot's queue.
+    h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
+    let states = h.snapshot_states();
+    assert!(
+        states
+            .iter()
+            .any(|s| s.id == "one" && s.generation == 1 && s.state == ConnectionState::Connecting),
+        "{states:?}"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|s| s.id == "two" && s.generation == 1 && s.state == ConnectionState::Connecting),
+        "{states:?}"
+    );
+    assert!(
+        !h.created("two", 1),
+        "the queued click must not create an attempt: no credential, no token"
+    );
+    // The first tunnel is negotiated and publishes its claim, which is exactly
+    // what `Verifying` proves for both Linux backends.
+    h.control("one", 1, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.published("one", 1));
+    h.started("two", 1);
+    assert_eq!(h.attempt_count(), 2, "neither click was retried");
+    h.finish();
+}
+
+#[test]
+fn three_profiles_connect_in_every_order_with_overlapping_requests() {
+    let orders = [
+        ["one", "two", "three"],
+        ["one", "three", "two"],
+        ["two", "one", "three"],
+        ["two", "three", "one"],
+        ["three", "one", "two"],
+        ["three", "two", "one"],
+    ];
+    for order @ [first, second, third] in orders {
+        let mut other = profile("three");
+        other.networks = vec!["10.40.0.0/16".into()];
+        other.probe_host = "10.40.0.8".into();
+        let mut h = Harness::queued(
+            vec![profile("one"), profile("two"), other],
+            64,
+            Duration::from_secs(5),
+        );
+        h.kernel.lock().unwrap().test_shutdown = true;
+        h.connect(first, 1);
+        h.started(first, 1);
+
+        for (active, queued) in [(first, second), (second, third)] {
+            h.connect(queued, 1);
+            let states = h.snapshot_states();
+            assert!(states.iter().any(|status| status.id == queued
+                && status.generation == 1
+                && status.state == ConnectionState::Connecting));
+            assert!(!h.created(queued, 1), "{order:?}: {queued} started early");
+            h.control(active, 1, |control| {
+                control.ready = true;
+                control.responsive = true;
+            });
+            h.started(queued, 1);
+        }
+        h.control(third, 1, |control| {
+            control.ready = true;
+            control.responsive = true;
+        });
+        h.wait(|h| {
+            order
+                .iter()
+                .all(|id| h.state(id, 1, ConnectionState::Connected))
+        });
+        let states = h.snapshot_states();
+        assert_eq!(states.len(), order.len(), "{order:?}");
+        assert!(
+            states
+                .iter()
+                .all(|status| status.state == ConnectionState::Connected)
+        );
+        assert_eq!(h.attempt_count(), order.len(), "{order:?}");
+        h.finish();
+        assert!(h.kernel.lock().unwrap().routes.is_empty(), "{order:?}");
+    }
+}
+
+#[test]
+fn a_published_profile_does_not_hold_the_next_launch() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_secs(5),
+    );
+    h.kernel.lock().unwrap().test_shutdown = true;
+    h.connect("one", 1);
+    h.started("one", 1);
+    h.control("one", 1, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.state("one", 1, ConnectionState::Connected));
+    h.connect("two", 1);
+    // The serialization covers the start only: the running profile keeps its
+    // session and the next click starts with no further action on it.
+    h.started("two", 1);
+    let states = h.snapshot_states();
+    assert!(
+        states
+            .iter()
+            .any(|s| s.id == "one" && s.generation == 1 && s.state == ConnectionState::Connected),
+        "{states:?}"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|s| s.id == "two" && s.generation == 1 && s.state == ConnectionState::Connecting),
+        "{states:?}"
+    );
+    h.finish();
+}
+#[test]
+fn a_canceled_preflight_releases_the_queued_launch_after_proven_cleanup() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_secs(5),
+    );
+    h.connect("one", 1);
+    h.started("one", 1);
+    // The queued profile's own attempt may prove its cleanup; the cancelled
+    // preflight of the first one must not.
+    h.kernel.lock().unwrap().test_shutdown = true;
+    h.connect("two", 1);
+    h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
+    h.command(Command::Disconnect {
+        id: "one".into(),
+        generation: 2,
+    });
+    h.wait(|h| h.state("one", 2, ConnectionState::Disconnecting));
+    // The worker is inside cleanup without proof: its claim is demoted to the
+    // pending marker, so releasing here would only hand the sibling a refusal.
+    h.wait(|h| {
+        let kernel = h.kernel.lock().unwrap();
+        let control = &kernel.attempts[&(String::from("one"), 1)];
+        control.cleanup_calls > 0 && !control.finished
+    });
+    assert!(
+        !h.created("two", 1),
+        "an unproven cleanup must not release the queue"
+    );
+    h.control("one", 1, |c| c.cleanup_allowed = true);
+    h.started("two", 1);
+    assert_eq!(h.attempt_count(), 2);
+    h.finish();
+}
+#[test]
+fn a_refused_preflight_releases_the_queue_and_keeps_the_daemon_error() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_secs(5),
+    );
+    {
+        let mut kernel = h.kernel.lock().unwrap();
+        kernel.test_shutdown = true;
+        // A legacy or malformed marker the engine cannot tell apart from an
+        // in-flight one: the daemon keeps refusing it, unchanged here.
+        kernel.start_refusals.push("one".into());
+    }
+    let refused = h.command(Command::Connect {
+        id: "one".into(),
+        generation: 1,
+        interval: ProbeInterval::TEN,
+        credentials: Credentials {
+            password: Secret::from("fixture-password"),
+            psk: Secret::from(""),
+        },
+    });
+    h.connect("two", 1);
+    h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
+    assert!(
+        !h.created("two", 1),
+        "the refused attempt holds the queue while it runs"
+    );
+    let conflicts = |h: &Harness| {
+        h.seen.iter().filter(|message| matches!(message, Message::Failed { id, error: ErrorCode::TunnelLeasePresent } if *id == refused)).count()
+    };
+    let failures = |h: &Harness| {
+        h.seen
+            .iter()
+            .filter(|message| matches!(message, Message::Failed { id, .. } if *id == refused))
+            .count()
+    };
+    h.wait(|h| conflicts(h) == 1);
+    h.wait(|h| h.state("one", 1, ConnectionState::Dropped));
+    // The queued profile follows with no further command, and the refusal
+    // reaches the card as the attempt's own single error.
+    h.started("two", 1);
+    assert_eq!(conflicts(&h), 1);
+    assert_eq!(failures(&h), 1, "the engine must not retry the attempt");
+    assert_eq!(h.attempt_count(), 2);
+    h.finish();
+}
+#[test]
+fn an_exhausted_budget_releases_the_queued_launch() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_millis(300),
+    );
+    h.kernel.lock().unwrap().test_shutdown = true;
+    h.connect("one", 1);
+    h.started("one", 1);
+    h.connect("two", 1);
+    h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
+    assert!(!h.created("two", 1));
+    // The first attempt never becomes ready. Its own connection budget is the
+    // only timer in play, and expiring it releases the queue on its own.
+    h.wait(|h| h.state("one", 1, ConnectionState::GatewayTimeout));
+    h.started("two", 1);
+    assert!(!h.state("one", 1, ConnectionState::Verifying));
+    h.finish();
+}
+#[test]
+fn a_cancelled_queued_click_never_starts() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_secs(5),
+    );
+    h.kernel.lock().unwrap().test_shutdown = true;
+    h.connect("one", 1);
+    h.started("one", 1);
+    h.connect("two", 1);
+    h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
+    h.command(Command::Disconnect {
+        id: "two".into(),
+        generation: 2,
+    });
+    h.wait(|h| h.state("two", 2, ConnectionState::Off));
+    // Once the first profile publishes, nothing is left to start: the queued
+    // credentials were dropped, never launched.
+    h.control("one", 1, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.published("one", 1));
+    let states = h.snapshot_states();
+    assert!(
+        !h.created("two", 1),
+        "a cancelled queued click must never start"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|s| s.id == "two" && s.generation == 2 && s.state == ConnectionState::Off),
+        "{states:?}"
+    );
+    assert_eq!(h.attempt_count(), 1);
+    h.finish();
+}
+#[test]
+fn a_replaced_attempt_holds_the_queue_of_its_sibling() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_secs(5),
+    );
+    h.kernel.lock().unwrap().test_shutdown = true;
+    h.connect("one", 1);
+    h.started("one", 1);
+    h.control("one", 1, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.state("one", 1, ConnectionState::Connected));
+    // The same profile is clicked again while connected: the live worker is
+    // replaced, and the new attempt reopens the preflight window.
+    h.connect("one", 2);
+    h.wait(|h| h.state("one", 2, ConnectionState::Reconnecting));
+    h.wait(|h| h.created("one", 2));
+    h.connect("two", 1);
+    h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
+    assert!(
+        !h.created("two", 1),
+        "the replacement preflight holds the queue"
+    );
+    h.control("one", 2, |c| c.ready = true);
+    h.wait(|h| h.published("one", 2));
+    h.started("two", 1);
+    assert_eq!(h.attempt_count(), 3);
+    h.finish();
+}
+#[test]
+fn a_lost_worker_never_starts_the_queued_click() {
+    let mut h = Harness::queued(
+        vec![profile("one"), profile("two")],
+        64,
+        Duration::from_secs(5),
+    );
+    h.kernel.lock().unwrap().start_panics.push("one".into());
+    h.connect("one", 1);
+    h.connect("two", 1);
+    // The lost worker takes the engine loop down with it, and the queued
+    // profile is dropped with its credentials rather than launched behind a
+    // worker whose marker nobody can prove was released.
+    let engine = h.worker.take().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !engine.is_finished() {
+        assert!(
+            Instant::now() < until,
+            "the engine kept running after its worker was lost"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        engine.join().map_or(true, |outcome| outcome.is_err()),
+        "a lost worker must end the engine with an error, not with a clean shutdown"
+    );
+    assert!(
+        !h.created("two", 1),
+        "a lost worker must not launch the queue"
+    );
+    assert!(
+        h.kernel
+            .lock()
+            .unwrap()
+            .attempts
+            .keys()
+            .all(|(id, _)| id == "one")
+    );
+}
+#[test]
+fn the_helper_entry_serializes_launches_and_the_native_entry_does_not() {
+    // `engine::run` is the Linux helper's entry (`run_linux`); the macOS entry
+    // (`run_native`) builds the same options and keeps its own initialization.
+    assert_eq!(
+        RunOptions::new(Timing::default()).queue_launches,
+        cfg!(not(target_os = "macos"))
+    );
 }
 #[test]
 fn stale_operations_and_invalid_secrets_cannot_cancel_or_replace_current_worker() {
@@ -1990,6 +2447,7 @@ fn in_flight_engine(budget: Duration, margin: Duration) -> InFlightEngine {
                     poll: Duration::from_millis(2),
                 },
                 deadline,
+                queue_launches: false,
                 #[cfg(target_os = "macos")]
                 sign_replies: None,
                 sink: None,
@@ -2218,6 +2676,7 @@ fn stuck_helper_process_fixture() {
                     poll: Duration::from_millis(2),
                 },
                 deadline,
+                queue_launches: false,
                 sign_replies: None,
                 sink: None,
             },
