@@ -37,20 +37,63 @@ O mecanismo é o do próprio shell, sem paleta nem arte especial do Omarchy.
   lançador. Rasterizado em 32×32, sua máscara alpha coincide pixel a pixel com os
   1.024 pixels que `icon::open_lock_rgba` desenha (347 opacos, sem semi-transparência),
   então o desenho preservado é o mesmo nos dois caminhos.
-- O PKGBUILD instala essa arte em `usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg`.
-  Hicolor é o tema de reserva de toda busca por nome, inclusive a do provedor de
-  imagens da barra.
-- Quando `omarchy::detect` reconhece o Omarchy, o tray procura o `hicolor/index.theme`
-  e o SVG em `symbolic/apps`. Com os dois arquivos presentes e não vazios, registra
-  `vpnt-symbolic` por `with_native_icon`. A versão travada (`tray-icon 0.26.1`, KSNI)
-  publica `IconName` e esvazia o `IconPixmap`. Nos demais casos, publica o pixmap RGBA.
+- O PKGBUILD instala essa arte duas vezes em `usr/share/icons/hicolor/symbolic/apps`:
+  como `vpnt-symbolic.svg`, o recurso temático de sempre, e como `vpnt-symbolic`,
+  o mesmo arquivo sem extensão. Hicolor é o tema de reserva de toda busca por nome,
+  inclusive a do provedor de imagens da barra.
+- Quando `omarchy::detect` reconhece o Omarchy, o tray procura o arquivo sem extensão
+  nos diretórios do caminho de ícones (`$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, com os
+  padrões da spec). Para uma cópia da arte empacotada em caminho absoluto,
+  UTF-8 e sem `?` nem `%`, registra
+  **o caminho absoluto dele** como `IconName` por `with_native_icon`. A versão
+  travada (`tray-icon 0.26.1`, KSNI) publica esse nome e esvazia o `IconPixmap`.
+  Um `?` esconde o sufixo da regra de cor da barra, e um `%` altera o caminho
+  que o Quickshell abre. Recursos inválidos e caminhos incompatíveis são pulados.
+  Sem cópia utilizável, publica-se o pixmap RGBA.
+- Fora do Omarchy, publica-se o pixmap RGBA atual, sem nome nenhum: o que foi
+  medido aqui é o comportamento da barra do Omarchy, e nenhum outro host é
+  instado a resolver um nome.
+- Por que o caminho e não o nome `vpnt-symbolic`: no shell já em execução, a busca
+  pelo nome temático ficou registrada como ausente e não se refaz no mesmo
+  processo — é o quadrado liso do relatório, com `Could not load icon
+  vpnt-symbolic` no log. Um caminho é lido do disco, e a URL `image://icon//…`
+  dele é nova para a barra, portanto a reserva envenenada não o alcança.
+- O caminho convencional (`IconThemePath`) exigiria patch na dependência: o
+  backend KSNI do `tray-icon 0.26.1` (`src/platform_impl/ksni/mod.rs:181`) não
+  implementa `icon_theme_path`, que fica no vazio padrão do ksni
+  (`ksni-0.3.7/src/lib.rs:151`); `set_icon_theme_path` só existe no backend
+  libappindicator. Um nome terminado em `.svg` perderia o sufixo que a regra da
+  barra lê, daí o arquivo sem extensão.
 - O `Tray.qml` da barra reconhece o sufixo `-symbolic` (`iconIsSymbolic`) e pinta
   `root.foreground` — o texto da barra, `[bar].text` — através da máscara alpha do
-  ícone (`TrayIcon`). Cor, contraste e opacidade ficam com o tema e se refazem na
-  troca de tema sem reabrir o app.
+  ícone (`TrayIcon`). O caminho publicado termina em `-symbolic`, então a regra vale
+  nele. Cor, contraste e opacidade ficam com o tema e se refazem na troca de tema
+  sem reabrir o app.
 - Invariantes nos dois caminhos: identificação `TRAY_ID` (`vpnt`), alvo de clique,
   tooltip, título e o clique que abre o painel. Nenhum token novo entra aqui; as
   janelas, os catálogos, os perfis e o estado dos túneis não mudam.
+
+### Prova do caminho simbólico
+
+Sonda de pixel real: Quickshell aninhado (`qs 0.3.2.r7.g2b4501a`, o instalado
+aqui), D-Bus de sessão privado, `HOME` e tema privados, o widget `Tray.qml` da
+barra instalado renderizado ao pé da letra, o app de verdade no barramento, e o slot
+da bandeja capturado e medido pixel a pixel (`Image.grabToImage`). O tema da sonda põe
+`[bar].text = #ff00aa` e um verde discrepante em `colors.toml/foreground`, para que
+uma fonte errada de cor aparecesse nos pixels. Em `.soho/vpt59/probe/`:
+
+| caso | publicado | `Could not load icon` | pixels |
+| --- | --- | --- | --- |
+| `path-present` | `IconName` = caminho absoluto do alias, `IconPixmap` vazio | 0 | cadeado, 30,54% do slot, 4 cantos transparentes, tinta `#ff00aa` |
+| `no-alias` | `IconName` vazio, `IconPixmap` 1× 32×32 RGBA | 0 | cadeado, 27,08%, 4 cantos, tinta `#ffffff` (a desenhada) |
+| `alias-hostile` (diretório com `%`) | idem ao de cima | 0 | idem ao de cima |
+| Alias corrompido | `IconName` vazio, `IconPixmap` 1× 32×32 RGBA | 0 | cadeado desenhado pelo app |
+
+A URL que a barra pediu foi `image://icon//<caminho>/vpnt-symbolic`, com
+`iconIsSymbolic` verdadeiro; a máscara GPU do mesmo arquivo, medida à parte, é
+idêntica pixel a pixel aos 347 de 1.024 pixels da arte. O controle anterior à
+checagem de conteúdo reproduziu o quadrado com um aviso de carga para o caminho
+do alias. O aviso da barra real identificava o nome temático.
 
 ## Mapa de cores
 

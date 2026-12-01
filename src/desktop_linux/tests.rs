@@ -582,16 +582,20 @@ fn icon_is_rgba_with_transparent_corners_and_opaque_white() {
 }
 
 #[test]
-fn tray_art_takes_the_symbolic_name_only_under_omarchy_with_the_resource() {
+fn tray_art_takes_the_installed_path_only_under_omarchy() {
+    let alias = std::path::PathBuf::from("/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic");
     assert_eq!(
-        icon::tray_art(true, true),
-        icon::TrayArt::Symbolic("vpnt-symbolic")
+        icon::tray_art(true, Some(alias.clone())),
+        icon::TrayArt::SymbolicPath(alias.clone())
     );
-    // Omarchy without the packaged resource, and any other desktop with it:
-    // the current pixmap keeps the icon visible and the click working.
-    assert_eq!(icon::tray_art(true, false), icon::TrayArt::Pixmap);
-    assert_eq!(icon::tray_art(false, true), icon::TrayArt::Pixmap);
-    assert_eq!(icon::tray_art(false, false), icon::TrayArt::Pixmap);
+    // The rule the Omarchy bar applies to decide whether to tint an icon is a
+    // suffix test on the published name, so the path has to keep it.
+    assert!(alias.to_string_lossy().ends_with("-symbolic"));
+    // Omarchy without the packaged resource, and any other desktop with it: the
+    // pixmap the app draws keeps the icon visible and the click working.
+    assert_eq!(icon::tray_art(true, None), icon::TrayArt::Pixmap);
+    assert_eq!(icon::tray_art(false, Some(alias)), icon::TrayArt::Pixmap);
+    assert_eq!(icon::tray_art(false, None), icon::TrayArt::Pixmap);
 }
 
 #[test]
@@ -599,16 +603,26 @@ fn symbolic_name_is_the_packaged_file_and_the_published_icon_name() {
     assert_eq!(icon::SYMBOLIC_NAME, "vpnt-symbolic");
     // The rule the Omarchy bar applies to decide whether to tint an icon.
     assert!(icon::SYMBOLIC_NAME.ends_with("-symbolic"));
-    // The same art the launcher already ships, installed under the symbolic name.
+    // The same art the launcher already ships, installed as the themed symbolic
+    // resource and as the extension-less file the tray publishes by path.
     let pkgbuild = include_str!("../../packaging/arch/PKGBUILD");
     assert!(pkgbuild.contains(
         "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg\""
     ));
-    // The locked tray-icon backend publishes this string as IconName untouched.
+    assert!(pkgbuild.contains(
+        "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic\""
+    ));
+    // The locked tray-icon backend publishes the name untouched, path and all.
+    let path = "/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic";
     assert_eq!(
         tray_icon::NativeIcon::from_name(icon::SYMBOLIC_NAME).freedesktop_name(),
         icon::SYMBOLIC_NAME
     );
+    assert_eq!(
+        tray_icon::NativeIcon::from_name(path).freedesktop_name(),
+        path.to_owned()
+    );
+    assert_eq!(icon::symbolic_alias(&[], icon::SYMBOLIC_NAME), None);
 }
 
 #[test]
@@ -643,35 +657,84 @@ fn theme_icon_dirs_follow_xdg_and_the_spec_fallbacks() {
 }
 
 #[test]
-fn symbolic_lookup_finds_only_the_installed_hicolor_resource() {
+fn symbolic_lookup_finds_only_the_installed_extension_less_alias() {
     let root = std::env::temp_dir().join(format!(
         "vpnt-icon-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
     let _ = std::fs::remove_dir_all(&root);
-    let dirs = [root.join("icons")];
-    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
-    let installed = dirs[0]
-        .join("hicolor/symbolic/apps")
-        .join("vpnt-symbolic.svg");
-    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(dirs[0].join("hicolor/apps")).unwrap();
-    std::fs::write(&installed, include_bytes!("../../packaging/linux/vpnt.svg")).unwrap();
-    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
-    std::fs::write(
-        dirs[0].join("hicolor/index.theme"),
-        "[Icon Theme]\nName=Fixture\nDirectories=symbolic/apps\n",
-    )
-    .unwrap();
-    assert!(icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
-    // Another theme's symbolic icon is not ours, and the plain apps context is
-    // not a symbolic one.
-    assert!(!icon::symbolic_present(&dirs, "changes-prevent-symbolic"));
-    std::fs::rename(&installed, dirs[0].join("hicolor/apps/vpnt-symbolic.svg")).unwrap();
-    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
-    std::fs::write(&installed, "").unwrap();
-    assert!(!icon::symbolic_present(&dirs, icon::SYMBOLIC_NAME));
+    let dirs = [root.join("icons"), root.join("second")];
+    let art = include_bytes!("../../packaging/linux/vpnt.svg");
+    let alias = dirs[0].join("hicolor/symbolic/apps/vpnt-symbolic");
+    std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dirs[1].join("hicolor/symbolic/apps")).unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs, icon::SYMBOLIC_NAME), None);
+    // The themed resource alone is not enough: a themed lookup appends ".svg",
+    // and the published name has to keep the suffix, so the alias is its own file.
+    std::fs::write(dirs[0].join("hicolor/symbolic/apps/vpnt-symbolic.svg"), art).unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs, icon::SYMBOLIC_NAME), None);
+    std::fs::write(&alias, art).unwrap();
+    assert_eq!(
+        icon::symbolic_alias(&dirs, icon::SYMBOLIC_NAME),
+        Some(alias.clone())
+    );
+    // The first matching asset wins. An invalid copy falls through to the next
+    // search directory.
+    std::fs::write(dirs[1].join("hicolor/symbolic/apps/vpnt-symbolic"), art).unwrap();
+    assert_eq!(
+        icon::symbolic_alias(&dirs, icon::SYMBOLIC_NAME),
+        Some(alias.clone())
+    );
+    assert_eq!(
+        icon::symbolic_alias(&dirs[1..], icon::SYMBOLIC_NAME),
+        Some(dirs[1].join("hicolor/symbolic/apps/vpnt-symbolic"))
+    );
+    assert_eq!(
+        icon::symbolic_alias(&dirs, "changes-prevent-symbolic"),
+        None
+    );
+    std::fs::write(&alias, vec![b'x'; art.len()]).unwrap();
+    assert_eq!(
+        icon::symbolic_alias(&dirs, icon::SYMBOLIC_NAME),
+        Some(dirs[1].join("hicolor/symbolic/apps/vpnt-symbolic"))
+    );
+    assert_eq!(icon::symbolic_alias(&dirs[..1], icon::SYMBOLIC_NAME), None);
+    std::fs::write(&alias, "").unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs[..1], icon::SYMBOLIC_NAME), None);
+    // Names the bar cannot carry in its icon URL are skipped for the next search
+    // directory, and a directory with a space or a `#` is not one of them.
+    let install = |dir: &str| {
+        let search = root.join(dir);
+        let alias = search.join("hicolor/symbolic/apps/vpnt-symbolic");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::fs::write(&alias, art).unwrap();
+        search
+    };
+    let alias_of = |dir: &std::path::Path| dir.join("hicolor/symbolic/apps/vpnt-symbolic");
+    let space = install("space dir");
+    let hash = install("hash#dir");
+    let query = install("query?dir");
+    let percent = install("percent%dir");
+    assert_eq!(
+        icon::symbolic_alias(&[space.clone(), hash.clone()], icon::SYMBOLIC_NAME),
+        Some(alias_of(&space))
+    );
+    assert_eq!(
+        icon::symbolic_alias(&[query.clone(), space.clone()], icon::SYMBOLIC_NAME),
+        Some(alias_of(&space))
+    );
+    assert_eq!(
+        icon::symbolic_alias(&[query, percent.clone(), hash.clone()], icon::SYMBOLIC_NAME),
+        Some(alias_of(&hash))
+    );
+    assert_eq!(
+        icon::symbolic_alias(
+            &[std::path::PathBuf::from("relative"), percent],
+            icon::SYMBOLIC_NAME
+        ),
+        None
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -679,7 +742,12 @@ fn symbolic_lookup_finds_only_the_installed_hicolor_resource() {
 fn symbolic_lookup_reads_the_process_xdg_data_dirs() {
     const PROBE_HOME: &str = "VPNT_TEST_SYMBOLIC_PROBE_HOME";
     if let Some(home) = std::env::var_os(PROBE_HOME) {
-        assert!(icon::symbolic_installed(std::path::Path::new(&home)));
+        assert_eq!(
+            icon::symbolic_installed(std::path::Path::new(&home)),
+            Some(std::path::PathBuf::from(
+                std::env::var("VPNT_TEST_SYMBOLIC_PROBE_ALIAS").unwrap()
+            ))
+        );
         return;
     }
     let root = std::env::temp_dir().join(format!("vpnt-icon-xdg-{}", std::process::id()));
@@ -697,6 +765,12 @@ fn symbolic_lookup_reads_the_process_xdg_data_dirs() {
         include_bytes!("../../packaging/linux/vpnt.svg"),
     )
     .unwrap();
+    std::fs::write(
+        theme.join("symbolic/apps/vpnt-symbolic"),
+        include_bytes!("../../packaging/linux/vpnt.svg"),
+    )
+    .unwrap();
+    let alias = data.join("icons/hicolor/symbolic/apps/vpnt-symbolic");
     let search = std::env::join_paths([root.join("empty"), data]).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -704,6 +778,7 @@ fn symbolic_lookup_reads_the_process_xdg_data_dirs() {
             "desktop::tests::symbolic_lookup_reads_the_process_xdg_data_dirs",
         ])
         .env(PROBE_HOME, root.join("home"))
+        .env("VPNT_TEST_SYMBOLIC_PROBE_ALIAS", alias)
         .env("XDG_DATA_HOME", root.join("user"))
         .env("XDG_DATA_DIRS", search)
         .output();
@@ -718,7 +793,8 @@ fn symbolic_lookup_reads_the_process_xdg_data_dirs() {
 
 #[test]
 fn tray_builder_registers_the_same_identity_with_either_art() {
-    let symbolic = super::tray_builder(icon::TrayArt::Symbolic(icon::SYMBOLIC_NAME)).unwrap();
+    let path = std::path::PathBuf::from("/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic");
+    let symbolic = super::tray_builder(icon::TrayArt::SymbolicPath(path)).unwrap();
     let pixmap = super::tray_builder(icon::TrayArt::Pixmap).unwrap();
     assert_eq!(symbolic.id(), pixmap.id());
     assert_eq!(*symbolic.id(), super::TRAY_ID);

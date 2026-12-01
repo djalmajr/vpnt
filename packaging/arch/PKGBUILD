@@ -81,6 +81,11 @@ package() {
     # how the tray icon looks. hicolor/symbolic/apps is the context a theme lookup
     # falls back to, and the app only asks for it when the file is installed.
     install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg"
+    # The same file again without an extension. tray-icon publishes no
+    # IconThemePath, so under Omarchy the app publishes this path as IconName and
+    # the bar opens the file itself; a lookup by theme name would have to end in
+    # ".svg" and would lose the "-symbolic" suffix the tint rule reads.
+    install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic"
     if [[ -f LICENSE ]]; then
         install -Dm644 LICENSE "$pkgdir/usr/share/licenses/vpnt/LICENSE"
     fi
