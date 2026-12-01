@@ -22,7 +22,7 @@ use super::{
     protocol::{CidrV4, Generation, ProbeBinding},
 };
 use crate::netd::protocol::TunName;
-use crate::netlease::{LeaseClaim, LeaseKind, LeaseScope, NetworkGuard};
+use crate::netlease::{LeaseClaim, LeaseKind, LeaseScope, NetworkGuard, RouteRange};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(test)]
 use std::sync::Mutex;
@@ -313,6 +313,60 @@ fn valid_ifname(name: &str) -> bool {
     })
 }
 
+/// One route of a corroborated helper (OpenVPN) tunnel this attempt was
+/// admitted to nest under: the destination the sibling's own claim published,
+/// the lease key that owns it and the kernel index the claim names for the
+/// helper-owned tun. The claim alone never authorizes anything: the planning
+/// re-proves the row and the live link of that exact identity in the same
+/// snapshot it reads the FIB, and every read of the setup path re-proves it.
+/// A session with no sibling, or one whose overlap is not strict nesting,
+/// holds none of these and keeps every existing refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NestedRoute {
+    /// The sibling's published destination, in canonical FIB form.
+    destination: (u32, u8),
+    /// The lease key of the corroborated claim, which is the tun's name.
+    owner: String,
+    /// The kernel index the claim names for that tun.
+    ifindex: u32,
+}
+
+impl NestedRoute {
+    /// The authorization of one overlap between a candidate range and one
+    /// range a sibling published. Strictly broader is the whole rule: a
+    /// sibling route that sits under the candidate route, or shares its
+    /// destination, is not the kernel's longest-prefix case but a real
+    /// conflict, and an OpenVPN claim without its tun index names no device
+    /// to prove. The candidate's own range is what gets nested, so the caller
+    /// keeps the comparison reciprocal instead of trusting either side.
+    pub(super) fn new(
+        claim: &LeaseClaim,
+        published: &RouteRange,
+        candidate: &RouteRange,
+    ) -> Option<Self> {
+        if claim.kind != LeaseKind::Openvpn
+            || published.prefix() >= candidate.prefix()
+            || !published.contains(candidate.network())
+        {
+            return None;
+        }
+        Some(Self {
+            destination: (published.network().into(), published.prefix()),
+            owner: claim.name.clone(),
+            ifindex: claim.scope.tun_ifindex?,
+        })
+    }
+
+    /// The live proof of the authorizing sibling: the row goes out over the
+    /// tun the claim names, and that tun is the one the claim names by index.
+    fn proven_by(&self, row: &Route, links: &[Link]) -> bool {
+        row.dev.as_deref() == Some(self.owner.as_str())
+            && links
+                .iter()
+                .any(|link| link.ifname == self.owner && link.ifindex == self.ifindex)
+    }
+}
+
 /// An address already installed on the confirmed XFRM link of a sibling.
 /// Its identity is captured from the IPsec receipt and rechecked against the
 /// kernel before accepting the sibling's local host route.
@@ -355,6 +409,12 @@ pub(super) struct Grant {
     pub fortinet_local_cidr: CidrV4,
     #[serde(skip)]
     pub(super) shared_vip: Option<SharedVip>,
+    /// The helper-tunnel routes the admission authorized this attempt to nest
+    /// under. Never from the policy: it is recorded from the corroborated
+    /// claims of the moment, so a resumed session holds none and the proof of
+    /// an established session then rests on the kernel alone.
+    #[serde(skip)]
+    pub(super) nested: Vec<NestedRoute>,
     route_cidrs: Vec<String>,
     pub dns_domains: Vec<String>,
     pub dns_servers: Vec<Ipv4Addr>,
@@ -390,6 +450,45 @@ impl Grant {
         Ok(())
     }
 
+    /// Record the helper-tunnel routes this attempt was admitted to nest
+    /// under, replacing whatever it held. The reservation itself is unchanged:
+    /// the session still reserves its approved destinations, range, peer,
+    /// transports and DNS, because those are the effects it will install; only
+    /// the comparison of the sibling's broader destination is excepted, and
+    /// the planning has to prove the row in the kernel before anything runs.
+    pub(super) fn nest_helper_routes(&mut self, nested: Vec<NestedRoute>) {
+        self.nested = nested;
+    }
+
+    /// Whether the nested-route exception covers one overlapping pair for one
+    /// sibling: the destination must be the row that very claim published, on
+    /// the device it names, and it must strictly contain this session's own
+    /// range so the kernel keeps this session's route on top of it.
+    fn nests(&self, mine: &RouteRange, theirs: &RouteRange, sibling: &LeaseClaim) -> bool {
+        self.nested.iter().any(|nested| {
+            nested.destination == (theirs.network().into(), theirs.prefix())
+                && nested.owner == sibling.name
+                && sibling.scope.tun_ifindex == Some(nested.ifindex)
+                && theirs.prefix() < mine.prefix()
+                && theirs.contains(mine.network())
+        })
+    }
+
+    /// The reciprocal scope comparison with this grant's exception applied to
+    /// destination overlap only: a physical egress captured either way and a
+    /// DNS collision keep the same rules whatever the exception covers.
+    fn scope_conflicts(
+        &self,
+        candidate: &LeaseScope,
+        sibling: &LeaseScope,
+        claim: &LeaseClaim,
+    ) -> bool {
+        if self.nested.is_empty() {
+            return candidate.conflicts(sibling);
+        }
+        candidate.conflicts_except_routes(sibling, |mine, theirs| self.nests(mine, theirs, claim))
+    }
+
     pub(super) fn conflicts_with_sibling(
         &self,
         candidate: &LeaseScope,
@@ -400,13 +499,13 @@ impl Grant {
             .as_ref()
             .filter(|shared| sibling.kind == LeaseKind::Ipsec && sibling.name == shared.generation)
         else {
-            return candidate.conflicts(&sibling.scope);
+            return self.scope_conflicts(candidate, &sibling.scope, sibling);
         };
         let mut other = sibling.scope.clone();
         other
             .routes
             .retain(|route| route.prefix() != 32 || route.network() != shared.address);
-        candidate.conflicts(&other)
+        self.scope_conflicts(candidate, &other, sibling)
     }
 
     /// Protect the PPP peer, local scope, transports and fixed DNS servers
@@ -583,15 +682,18 @@ pub(super) struct Scope<'a> {
 }
 
 /// The minimal projection of the approved policy a read-only active proof
-/// retains in memory: the session's local scope and the parsed tunnel
-/// destinations. Nothing else is kept — no hostname, port, certificate, raw
-/// policy text, transport addresses or DNS details. The proof reads it
-/// through `fib_clear`; the future revalidation keeps it across rounds.
+/// retains in memory: the session's local scope, the parsed tunnel
+/// destinations and the destinations of the helper routes the admission let
+/// this session nest under. Nothing else is kept — no hostname, port,
+/// certificate, raw policy text, transport addresses or DNS details. The proof
+/// reads it through `fib_clear`; the future revalidation keeps it across
+/// rounds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ActiveScope {
     local_cidr: CidrV4,
     route_cidrs: Vec<(u32, u8)>,
     shared_vip: Option<SharedVip>,
+    nested: Vec<NestedRoute>,
 }
 
 impl ActiveScope {
@@ -611,6 +713,7 @@ impl ActiveScope {
             local_cidr: grant.fortinet_local_cidr,
             route_cidrs,
             shared_vip: grant.shared_vip.clone(),
+            nested: grant.nested.clone(),
         })
     }
 
@@ -858,29 +961,19 @@ fn takes_dns_server(receipt: &Receipt, destination: (u32, u8)) -> bool {
         })
 }
 
-/// The destination may nest the proven local /32 under a helper tunnel route:
-/// the kernel's longest-prefix rule keeps the own host route on top, so the
-/// shared and the active proof accept a strictly broader OpenVPN route while
-/// the /32 itself is proven in the same snapshot. The row must carry exactly
-/// the shape `ip route add <network> dev vpnt<n>` leaves in the kernel:
-/// unicast in the main table, direct, link scope, the protocol of the routes
-/// the writers add, over a unique link the current inventory proves to be a
-/// helper-owned tun that is up: the alias of the helper, the tun kind in the
-/// link info, the canonical name, one row under the name and one under the
-/// index. The inventory is the live kernel read, never a lease the sibling
-/// may not have published yet while its tunnel is still installing.
-fn helper_nests_local(
-    destination: (u32, u8),
-    local: Option<Ipv4Addr>,
-    route: &Route,
-    links: &[Link],
-) -> bool {
-    destination.1 < 32
-        && local.is_some_and(|local| overlaps(destination, (local.into(), 32)))
-        && route
-            .dev
-            .as_deref()
-            .is_some_and(|dev| TunName::parse(dev).is_ok())
+/// The row of a helper tunnel route, exactly as `ip route add <network> dev
+/// vpnt<n>` leaves it in the kernel: unicast in the main table, direct, link
+/// scope, the protocol of the routes the writers add, over a unique link the
+/// current inventory proves to be a helper-owned tun that is up — the alias of
+/// the helper, the tun kind in the link info, the canonical name, one row under
+/// the name and one under the index. The inventory is the live kernel read,
+/// never a lease the sibling may not have published yet while its tunnel is
+/// still installing.
+fn helper_tunnel_row(route: &Route, links: &[Link]) -> bool {
+    route
+        .dev
+        .as_deref()
+        .is_some_and(|dev| TunName::parse(dev).is_ok())
         && route.main_table()
         && route.kind.as_deref() == Some("unicast")
         && route.protocol.as_deref() == Some(PROTOCOL)
@@ -909,6 +1002,43 @@ fn helper_nests_local(
                     .count()
                     == 1
         }
+}
+
+/// The destination may nest the proven local /32 under a helper tunnel route:
+/// the kernel's longest-prefix rule keeps the own host route on top, so the
+/// shared and the active proof accept a strictly broader OpenVPN route while
+/// the /32 itself is proven in the same snapshot.
+fn helper_nests_local(
+    destination: (u32, u8),
+    local: Option<Ipv4Addr>,
+    route: &Route,
+    links: &[Link],
+) -> bool {
+    destination.1 < 32
+        && local.is_some_and(|local| overlaps(destination, (local.into(), 32)))
+        && helper_tunnel_row(route, links)
+}
+
+/// The destination may nest under a helper tunnel route the admission
+/// authorized from a corroborated claim, and this is the phase where that
+/// exception applies: the row must lie over the very device the claim names,
+/// and must strictly contain the local scope the session holds right now.
+/// Before PPP that scope is the whole approved range, so no address the gateway
+/// can hand out escapes the premise; afterwards it is the /32 the receipt
+/// proved, which `helper_nests_local` proves from the kernel alone as well.
+fn claim_nests_local(
+    destination: (u32, u8),
+    route: &Route,
+    links: &[Link],
+    nested: &[NestedRoute],
+    local: (u32, u8),
+) -> bool {
+    destination.1 < local.1
+        && overlaps(destination, local)
+        && nested
+            .iter()
+            .any(|sibling| sibling.destination == destination && sibling.proven_by(route, links))
+        && helper_tunnel_row(route, links)
 }
 
 impl FortinetNetwork {
@@ -1149,6 +1279,10 @@ impl FortinetNetwork {
         }
         // Pre-PPP: the approved range still stands for the address the
         // session has not observed yet, so the plan protects the whole of it.
+        // A helper route the admission authorized is the one exception, and it
+        // applies only while that row strictly contains the whole range: no
+        // address the gateway can be assigned escapes the nesting the
+        // exception rests on, and the row itself is proven in this snapshot.
         self.fib_clear(&receipt, &ActiveScope::from_grant(grant)?)?;
         Ok(receipt)
     }
@@ -1424,20 +1558,33 @@ impl FortinetNetwork {
             if overlaps(PPP_PEER_PREFIX, dst) {
                 return Err(invalid("PPP peer conflicts with an existing route"));
             }
-            if overlaps(route_key(&local_scope), dst)
-                && !(applied.local_route && {
-                    // The exception is proven from this snapshot alone: the
-                    // own /32 host route, the shape of the row and the link
-                    // inventory of the moment. The inventory is read once,
-                    // on the first route that needs it, under the same
-                    // deadline and cancellation as every other read.
-                    if helper_links.is_none() {
-                        helper_links = Some(self.links(deadline, cancel, mode)?);
+            if overlaps(route_key(&local_scope), dst) {
+                // Planning uses a corroborated claim. Once PPP has been
+                // identified, its own /32 must be in the same snapshot. Both
+                // phases check the helper row against the live link inventory.
+                let proven = |links: &[Link]| {
+                    (applied.local_route && helper_nests_local(dst, receipt.local, existing, links))
+                        || (receipt.ifindex.is_none()
+                            && claim_nests_local(
+                                dst,
+                                existing,
+                                links,
+                                &scope.nested,
+                                route_key(&local_scope),
+                            ))
+                };
+                let proven = match &helper_links {
+                    Some(links) => proven(links),
+                    None => {
+                        let links = self.links(deadline, cancel, mode)?;
+                        let proven = proven(&links);
+                        helper_links = Some(links);
+                        proven
                     }
-                    helper_nests_local(dst, receipt.local, existing, helper_links.as_ref().unwrap())
-                })
-            {
-                return Err(scope_overlap("Fortinet local scope overlaps a host route"));
+                };
+                if !proven {
+                    return Err(scope_overlap("Fortinet local scope overlaps a host route"));
+                }
             }
             // Broader routes coexist by longest prefix; the same destination
             // cannot be shared, and narrower ones are checked by their shape.
@@ -2139,6 +2286,7 @@ pub(super) mod fixture {
         pub links: Vec<serde_json::Value>,
         pub peer: Option<&'static str>,
         pub peer_route: Option<&'static str>,
+        pub local_route: bool,
         pub routes: Vec<String>,
         pub host_address: &'static str,
         pub foreign: Vec<serde_json::Value>,
@@ -2183,6 +2331,7 @@ pub(super) mod fixture {
                 links: Vec::new(),
                 peer: Some(PEER),
                 peer_route: Some(PEER),
+                local_route: true,
                 routes: Vec::new(),
                 host_address: "192.0.2.2",
                 foreign: Vec::new(),
@@ -2260,10 +2409,12 @@ pub(super) mod fixture {
                     "protocol": "kernel", "scope": "link", "prefsrc": LOCAL, "flags": []
                 }));
             }
-            routes.push(json!({
-                "dst": LOCAL, "dev": NAME, "type": "local", "table": "local",
-                "protocol": "kernel", "scope": "host", "prefsrc": LOCAL, "flags": []
-            }));
+            if k.local_route {
+                routes.push(json!({
+                    "dst": LOCAL, "dev": NAME, "type": "local", "table": "local",
+                    "protocol": "kernel", "scope": "host", "prefsrc": LOCAL, "flags": []
+                }));
+            }
             routes.extend(k.routes.iter().map(|dst| {
                 json!({
                     "dst": dst, "dev": NAME, "type": "unicast", "table": "main",
@@ -4203,6 +4354,414 @@ mod tests {
             route_refusal(&error),
             Some(RouteRefusal::ShadowedNonConnected)
         );
+    }
+
+    /// The admission's authorization to nest under one corroborated helper
+    /// route, as the claim and the inventory of that moment recorded it.
+    fn nested_under(destination: &str, owner: &str, ifindex: u32) -> NestedRoute {
+        NestedRoute {
+            destination: prefix(destination).unwrap(),
+            owner: owner.into(),
+            ifindex,
+        }
+    }
+
+    /// Plan with a grant the caller prepared (its `shared_vip` and `nested`
+    /// are the admission's evidence) and save the receipt like the launcher.
+    fn plan_grant(fixture: &Fixture, grant: &Grant) -> Receipt {
+        let guard = fixture.guard();
+        let receipt = fixture
+            .network
+            .plan(&guard, GENERATION, REMOTE, grant)
+            .unwrap();
+        receipt.save(&fixture.directory, &guard).unwrap();
+        receipt
+    }
+
+    /// A session whose plan, apply and confirmation all ran with the helper's
+    /// pushed /8 already in the table: the Serpro order the real test found.
+    fn nested_setup(nested: Vec<NestedRoute>) -> (Fixture, Receipt, Grant) {
+        let fixture = Fixture::new();
+        let entry = entry(
+            &["10.20.0.0/16", "172.20.0.0/16"],
+            &["172.20.1.53"],
+            &["corp.example"],
+        );
+        let helper = LeaseClaim {
+            name: "vpnt0".into(),
+            kind: LeaseKind::Openvpn,
+            scope: LeaseScope {
+                routes: vec![published_range("10.0.0.0/8")],
+                tun_ifindex: Some(7),
+                ..LeaseScope::default()
+            },
+        };
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.nest_helper_routes(nested);
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt0"));
+            kernel
+                .links
+                .push(helper_link("vpnt0", 7, Some("vpnt-helper"), true));
+        }
+        let mut receipt = plan_grant(&fixture, &grant);
+        up(&fixture);
+        fixture
+            .network
+            .apply(
+                &fixture.guard(),
+                &fixture.directory,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16), ("172.20.0.0", 16)], &["172.20.1.53"]),
+                &Scope {
+                    entry: &entry,
+                    grant: &grant,
+                    siblings: &[helper],
+                },
+                &SetupCancellation::default(),
+            )
+            .unwrap();
+        (fixture, receipt, grant)
+    }
+
+    #[test]
+    fn an_authorized_helper_route_keeps_the_plan_the_setup_and_the_tunnel_lookups() {
+        // The helper's /8 covers the approved range and the delivered
+        // destination before the PPP link exists. The session is planned over
+        // its whole approved range, installs its own route and resolver state,
+        // and the lookups the writer runs select the PPP link: the kernel's
+        // longest prefix keeps the narrower rows of both tunnels on top.
+        let (fixture, receipt, grant) = nested_setup(vec![nested_under("10.0.0.0/8", "vpnt0", 7)]);
+        assert!(receipt.confirmed);
+        assert_eq!(
+            fixture.kernel.lock().unwrap().routes,
+            ["10.20.0.0/16", "172.20.0.0/16"]
+        );
+        assert_eq!(
+            fixture.kernel.lock().unwrap().dns,
+            ["172.20.1.53"],
+            "the session publishes its own DNS beside the sibling"
+        );
+        // The probe address is the one the helper's /8 also covers: the lookup
+        // selected the tunnel, or the apply would have refused.
+        assert_eq!(probes(&fixture), ["10.20.0.0", "172.20.0.0"]);
+        // The confirmed proof stands with the sibling in place, and it writes
+        // nothing of its own while proving.
+        let mark = fixture.ops().len();
+        let _guard = fixture.guard();
+        active_proof(&fixture, &receipt, &grant, None).unwrap();
+        let writes = fixture.writes_since(mark);
+        assert!(writes.is_empty(), "the proof issued a write: {writes:?}");
+    }
+
+    #[test]
+    fn an_authorized_helper_route_cannot_replace_the_proven_local_host_route() {
+        let (fixture, receipt, grant) = nested_setup(vec![nested_under("10.0.0.0/8", "vpnt0", 7)]);
+        fixture.kernel.lock().unwrap().local_route = false;
+        let _guard = fixture.guard();
+
+        let error = active_proof(&fixture, &receipt, &grant, None).unwrap_err();
+        assert!(local_scope_overlap(&error), "{error}");
+    }
+
+    #[test]
+    fn the_teardown_of_a_nested_session_touches_no_row_of_the_helper() {
+        // Losing the Appliance leaves the Serpro tunnel exactly as it was: the
+        // cleanup names only this session's routes, never the sibling's row or
+        // link, and the sibling's route keeps its own traffic.
+        let (fixture, receipt, _) = nested_setup(vec![nested_under("10.0.0.0/8", "vpnt0", 7)]);
+        let sibling = {
+            let kernel = fixture.kernel.lock().unwrap();
+            (kernel.foreign.clone(), kernel.links.clone())
+        };
+        let mark = fixture.ops().len();
+        let guard = fixture.guard();
+        fixture
+            .network
+            .clean(&guard, &fixture.directory, &receipt)
+            .unwrap();
+        let writes = fixture.writes_since(mark);
+        let mut removed: Vec<String> = writes
+            .iter()
+            .filter(|op| op.contains(" route del "))
+            .cloned()
+            .collect();
+        removed.sort_unstable();
+        assert_eq!(
+            removed,
+            [
+                format!(
+                    "{IP} -4 route del 10.20.0.0/16 dev {NAME} table main proto boot scope link"
+                ),
+                format!(
+                    "{IP} -4 route del 172.20.0.0/16 dev {NAME} table main proto boot scope link"
+                ),
+            ],
+            "the teardown removed more than this session's own route: {writes:?}"
+        );
+        assert!(
+            !writes.iter().any(|op| op.contains("vpnt0")),
+            "the teardown touched the sibling: {writes:?}"
+        );
+        let kernel = fixture.kernel.lock().unwrap();
+        assert_eq!(kernel.foreign, sibling.0);
+        assert_eq!(kernel.links, sibling.1);
+        assert!(kernel.routes.is_empty());
+    }
+
+    #[test]
+    fn a_nested_helper_route_the_sibling_claim_does_not_publish_is_refused_before_ppp() {
+        // The claim authorizes one destination; the kernel row covers another.
+        // A broader route that only the live FIB shows is not covered by an
+        // authorization for a different one, so the plan fails closed.
+        let fixture = Fixture::new();
+        let mut grant = fixture.grant();
+        grant.nest_helper_routes(vec![nested_under("10.98.0.0/16", "vpnt0", 7)]);
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt0"));
+            kernel
+                .links
+                .push(helper_link("vpnt0", 7, Some("vpnt-helper"), true));
+        }
+        let error = fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Fortinet local scope overlaps a host route"
+        );
+        assert!(local_scope_overlap(&error));
+        assert!(!fixture.directory.join(RECEIPT).exists());
+        assert!(fixture.writes().is_empty());
+    }
+
+    #[test]
+    fn a_nested_helper_route_is_refused_unless_the_link_is_the_claimed_one() {
+        // The device the row goes out over is the one the claim names, by name
+        // and by index: a renamed, replaced or unrelated interface keeps the
+        // refusal even with the claim's destination in the table.
+        for (label, route, links) in [
+            (
+                "another interface",
+                helper_route("10.0.0.0/8", "vpnt9"),
+                vec![helper_link("vpnt9", 7, Some("vpnt-helper"), true)],
+            ),
+            (
+                "another index",
+                helper_route("10.0.0.0/8", "vpnt0"),
+                vec![helper_link("vpnt0", 12, Some("vpnt-helper"), true)],
+            ),
+            (
+                "the tun is gone",
+                helper_route("10.0.0.0/8", "vpnt0"),
+                vec![helper_link("vpnt0", 7, Some("vpnt-helper"), false)],
+            ),
+            (
+                "an unclaimed interface",
+                helper_route("10.0.0.0/8", "vpnt0"),
+                vec![helper_link("vpnt0", 7, Some("other"), true)],
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let mut grant = fixture.grant();
+            grant.nest_helper_routes(vec![nested_under("10.0.0.0/8", "vpnt0", 7)]);
+            {
+                let mut kernel = fixture.kernel.lock().unwrap();
+                kernel.foreign.push(route);
+                kernel.links = links;
+            }
+            let error = fixture
+                .network
+                .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Fortinet local scope overlaps a host route",
+                "{label}"
+            );
+            assert!(!fixture.directory.join(RECEIPT).exists(), "{label}");
+            assert!(fixture.writes().is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn an_authorized_helper_route_does_not_excuse_the_sibling_s_other_rows() {
+        // Only the authorized destination nests. A second row of the very same
+        // helper, narrower than the approved range, would take part of the
+        // range the gateway can be assigned a local address from: no generic
+        // exemption for the helper's /8 hides it.
+        let fixture = Fixture::new();
+        let mut grant = fixture.grant();
+        grant.nest_helper_routes(vec![nested_under("10.0.0.0/8", "vpnt0", 7)]);
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt0"));
+            kernel.foreign.push(helper_route("10.99.0.128/25", "vpnt0"));
+            kernel
+                .links
+                .push(helper_link("vpnt0", 7, Some("vpnt-helper"), true));
+        }
+        let error = fixture
+            .network
+            .plan(&fixture.guard(), GENERATION, REMOTE, &grant)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Fortinet local scope overlaps a host route"
+        );
+        assert!(!fixture.directory.join(RECEIPT).exists());
+        assert!(fixture.writes().is_empty());
+    }
+
+    #[test]
+    fn an_authorized_helper_route_still_refuses_egress_capture_and_dns_shadowing() {
+        // The exception is destination precedence and nothing else: the path to
+        // the gateway, the protected addresses and the path to a published DNS
+        // server keep every rule they had, with the authorization in place.
+        let refused = |extra: Value, message: &str| {
+            let fixture = Fixture::new();
+            let entry = entry(&["10.20.0.0/16"], &["10.20.1.53"], &["corp.example"]);
+            let mut grant = Grant::from_entry(&entry).unwrap();
+            grant.nest_helper_routes(vec![nested_under("10.0.0.0/8", "vpnt0", 7)]);
+            {
+                let mut kernel = fixture.kernel.lock().unwrap();
+                kernel.foreign.push(helper_route("10.0.0.0/8", "vpnt0"));
+                kernel.foreign.push(extra);
+                kernel
+                    .links
+                    .push(helper_link("vpnt0", 7, Some("vpnt-helper"), true));
+            }
+            let planned = {
+                let guard = fixture.guard();
+                fixture.network.plan(&guard, GENERATION, REMOTE, &grant)
+            };
+            let error = match planned {
+                Err(error) => error,
+                Ok(mut receipt) => {
+                    up(&fixture);
+                    let guard = fixture.guard();
+                    fixture
+                        .network
+                        .apply(
+                            &guard,
+                            &fixture.directory,
+                            &mut receipt,
+                            &ready(&[("10.20.0.0", 16)], &["10.20.1.53"]),
+                            &Scope {
+                                entry: &entry,
+                                grant: &grant,
+                                siblings: &[],
+                            },
+                            &SetupCancellation::default(),
+                        )
+                        .unwrap_err()
+                }
+            };
+            assert!(error.to_string().starts_with(message), "{error}");
+            assert!(fixture.writes().is_empty(), "{message}");
+        };
+        // The transport would run into the helper tunnel.
+        refused(helper_route("192.0.0.0/8", "vpnt0"), "egress is a VPN link");
+        // A published server would lose its path to the tunnel: the exception
+        // on the sibling's destination does not cover a host network that
+        // takes the server away from the approved route.
+        refused(
+            connected("10.20.1.0/24", "eth-lan"),
+            "VPN DNS server is shadowed by a more specific route /24 on eth-lan",
+        );
+        // A hop of a sibling route inside the approved range is capture.
+        refused(
+            helper_route("10.99.0.0/26", "vpnt0"),
+            "Fortinet local scope overlaps a host route",
+        );
+    }
+
+    #[test]
+    fn the_nested_authorization_reserves_the_same_scope_as_any_other_attempt() {
+        // Nesting under a sibling is not a narrower reservation: the attempt
+        // still stands for its approved destinations, its whole local range and
+        // the technical peer, so a third writer cannot take what this session
+        // is about to install.
+        let entry = entry(&["10.20.0.0/16"], &["10.20.1.53"], &["corp.example"]);
+        let plain = Grant::from_entry(&entry).unwrap();
+        let mut nested = Grant::from_entry(&entry).unwrap();
+        nested.nest_helper_routes(vec![nested_under("10.0.0.0/8", "vpnt0", 7)]);
+        assert_eq!(
+            plain.admission_scope().unwrap(),
+            nested.admission_scope().unwrap()
+        );
+    }
+
+    /// One published range of a sibling claim, from its canonical text.
+    fn published_range(text: &str) -> RouteRange {
+        let (network, prefix) = text.split_once('/').unwrap();
+        RouteRange::new(network.parse().unwrap(), prefix.parse().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_nested_route_is_authorized_only_by_a_claim_that_names_its_tunnel() {
+        // The authorization is built from the claim: another kind of sibling,
+        // a claim whose tun index is missing, or a route that is not strictly
+        // broader than the candidate's own range gives no exception at all.
+        let claim = |kind: LeaseKind, routes: &[&str], ifindex: Option<u32>| LeaseClaim {
+            name: "vpnt0".into(),
+            kind,
+            scope: LeaseScope {
+                routes: routes.iter().map(|route| published_range(route)).collect(),
+                tun_ifindex: ifindex,
+                ..LeaseScope::default()
+            },
+        };
+        let candidate = published_range("10.99.0.0/24");
+        let published = |text: &str| published_range(text);
+        assert_eq!(
+            NestedRoute::new(
+                &claim(LeaseKind::Openvpn, &["10.0.0.0/8"], Some(7)),
+                &published("10.0.0.0/8"),
+                &candidate
+            ),
+            Some(NestedRoute {
+                destination: prefix("10.0.0.0/8").unwrap(),
+                owner: "vpnt0".into(),
+                ifindex: 7
+            })
+        );
+        for (label, claim, published) in [
+            (
+                "the sibling is not a helper tunnel",
+                claim(LeaseKind::Ipsec, &["10.0.0.0/8"], None),
+                published("10.0.0.0/8"),
+            ),
+            (
+                "the claim names no tun",
+                claim(LeaseKind::Openvpn, &["10.0.0.0/8"], None),
+                published("10.0.0.0/8"),
+            ),
+            (
+                "the sibling route is the same destination",
+                claim(LeaseKind::Openvpn, &["10.99.0.0/24"], Some(7)),
+                published("10.99.0.0/24"),
+            ),
+            (
+                "the sibling route sits under the candidate",
+                claim(LeaseKind::Openvpn, &["10.99.0.128/25"], Some(7)),
+                published("10.99.0.128/25"),
+            ),
+            (
+                "the sibling route is disjoint",
+                claim(LeaseKind::Openvpn, &["10.98.0.0/16"], Some(7)),
+                published("10.98.0.0/16"),
+            ),
+        ] {
+            assert_eq!(
+                NestedRoute::new(&claim, &published, &candidate),
+                None,
+                "{label}"
+            );
+        }
     }
 
     #[test]

@@ -224,6 +224,63 @@ fn corroborated_siblings<'a>(
     Ok(siblings)
 }
 
+/// The destinations of the corroborated helper tunnels this candidate may nest
+/// under. A sibling's published destination is authorized only when it is
+/// strictly broader than every range of the candidate it overlaps — otherwise
+/// the two routes would share a destination, or this session's own route would
+/// capture the sibling's traffic — and only for an OpenVPN claim that names the
+/// tun it owns. One overlap that is not strict nesting leaves no exception at
+/// all: the exception is the kernel's longest-prefix rule and nothing wider.
+fn nested_helper_routes(
+    scope: &crate::netlease::LeaseScope,
+    siblings: &[&LeaseClaim],
+) -> Vec<fortinet_network::NestedRoute> {
+    use crate::netlease::RouteRange;
+    use fortinet_network::NestedRoute;
+    let mut nested = Vec::new();
+    for sibling in siblings
+        .iter()
+        .copied()
+        .filter(|claim| claim.kind == LeaseKind::Openvpn)
+    {
+        for published in &sibling.scope.routes {
+            let overlapping: Vec<&RouteRange> = scope
+                .routes
+                .iter()
+                .filter(|candidate| candidate.overlaps(published))
+                .collect();
+            if overlapping.is_empty() {
+                continue;
+            }
+            if !overlapping
+                .iter()
+                .all(|candidate| NestedRoute::new(sibling, published, candidate).is_some())
+            {
+                return Vec::new();
+            }
+            // Every overlapping pair was strict nesting, so any of them yields
+            // the same destination, owner and device.
+            let route = NestedRoute::new(sibling, published, overlapping[0])
+                .expect("every pair above was checked");
+            if !nested.contains(&route) {
+                nested.push(route);
+            }
+        }
+    }
+    nested
+}
+
+fn fortinet_scope_is_compatible(
+    grant: &mut fortinet_network::Grant,
+    scope: &crate::netlease::LeaseScope,
+    siblings: &[&LeaseClaim],
+) -> bool {
+    grant.nest_helper_routes(nested_helper_routes(scope, siblings));
+    siblings
+        .iter()
+        .all(|sibling| !grant.conflicts_with_sibling(scope, sibling))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub lock: Duration,
@@ -724,13 +781,17 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     /// only while its candidate scope and every sibling's scope stay
     /// disjoint — `LeaseScope::conflicts` compares reciprocally (route
     /// overlap both ways, gateway capture both ways, DNS collision) and the
-    /// check runs before any effect of this admission. A Fortinet attempt
-    /// that conflicts only on one IPsec sibling's /32, whose shareability is
-    /// proved from the sibling's receipt and kernel, is admitted over its
-    /// whole approved range with that one /32 taken from the sibling's
-    /// claim, and the exact pin stays armed as the fallback; on every other
-    /// conflict the range itself narrows to the pin, as before. The armed
-    /// fallback is returned for the planning under the same lock.
+    /// check runs before any effect of this admission. A Fortinet attempt whose
+    /// only route conflicts are destinations of a corroborated helper tunnel
+    /// that strictly contain every range of the candidate they overlap is
+    /// admitted over its whole approved scope, with those rows recorded as a
+    /// nesting the planning must prove in the kernel. A Fortinet attempt that
+    /// conflicts only on one IPsec sibling's /32, whose shareability is proved
+    /// from the sibling's receipt and kernel, is admitted over its whole
+    /// approved range with that one /32 taken from the sibling's claim, and the
+    /// exact pin stays armed as the fallback; on every other conflict the range
+    /// itself narrows to the pin, as before. The armed fallback is returned for
+    /// the planning under the same lock.
     fn admit_beside(
         &self,
         guard: &NetworkGuard,
@@ -785,6 +846,18 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         let Setup::Fortinet(start) = setup else {
             return Err(conflict());
         };
+        // A helper tunnel route that strictly contains every range of this
+        // candidate it overlaps stays underneath it by the kernel's
+        // longest-prefix rule: the attempt keeps its whole approved scope and
+        // the planning re-proves each authorized row, over the very device the
+        // corroborated claim names, in the kernel snapshot it reads before the
+        // first effect. Anything else the claims conflict on — a physical egress
+        // captured either way, DNS, an equal or narrower destination — keeps the
+        // refusal, and so does a helper route the kernel does not show in that
+        // shape when the planning looks for it.
+        if fortinet_scope_is_compatible(&mut start.grant, &scope, &siblings) {
+            return Ok(None);
+        }
         let mut ipsec = siblings
             .iter()
             .filter(|claim| claim.kind == LeaseKind::Ipsec);
@@ -811,10 +884,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .grant
             .admission_scope()
             .map_err(|e| Failure::io("network admission", &e))?;
-        if !siblings
-            .iter()
-            .any(|sibling| start.grant.conflicts_with_sibling(&scope, sibling))
-        {
+        if fortinet_scope_is_compatible(&mut start.grant, &scope, &siblings) {
             return Ok(Some(SharedVipAdmission {
                 shared,
                 siblings: siblings.into_iter().cloned().collect(),
@@ -827,10 +897,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .grant
             .admission_scope()
             .map_err(|e| Failure::io("network admission", &e))?;
-        if siblings
-            .iter()
-            .any(|sibling| start.grant.conflicts_with_sibling(&scope, sibling))
-        {
+        if !fortinet_scope_is_compatible(&mut start.grant, &scope, &siblings) {
             return Err(conflict());
         }
         Ok(None)
@@ -6733,7 +6800,10 @@ mod tests {
             exercise_fortinet_gate(
                 "a_disjoint_ready_claim_passes_the_fortinet_gate",
                 &["10.98.0.0/16"],
+                &[],
+                &[],
                 ErrorCode::Backend,
+                true,
             );
         }
 
@@ -6742,8 +6812,336 @@ mod tests {
             exercise_fortinet_gate(
                 "an_overlapping_ready_claim_refuses_at_the_fortinet_gate",
                 &["10.20.0.0/16"],
+                &[],
+                &[],
                 ErrorCode::TunnelLeasePresent,
+                false,
             );
+        }
+
+        #[test]
+        fn a_broad_helper_route_nesting_the_scope_passes_the_fortinet_gate() {
+            // The Serpro order: the tunnel is already up, its pushed /8 covers
+            // the approved range and the destinations, and the kernel shows the
+            // row over the tun the claim names. The gate runs the admission and
+            // the planning over the whole approved scope.
+            exercise_fortinet_gate(
+                "a_broad_helper_route_nesting_the_scope_passes_the_fortinet_gate",
+                &["10.0.0.0/8"],
+                &[serde_json::json!({
+                    "dst": "10.0.0.0/8", "dev": "vpnt0", "type": "unicast",
+                    "table": "main", "protocol": "boot", "scope": "link", "flags": []
+                })],
+                &[serde_json::json!({
+                    "ifname": "vpnt0", "ifindex": 7, "linkinfo": {"info_kind": "tun"},
+                    "ifalias": "vpnt-helper",
+                    "flags": ["NOARP", "POINTOPOINT", "UP"]
+                })],
+                ErrorCode::Backend,
+                true,
+            );
+        }
+
+        #[test]
+        fn a_broad_helper_route_of_an_unmarked_device_refuses_at_the_fortinet_gate() {
+            // The same claim, the same /8 row, and a device the kernel does not
+            // show as an up helper-owned tun: the claim alone authorizes
+            // nothing, so the planning refuses and no unit is started.
+            exercise_fortinet_gate(
+                "a_broad_helper_route_of_an_unmarked_device_refuses_at_the_fortinet_gate",
+                &["10.0.0.0/8"],
+                &[serde_json::json!({
+                    "dst": "10.0.0.0/8", "dev": "vpnt0", "type": "unicast",
+                    "table": "main", "protocol": "boot", "scope": "link", "flags": []
+                })],
+                &[serde_json::json!({
+                    "ifname": "vpnt0", "ifindex": 7, "linkinfo": {"info_kind": "tun"},
+                    "ifalias": null,
+                    "flags": ["NOARP", "POINTOPOINT", "UP"]
+                })],
+                ErrorCode::Backend,
+                false,
+            );
+        }
+
+        /// The live inventory row of the helper-owned tun the claim names.
+        fn helper_inventory(name: &str, ifindex: u32) -> Vec<Existing> {
+            vec![Existing {
+                name: TunName::parse(name).unwrap(),
+                owned: true,
+                ifindex: std::num::NonZeroU32::new(ifindex).unwrap(),
+                is_tun: true,
+            }]
+        }
+
+        /// A Fortinet attempt beside one established helper claim: the
+        /// admission still refuses when the two scopes do not nest strictly, or
+        /// when the conflict is not a route at all, and a sibling whose device
+        /// the kernel does not show is no sibling to nest under.
+        #[test]
+        fn a_helper_route_that_does_not_nest_refuses_the_fortinet_attempt() {
+            use crate::tunneld::fortinet_network::fixture;
+            if !namespaced_in(
+                "a_helper_route_that_does_not_nest_refuses_the_fortinet_attempt",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            fn refuse(
+                label: &str,
+                kind: LeaseKind,
+                routes: &[&str],
+                domains: &[&str],
+                tun_ifindex: Option<u32>,
+                local: &str,
+            ) {
+                let harness = Harness::new();
+                publish_claim(
+                    &harness.runtime,
+                    "vpnt0",
+                    kind,
+                    &claim_scope(routes, &["192.168.9.1"], domains, tun_ifindex),
+                );
+                let network = FakeNetwork::default();
+                set_inventory(&network, &[("vpnt0", 7)]);
+                let launcher =
+                    harness.launcher_with(network, false, harness.lock(), Limits::default());
+                let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+                let state = guard.lease_state().unwrap();
+                let attempt = Attempt::new(Backend::Fortinet, "fixture".into());
+                let entry = fixture::entry(&["10.20.0.0/16"], &[], &["corp.example"]);
+                let mut grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+                grant.fortinet_local_cidr = parse_cidr(local).unwrap();
+                let mut setup = Setup::Fortinet(FortinetStart {
+                    host: grant.hostname.clone(),
+                    port: grant.port,
+                    username: "fixture".into(),
+                    certificate_sha256: grant.certificate_sha256.clone(),
+                    remote: grant.transport_ipv4[0],
+                    grant,
+                    credentials: zeroize::Zeroizing::new(Vec::new()),
+                });
+                // The kernel shows the helper's tun only for a helper claim; an
+                // IPsec sibling's interface is never ours to nest under.
+                let inventory = match kind {
+                    LeaseKind::Openvpn => helper_inventory("vpnt0", 7),
+                    _ => Vec::new(),
+                };
+                let failure = match launcher.admit_beside(
+                    &guard,
+                    &attempt,
+                    Some(&mut setup),
+                    &state.ready,
+                    &inventory,
+                ) {
+                    Err(failure) => failure,
+                    Ok(_) => panic!("{label}: the attempt must stay refused"),
+                };
+                assert_eq!(failure.code, ErrorCode::TunnelLeasePresent, "{label}");
+                let Setup::Fortinet(setup) = setup else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    setup.grant.fortinet_local_cidr,
+                    parse_cidr(local).unwrap(),
+                    "{label}: a refused attempt narrows nothing"
+                );
+                harness.assert_no_effect(&["vpnt0"]);
+            }
+            // The same destination on both sides: neither route wins over the
+            // other, so the address spaces are not coexistent.
+            refuse(
+                "equal destination",
+                LeaseKind::Openvpn,
+                &["10.20.0.0/16"],
+                &[],
+                Some(7),
+                "10.99.0.0/24",
+            );
+            // The helper's destination inside the approved range: the Fortinet
+            // route would capture the sibling's traffic.
+            refuse(
+                "narrower destination",
+                LeaseKind::Openvpn,
+                &["10.20.5.0/24"],
+                &[],
+                Some(7),
+                "10.99.0.0/24",
+            );
+            // The whole approved range is the local range too: no host route can
+            // nest under a route of the same length.
+            refuse(
+                "local as wide",
+                LeaseKind::Openvpn,
+                &["10.99.0.0/24"],
+                &[],
+                Some(7),
+                "10.99.0.0/24",
+            );
+            // The sibling's route contains the physical gateway of this tunnel.
+            refuse(
+                "egress capture",
+                LeaseKind::Openvpn,
+                &["192.0.2.0/24"],
+                &[],
+                Some(7),
+                "10.99.0.0/24",
+            );
+            // The nesting covers routes and nothing else: the search domain of
+            // the name resolution still belongs to one tunnel.
+            refuse(
+                "dns collision",
+                LeaseKind::Openvpn,
+                &["10.0.0.0/8"],
+                &["corp.example"],
+                Some(7),
+                "10.99.0.0/24",
+            );
+            // An IPsec sibling stays refused on the route, whatever the shape.
+            refuse(
+                "ipsec sibling",
+                LeaseKind::Ipsec,
+                &["10.0.0.0/8"],
+                &[],
+                None,
+                "10.99.0.0/24",
+            );
+            // A second Fortinet session keeps failing closed on the same route.
+            refuse(
+                "fortinet sibling",
+                LeaseKind::Fortinet,
+                &["10.0.0.0/8"],
+                &[],
+                None,
+                "10.99.0.0/24",
+            );
+            // A sibling whose device the kernel does not show establishes nothing.
+            {
+                let harness = Harness::new();
+                publish_claim(
+                    &harness.runtime,
+                    "vpnt0",
+                    LeaseKind::Openvpn,
+                    &claim_scope(&["10.0.0.0/8"], &["192.168.9.1"], &[], Some(7)),
+                );
+                let network = FakeNetwork::default();
+                let launcher =
+                    harness.launcher_with(network, false, harness.lock(), Limits::default());
+                let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+                let state = guard.lease_state().unwrap();
+                let entry = fixture::entry(&["10.20.0.0/16"], &[], &[]);
+                let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+                let mut setup = Setup::Fortinet(FortinetStart {
+                    host: grant.hostname.clone(),
+                    port: grant.port,
+                    username: "fixture".into(),
+                    certificate_sha256: grant.certificate_sha256.clone(),
+                    remote: grant.transport_ipv4[0],
+                    grant,
+                    credentials: zeroize::Zeroizing::new(Vec::new()),
+                });
+                let failure = match launcher.admit_beside(
+                    &guard,
+                    &Attempt::new(Backend::Fortinet, "fixture".into()),
+                    Some(&mut setup),
+                    &state.ready,
+                    &[],
+                ) {
+                    Err(failure) => failure,
+                    Ok(_) => panic!("the sibling stays unproven"),
+                };
+                assert_eq!(failure.code, ErrorCode::Busy);
+            }
+        }
+
+        /// A Fortinet attempt beside one established helper claim whose route
+        /// covers the whole approved scope: the admission keeps the range and
+        /// records the nesting for the planning to prove, without letting the
+        /// exception outlive the identity it was taken from.
+        #[test]
+        fn a_broad_helper_route_nesting_the_scope_admits_the_fortinet_attempt() {
+            use crate::tunneld::fortinet_network::fixture;
+            if !namespaced_in(
+                "a_broad_helper_route_nesting_the_scope_admits_the_fortinet_attempt",
+                "tests::xfrm_tests",
+            ) {
+                return;
+            }
+            let harness = Harness::new();
+            let sibling = LeaseClaim {
+                name: "vpnt0".into(),
+                kind: LeaseKind::Openvpn,
+                scope: claim_scope(
+                    &["10.0.0.0/8"],
+                    &["192.168.9.1"],
+                    &["sibling.example"],
+                    Some(7),
+                ),
+            };
+            publish_claim(
+                &harness.runtime,
+                "vpnt0",
+                LeaseKind::Openvpn,
+                &sibling.scope,
+            );
+            let network = FakeNetwork::default();
+            set_inventory(&network, &[("vpnt0", 7)]);
+            let launcher = harness.launcher_with(network, false, harness.lock(), Limits::default());
+            let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+            let state = guard.lease_state().unwrap();
+            assert_eq!(state.ready.as_slice(), std::slice::from_ref(&sibling));
+            let attempt = Attempt::new(Backend::Fortinet, "fixture".into());
+            let entry = fixture::entry(&["10.20.0.0/16"], &[], &[]);
+            let grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+            let mut setup = Setup::Fortinet(FortinetStart {
+                host: grant.hostname.clone(),
+                port: grant.port,
+                username: "fixture".into(),
+                certificate_sha256: grant.certificate_sha256.clone(),
+                remote: grant.transport_ipv4[0],
+                grant,
+                credentials: zeroize::Zeroizing::new(Vec::new()),
+            });
+            let admission = launcher
+                .admit_beside(
+                    &guard,
+                    &attempt,
+                    Some(&mut setup),
+                    &state.ready,
+                    &helper_inventory("vpnt0", 7),
+                )
+                .unwrap_or_else(|failure| panic!("Fortinet admission failed: {:?}", failure.code));
+            assert!(
+                admission.is_none(),
+                "a nested helper route takes no pin fallback"
+            );
+            let Setup::Fortinet(setup) = setup else {
+                unreachable!()
+            };
+            assert_eq!(
+                setup.grant.fortinet_local_cidr,
+                parse_cidr("10.99.0.0/24").unwrap(),
+                "the approved range stays authorized"
+            );
+            let scope = setup.grant.admission_scope().unwrap();
+            assert!(
+                !setup.grant.conflicts_with_sibling(&scope, &sibling),
+                "the destination the claim published is the one that nests"
+            );
+            // The exception is tied to the identity the admission corroborated.
+            let mut renamed = sibling.clone();
+            renamed.name = "vpnt9".into();
+            assert!(
+                setup.grant.conflicts_with_sibling(&scope, &renamed),
+                "another interface keeps the refusal"
+            );
+            let mut rotated = sibling.clone();
+            rotated.scope.tun_ifindex = Some(12);
+            assert!(
+                setup.grant.conflicts_with_sibling(&scope, &rotated),
+                "another device index keeps the refusal"
+            );
+            harness.assert_no_effect(&["vpnt0"]);
         }
 
         #[test]
@@ -6937,6 +7335,40 @@ mod tests {
                         parse_cidr("10.99.0.0/24").unwrap()
                     );
                     assert!(setup.grant.shared_vip.is_some());
+
+                    let helper = LeaseClaim {
+                        name: "vpnt0".into(),
+                        kind: LeaseKind::Openvpn,
+                        scope: claim_scope(
+                            &["10.0.0.0/8"],
+                            &["192.168.9.1"],
+                            &["sibling.example"],
+                            Some(7),
+                        ),
+                    };
+                    let mut ready = state.ready.clone();
+                    ready.push(helper.clone());
+                    let mut beside_two = candidate();
+                    let admission = launcher
+                        .admit_beside(
+                            &guard,
+                            &attempt,
+                            Some(&mut beside_two),
+                            &ready,
+                            &helper_inventory("vpnt0", 7),
+                        )
+                        .unwrap_or_else(|failure| {
+                            panic!(
+                                "Fortinet admission with IPsec and OpenVPN failed: {:?}",
+                                failure.code
+                            )
+                        });
+                    assert!(admission.is_some());
+                    let Setup::Fortinet(beside_two) = beside_two else {
+                        unreachable!()
+                    };
+                    let scope = beside_two.grant.admission_scope().unwrap();
+                    assert!(!beside_two.grant.conflicts_with_sibling(&scope, &helper));
 
                     // The exception still rests on the kernel proof: without
                     // the address on the sibling's link there is no sharing.
@@ -7159,7 +7591,19 @@ mod tests {
         /// one-shot `fail-set-property` fault marks the end of the effectful
         /// admission: passing the gate surfaces as that unit-setup failure,
         /// refusing at the gate surfaces as `TunnelLeasePresent`.
-        fn exercise_fortinet_gate(name: &str, claim_routes: &[&str], expected: ErrorCode) {
+        /// The Fortinet gate with one established helper claim: the attempt is
+        /// prepared and started through the server, and `foreign`/`links` are
+        /// what the kernel shows when the planning reads it. `reached_unit` is
+        /// how the gate tells a planning that accepted the scope from one that
+        /// refused it: only the former reaches the unit.
+        fn exercise_fortinet_gate(
+            name: &str,
+            claim_routes: &[&str],
+            foreign: &[serde_json::Value],
+            links: &[serde_json::Value],
+            expected: ErrorCode,
+            reached_unit: bool,
+        ) {
             use crate::tunneld::{
                 fortinet_network::fixture, policy::Policy, protocol::FortinetRequest,
                 server::serve_cleanup_fixture,
@@ -7184,6 +7628,11 @@ mod tests {
             );
             harness.flag("fail-set-property", true);
             let fkernel = Arc::new(Mutex::new(fixture::Kernel::default()));
+            {
+                let mut kernel = fkernel.lock().unwrap();
+                kernel.foreign = foreign.to_vec();
+                kernel.links = links.to_vec();
+            }
             let network = FakeNetwork::default();
             set_inventory(&network, &[("vpnt0", 7)]);
             let mut launcher =
@@ -7232,6 +7681,26 @@ mod tests {
                     .any(|op| op.contains("route add") || op.contains("addr add")),
                 "{ops:?}"
             );
+            // The planning is the step between the two outcomes: only an
+            // accepted scope reaches the unit, and only after the FIB was read.
+            let started = harness
+                .log()
+                .iter()
+                .any(|line| line.starts_with("set-property"));
+            assert_eq!(
+                started,
+                reached_unit,
+                "systemctl log {:?} with ops {ops:?}",
+                harness.log()
+            );
+            if reached_unit {
+                assert!(
+                    ops.iter().any(|op| op.contains("route show table all")),
+                    "the planning ran without reading the FIB: {ops:?}"
+                );
+            } else {
+                assert!(harness.leases().contains(&"vpnt0".to_owned()));
+            }
         }
 
         #[test]
