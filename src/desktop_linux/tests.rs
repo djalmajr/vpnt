@@ -689,7 +689,7 @@ fn opening_rule_uses_monitor_local_coordinates_and_rejects_invalid_names() {
         assert_eq!(
             placement::lua_opening_rule(&monitors[0], &frame),
             format!(
-                r#"hl.window_rule({{ name = "vpnt-tray", match = {{ class = "^(vpnt)$", title = "^(VPN Tray)$" }}, float = true, pin = true, monitor = "{name}", size = {{ 320, 360 }}, move = {{ {local_x}, 26 }}, animation = "popin 100%" }})"#
+                r#"hl.window_rule({{ name = "vpnt-tray", match = {{ class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }}, float = true, pin = true, monitor = "{name}", size = {{ 320, 360 }}, move = {{ {local_x}, 26 }}, animation = "popin 100%" }})"#
             )
         );
     }
@@ -700,7 +700,7 @@ fn opening_rule_uses_monitor_local_coordinates_and_rejects_invalid_names() {
             placement::frame(placement::Anchor { x: 100.0, y: 10.0 }, &monitors, 360).unwrap();
         assert_eq!(
             placement::lua_opening_rule(&monitors[0], &frame),
-            r#"hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt)$", title = "^(VPN Tray)$" }, float = true, pin = true, size = { 320, 360 }, animation = "popin 100%" })"#,
+            r#"hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, float = true, pin = true, size = { 320, 360 }, animation = "popin 100%" })"#,
             "{name:?}"
         );
     }
@@ -709,9 +709,40 @@ fn opening_rule_uses_monitor_local_coordinates_and_rejects_invalid_names() {
 #[test]
 fn prepare_rule_registers_with_omarchy_or_falls_back_to_hyprland() {
     assert_eq!(
-        placement::PREPARE_RULE,
-        r#"if o and o.window then o.window({ class = "^(vpnt)$", title = "^(VPN Tray)$" }, { name = "vpnt-tray", float = true, pin = true }) else hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt)$", title = "^(VPN Tray)$" }, float = true, pin = true }) end"#
+        placement::prepare_rule(),
+        r#"if o and o.window then o.window({ class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, { name = "vpnt-tray", float = true, pin = true }) else hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, float = true, pin = true }) end"#
     );
+}
+
+#[test]
+fn panel_and_opening_rules_share_one_window_selector() {
+    // The prepare rule, the opening rule and its alternatives must match the
+    // same window: the default class and the Omarchy panel id, dots escaped.
+    let prepare = placement::prepare_rule();
+    assert!(prepare.match_indices(placement::WINDOW_MATCH_TABLE).count() == 2);
+    let monitors = monitors(
+        r#"[{"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1,"reserved":[0,26,0,0]}]"#,
+    );
+    let frame = placement::Frame {
+        x: 8,
+        y: 26,
+        height: 480,
+    };
+    for rule in placement::lua_opening_rules(&monitors[0], &frame) {
+        assert!(rule.contains(placement::WINDOW_MATCH_TABLE), "{rule}");
+    }
+    assert_eq!(
+        placement::WINDOW_MATCH_TABLE,
+        r#"{ class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }"#
+    );
+}
+
+#[test]
+fn panel_prgname_uses_the_hidden_id_only_under_omarchy_on_hyprland() {
+    assert_eq!(super::panel_prgname(true, true), "dev.djalmajr.vpnt.panel");
+    assert_eq!(super::panel_prgname(true, false), "vpnt");
+    assert_eq!(super::panel_prgname(false, true), "vpnt");
+    assert_eq!(super::panel_prgname(false, false), "vpnt");
 }
 
 #[test]
@@ -985,7 +1016,7 @@ fn opening_rule_turns_off_omarchy_titlebars_only_while_the_plugin_is_loaded() {
         height: 480,
     };
     let [titlebar_free, plain, still] = placement::lua_opening_rules(&monitors[0], &frame);
-    let table = r#"{ name = "vpnt-tray", match = { class = "^(vpnt)$", title = "^(VPN Tray)$" }, float = true, pin = true, monitor = "HDMI-A-1", size = { 320, 480 }, move = { 1507, 33 }, animation = "popin 100%" }"#;
+    let table = r#"{ name = "vpnt-tray", match = { class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, float = true, pin = true, monitor = "HDMI-A-1", size = { 320, 480 }, move = { 1507, 33 }, animation = "popin 100%" }"#;
     assert_eq!(
         titlebar_free,
         format!(

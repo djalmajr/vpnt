@@ -15,6 +15,23 @@ fn initialization_script(omarchy_script: Option<String>) -> String {
 /// StatusNotifierItem Id. Trays such as Omarchy's pin items by this Id, so it
 /// must not change between runs (tray-icon's default embeds the process id).
 const TRAY_ID: &str = "vpnt";
+/// Desktop entry id of the panel window under Omarchy on Hyprland. GTK 3 copies
+/// the program name into the window id the dock looks up, and this id matches
+/// `packaging/linux/dev.djalmajr.vpnt.panel.desktop`, a `NoDisplay` entry that
+/// keeps the opened popover out of the dock without hiding the launcher.
+const PANEL_APP_ID: &str = "dev.djalmajr.vpnt.panel";
+
+/// Program name of the panel process, chosen before GTK initializes. Outside
+/// Omarchy on Hyprland the window keeps the default `vpnt` identity; the
+/// GApplication identity (tao builds it with app id `None`) and the tray Id are
+/// untouched either way.
+fn panel_prgname(omarchy: bool, hyprland: bool) -> &'static str {
+    if omarchy && hyprland {
+        PANEL_APP_ID
+    } else {
+        "vpnt"
+    }
+}
 
 mod backend;
 #[cfg(debug_assertions)]
@@ -64,14 +81,16 @@ enum UserEvent {
 }
 
 pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
-    glib::set_prgname(Some("vpnt"));
-    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    // The detection picks the program name, so it runs before GTK initializes:
+    // building the event loop initializes GTK, which reads the prgname once.
     let detected = omarchy::detect(
         std::env::var_os("OMARCHY_PATH")
             .as_deref()
             .map(std::path::Path::new),
         std::path::Path::new("/usr/share/omarchy"),
     );
+    glib::set_prgname(Some(panel_prgname(detected, placement::hyprland())));
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let initial_theme = if detected {
         let theme_proxy = event_loop.create_proxy();
         let home = std::env::var_os("HOME")
