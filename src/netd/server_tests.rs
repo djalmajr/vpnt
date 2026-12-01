@@ -1807,6 +1807,37 @@ fn a_broad_openvpn_route_requires_narrower_partner_routes_before_and_after_confi
 }
 
 #[test]
+fn a_pushed_copy_of_the_openvpn_connected_range_still_conflicts() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    f.fake.partner_proof_budget.store(2, Ordering::SeqCst);
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    let fortinet = partner(vec![range("10.1.2.128", 25)], &["192.0.2.1"], &[], false);
+    f.publish_partner("gen-f", LeaseKind::Fortinet, &fortinet);
+
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    let response = exchange(
+        &mut wire,
+        &scoped_configure(
+            "vpnt0",
+            serde_json::json!([{"network": "10.1.2.0", "prefix": 24}]),
+            our_dns(),
+            Some("198.51.100.7"),
+        ),
+    );
+
+    assert!(matches!(
+        response,
+        Response::Error(ErrorCode::RouteConflict)
+    ));
+    assert!(f.fake.partner_proofs.lock().unwrap().is_empty());
+    assert!(f.fake.configure_events().is_empty());
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
 fn narrower_partner_routes_never_excuse_connected_transport_or_dns_conflicts() {
     let wire = scoped_configure(
         "vpnt0",
