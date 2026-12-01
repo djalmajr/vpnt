@@ -264,11 +264,22 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
                     return Err(rejected());
                 }
                 _ if exit.is_some() => {}
-                // A renegotiation signs on a live tunnel and sends no new UP to
-                // clear a stored phase, so there only the session's live flag
-                // shows the approval.
+                // Only the session's live flag shows the approval. The wait
+                // event keeps the establishment cycle to return to once the
+                // signing ends: Connecting before the first UP, Reconnecting
+                // once a tunnel came up (a restart already set it). A latch on
+                // the approval itself would outlive the signing and hold the
+                // phase there for the rest of the handshake without an UP.
+                // A renegotiation signs on a live tunnel and sends no new UP,
+                // so there the stored phase stays cleared.
                 Progress::AwaitingApproval if !self.network_active => {
-                    self.phase = Some(ConnectionState::AwaitingApproval)
+                    if self.phase.is_none() {
+                        self.phase = Some(if self.last_up.is_some() {
+                            ConnectionState::Reconnecting
+                        } else {
+                            ConnectionState::Connecting
+                        });
+                    }
                 }
                 Progress::AwaitingApproval => {}
                 Progress::Restarting { epoch, .. } => {

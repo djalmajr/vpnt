@@ -25,21 +25,23 @@ Cancelar é um botão real com foco próprio, menu-hover, raio de controle e
 recuo horizontal space-xs.
 
 Na espera de aprovação OpenVPN (correção VPT-58, 2026-12-01), a orientação não
-antecede a evidência: ao entrar em `awaiting_approval`, a linha de status mantém
-o texto `state.connecting` e o interruptor conserva esse nome acessível, com
-Cancelar e o spinner disponíveis desde o primeiro instante. Só depois de dois
-segundos contínuos no mesmo estado e perfil a linha adota `state.awaiting_approval`
-e o `ovpnApprovalHint` aparece abaixo. Republicações do mesmo snapshot não
-reiniciam a contagem; sair do estado, desmontar o cartão ou trocar de perfil
-descarta o timer e a indicação, e uma nova espera começa do zero. O estado
-autoritativo, as ações, os estilos e os prazos de autenticação seguem o
-snapshot; o atraso governa apenas o texto de orientação. O limiar é uma única
-constante em `VpnCard.tsx`, e o aviso é apresentação renderizada pelo próprio
-cartão: a linha de status, o nome acessível do interruptor e o
-`ovpnApprovalHint` vêm do resultado de renderização do cartão, sem reescrita
-direta do DOM commitado nem nó oculto de apoio. Quando o aviso chega, a árvore
-do cartão não muda de forma — só o texto do `<small>` abaixo da linha de status
-passa a existir —, então o foco do teclado permanece onde estava.
+antecede a evidência: sem confirmação de entrega de uma solicitação ao celular,
+o estado `awaiting_approval` não reescreve o cartão. A linha de status mantém o
+texto `state.connecting` e o interruptor conserva esse nome acessível, com
+Cancelar e o spinner desde o primeiro instante, sem timer: por mais que a
+assinatura PKCS#11 demore, o texto de aprovação nunca aparece por conta própria
+e a espera é neutra do começo ao fim. O apoio é o `Help` compartilhado, ao lado
+do rótulo na linha de status: a dica abre por ponteiro ou foco, fecha com
+Escape e usa o texto traduzido `ovpnApprovalHint` como nome acessível, sem
+`title`, sem controle novo e sem token visual novo. A mera espera jamais abre a
+dica nem injeta a ordem de aprovar na linha de status. Espera, cancelamento,
+saída e objeto de perfil seguem o snapshot: ao terminar a espera (conclusão,
+cancelamento, recusa ou expiração) ou ao desmontar o cartão, uma dica aberta sai
+do DOM junto, e uma espera nova não herda dica aberta. O estado autoritativo, as
+ações, os estilos e os prazos de autenticação seguem o snapshot. A neutralização
+é específica do OpenVPN: outro protocolo que chegue a esse estado mantém o
+rótulo `state.awaiting_approval` e não recebe a ajuda, e o estado atual dos
+demais protocolos segue o contrato existente.
 
 A seção Segredos do perfil conserva uma linha de status por segredo e usa
 um único botão no cabeçalho: Trocar quando algum segredo aplicável existe,

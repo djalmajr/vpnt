@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { MessageKey } from "../i18n";
 import { active, type VpnView } from "../model";
 import type { Navigate, Run } from "../navigation";
-import { Icon, Notice, type T } from "./common";
+import { Help, Icon, Notice, type T } from "./common";
 
 // Failure codes the Linux backend reports for a dropped attempt; in dropped
 // state they replace the generic reason and keep everything else.
@@ -55,13 +55,6 @@ function VerifyCleanup({
   );
 }
 
-// Most OpenVPN signatures come back right away, so the approval guidance only
-// arrives once the card has stayed in awaiting_approval continuously for this
-// long. The clock follows the profile's wait only: republications, the profile
-// name and the translator never rearm it; entering the wait arms it, leaving
-// the state or unmounting the card clears it, and a new entry starts fresh.
-const APPROVAL_HOLD_MS = 2000;
-
 export type VpnCardProps = {
   vpn: VpnView;
   t: T;
@@ -74,9 +67,10 @@ export type VpnCardProps = {
 
 /**
  * Hook-free render of one card, so the manual-intent suite can execute it as
- * a pure function. `approvalVisible` says whether this card's approval wait
- * has already passed the presentation threshold; while it has not, the status
- * line and the switch name keep the neutral `state.connecting` label.
+ * a pure function. During an OpenVPN approval wait the card stays neutral:
+ * the status line and the switch name keep the `state.connecting` label, and
+ * the approval guidance is only the passive `Help` on the status line, which
+ * the reader opens by focus or pointer.
  */
 export function VpnCardBody({
   vpn,
@@ -86,8 +80,7 @@ export function VpnCardBody({
   secrets,
   dismissed = false,
   dismiss,
-  approvalVisible,
-}: VpnCardProps & { approvalVisible: boolean }) {
+}: VpnCardProps) {
   const { profile, cleaning } = vpn;
   const isOvpn = profile.kind === "ovpn";
   const state = isOvpn && vpn.state === "missing_secret" ? "off" : vpn.state;
@@ -101,12 +94,12 @@ export function VpnCardBody({
   // hidden and the log is untouched.
   const neutralized = dismissible && dismissed;
   const statusState = neutralized ? "off" : state;
-  // Before the threshold the whole card reads as plain connecting: the status
-  // line and the accessible name of the switch agree on `state.connecting`.
-  const shownState =
-    state === "awaiting_approval" && !approvalVisible
-      ? "connecting"
-      : statusState;
+  // Without proof that a phone request was delivered, the OpenVPN protocol
+  // state must not rewrite the card: the status line and the accessible name
+  // of the switch stay on `state.connecting` for the whole approval wait.
+  // Any other protocol reaching this state keeps its existing label.
+  const approvalWait = isOvpn && state === "awaiting_approval";
+  const shownState = approvalWait ? "connecting" : statusState;
   const cleanupId = `cleanup-${profile.id}`;
   // While cleaning, the Notice action stays focusable (aria-disabled, inert
   // click) so the keyboard reaches it and hears why it is unavailable.
@@ -254,6 +247,7 @@ export function VpnCardBody({
                 <span className="dot" />
               </span>
               <span>{t(`state.${shownState}`)}</span>
+              {approvalWait && <Help text={t("ovpnApprovalHint")} />}
             </span>
             {cancelable && (
               <button
@@ -267,9 +261,6 @@ export function VpnCardBody({
               </button>
             )}
           </span>
-        )}
-        {state === "awaiting_approval" && approvalVisible && (
-          <small>{t("ovpnApprovalHint")}</small>
         )}
       </div>
       {hint && !(dismissible && dismissed) && (
@@ -370,23 +361,8 @@ export function VpnCardBody({
   );
 }
 
-// The connected component: it owns only the approval-wait timer, keyed to the
-// profile and the entry into the wait, and renders the pure body above.
+// The connected component: the card now follows the snapshot alone, so this
+// stays a plain render of the pure body above (no timers, no local state).
 export function VpnCard(props: VpnCardProps) {
-  const awaiting = props.vpn.state === "awaiting_approval";
-  const profileId = props.vpn.profile.id;
-  const [readyProfileId, setReadyProfileId] = useState<string>();
-  useEffect(() => {
-    setReadyProfileId(undefined);
-    if (!awaiting) return;
-    const timer = setTimeout(
-      () => setReadyProfileId(profileId),
-      APPROVAL_HOLD_MS,
-    );
-    return () => clearTimeout(timer);
-  }, [awaiting, profileId]);
-  return VpnCardBody({
-    ...props,
-    approvalVisible: awaiting && readyProfileId === profileId,
-  });
+  return VpnCardBody(props);
 }

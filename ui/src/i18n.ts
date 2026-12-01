@@ -118,7 +118,8 @@ const en = {
   ovpnTlsPkcs1: "PKCS#1 only",
   ovpnTlsAny: "Any supported signature",
   ovpnTlsHint: "TLS 1.3 with RSA-PSS does not work with some cloud tokens.",
-  ovpnApprovalHint: "Approve the request in your certificate app",
+  ovpnApprovalHint:
+    "If your certificate app asks for approval, confirm it there.",
   ovpnRejected: "Certificate authentication was rejected.",
   "state.awaiting_approval": "Waiting for approval",
   programsHint: "The VPN component includes the required clients.",
@@ -394,7 +395,8 @@ const pt: Record<MessageKey, string> = {
   ovpnTlsPkcs1: "Só PKCS#1",
   ovpnTlsAny: "Qualquer assinatura compatível",
   ovpnTlsHint: "TLS 1.3 com RSA-PSS não funciona com alguns tokens em nuvem.",
-  ovpnApprovalHint: "Aprove o acesso no app do seu certificado",
+  ovpnApprovalHint:
+    "Se o app do seu certificado pedir aprovação, confirme por lá.",
   ovpnRejected: "A autenticação por certificado foi recusada.",
   "state.awaiting_approval": "Aguardando aprovação",
   programsHint: "O componente de VPN inclui os clientes necessários.",

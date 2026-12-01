@@ -1198,6 +1198,54 @@ fn renegotiation_on_a_live_tunnel_shows_approval_only_while_it_is_pending() {
 }
 
 #[test]
+fn a_consumed_wait_after_signing_returns_the_restart_handshake_without_an_up() {
+    let mut cycle = fixture();
+    cycle.open();
+    cycle.take_effects();
+    cycle.network.current = Interfaces::default();
+    cycle.push(restart(9, None));
+    assert!(!cycle.ready(&profile()).unwrap());
+    assert_eq!(cycle.phase(), Some(ConnectionState::Reconnecting));
+
+    // The reconnect handshake signs and the card shows the live approval.
+    cycle.session.pending = true;
+    cycle.push(Progress::AwaitingApproval);
+    cycle.poll(&profile()).unwrap();
+    assert_eq!(cycle.phase(), Some(ConnectionState::AwaitingApproval));
+
+    // The signing returns while no new UP has arrived: the consumed wait
+    // event must not hold the phase on the approval for the rest of the
+    // handshake.
+    cycle.session.pending = false;
+    cycle.poll(&profile()).unwrap();
+    assert_eq!(cycle.phase(), Some(ConnectionState::Reconnecting));
+
+    // A wait event drained after the signing already ended never re-enters
+    // the approval either.
+    cycle.push(Progress::AwaitingApproval);
+    cycle.poll(&profile()).unwrap();
+    assert_eq!(cycle.phase(), Some(ConnectionState::Reconnecting));
+}
+
+#[test]
+fn an_initial_wait_returns_to_connecting_once_signing_ends() {
+    let mut cycle = fixture();
+    cycle.session.pending = true;
+    cycle.push(Progress::AwaitingApproval);
+    cycle.poll(&profile()).unwrap();
+    assert_eq!(cycle.phase(), Some(ConnectionState::AwaitingApproval));
+    cycle.session.pending = false;
+    cycle.poll(&profile()).unwrap();
+    assert_eq!(
+        cycle.phase(),
+        Some(ConnectionState::Connecting),
+        "the initial handshake must show again once the approval ended"
+    );
+    cycle.open();
+    assert_eq!(cycle.phase(), None);
+}
+
+#[test]
 fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     let mut cycle = fixture();
     cycle.session.pending = true;
@@ -1205,7 +1253,9 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     cycle.session.pending = false;
     cycle.push(Progress::AwaitingApproval);
     assert!(!cycle.ready(&profile()).unwrap());
-    assert_eq!(cycle.phase(), Some(ConnectionState::AwaitingApproval));
+    // The wait event was consumed after the signing ended, so the initial
+    // handshake shows again: Connecting, never a latch on the approval.
+    assert_eq!(cycle.phase(), Some(ConnectionState::Connecting));
 
     for event in [
         Progress::Refused(SignError::Canceled),
