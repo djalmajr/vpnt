@@ -232,6 +232,10 @@ fn corroborated_siblings<'a>(
 /// capture the sibling's traffic — and only for an OpenVPN claim that names the
 /// tun it owns. One overlap that is not strict nesting leaves no exception at
 /// all: the exception is the kernel's longest-prefix rule and nothing wider.
+/// Beside an established sibling the candidate this is compared against holds
+/// the local range and the technical peer only — the effects this session is
+/// certain to install — because the approved destinations are a ceiling the
+/// install judges against the routes the gateway really delivered.
 fn nested_helper_routes(
     scope: &crate::netlease::LeaseScope,
     siblings: &[&LeaseClaim],
@@ -782,11 +786,16 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     /// only while its candidate scope and every sibling's scope stay
     /// disjoint — `LeaseScope::conflicts` compares reciprocally (route
     /// overlap both ways, gateway capture both ways, DNS collision) and the
-    /// check runs before any effect of this admission. A Fortinet attempt whose
-    /// only route conflicts are destinations of a corroborated helper tunnel
-    /// that strictly contain every range of the candidate they overlap is
-    /// admitted over its whole approved scope, with those rows recorded as a
-    /// nesting the planning must prove in the kernel. A Fortinet attempt that
+    /// check runs before any effect of this admission. A Fortinet attempt beside
+    /// an established sibling does not reserve its approved destinations at all,
+    /// whatever kind of sibling it is: it compares the range it will hold, the
+    /// technical peer, its transports and its DNS, and the destinations are
+    /// judged as the routes the gateway really delivers — against the policy
+    /// ceiling and against the refreshed claims, with the nesting exception
+    /// granted only on the sibling row the install's own snapshot proves. A helper
+    /// route that strictly contains the range this session will hold is admitted
+    /// with that row recorded as a nesting the planning must prove in the kernel.
+    /// A Fortinet attempt that
     /// conflicts only on one IPsec sibling's /32, whose shareability is proved
     /// from the sibling's receipt and kernel, is admitted over its whole
     /// approved range with that one /32 taken from the sibling's claim, and the
@@ -831,6 +840,19 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                     &start.order.remote_ts,
                 )
                 .map_err(|e| Failure::io("network admission", &e))?,
+            // Beside an established sibling the approved destinations are a
+            // ceiling, not an effect: nothing is written before the apply, and
+            // the delivered selection is held to the policy ceiling and to the
+            // refreshed claims there. The peer, the range this session will hold,
+            // its transports and its fixed DNS keep the whole reservation, so a
+            // sibling still cannot take what this client is about to install, and
+            // a sibling of any kind gets the same rule: what the other tunnel
+            // publishes is only an effect, and this session has not chosen its
+            // routes yet.
+            Setup::Fortinet(start) if !siblings.is_empty() => start
+                .grant
+                .admission_scope_without_destinations()
+                .map_err(|e| Failure::io("network admission", &e))?,
             Setup::Fortinet(start) => start
                 .grant
                 .admission_scope()
@@ -869,9 +891,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         // the planning re-proves each authorized row, over the very device the
         // corroborated claim names, in the kernel snapshot it reads before the
         // first effect. Anything else the claims conflict on — a physical egress
-        // captured either way, DNS, an equal or narrower destination — keeps the
+        // captured either way, DNS, the range this session will hold — keeps the
         // refusal, and so does a helper route the kernel does not show in that
-        // shape when the planning looks for it.
+        // shape when the planning looks for it. The approved destinations are not
+        // part of this comparison: see the note on the scope above.
         if fortinet_scope_is_compatible(&mut start.grant, &scope, &siblings) {
             return Ok(None);
         }
@@ -8390,14 +8413,104 @@ mod tests {
         }
 
         #[test]
-        fn an_overlapping_ready_claim_refuses_at_the_fortinet_gate() {
+        fn an_overlap_of_the_local_range_refuses_at_the_fortinet_gate() {
+            // The helper publishes the very range this session will hold: the
+            // reservation the gate keeps is what refuses the attempt, with nothing
+            // installed and no unit started.
             exercise_fortinet_gate(
-                "an_overlapping_ready_claim_refuses_at_the_fortinet_gate",
-                &["10.20.0.0/16"],
+                "an_overlap_of_the_local_range_refuses_at_the_fortinet_gate",
+                &["10.99.0.0/24"],
                 &[],
                 &[],
                 ErrorCode::TunnelLeasePresent,
                 false,
+            );
+        }
+
+        #[test]
+        fn an_overlapping_ready_claim_refuses_at_the_fortinet_gate() {
+            // The same refusal for a helper route that only partially covers the
+            // range: the two ranges cannot both hold, and the exception is strict
+            // nesting and nothing less.
+            exercise_fortinet_gate(
+                "an_overlapping_ready_claim_refuses_at_the_fortinet_gate",
+                &["10.99.0.128/25"],
+                &[],
+                &[],
+                ErrorCode::TunnelLeasePresent,
+                false,
+            );
+        }
+
+        #[test]
+        fn a_helper_destination_overlap_reaches_the_unit_at_the_fortinet_gate() {
+            // The helper publishes one of the approved destinations and nothing of
+            // the range this session will hold. The ceiling is an authorization to
+            // select from, not an effect of this session, so the gate lets the
+            // attempt through and the delivered selection is judged in the apply.
+            exercise_fortinet_gate(
+                "a_helper_destination_overlap_reaches_the_unit_at_the_fortinet_gate",
+                &["10.20.0.0/16"],
+                &[],
+                &[],
+                ErrorCode::Backend,
+                true,
+            );
+        }
+
+        #[test]
+        fn a_cluster_destination_overlap_reaches_the_unit_at_the_fortinet_gate() {
+            // The Cluster alone: its installed /24 sits inside one of the approved
+            // ceilings and its negotiated address is elsewhere, outside the
+            // approved local range. Sharing that address is not what this session
+            // needs, so no VIP proof is asked for and the unit is reached: had the
+            // /24 covered the local range, this is the path that would still have
+            // to prove the sibling's address from its receipt and the kernel. The
+            // ceiling of this attempt is 10.20.0.0/15, which contains that /24.
+            exercise_fortinet_gate_beside(
+                "a_cluster_destination_overlap_reaches_the_unit_at_the_fortinet_gate",
+                LeaseKind::Ipsec,
+                &["10.20.5.0/24", "10.20.5.7/32"],
+                &[],
+                &[],
+                ErrorCode::Backend,
+                true,
+            );
+        }
+
+        #[test]
+        fn a_helper_route_set_with_equal_and_narrower_rows_passes_the_fortinet_gate() {
+            // The real helper shape: one broad pushed route over the whole approved
+            // scope, beside pushed rows equal to and narrower than the approved
+            // ceiling. The broad row covers the range this session will hold and
+            // the kernel shows it over the tun the claim names, so the gate admits
+            // the attempt and the planning proves that one row; the other rows are
+            // destinations this session may never install, and an exception that
+            // had to cover every one of them used to refuse the whole attempt.
+            exercise_fortinet_gate(
+                "a_helper_route_set_with_equal_and_narrower_rows_passes_the_fortinet_gate",
+                &["10.0.0.0/8", "10.20.0.0/16", "10.30.0.0/24"],
+                &[
+                    serde_json::json!({
+                        "dst": "10.0.0.0/8", "dev": "vpnt0", "type": "unicast",
+                        "table": "main", "protocol": "boot", "scope": "link", "flags": []
+                    }),
+                    serde_json::json!({
+                        "dst": "10.20.0.0/16", "dev": "vpnt0", "type": "unicast",
+                        "table": "main", "protocol": "boot", "scope": "link", "flags": []
+                    }),
+                    serde_json::json!({
+                        "dst": "10.30.0.0/24", "dev": "vpnt0", "type": "unicast",
+                        "table": "main", "protocol": "boot", "scope": "link", "flags": []
+                    }),
+                ],
+                &[serde_json::json!({
+                    "ifname": "vpnt0", "ifindex": 7, "linkinfo": {"info_kind": "tun"},
+                    "ifalias": "vpnt-helper",
+                    "flags": ["NOARP", "POINTOPOINT", "UP"]
+                })],
+                ErrorCode::Backend,
+                true,
             );
         }
 
@@ -8456,10 +8569,15 @@ mod tests {
             }]
         }
 
-        /// A Fortinet attempt beside one established helper claim: the
-        /// admission still refuses when the two scopes do not nest strictly, or
-        /// when the conflict is not a route at all, and a sibling whose device
-        /// the kernel does not show is no sibling to nest under.
+        /// A Fortinet attempt beside one established sibling claim: the
+        /// admission still refuses where a range this session is certain to hold
+        /// overlaps a published route of the sibling — its local IPCP range or the
+        /// address of its PPP peer — where the conflict is not a route at all, and
+        /// where the sibling is of a kind that cannot be nested under or is not
+        /// corroborated. The approved destination ceiling is not one of those
+        /// refusals: the attempt installs no destination before the apply, so a
+        /// sibling route inside it is compared with the routes the gateway really
+        /// delivers, and `admit` below is the case that says so.
         #[test]
         fn a_helper_route_that_does_not_nest_refuses_the_fortinet_attempt() {
             use crate::tunneld::fortinet_network::fixture;
@@ -8530,26 +8648,84 @@ mod tests {
                 );
                 harness.assert_no_effect(&["vpnt0"]);
             }
-            // The same destination on both sides: neither route wins over the
-            // other, so the address spaces are not coexistent.
-            refuse(
-                "equal destination",
-                LeaseKind::Openvpn,
-                &["10.20.0.0/16"],
-                &[],
-                Some(7),
-                "10.99.0.0/24",
-            );
-            // The helper's destination inside the approved range: the Fortinet
-            // route would capture the sibling's traffic.
-            refuse(
-                "narrower destination",
-                LeaseKind::Openvpn,
-                &["10.20.5.0/24"],
-                &[],
-                Some(7),
-                "10.99.0.0/24",
-            );
+            // What the exception is about, and the boundary it does not cross: the
+            // claim records a nesting only over a helper route that strictly
+            // contains every range the attempt overlaps, and a single exception
+            // that does not cover the whole set is no exception at all — the
+            // attempt stands or falls as a whole. `exercise_fortinet_gate` shows
+            // the same distinction under the full gate, where a planning that
+            // accepted the scope is told apart from one that refused it by whether
+            // the unit was reached.
+            ///
+            /// A destination the helper publishes inside the approved ceiling is no
+            /// longer one of these refusals: the attempt is admitted, the ceiling
+            /// stays reserved in the claim this session publishes, and the apply is
+            /// where a delivered route sharing that destination is refused.
+            fn admit(label: &str, routes: &[&str]) {
+                let harness = Harness::new();
+                publish_claim(
+                    &harness.runtime,
+                    "vpnt0",
+                    LeaseKind::Openvpn,
+                    &claim_scope(routes, &["192.168.9.1"], &[], Some(7)),
+                );
+                let network = FakeNetwork::default();
+                set_inventory(&network, &[("vpnt0", 7)]);
+                let launcher =
+                    harness.launcher_with(network, false, harness.lock(), Limits::default());
+                let guard = (launcher.lock)(Instant::now() + Duration::from_secs(1)).unwrap();
+                let state = guard.lease_state().unwrap();
+                let entry = fixture::entry(&["10.20.0.0/16"], &[], &["corp.example"]);
+                let mut grant = fortinet_network::Grant::from_entry(&entry).unwrap();
+                grant.fortinet_local_cidr = parse_cidr("10.99.0.0/24").unwrap();
+                let mut setup = Setup::Fortinet(FortinetStart {
+                    host: grant.hostname.clone(),
+                    port: grant.port,
+                    username: "fixture".into(),
+                    certificate_sha256: grant.certificate_sha256.clone(),
+                    remote: grant.transport_ipv4[0],
+                    grant,
+                    credentials: zeroize::Zeroizing::new(Vec::new()),
+                });
+                match launcher.admit_beside(
+                    &guard,
+                    &Attempt::new(Backend::Fortinet, "fixture".into()),
+                    Some(&mut setup),
+                    &state.ready,
+                    &helper_inventory("vpnt0", 7),
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => panic!("{label}: no address is shared here"),
+                    Err(failure) => panic!("{label}: refused with {:?}", failure.code),
+                }
+                let Setup::Fortinet(setup) = setup else {
+                    unreachable!()
+                };
+                assert!(
+                    setup.grant.nested.is_empty(),
+                    "{label}: nothing here had to nest"
+                );
+                let reserved: Vec<String> = setup
+                    .grant
+                    .admission_scope()
+                    .unwrap()
+                    .routes
+                    .iter()
+                    .map(|route| format!("{}/{}", route.network(), route.prefix()))
+                    .collect();
+                assert!(
+                    reserved.contains(&"10.20.0.0/16".to_string()),
+                    "{label}: the approved ceiling stopped being reserved: {reserved:?}"
+                );
+                harness.assert_no_effect(&["vpnt0"]);
+            }
+            // The same destination on both sides, and a destination of the helper
+            // inside the approved range: neither is an effect of this attempt, so
+            // both are judged against the delivered selection in the apply — see
+            // `a_selection_sharing_the_helper_destination_is_refused_before_any_write`
+            // and `a_selection_inside_an_ipsec_destination_is_refused_before_any_write`.
+            admit("equal destination", &["10.20.0.0/16"]);
+            admit("narrower destination", &["10.20.5.0/24"]);
             // The whole approved range is the local range too: no host route can
             // nest under a route of the same length.
             refuse(
@@ -8579,11 +8755,12 @@ mod tests {
                 Some(7),
                 "10.99.0.0/24",
             );
-            // An IPsec sibling stays refused on the route, whatever the shape.
+            // An IPsec sibling stays refused on a route of the range this session
+            // will hold: only a helper claim names a device to nest under.
             refuse(
                 "ipsec sibling",
                 LeaseKind::Ipsec,
-                &["10.0.0.0/8"],
+                &["10.99.0.0/25"],
                 &[],
                 None,
                 "10.99.0.0/24",
@@ -9186,6 +9363,29 @@ mod tests {
             expected: ErrorCode,
             reached_unit: bool,
         ) {
+            exercise_fortinet_gate_beside(
+                name,
+                LeaseKind::Openvpn,
+                claim_routes,
+                foreign,
+                links,
+                expected,
+                reached_unit,
+            );
+        }
+
+        /// The same gate beside one established sibling of a given kind. Only a
+        /// helper claim names a device, so only a helper claim brings the live
+        /// inventory row of that device with it.
+        fn exercise_fortinet_gate_beside(
+            name: &str,
+            kind: LeaseKind,
+            claim_routes: &[&str],
+            foreign: &[serde_json::Value],
+            links: &[serde_json::Value],
+            expected: ErrorCode,
+            reached_unit: bool,
+        ) {
             use crate::tunneld::{
                 fortinet_network::fixture, policy::Policy, protocol::FortinetRequest,
                 server::serve_cleanup_fixture,
@@ -9205,8 +9405,13 @@ mod tests {
             publish_claim(
                 &harness.runtime,
                 "vpnt0",
-                LeaseKind::Openvpn,
-                &claim_scope(claim_routes, &["192.168.9.1"], &[], Some(7)),
+                kind,
+                &claim_scope(
+                    claim_routes,
+                    &["192.168.9.1"],
+                    &[],
+                    (kind == LeaseKind::Openvpn).then_some(7),
+                ),
             );
             harness.flag("fail-set-property", true);
             let fkernel = Arc::new(Mutex::new(fixture::Kernel::default()));
@@ -9216,7 +9421,9 @@ mod tests {
                 kernel.links = links.to_vec();
             }
             let network = FakeNetwork::default();
-            set_inventory(&network, &[("vpnt0", 7)]);
+            if kind == LeaseKind::Openvpn {
+                set_inventory(&network, &[("vpnt0", 7)]);
+            }
             let mut launcher =
                 harness.launcher_with(network, false, harness.lock(), Limits::default());
             launcher.xfrm = fake_network(

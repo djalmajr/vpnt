@@ -547,11 +547,7 @@ impl Grant {
         candidate: &LeaseScope,
         sibling: &LeaseClaim,
     ) -> bool {
-        let Some(shared) = self
-            .shared_vip
-            .as_ref()
-            .filter(|shared| sibling.kind == LeaseKind::Ipsec && sibling.name == shared.generation)
-        else {
+        let Some(shared) = self.shared_with(sibling) else {
             return self.scope_conflicts(candidate, &sibling.scope, sibling);
         };
         let mut other = sibling.scope.clone();
@@ -559,6 +555,42 @@ impl Grant {
             .routes
             .retain(|route| route.prefix() != 32 || route.network() != shared.address);
         self.scope_conflicts(candidate, &other, sibling)
+    }
+
+    /// The sibling whose proven address this grant shares, if any.
+    fn shared_with(&self, sibling: &LeaseClaim) -> Option<&SharedVip> {
+        self.shared_vip
+            .as_ref()
+            .filter(|shared| sibling.kind == LeaseKind::Ipsec && sibling.name == shared.generation)
+    }
+
+    /// The install's own comparison with one refreshed sibling claim: the same
+    /// rules as [`Grant::conflicts_with_sibling`], except that the nesting
+    /// exception comes from what this FIB snapshot holds rather than from what
+    /// the admission recorded. A pair is excused only when the sibling's claim
+    /// publishes that destination over the tun it names, this very snapshot
+    /// shows the row on that device — its shape, the helper alias, its unique
+    /// index and the live index the claim names — and this session's own range
+    /// sits strictly inside it. What the admission knew cannot excuse a row that
+    /// is gone, a link that was replaced, or a delivered route equal to or
+    /// broader than the sibling's destination: those keep their refusal, which
+    /// the caller reports as the sibling being present.
+    pub(super) fn conflicts_with_sibling_in_snapshot(
+        &self,
+        candidate: &LeaseScope,
+        sibling: &LeaseClaim,
+        helper_rows: &[NestedRoute],
+    ) -> bool {
+        let mut other = sibling.scope.clone();
+        if let Some(shared) = self.shared_with(sibling) {
+            other
+                .routes
+                .retain(|route| route.prefix() != 32 || route.network() != shared.address);
+        }
+        candidate.conflicts_except_routes(&other, |mine, theirs| {
+            NestedRoute::new(sibling, theirs, mine)
+                .is_some_and(|authorized| helper_rows.contains(&authorized))
+        })
     }
 
     /// Protect the PPP peer, local scope, transports and fixed DNS servers
@@ -571,11 +603,37 @@ impl Grant {
     /// as the routes the gateway really delivers, in `apply`, before the
     /// first write.
     pub(super) fn admission_scope(&self) -> io::Result<LeaseScope> {
+        self.build_admission_scope(self.shared_vip.is_none())
+    }
+
+    /// The preflight scope of an attempt admitted beside an established
+    /// sibling, of any kind: the local IPCP range, the fixed technical peer, the
+    /// transports and the DNS this session publishes, without the approved
+    /// destination ceiling. Two properties make the ceiling safe to leave out of
+    /// this comparison: this session writes no route and no resolver state before
+    /// `apply`, and `apply` judges every delivered route twice over — against the
+    /// policy ceiling through [`Entry::route_allowed`], and against the sibling
+    /// claims refreshed under the install lock through
+    /// [`Grant::conflicts_with_sibling_in_snapshot`], which excuses only a
+    /// destination this very snapshot proves as a helper row over the device the
+    /// claim names. A delivered route that shares or captures a sibling's
+    /// destination is therefore refused where the effect would happen, before the
+    /// first write; what a sibling of another kind can excuse stays as narrow as
+    /// it was, because only a helper claim names a device to prove. The ceiling
+    /// itself authorizes the whole range the gateway may select from, so
+    /// reserving it beside a tunnel that already publishes broad destinations
+    /// would refuse a session for space it may never install. A session with no
+    /// established sibling keeps reserving its destinations, as before.
+    pub(super) fn admission_scope_without_destinations(&self) -> io::Result<LeaseScope> {
+        self.build_admission_scope(false)
+    }
+
+    fn build_admission_scope(&self, reserve_destinations: bool) -> io::Result<LeaseScope> {
         let mut routes: Vec<(Ipv4Addr, u8)> = Vec::new();
-        // A proven sibling means the accepted split routes arrive later, as
-        // the gateway's exact selection: check them before applying them, not
-        // before the client starts.
-        if self.shared_vip.is_none() {
+        // A deferred reservation means the accepted split routes arrive later,
+        // as the gateway's exact selection: check them before applying them,
+        // not before the client starts.
+        if reserve_destinations {
             for text in &self.route_cidrs {
                 let route: CidrV4 = text
                     .parse()
@@ -1073,38 +1131,66 @@ fn takes_dns_server(receipt: &Receipt, destination: (u32, u8)) -> bool {
 /// never a lease the sibling may not have published yet while its tunnel is
 /// still installing.
 fn helper_tunnel_row(route: &Route, links: &[Link]) -> bool {
-    route
+    helper_tunnel_identity(route, links).is_some()
+}
+
+/// The kernel index behind a helper tunnel route, or `None` when the row is
+/// not one. The proof is the one [`helper_tunnel_row`] gives; the index is what
+/// lets a snapshot say *which* device carries the row, so a caller can tie it to
+/// the index an established claim names for that tunnel.
+fn helper_tunnel_identity(route: &Route, links: &[Link]) -> Option<u32> {
+    let dev = route
         .dev
         .as_deref()
-        .is_some_and(|dev| TunName::parse(dev).is_ok())
-        && route.main_table()
+        .filter(|dev| TunName::parse(dev).is_ok())?;
+    if !(route.main_table()
         && route.kind.as_deref() == Some("unicast")
         && route.protocol.as_deref() == Some(PROTOCOL)
         && route.scope.as_deref() == Some("link")
         && route.direct()
-        && route.prefsrc.is_none()
-        && {
-            let mut named = links
-                .iter()
-                .filter(|link| Some(link.ifname.as_str()) == route.dev.as_deref());
-            let Some(link) = named.next() else {
-                return false;
-            };
-            named.next().is_none()
-                && link.ifindex != 0
-                && link
-                    .linkinfo
-                    .as_ref()
-                    .and_then(|info| info.info_kind.as_deref())
-                    == Some("tun")
-                && link.ifalias.as_deref() == Some(HELPER_ALIAS)
-                && link.flags.iter().any(|flag| flag == "UP")
-                && links
-                    .iter()
-                    .filter(|other| other.ifindex == link.ifindex)
-                    .count()
-                    == 1
-        }
+        && route.prefsrc.is_none())
+    {
+        return None;
+    }
+    let mut named = links.iter().filter(|link| link.ifname == dev);
+    let link = named.next()?;
+    if named.next().is_some()
+        || link.ifindex == 0
+        || link
+            .linkinfo
+            .as_ref()
+            .and_then(|info| info.info_kind.as_deref())
+            != Some("tun")
+        || link.ifalias.as_deref() != Some(HELPER_ALIAS)
+        || !link.flags.iter().any(|flag| flag == "UP")
+        || links
+            .iter()
+            .filter(|other| other.ifindex == link.ifindex)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some(link.ifindex)
+}
+
+/// The destinations this FIB snapshot holds as a helper tunnel route, each with
+/// the device and the live index carrying it: the same three fields an
+/// authorization names, read from the kernel instead of from what the admission
+/// was told. A row whose shape or link the proof rejects is absent here, so an
+/// exception that has to point at a live row finds nothing.
+fn helper_rows(snapshot: &[Route], links: &[Link]) -> Vec<NestedRoute> {
+    snapshot
+        .iter()
+        .filter_map(|route| {
+            let ifindex = helper_tunnel_identity(route, links)?;
+            Some(NestedRoute {
+                destination: fib_destination(&route.dst).ok()?,
+                owner: route.dev.as_deref()?.to_owned(),
+                ifindex,
+            })
+        })
+        .collect()
 }
 
 /// The destination may nest the proven local /32 under a helper tunnel route:
@@ -1571,16 +1657,43 @@ impl FortinetNetwork {
         Ok(applied)
     }
 
-    fn fib_clear(&self, receipt: &Receipt, scope: &ActiveScope) -> io::Result<PolicyInventory> {
-        let (inventory, _) = self.fib_clear_until(
+    /// The setup path's read of the protected scope, with the FIB bytes it
+    /// validated: [`FortinetNetwork::snapshot_helper_rows`] names the sibling
+    /// rows of those bytes for the install's own comparison, so only that path
+    /// pays for the link identity this read does not need.
+    fn fib_clear(
+        &self,
+        receipt: &Receipt,
+        scope: &ActiveScope,
+    ) -> io::Result<(PolicyInventory, Vec<u8>)> {
+        self.fib_clear_until(
             receipt,
             scope,
             SiblingAuthority::Retained,
             None,
             None,
             RunMode::Protected,
-        )?;
-        Ok(inventory)
+        )
+    }
+
+    /// The destinations the given FIB bytes hold as helper tunnel rows. The rows
+    /// are read from the bytes the setup path already validated, so the snapshot
+    /// is the one the caller is acting on; the link identity — the only thing the
+    /// dump cannot answer — is read once, here, under the caller's writer lock,
+    /// and only when the table names a tun a helper claim could own. A row whose
+    /// shape or link the proof rejects is absent from the result, so an exception
+    /// that has to point at a live row finds nothing.
+    fn snapshot_helper_rows(&self, dump: &[u8]) -> io::Result<Vec<NestedRoute>> {
+        let routes: Vec<Route> = decode(dump)?;
+        if !routes.iter().any(|row| {
+            row.dev
+                .as_deref()
+                .is_some_and(|dev| TunName::parse(dev).is_ok())
+        }) {
+            return Ok(Vec::new());
+        }
+        let links = self.links(None, None, RunMode::Protected)?;
+        Ok(helper_rows(&routes, &links))
     }
 
     /// Prove the protected scope unchanged and return the inventory with the
@@ -2085,7 +2198,7 @@ impl FortinetNetwork {
         // published. The address is proven on the link above, so the proof
         // protects the session's /32, not the whole approved range.
         let active_scope = ActiveScope::from_proven(receipt, scope.grant)?;
-        let inventory = self.fib_clear(receipt, &active_scope)?;
+        let (inventory, dump) = self.fib_clear(receipt, &active_scope)?;
         if unreachable {
             return Err(invalid("no reachable DNS server for policy domains"));
         }
@@ -2094,13 +2207,25 @@ impl FortinetNetwork {
         // Established siblings are rechecked against the exact accepted
         // scope before the first protected write: a claim published during
         // the window between the admission checks and this lock acquisition
-        // is refused here, before any route, address or resolver change.
+        // is refused here, before any route, address or resolver change. The
+        // claims are the refreshed ones the caller read under this lock, and
+        // the nesting exception is granted only on the strength of the FIB
+        // bytes this read validated plus the link identity read in this same
+        // locked phase — see [`Grant::conflicts_with_sibling_in_snapshot`] — so a sibling row that is gone, on a replaced link, or equal to a
+        // route the gateway delivered stays a refusal even when the admission
+        // authorized that destination. Every accepted route was already held to
+        // the policy ceiling by `Entry::route_allowed` above, and egress
+        // capture, DNS shadowing and DNS collision are compared here with no
+        // exception at all: what the pair of nested prefixes may be trusted on
+        // is the kernel's own longest-prefix rule over a helper row that this
+        // snapshot proves, and nothing wider.
         let effect = receipt.published_scope(scope.grant)?;
-        if scope
-            .siblings
-            .iter()
-            .any(|sibling| scope.grant.conflicts_with_sibling(&effect, sibling))
-        {
+        let helper_rows = self.snapshot_helper_rows(&dump)?;
+        if scope.siblings.iter().any(|sibling| {
+            scope
+                .grant
+                .conflicts_with_sibling_in_snapshot(&effect, sibling, &helper_rows)
+        }) {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
 
@@ -4876,6 +5001,295 @@ mod tests {
             plain.admission_scope().unwrap(),
             nested.admission_scope().unwrap()
         );
+    }
+
+    #[test]
+    fn the_preflight_scope_beside_a_helper_drops_the_ceiling_and_nothing_else() {
+        // What a session is certain to install stays reserved: the range it will
+        // hold, the technical peer, its transports and its fixed DNS servers, and
+        // the DNS domains. Only the approved destination ceiling leaves, because
+        // that range is an authorization to select from and not an effect; the
+        // selection itself is held to the ceiling and to the sibling claims in
+        // the apply, before the first write.
+        let entry = entry(&["10.20.0.0/16"], &["10.20.1.53"], &["corp.example"]);
+        let grant = Grant::from_entry(&entry).unwrap();
+        let full = grant.admission_scope().unwrap();
+        let deferred = grant.admission_scope_without_destinations().unwrap();
+        let routes = |scope: &LeaseScope| -> Vec<String> {
+            scope
+                .routes
+                .iter()
+                .map(|route| format!("{}/{}", route.network(), route.prefix()))
+                .collect()
+        };
+        assert_eq!(
+            routes(&full),
+            ["10.20.0.0/16", "10.99.0.0/24", "169.254.2.1/32"]
+        );
+        assert_eq!(routes(&deferred), ["10.99.0.0/24", "169.254.2.1/32"]);
+        assert_eq!(deferred.gateways, full.gateways);
+        assert_eq!(deferred.dns_domains, full.dns_domains);
+        assert_eq!(deferred.default_dns, full.default_dns);
+    }
+
+    /// One physical gateway of a sibling claim.
+    fn endpoint(text: &str) -> Ipv4Addr {
+        text.parse().unwrap()
+    }
+
+    /// The Serpro-and-Cluster order as one flow: the plan, the PPP link, and the
+    /// apply of the gateway's real selection beside the refreshed claims. The
+    /// ceilings hold the destination of the helper tunnel, the corner of it the
+    /// helper keeps, and the /24 the IPsec sibling already installed; the
+    /// selection the gateway hands out avoids that /24 and the corner. The grant
+    /// carries no nesting of its own, so any exception the install uses has to
+    /// come from the claim and the snapshot. `foreign` and `links` say what the
+    /// kernel holds when the install looks, which is what the negative cases
+    /// change.
+    fn beside_selection(
+        delivered: &[(&str, u8)],
+        foreign: Vec<Value>,
+        links: Vec<Value>,
+        siblings: &[LeaseClaim],
+    ) -> (Fixture, Receipt, io::Result<()>) {
+        let fixture = Fixture::new();
+        let entry = entry(
+            &["198.51.100.0/23", "198.51.102.0/24"],
+            &["198.51.101.53"],
+            &["appliance.example"],
+        );
+        let grant = Grant::from_entry(&entry).unwrap();
+        assert!(grant.nested.is_empty(), "the admission recorded a nesting");
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.foreign = foreign;
+            kernel.links = links;
+        }
+        let mut receipt = plan_grant(&fixture, &grant);
+        up(&fixture);
+        let result = fixture.network.apply(
+            &fixture.guard(),
+            &fixture.directory,
+            &mut receipt,
+            &ready(delivered, &["198.51.101.53"]),
+            &Scope {
+                entry: &entry,
+                grant: &grant,
+                siblings,
+            },
+            &SetupCancellation::default(),
+        );
+        (fixture, receipt, result)
+    }
+
+    /// The helper claim: one broad destination covering this session's selection,
+    /// a second row in a corner of the same ceiling, its own egress and its own
+    /// routing domain.
+    fn serpro_claim() -> LeaseClaim {
+        LeaseClaim {
+            name: "vpnt0".into(),
+            kind: LeaseKind::Openvpn,
+            scope: LeaseScope {
+                routes: vec![
+                    published_range("198.51.100.0/24"),
+                    published_range("198.51.100.224/28"),
+                ],
+                gateways: vec![endpoint("203.0.113.1")],
+                dns_domains: vec!["serpro.example".into()],
+                tun_ifindex: Some(7),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The IPsec sibling: a /24 one of the approved ceilings contains, a negotiated
+    /// address of its own outside the approved local range, its own egress and
+    /// domain.
+    fn cluster_claim() -> LeaseClaim {
+        LeaseClaim {
+            name: "vpnt1".into(),
+            kind: LeaseKind::Ipsec,
+            scope: LeaseScope {
+                routes: vec![
+                    published_range("198.51.102.0/24"),
+                    published_range("198.51.102.7/32"),
+                ],
+                gateways: vec![endpoint("203.0.113.2")],
+                dns_domains: vec!["cluster.example".into()],
+                ..LeaseScope::default()
+            },
+        }
+    }
+
+    /// The rows of the two siblings as the kernel holds them: the helper's broad
+    /// destination, the corner of the same ceiling, the connected network of the
+    /// IPsec sibling, and the up tun the helper claim names by index.
+    fn helper_table() -> (Vec<Value>, Vec<Value>) {
+        (
+            vec![
+                helper_route("198.51.100.0/24", "vpnt0"),
+                helper_route("198.51.100.224/28", "vpnt0"),
+                connected("198.51.102.0/24", "vpnti1"),
+            ],
+            vec![helper_link("vpnt0", 7, Some("vpnt-helper"), true)],
+        )
+    }
+
+    /// The cluster's row alone, as the kernel holds it.
+    fn cluster_table() -> (Vec<Value>, Vec<Value>) {
+        (vec![connected("198.51.102.0/24", "vpnti1")], Vec::new())
+    }
+
+    /// The selection every case here delivers, except where a case says otherwise.
+    const NESTED_SELECTION: [(&str, u8); 2] = [("198.51.100.0", 25), ("198.51.101.0", 24)];
+
+    #[test]
+    fn a_selection_nested_under_an_active_helper_route_installs_beside_a_distinct_address() {
+        // The order the real host showed: the helper tunnel was up first, with
+        // the destination this session's gateway also hands out, and the IPsec
+        // sibling took an address elsewhere. The delivered /25 is strictly inside
+        // the helper's /24, so the kernel's longest prefix keeps this session on
+        // top of that row and the corner /28 of the same ceiling stays with the
+        // helper. No nesting was authorized at the gate: the install proves the
+        // row itself, in the snapshot it reads for its own check.
+        let (rows, links) = helper_table();
+        let expected = rows.clone();
+        let siblings = [serpro_claim(), cluster_claim()];
+        let (fixture, receipt, result) =
+            beside_selection(&NESTED_SELECTION, rows, links, &siblings);
+        result.unwrap();
+        assert!(receipt.confirmed);
+        {
+            let kernel = fixture.kernel.lock().unwrap();
+            assert_eq!(
+                kernel.routes,
+                ["198.51.100.0/25", "198.51.101.0/24"],
+                "the install wrote more than its own selection"
+            );
+            assert_eq!(
+                kernel.dns,
+                ["198.51.101.53"],
+                "the session did not publish its own resolver state"
+            );
+            assert_eq!(
+                kernel.foreign, expected,
+                "the install changed a row of a sibling"
+            );
+        }
+        // Each destination was looked up over the tunnel, not into the helper row.
+        assert_eq!(probes(&fixture), ["198.51.100.0", "198.51.101.0"]);
+    }
+
+    #[test]
+    fn a_selection_outside_an_ipsec_destination_installs_beside_a_distinct_address() {
+        // The order the host showed with the Cluster up alone: the sibling holds
+        // a /24 that one of the approved ceilings contains and an address of its
+        // own outside the approved local range, while the gateway hands out a
+        // selection elsewhere in the ceilings. Nothing of the sibling is nested
+        // under or shared, so the install runs on the plain comparison and writes
+        // only its own routes.
+        let (rows, links) = cluster_table();
+        let expected = rows.clone();
+        let siblings = [cluster_claim()];
+        let (fixture, receipt, result) =
+            beside_selection(&NESTED_SELECTION, rows, links, &siblings);
+        result.unwrap();
+        assert!(receipt.confirmed);
+        {
+            let kernel = fixture.kernel.lock().unwrap();
+            assert_eq!(
+                kernel.routes,
+                ["198.51.100.0/25", "198.51.101.0/24"],
+                "the install wrote more than its own selection"
+            );
+            assert_eq!(kernel.foreign, expected);
+        }
+    }
+
+    #[test]
+    fn a_selection_inside_an_ipsec_destination_is_refused_before_any_write() {
+        // The ceiling moved the decision here, not the rule: a route the gateway
+        // delivers inside the /24 the IPsec sibling installed shares a destination
+        // with it, and no IPsec row can be nested under, so the install refuses
+        // with the sibling present and writes nothing.
+        let (rows, links) = cluster_table();
+        let siblings = [cluster_claim()];
+        let (fixture, _, result) = beside_selection(
+            &[("198.51.102.0", 25), ("198.51.101.0", 24)],
+            rows,
+            links,
+            &siblings,
+        );
+        let error = result.expect_err("a route inside the sibling must refuse the install");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(fixture.writes().is_empty(), "{:?}", fixture.writes());
+    }
+
+    #[test]
+    fn a_nested_selection_without_the_helper_row_is_refused_before_any_write() {
+        // The claim still publishes the destination, but the kernel no longer
+        // shows the helper's row over the tun the claim names. What the admission
+        // knew cannot excuse it: the install refuses with the sibling present and
+        // writes nothing. The control is the case above — same claims, same
+        // selection, with the row in place.
+        let (mut rows, links) = helper_table();
+        rows.remove(0);
+        let siblings = [serpro_claim(), cluster_claim()];
+        let (fixture, _, result) = beside_selection(&NESTED_SELECTION, rows, links, &siblings);
+        let error = result.expect_err("a sibling row that is gone must refuse the install");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(fixture.writes().is_empty(), "{:?}", fixture.writes());
+    }
+
+    #[test]
+    fn a_nested_selection_on_a_replaced_helper_link_is_refused_before_any_write() {
+        // The row is in the table and the tun is up, but the device no longer
+        // carries the helper's alias: the link the claim names is not the one the
+        // kernel shows, so the row says nothing about that sibling.
+        let (rows, _) = helper_table();
+        let links = vec![helper_link("vpnt0", 7, Some("something-else"), true)];
+        let siblings = [serpro_claim(), cluster_claim()];
+        let (fixture, _, result) = beside_selection(&NESTED_SELECTION, rows, links, &siblings);
+        let error = result.expect_err("a replaced link must refuse the install");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(fixture.writes().is_empty(), "{:?}", fixture.writes());
+    }
+
+    #[test]
+    fn a_nested_selection_on_a_helper_link_of_another_index_is_refused_before_any_write() {
+        // The device the claim names by index is part of the proof: the row runs
+        // over the claimed name with the helper's alias, but the live index is
+        // another one, so the kernel holds a different link than the claim.
+        let (rows, _) = helper_table();
+        let links = vec![helper_link("vpnt0", 12, Some("vpnt-helper"), true)];
+        let siblings = [serpro_claim(), cluster_claim()];
+        let (fixture, _, result) = beside_selection(&NESTED_SELECTION, rows, links, &siblings);
+        let error = result.expect_err("a replaced index must refuse the install");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+        assert!(fixture.writes().is_empty(), "{:?}", fixture.writes());
+    }
+
+    #[test]
+    fn a_selection_sharing_the_helper_destination_is_refused_before_any_write() {
+        // Strictly narrower is the whole rule: the gateway handing out the very
+        // destination the helper already holds is a shared destination, not a
+        // nesting, and the kernel row the install reads names it.
+        let (mut rows, links) = helper_table();
+        rows.remove(1); // the corner is not what this case is about
+        let siblings = [serpro_claim(), cluster_claim()];
+        let (fixture, _, result) = beside_selection(
+            &[("198.51.100.0", 24), ("198.51.101.0", 24)],
+            rows,
+            links,
+            &siblings,
+        );
+        let error = result.expect_err("a shared destination must refuse the install");
+        assert_eq!(
+            route_refusal(&error),
+            Some(RouteRefusal::DestinationTaken),
+            "{error}"
+        );
+        assert!(fixture.writes().is_empty(), "{:?}", fixture.writes());
     }
 
     /// One published range of a sibling claim, from its canonical text.
