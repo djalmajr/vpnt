@@ -75,6 +75,7 @@ package() {
     done
     install -Dm644 packaging/linux/vpnt.sysusers "$pkgdir/usr/lib/sysusers.d/vpnt.conf"
     install -Dm644 packaging/linux/vpnt.desktop "$pkgdir/usr/share/applications/vpnt.desktop"
+    install -Dm644 packaging/linux/dev.djalmajr.vpnt.panel.desktop "$pkgdir/usr/share/applications/dev.djalmajr.vpnt.panel.desktop"
     install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vpnt.svg"
     # Theme lookups can resolve the SVG under the generic symbolic name.
     install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg"

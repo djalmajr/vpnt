@@ -92,7 +92,7 @@ pub(super) fn applied_height(current: u64, received: u64, height: u32) -> Option
     (current == received).then_some(height)
 }
 
-fn hyprland() -> bool {
+pub(super) fn hyprland() -> bool {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
 }
 
@@ -339,14 +339,28 @@ fn eval(lua: &str) -> Result<(), String> {
     eval_response(&command(&["eval", lua])?)
 }
 
-pub(super) const PREPARE_RULE: &str = concat!(
-    r#"if o and o.window then o.window({ class = "^(vpnt)$", title = "^(VPN Tray)$" }, "#,
-    r#"{ name = "vpnt-tray", float = true, pin = true }) else "#,
-    r#"hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt)$", title = "^(VPN Tray)$" }, float = true, pin = true }) end"#,
+/// Lua match table of the panel window: the default class `vpnt` and the Omarchy
+/// panel id (Lua unescapes the backslashes before the regex is compiled), with
+/// the panel's title. One source for the prepare
+/// rule, the opening rule and their alternatives, which must keep matching the
+/// same window whatever identity the process announced.
+pub(super) const WINDOW_MATCH_TABLE: &str = concat!(
+    r#"{ class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", "#,
+    r#"title = "^(VPN Tray)$" }"#,
 );
 
+/// Registers the float/pin rule through Omarchy's plugin API when loaded, and
+/// falls back to the Hyprland builtin; both branches carry the same selector.
+pub(super) fn prepare_rule() -> String {
+    format!(
+        "if o and o.window then o.window({WINDOW_MATCH_TABLE}, \
+         {{ name = \"vpnt-tray\", float = true, pin = true }}) else \
+         hl.window_rule({{ name = \"vpnt-tray\", match = {WINDOW_MATCH_TABLE}, float = true, pin = true }}) end"
+    )
+}
+
 fn prepare() -> Result<(), String> {
-    eval(PREPARE_RULE)
+    eval(&prepare_rule())
 }
 
 pub(super) fn lua_opening_rule(monitor: &Monitor, frame: &Frame) -> String {
@@ -367,7 +381,7 @@ pub(super) fn lua_opening_rule(monitor: &Monitor, frame: &Frame) -> String {
         format!(", size = {{ 320, {} }}", frame.height)
     };
     format!(
-        r#"hl.window_rule({{ name = "vpnt-tray", match = {{ class = "^(vpnt)$", title = "^(VPN Tray)$" }}, float = true, pin = true{location}, animation = "popin 100%" }})"#
+        r#"hl.window_rule({{ name = "vpnt-tray", match = {WINDOW_MATCH_TABLE}, float = true, pin = true{location}, animation = "popin 100%" }})"#
     )
 }
 
