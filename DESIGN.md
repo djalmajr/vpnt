@@ -319,8 +319,8 @@ Por indicação do Djalma em 2026-12-01, a bandeja sob o Omarchy usa o padrão d
 bandeja do Omarchy: o mesmo cadeado do vpnt e a aparência dada pelo tema. O app
 registra o **caminho absoluto** do recurso simbólico instalado — o mesmo
 `vpnt-symbolic` do tema, sem extensão, para preservar o sufixo que a regra da barra
-lê — quando o shell Omarchy está presente e o arquivo está instalado; fora do
-Omarchy, publica o pixmap RGBA atual, sem nome. O caminho é lido do disco pela
+lê — quando detecta Omarchy e o arquivo coincide com a arte empacotada. Nos
+demais casos, publica o pixmap RGBA atual, sem nome. O caminho é lido do disco pela
 barra, o que tira esse caminho da busca por nome temático que um shell em execução
 pode manter marcada como ausente. `TRAY_ID`, alvo de clique, tooltip e clique são
 os mesmos nos dois caminhos, e nenhum token novo entra aí. Mecanismo, empacotamento,
