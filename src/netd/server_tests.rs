@@ -831,9 +831,11 @@ fn failed_alias_and_rollback(f: &Fixture, ifindex: NonZeroU32) -> TunName {
     worker.unwrap().join().unwrap();
     let name = TunName::parse("vpnt0").unwrap();
     assert!(f.server.reserved.lock().unwrap().contains(&name));
-    assert!(
-        matches!(f.server.pending.lock().unwrap().get(&name), Some(CleanupProof::Created { ifindex: actual }) if *actual == ifindex)
-    );
+    assert!(matches!(
+        f.server.pending.lock().unwrap().get(&name),
+        Some(PendingCleanup { proof: CleanupProof::Created { ifindex: actual }, .. })
+            if *actual == ifindex
+    ));
     name
 }
 
@@ -1514,7 +1516,13 @@ fn inline_retry_stops_before_deleting_after_its_own_budget() {
         ]
     );
     assert!(pending.iter().all(|name| {
-        matches!(retained.get(name), Some(CleanupProof::Marked)) && names.contains(name)
+        matches!(
+            retained.get(name),
+            Some(PendingCleanup {
+                proof: CleanupProof::Marked,
+                ..
+            })
+        ) && names.contains(name)
     }));
     assert!(f.server.pending.lock().unwrap().is_empty());
     assert!(f.fake.names.lock().unwrap().is_empty());
@@ -2568,12 +2576,21 @@ fn publish_blocked_with_tunneld_partner_runs_cleanup_and_errors() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let events = f.fake.events.lock().unwrap().clone();
-        if events.iter().any(|event| event == "delete vpnt0") {
+        let withdrawn = f.leases().pending.is_empty();
+        let queued = !f.server.pending.lock().unwrap().is_empty();
+        if events.iter().any(|event| event == "delete vpnt0") && withdrawn && !queued {
             break;
         }
         assert!(Instant::now() < deadline, "cleanup never ran: {events:?}");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The channel that opened the tunnel and took the scoped failure may end
+    // its worker now that the withdrawal is proven. Its close issues no write
+    // of its own, so the established partner claim has to stand.
+    assert!(matches!(
+        exchange(&mut wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
     let state = f.leases();
     assert!(
         state.pending.is_empty() && state.malformed.is_empty(),
@@ -2581,6 +2598,369 @@ fn publish_blocked_with_tunneld_partner_runs_cleanup_and_errors() {
     );
     assert_eq!(state.ready.len(), 1, "{state:?}");
     assert_eq!(state.ready[0].scope, ipsec);
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn scoped_configure_alone_cannot_report_ready_when_publication_fails() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    f.fake
+        .break_egress_after_configure
+        .store(true, Ordering::SeqCst);
+
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::Backend)
+    ));
+    assert!(matches!(
+        exchange(&mut wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    drop(wire);
+    worker.unwrap().join().unwrap();
+}
+
+/// Bounded wait for the cleanup queue to prove one deferral: the named link
+/// went through a delete and the registry settled at `expected`. A queue that
+/// never converges fails naming the events and state it reached.
+fn await_cleanup_converged(f: &Fixture, name: &str, expected: &LeaseState) {
+    let want = format!("delete {name}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = f.fake.events.lock().unwrap().clone();
+        let state = f.leases();
+        let queued = !f.server.pending.lock().unwrap().is_empty();
+        if events.contains(&want) && !queued && &state == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cleanup never converged: {events:?} {state:?} queued: {queued}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn delete_events(f: &Fixture, name: &str) -> usize {
+    let want = format!("delete {name}");
+    f.fake
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| **event == want)
+        .count()
+}
+
+/// A version-two channel that opened `vpnt0` and got the post-write
+/// publication failure on its scoped Configure: the link is deferred to the
+/// cleanup queue by ifindex and left this session's ownership. `other` is a
+/// second channel of the same UID, which holds no token for that deferral.
+struct Deferred {
+    f: Fixture,
+    wire: Wire,
+    worker: Option<thread::JoinHandle<()>>,
+    other: Wire,
+    other_worker: Option<thread::JoinHandle<()>>,
+}
+
+fn deferred_open() -> Deferred {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    open(&mut wire, "vpnt0");
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    // The transport proof exists before the write and not after: the actual
+    // identity cannot be re-verified, so nothing can be published.
+    f.fake
+        .break_egress_after_configure
+        .store(true, Ordering::SeqCst);
+    let (mut other, other_worker) = f.connection(1000);
+    hello_v2(&mut other);
+    assert!(matches!(
+        exchange(&mut wire, &our_configure("vpnt0", Some("198.51.100.7"))),
+        Response::Error(ErrorCode::Backend)
+    ));
+    Deferred {
+        f,
+        wire,
+        worker,
+        other,
+        other_worker,
+    }
+}
+
+#[test]
+fn delegated_close_is_confirmed_by_the_queue_that_proved_the_withdrawal() {
+    let mut d = deferred_open();
+
+    // Another channel of the same UID holds no token for the deferral.
+    assert!(matches!(
+        exchange(&mut d.other, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    // The owning channel keeps refusing while that exact withdrawal is still
+    // queued: a doubtful cleanup never completes the worker.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+
+    // The other channel still cannot acknowledge a completed withdrawal.
+    assert!(matches!(
+        exchange(&mut d.other, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    // Deletion proven, marker withdrawn, reservation released: the channel
+    // that opened the tunnel may now end its worker.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    // The confirmation is single-use and never a license for the name.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    assert!(matches!(
+        exchange(&mut d.other, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    assert_eq!(d.f.leases(), LeaseState::default());
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn delegated_close_after_reuse_leaves_the_new_owner_and_claim_intact() {
+    let mut d = deferred_open();
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+
+    // The freed name is taken by another session, which seeds its own marker.
+    let (mut next, next_worker) = d.f.connection(1001);
+    hello_v2(&mut next);
+    open(&mut next, "vpnt0");
+
+    // The original channel's late close confirms only its own completed
+    // withdrawal: it reads and deletes nothing, so the new owner stands.
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(d.f.leases().pending, ["vpnt0"], "the new marker stands");
+    assert_eq!(
+        delete_events(&d.f, "vpnt0"),
+        1,
+        "the close issued no delete of its own"
+    );
+
+    // The new owner still closes its own tunnel through the owned path.
+    assert!(matches!(
+        exchange(&mut next, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(delete_events(&d.f, "vpnt0"), 2);
+    assert_eq!(d.f.leases(), LeaseState::default());
+    drop(d.wire);
+    drop(d.other);
+    drop(next);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+    next_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_channel_cannot_reopen_a_name_until_it_confirms_its_delegated_close() {
+    let mut d = deferred_open();
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+
+    open(&mut d.wire, "vpnt1");
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Ok
+    ));
+    assert_eq!(d.f.leases().pending, ["vpnt1"]);
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    assert_eq!(delete_events(&d.f, "vpnt1"), 0);
+
+    open(&mut d.wire, "vpnt0");
+    for name in ["vpnt0", "vpnt1"] {
+        assert!(matches!(
+            exchange(&mut d.wire, &close_tun(name)),
+            Response::Ok
+        ));
+    }
+    assert_eq!(d.f.leases(), LeaseState::default());
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn delegated_close_stays_refused_while_the_link_identity_conflicts() {
+    let mut d = deferred_open();
+    // From here no pass can prove a deletion of this link.
+    *d.f.fake.fail_delete_for.lock().unwrap() = Some(TunName::parse("vpnt0").unwrap());
+
+    // The kernel identity behind the proof is substituted and a delete could
+    // now succeed. The queued pass must refuse the replacement by ifindex, so
+    // the withdrawal never completes and the close keeps refusing.
+    d.f.fake
+        .set_owned_ifindex("vpnt0", NonZeroU32::new(7).unwrap());
+    *d.f.fake.fail_delete_for.lock().unwrap() = None;
+    let passes = d.f.fake.inventory_calls.load(Ordering::SeqCst);
+    let deletes = delete_events(&d.f, "vpnt0");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "the queue ran no further pass");
+        if d.f.fake.inventory_calls.load(Ordering::SeqCst) >= passes + 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(matches!(
+        exchange(&mut d.wire, &close_tun("vpnt0")),
+        Response::Error(ErrorCode::NotOwned)
+    ));
+    assert_eq!(
+        delete_events(&d.f, "vpnt0"),
+        deletes,
+        "a link that fails the proof is never deleted"
+    );
+    assert_eq!(d.f.leases().pending, ["vpnt0"], "the blocker must remain");
+    assert!(
+        Backend::existing(&d.f.fake)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name.as_str() == "vpnt0"),
+        "the substituted link is left alone"
+    );
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_session_that_never_closes_a_deferred_tunnel_converges_once() {
+    let d = deferred_open();
+    // The channel leaves without any close: the queue owns the deferral.
+    await_cleanup_converged(&d.f, "vpnt0", &LeaseState::default());
+    drop(d.wire);
+    d.worker.unwrap().join().unwrap();
+
+    // Session Drop holds nothing of the deferred tunnel: the queue's proven
+    // pass stays the only deletion and nothing is deferred again.
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    assert_eq!(d.f.leases(), LeaseState::default());
+    drop(d.other);
+    d.other_worker.unwrap().join().unwrap();
+}
+
+/// The deletion alone does not conclude the cleanup: the queued pass must also
+/// withdraw the marker. While the registry refuses that withdrawal, the close
+/// of the owning channel stays refused, and converges once it can run.
+#[test]
+fn delegated_close_waits_for_the_marker_withdrawal_too() {
+    let mut d = deferred_open();
+    let registry = d.f.path.parent().unwrap().join("tunnel-leases");
+    // A lease this helper may not unlink: the withdrawal keeps failing.
+    fs::set_permissions(registry.join("vpnt0"), fs::Permissions::from_mode(0o644)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while delete_events(&d.f, "vpnt0") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the queue never deleted the link"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        matches!(
+            exchange(&mut d.wire, &close_tun("vpnt0")),
+            Response::Error(ErrorCode::NotOwned)
+        ),
+        "the link is gone while the claim still blocks the next generation"
+    );
+
+    fs::set_permissions(registry.join("vpnt0"), fs::Permissions::from_mode(0o600)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        assert!(Instant::now() < deadline, "the withdrawal never converged");
+        if matches!(exchange(&mut d.wire, &close_tun("vpnt0")), Response::Ok) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(d.f.leases(), LeaseState::default());
+    assert_eq!(delete_events(&d.f, "vpnt0"), 1);
+    drop(d.wire);
+    drop(d.other);
+    d.worker.unwrap().join().unwrap();
+    d.other_worker.unwrap().join().unwrap();
+}
+
+#[test]
+fn a_channel_can_confirm_all_of_its_outstanding_delegated_closes() {
+    let f = Fixture::new(HELLO_TIMEOUT);
+    let (mut wire, worker) = f.connection(1000);
+    hello_v2(&mut wire);
+    f.fake.set_egress("eth0", Some("192.0.2.1"));
+    f.fake
+        .break_egress_after_configure
+        .store(true, Ordering::SeqCst);
+    // Nothing can be deleted yet, so every deferral keeps its name reserved
+    // and each open is forced onto a new name.
+    f.fake.fail_all_deletes.store(true, Ordering::SeqCst);
+    let mut names: Vec<String> = Vec::new();
+    for _ in 0..5 {
+        // A failed scoped Configure leaves no owned tunnel, so the same
+        // channel may open the next one.
+        let Response::Opened(name) = exchange(&mut wire, OPEN) else {
+            panic!("expected opened");
+        };
+        // The publication proof is broken by the write itself, so the next
+        // Configure needs a log without one: the queue is kept from deleting
+        // anything by `fail_all_deletes`, never by a stale event.
+        f.fake.events.lock().unwrap().clear();
+        assert!(matches!(
+            exchange(
+                &mut wire,
+                &our_configure(name.as_str(), Some("198.51.100.7"))
+            ),
+            Response::Error(ErrorCode::Backend)
+        ));
+        names.push(name.as_str().to_string());
+    }
+    assert_eq!(
+        names.iter().collect::<HashSet<_>>().len(),
+        names.len(),
+        "each deferral must hold its own name: {names:?}"
+    );
+    f.fake.fail_all_deletes.store(false, Ordering::SeqCst);
+    for name in &names {
+        await_cleanup_converged(&f, name, &LeaseState::default());
+    }
+
+    for name in &names {
+        assert!(
+            matches!(exchange(&mut wire, &close_tun(name)), Response::Ok),
+            "{name}"
+        );
+    }
+    assert_eq!(f.leases(), LeaseState::default());
     drop(wire);
     worker.unwrap().join().unwrap();
 }

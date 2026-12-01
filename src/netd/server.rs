@@ -30,7 +30,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -105,11 +105,24 @@ enum RetryOutcome {
     Deleted,
 }
 
+/// One entry of the cleanup queue: the proof that authorizes the deletion and
+/// the generation this deferral was queued under. An entry leaves the queue
+/// only after the pass proved the link deleted or absent and withdrew the
+/// marker, so "this generation is gone" is itself the proof of a completed
+/// withdrawal — and a later entry under the same name never speaks for the
+/// generation a session holds.
+#[derive(Clone, Copy)]
+struct PendingCleanup {
+    proof: CleanupProof,
+    generation: u64,
+}
+
 pub(super) struct Server<B> {
     backend: B,
     reserved: Mutex<HashSet<TunName>>,
     active: Mutex<HashMap<u32, usize>>,
-    pending: Mutex<HashMap<TunName, CleanupProof>>,
+    pending: Mutex<HashMap<TunName, PendingCleanup>>,
+    cleanup_generation: AtomicU64,
     retry_running: AtomicBool,
     lock_timeout: Duration,
     open_lock_timeout: Duration,
@@ -126,6 +139,7 @@ impl<B: Backend + 'static> Server<B> {
             reserved: Mutex::new(HashSet::new()),
             active: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            cleanup_generation: AtomicU64::new(1),
             retry_running: AtomicBool::new(false),
             lock_timeout: NETWORK_LOCK_TIMEOUT,
             open_lock_timeout: OPEN_LOCK_TIMEOUT,
@@ -163,7 +177,15 @@ impl<B: Backend + 'static> Server<B> {
         self.pending
             .lock()
             .expect("pending mutex")
-            .extend(pending.into_iter().map(|name| (name, CleanupProof::Marked)));
+            .extend(pending.into_iter().map(|name| {
+                (
+                    name,
+                    PendingCleanup {
+                        proof: CleanupProof::Marked,
+                        generation: self.next_generation(),
+                    },
+                )
+            }));
         if let Err(error) = self.sweep_stale_leases(&lock) {
             // An unverifiable registry keeps blocking admission; startup does
             // not delete anything it cannot prove helper-owned.
@@ -394,7 +416,7 @@ impl<B: Backend + 'static> Server<B> {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return RetryOutcome::Deadline;
         }
-        let Some(proof) = self
+        let Some(entry) = self
             .pending
             .lock()
             .expect("pending mutex")
@@ -403,6 +425,7 @@ impl<B: Backend + 'static> Server<B> {
         else {
             return RetryOutcome::NoDeletion;
         };
+        let proof = entry.proof;
         let Ok(existing) = self.backend.existing() else {
             log_tun("cleanup_inventory_failed", 0, name);
             return RetryOutcome::Unattempted;
@@ -507,6 +530,7 @@ impl<B: Backend + 'static> Server<B> {
             version,
             owned: Vec::new(),
             close_failed: Vec::new(),
+            delegated: HashMap::new(),
         };
         loop {
             let idle = lease
@@ -529,7 +553,12 @@ impl<B: Backend + 'static> Server<B> {
     /// TUN, all under the caller's network lock. The marker precedes the
     /// create so a crash can never leave a link without its entry; a failed
     /// create rolls the marker back with the name reservation.
-    fn create(&self, lock: &NetworkGuard, uid: u32) -> Result<TunName, ErrorCode> {
+    fn create(
+        &self,
+        lock: &NetworkGuard,
+        uid: u32,
+        delegated: &HashMap<TunName, u64>,
+    ) -> Result<TunName, ErrorCode> {
         let existing = self.backend.existing().map_err(|_| ErrorCode::Backend)?;
         // Snapshot the registry after any inline retry ran: it just may have
         // withdrawn a completed cleanup, freeing that name for reuse.
@@ -548,6 +577,7 @@ impl<B: Backend + 'static> Server<B> {
             .map(|index| TunName::parse(&format!("vpnt{index}")).expect("generated name"))
             .find(|name| {
                 !reserved.contains(name)
+                    && !delegated.contains_key(name)
                     && !taken.contains(name.as_str())
                     && !existing.iter().any(|entry| &entry.name == name)
             })
@@ -578,11 +608,26 @@ impl<B: Backend + 'static> Server<B> {
         log_tun("created", uid, &name);
         Ok(name)
     }
-    fn defer(&self, name: &TunName, proof: CleanupProof) {
+    /// Queue one cleanup and name the generation it was queued under.
+    fn defer(&self, name: &TunName, proof: CleanupProof) -> u64 {
+        let generation = self.next_generation();
         self.pending
             .lock()
             .expect("pending mutex")
-            .insert(name.clone(), proof);
+            .insert(name.clone(), PendingCleanup { proof, generation });
+        generation
+    }
+    fn next_generation(&self) -> u64 {
+        self.cleanup_generation.fetch_add(1, Ordering::Relaxed)
+    }
+    /// True while this exact deferral is still owed a proven pass. A queue
+    /// entry of another generation means ours already converged.
+    fn cleanup_pending(&self, name: &TunName, generation: u64) -> bool {
+        self.pending
+            .lock()
+            .expect("pending mutex")
+            .get(name)
+            .is_some_and(|entry| entry.generation == generation)
     }
     fn release(&self, name: &TunName) {
         self.reserved
@@ -818,6 +863,10 @@ struct Session<'a, B: Backend + 'static> {
     /// Owned names whose close_tun failed. Another actor may have replaced the
     /// device since, so any later delete, retry or disconnect, checks the mark.
     close_failed: Vec<TunName>,
+    /// Cleanup generations that this channel has not acknowledged. CloseTun
+    /// names only a device, so this channel cannot reopen a name it still
+    /// needs to close. The allocator's 100 names also bound this map.
+    delegated: HashMap<TunName, u64>,
 }
 impl<B: Backend + 'static> Session<'_, B> {
     fn handle(&mut self, request: Request) -> Response {
@@ -848,7 +897,7 @@ impl<B: Backend + 'static> Session<'_, B> {
                 classify_registry(&state, &self.server.lease_names())?;
                 self.server
                     .retry_inline(&lock, Instant::now() + RETRY_BUDGET);
-                let name = self.server.create(&lock, self.uid)?;
+                let name = self.server.create(&lock, self.uid, &self.delegated)?;
                 self.owned.push(name.clone());
                 Ok(Response::Opened(name))
             }
@@ -993,16 +1042,15 @@ impl<B: Backend + 'static> Session<'_, B> {
                     } else {
                         log_tun("lease_publish_refused", self.uid, &name);
                     }
-                    if !published_ok && !partners.is_empty() {
-                        // With tunneld partners an inability to positively
-                        // publish a matching ready scope is an error, never
-                        // a silently unprotected installation: the existing
-                        // per-link cleanup path takes the just-configured
-                        // link down and withdraws its marker only after the
-                        // proven deletion.
+                    if !published_ok {
+                        // A scoped Configure only succeeds once its READY
+                        // claim is published. A queued sibling can rely on
+                        // that result even when it has not started yet.
                         log_tun("scope_publish_blocked", self.uid, &name);
-                        self.server
+                        let generation = self
+                            .server
                             .defer(&name, CleanupProof::Created { ifindex: *verified });
+                        self.delegated.insert(name.clone(), generation);
                         self.owned.retain(|owned| owned != &name);
                         self.close_failed.retain(|failed| failed != &name);
                         drop(lock);
@@ -1016,7 +1064,7 @@ impl<B: Backend + 'static> Session<'_, B> {
             Request::CloseTun { ifname } => {
                 let name = TunName::parse(&ifname)?;
                 if !self.owned.contains(&name) {
-                    return Err(ErrorCode::NotOwned);
+                    return self.confirm_delegated(&name);
                 }
                 let lock = self.server.request_lock(self.server.lock_deadline())?;
                 // Teardown suspends the claim before any delete write, so a
@@ -1041,6 +1089,25 @@ impl<B: Backend + 'static> Session<'_, B> {
                 Ok(Response::Ok)
             }
         }
+    }
+    /// CloseTun on the channel that created the tunnel and delegated its
+    /// cleanup to the queue. Completion is that queue's own state for this
+    /// exact generation: the entry left it only after the pass proved the link
+    /// deleted or absent and withdrew the marker. Nothing here reads or deletes
+    /// a device, so a close that arrives after the name was reused can neither
+    /// tear down nor withdraw a newer owner's link and claim, and no other
+    /// channel — same UID included — is authorized by this path.
+    fn confirm_delegated(&mut self, name: &TunName) -> Result<Response, ErrorCode> {
+        let Some(&generation) = self.delegated.get(name) else {
+            return Err(ErrorCode::NotOwned);
+        };
+        if self.server.cleanup_pending(name, generation) {
+            log_tun("close_cleanup_pending", self.uid, name);
+            return Err(ErrorCode::NotOwned);
+        }
+        self.delegated.remove(name);
+        log_tun("close_delegated_confirmed", self.uid, name);
+        Ok(Response::Ok)
     }
     /// Deletes the device only while it is still a marked helper tun.
     /// `Ok(true)` proves cleanup (deleted, or already absent); `Ok(false)`
@@ -1110,7 +1177,9 @@ impl<B: Backend + 'static> Drop for Session<'_, B> {
                         self.server.release(name);
                         log_tun("deleted", self.uid, name);
                     }
-                    Err(_) => self.server.defer(name, CleanupProof::Marked),
+                    Err(_) => {
+                        self.server.defer(name, CleanupProof::Marked);
+                    }
                 }
             }
         }

@@ -5,14 +5,15 @@ use super::{
     attest::SystemdAttestor,
     cleanup::{PublicationOutcome, Reservation, Store},
     fortinet_instance::{self, Event},
-    fortinet_network::{self, FortinetNetwork},
+    fortinet_network::{self, FortinetNetwork, SharedVip, SiblingAuthority},
     handshake::{
         AuthenticatedChannel, Backend, CONTROL_SOCKET_NAME, RECORD_NAME, UnitAttestor,
         UnitIdentity, Writer,
     },
     instance_protocol::{Order, Reply, Start, encode_credentials},
     network::{
-        Network, Receipt, SetupCancellation, parse_cidr, route_refusal, valid_generation, witness,
+        InstallScope, Network, Receipt, SetupCancellation, SiblingLocal, parse_cidr, route_refusal,
+        valid_generation, witness,
     },
     observer::{DrainLoss, DrainOutcome, Observer, ProofTracker, round_deadline},
     policy::{Entry, MAX_IPSEC_ROUTES},
@@ -843,6 +844,22 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         }
 
         let conflict = || Failure::new(ErrorCode::TunnelLeasePresent, "a tunnel lease is present");
+        // An IPsec attempt has no address to share yet: the negotiated IPv4
+        // only arrives after the SA, and this phase cannot name one. What it
+        // can still prove is the shape of an established helper route the new
+        // tunnel would sit under, so only that overlap is excused here; a
+        // sibling's local /32 is shared by no session until that session names
+        // it, under the install's own proof.
+        if let Setup::Ipsec(_) = &*setup {
+            if self
+                .xfrm
+                .ipsec_beside_is_clear(&scope, &siblings, None, None, None)
+                .map_err(|e| Failure::io("network admission", &e))?
+            {
+                return Ok(None);
+            }
+            return Err(conflict());
+        }
         let Setup::Fortinet(start) = setup else {
             return Err(conflict());
         };
@@ -983,8 +1000,86 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             address,
             interface: receipt.name(),
             ifindex: binding.ifindex().get(),
+            if_id: receipt.if_id(),
             generation: sibling.name.clone(),
         })
+    }
+
+    /// The one established Fortinet sibling whose proven local /32 this IPsec
+    /// session may take: the claim that names the negotiated address is the
+    /// trigger, and the sibling's own receipt of the ready generation is the
+    /// source of the value. Two siblings naming one address prove nothing about
+    /// ownership and refuse; a receipt without a proven address, an interface
+    /// identity or a confirmation is not evidence of an established session.
+    fn established_fortinet_vip(
+        &self,
+        guard: &NetworkGuard,
+        sibling: &LeaseClaim,
+    ) -> io::Result<SiblingLocal> {
+        if !valid_generation(&sibling.name) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let directory = self.runtime.join(INSTANCE_DIRECTORY).join(&sibling.name);
+        require_private(&directory)?;
+        let receipt = fortinet_network::Receipt::load(&directory, guard)?;
+        if receipt.generation() != sibling.name {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (address, interface, ifindex) = receipt
+            .proven_local_identity()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        // The claim of the ready generation must name exactly that /32: a
+        // receipt alone, or one whose claim names something else, keeps the
+        // address unprotected.
+        if !sibling
+            .scope
+            .routes
+            .iter()
+            .any(|route| route.prefix() == 32 && route.network() == address)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(SiblingLocal {
+            address,
+            interface: interface.to_owned(),
+            ifindex,
+            generation: sibling.name.clone(),
+        })
+    }
+
+    /// The sibling whose local host row the negotiated address names, once the
+    /// kernel is read under the install's lock: the row and the live marked
+    /// link must both be there, or the shared address is refused. Without such
+    /// a sibling claim this is `None` and nothing is excused.
+    fn shared_fortinet_sibling(
+        &self,
+        guard: &NetworkGuard,
+        siblings: &[LeaseClaim],
+        vip: Ipv4Addr,
+    ) -> io::Result<Option<SiblingLocal>> {
+        let named = siblings.iter().filter(|claim| {
+            claim.kind == LeaseKind::Fortinet
+                && claim
+                    .scope
+                    .routes
+                    .iter()
+                    .any(|route| route.prefix() == 32 && route.network() == vip)
+        });
+        let owners: Vec<&LeaseClaim> = named.collect();
+        let [sibling] = owners.as_slice() else {
+            // No claim names the address: there is nothing to share. More than
+            // one: no owner is proven, and the address stays a conflict.
+            return if owners.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            };
+        };
+        let shared = self.established_fortinet_vip(guard, sibling)?;
+        if shared.address != vip || !self.xfrm.sibling_local_is_proven(&shared, None, None)? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Some(shared))
     }
 
     /// The second look, under the lock the install effects run under: claims
@@ -1121,9 +1216,26 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             .xfrm
             .effect_scope(receipt, vip, &setup.approved)
             .map_err(|e| Failure::io("lease scope", &e))?;
-        if siblings
-            .iter()
-            .any(|sibling| scope.conflicts(&sibling.scope))
+        // The effective selection and the current kernel identity, both read
+        // under this lock before the first write: an established Fortinet that
+        // holds this very address is shared only on the proof of its own
+        // receipt, its claim and its live link, and every other comparison of
+        // the delivered routes, DNS, transports, peer and egress stands.
+        let shared = self
+            .shared_fortinet_sibling(&guard, &siblings, vip)
+            .map_err(|_| {
+                Failure::new(ErrorCode::TunnelLeasePresent, "a tunnel lease is present")
+            })?;
+        if !self
+            .xfrm
+            .ipsec_beside_is_clear(
+                &scope,
+                &siblings.iter().collect::<Vec<_>>(),
+                shared.as_ref(),
+                Some(deadline),
+                Some(cancel),
+            )
+            .map_err(|e| Failure::io("network admission", &e))?
         {
             return Err(Failure::new(
                 ErrorCode::TunnelLeasePresent,
@@ -1136,8 +1248,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
                 &guard,
                 directory,
                 receipt,
-                vip,
-                &setup.approved,
+                InstallScope {
+                    vip,
+                    approved: &setup.approved,
+                    shared: shared.as_ref(),
+                },
                 cancel,
                 Some(deadline),
             )
@@ -2581,13 +2696,31 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                         };
                         // Reuse the network implementation that established this session.
                         let network = self.launcher.fortinet.clone();
+                        // The sibling's identity is not the one the admission
+                        // saw: this round reads it from the claim and the
+                        // receipt the sibling holds now, shared and
+                        // non-blocking, before any kernel query.
+                        let witness = SiblingWitness {
+                            runtime: self.launcher.runtime.clone(),
+                        };
                         Box::new(move || {
-                            let outcome = network.prove_active_scope(
-                                &receipt,
-                                &scope,
-                                Some(deadline),
-                                Some(cancel_for_worker.as_ref()),
-                            );
+                            // The lookup is keyed on this session's own
+                            // confirmed address, not on what the admission was
+                            // told to share: a sibling that arrives later was no
+                            // claim to share when this session was admitted.
+                            let shared = match scope.proof_address() {
+                                Some(address) => witness.read(address, deadline),
+                                None => Ok(None),
+                            };
+                            let outcome = shared.and_then(|shared| {
+                                network.prove_active_scope(
+                                    &receipt,
+                                    &scope,
+                                    SiblingAuthority::Live(shared.as_ref()),
+                                    Some(deadline),
+                                    Some(cancel_for_worker.as_ref()),
+                                )
+                            });
                             write_round_verdict(write, outcome);
                         })
                     }
@@ -2904,6 +3037,107 @@ fn require_private(path: &Path) -> io::Result<()> {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     Ok(())
+}
+
+/// The sibling identity behind an address a Fortinet session shares, read once
+/// per proof round from the state the sibling publishes for itself: its READY
+/// claim in the registry and the receipt it saved under its own generation.
+/// The read takes the writer's own validated lock shared and non-blocking, so
+/// it never waits for a setup and never writes: the view it reads through names
+/// no effect and cannot outlive the read. It exists for the one round that
+/// asked, and the lock is released before any kernel query — the kernel
+/// confirmation of the identity it returns happens in that round's own
+/// snapshot of the links and rows.
+struct SiblingWitness {
+    runtime: PathBuf,
+}
+
+impl SiblingWitness {
+    /// The identity that owns `address` this round, where `address` is the
+    /// session's own confirmed local address: a sibling that arrived after this
+    /// session was admitted alone is exactly the case this read answers.
+    ///
+    /// `Ok(None)` — no owner proved, so nothing is exempted — when a writer
+    /// holds the lock at this instant, when no registry or lock exists, when the
+    /// registry holds an entry this read could not judge, when no READY IPsec
+    /// claim names the address, when more than one does, when the owner's
+    /// directory is gone, and when its receipt is unconfirmed, inaccessible or
+    /// for a different address or identity. `Err` reports a registry or
+    /// instance directory that could not be read safely. That fails the round
+    /// without granting an exception.
+    fn read(&self, address: Ipv4Addr, deadline: Instant) -> io::Result<Option<SharedVip>> {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        NetworkLock::peek_with(&self.runtime, |view| {
+            let state = view.lease_state()?;
+            // Like the admission: an entry this read could not judge is not an
+            // absent entry. It is exactly the entry that might name the address
+            // in question, so the snapshot authorizes nothing this round.
+            if !state.malformed.is_empty() {
+                return Ok(None);
+            }
+            let owners: Vec<&LeaseClaim> = state
+                .ready
+                .iter()
+                .filter(|claim| {
+                    claim.kind == LeaseKind::Ipsec
+                        && claim
+                            .scope
+                            .routes
+                            .iter()
+                            .any(|route| route.prefix() == 32 && route.network() == address)
+                })
+                .collect();
+            let [sibling] = owners.as_slice() else {
+                // No READY claim names the address, or two of them do: no owner
+                // is provable, and the newest claim is not a reason to choose.
+                return Ok(None);
+            };
+            if !valid_generation(&sibling.name) {
+                return Ok(None);
+            }
+            view.read_record(INSTANCE_DIRECTORY, &sibling.name, |directory| {
+                match require_private(directory) {
+                    Ok(()) => {}
+                    // The sibling's directory is gone: it withdrew and left,
+                    // which is the absence of a sibling, not a fault of this
+                    // read.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+                // Loading also refuses a receipt whose own generation does not
+                // name the directory it was read from, and one of another
+                // namespace or boot. A receipt that is gone, unreadable,
+                // unprotected or of another identity proves nothing: the row it
+                // leaves behind stays a foreign row.
+                let Ok(receipt) = Receipt::read_under(directory, view) else {
+                    return Ok(None);
+                };
+                // An unconfirmed receipt, one whose cleanup completed, or one
+                // whose address is not exclusively local proves no owner.
+                let Some(owner) = receipt.proven_local_identity() else {
+                    return Ok(None);
+                };
+                // The claim of the ready generation must name the very address
+                // this session holds; an address recreated under another
+                // identity carries no proof of this session's sibling.
+                if owner.address != address || owner.interface != receipt.name() {
+                    return Ok(None);
+                }
+                Ok(Some(SharedVip {
+                    address,
+                    interface: owner.interface,
+                    ifindex: owner.ifindex,
+                    if_id: owner.if_id,
+                    generation: sibling.name.clone(),
+                }))
+            })
+        })
+        // No lock to read is the absence of evidence, which is the same answer
+        // as a registry with no owner for the address.
+        .map(Option::flatten)
+    }
 }
 
 /// 32 lowercase hex characters from the kernel, new for every session.
@@ -4004,12 +4238,43 @@ mod tests {
                     .launcher_with(network, false, self.harness.lock(), Limits::default())
                     .with_fortinet(
                         fixture::network(self.kernel.clone(), Some(self.harness.runtime.clone())),
-                        Network::fake(|program, args| {
-                            assert_eq!(program, "/usr/bin/busctl");
-                            assert!(args.contains(&"vpn.example"));
-                            Ok(br#"{"type":"a(iiay)st","data":[[[2,2,[192,0,2,20]]],"vpn.example",1]}"#.to_vec())
-                        }),
+                        self.cluster_xfrm(),
                     )
+            }
+
+            /// The IPsec side of the same host: the busctl identity lookup, and
+            /// the two reads a sibling's confirmed receipt answers for — its
+            /// marked link inventory and the address that link holds. An
+            /// admission that takes the sibling's identity reads exactly these.
+            fn cluster_xfrm(&self) -> Network {
+                let kernel = self.kernel.clone();
+                Network::fake(move |program, args| {
+                    if program == "/usr/bin/busctl" {
+                        assert!(args.contains(&"vpn.example"));
+                        return Ok(br#"{"type":"a(iiay)st","data":[[[2,2,[192,0,2,20]]],"vpn.example",1]}"#.to_vec());
+                    }
+                    assert_eq!(program, "/usr/bin/ip");
+                    let k = kernel.lock().unwrap();
+                    let say = |rows: Vec<serde_json::Value>| Ok(serde_json::to_vec(&rows).unwrap());
+                    match args {
+                        ["-j", "-d", "link", "show"] => say(k.links.clone()),
+                        ["-j", "-4", "addr", "show", "dev", dev]
+                        | ["-j", "addr", "show", "dev", dev] => {
+                            let row = k
+                                .host_addresses
+                                .iter()
+                                .find(|row| {
+                                    k.links.iter().any(|link| {
+                                        link["ifname"] == serde_json::json!(*dev)
+                                            && link["ifindex"] == row["ifindex"]
+                                    })
+                                })
+                                .unwrap_or_else(|| panic!("no address inventory for {dev}"));
+                            say(vec![row.clone()])
+                        }
+                        _ => panic!("unexpected cluster fixture operation: {args:?}"),
+                    }
+                })
             }
 
             /// The fake instance runs the real handshake once its unit is started.
@@ -4459,6 +4724,638 @@ mod tests {
                 rig.receipt(&generation)["complete"],
                 true,
                 "the completed session must leave a completed receipt"
+            );
+        }
+
+        /// The Cluster's claim: its virtual address as a /32, one tunnel route
+        /// of its own, its physical next hop, and no DNS of its own.
+        fn cluster_claim(address: &str) -> LeaseScope {
+            claim_scope(
+                &["10.50.0.0/16", &format!("{address}/32")],
+                &["192.168.9.1"],
+                &[],
+                None,
+            )
+        }
+
+        /// The receipt an established Cluster leaves under its own generation:
+        /// the virtual address it holds, the XFRM interface it proved and that
+        /// link's kernel index. An unconfirmed or completed receipt is what a
+        /// sibling that never finished, or already left, leaves behind.
+        fn cluster_receipt(
+            runtime: &Path,
+            generation: &str,
+            reqid: u16,
+            ifindex: u32,
+            vip: &str,
+            confirmed: bool,
+            complete: bool,
+        ) {
+            let directory = runtime.join(INSTANCE_DIRECTORY).join(generation);
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&directory)
+                .unwrap();
+            let netns = fs::File::open("/proc/self/ns/net").unwrap();
+            let netns = netns.metadata().unwrap();
+            let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+            let receipt: crate::tunneld::network::Receipt =
+                serde_json::from_value(serde_json::json!({
+                    "generation": generation,
+                    "boot": boot.trim(),
+                    "netns": [netns.dev(), netns.ino()],
+                    "reqid": reqid,
+                    "if_id": reqid,
+                    "remote": "192.0.2.99",
+                    "egress": {
+                        "dev": "eth-fixture",
+                        "prefsrc": "192.0.2.2",
+                        "gateway": "192.0.2.1",
+                        "ifindex": 2
+                    },
+                    "routes": [{ "network": "10.50.0.0", "prefix": 16 }],
+                    "vip": vip,
+                    "creating": false,
+                    "ifindex": ifindex,
+                    "routes_intended": 1,
+                    "address_intended": true,
+                    "confirmed": confirmed,
+                    "complete": complete
+                }))
+                .unwrap();
+            let guard = NetworkLock::acquire_test(runtime, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            receipt.save(&directory, &guard).unwrap();
+        }
+
+        /// The host state an established Cluster leaves for one interface: the
+        /// host row of the shared address on it, the marked XFRM link, and the
+        /// address row of the host inventory.
+        fn establish_cluster(
+            kernel: &mut Kernel,
+            interface: &str,
+            ifindex: u32,
+            reqid: u16,
+            alias: &str,
+        ) {
+            kernel.foreign.push(serde_json::json!({
+                "dst": fixture::LOCAL,
+                "dev": interface,
+                "table": "local",
+                "type": "local",
+                "protocol": "kernel",
+                "scope": "host",
+                "prefsrc": fixture::LOCAL,
+                "flags": []
+            }));
+            kernel.links.push(serde_json::json!({
+                "ifname": interface,
+                "ifindex": ifindex,
+                "link_type": "xfrm",
+                "ifalias": alias,
+                "flags": ["UP"],
+                "link": "eth-fixture",
+                "linkinfo": { "info_kind": "xfrm", "info_data": { "if_id": format!("0x{reqid:x}") } }
+            }));
+            kernel.host_addresses.push(serde_json::json!({
+                "ifindex": ifindex,
+                "addr_info": [{ "family": "inet", "local": fixture::LOCAL, "prefixlen": 32 }]
+            }));
+        }
+
+        /// The host state with that Cluster gone: every row and link it left is
+        /// taken back, as a teardown of its own leaves the host.
+        fn take_cluster(kernel: &mut Kernel, interface: &str, ifindex: u32) {
+            let Kernel {
+                foreign,
+                links,
+                host_addresses,
+                ..
+            } = kernel;
+            foreign.retain(|row| row["dev"] != serde_json::json!(interface));
+            links.retain(|link| link["ifindex"] != serde_json::json!(ifindex));
+            host_addresses.retain(|row| row["ifindex"] != serde_json::json!(ifindex));
+        }
+
+        /// One round of the production worker, from the launched spawn to the
+        /// completion the session reads.
+        fn await_round(running: &mut dyn Running) {
+            use std::os::fd::AsRawFd;
+            let mut completion = libc::pollfd {
+                fd: running.completion_fd().unwrap().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: completion describes one pollfd and the session owns the pipe.
+            assert_eq!(
+                unsafe { libc::poll(&mut completion, 1, 5_000) },
+                1,
+                "the proof round never reported"
+            );
+            assert_ne!(completion.revents & libc::POLLIN, 0);
+        }
+
+        #[test]
+        fn the_fortinet_round_follows_the_cluster_to_the_identity_it_returns_with() {
+            if !namespaced_in(
+                "the_fortinet_round_follows_the_cluster_to_the_identity_it_returns_with",
+                "tests::fortinet_tests",
+            ) {
+                return;
+            }
+            const CLUSTER_FIRST: &str = "0123456789abcdef0123456789abcdef";
+            const CLUSTER_SECOND: &str = "fedcba9876543210fedcba9876543210";
+            let rig = Rig::new();
+            let runtime = rig.harness.runtime.clone();
+            rig.instance(Script::Ready(standard_events()));
+            let launcher = rig.launcher(false);
+            let entry = policy(&[]);
+            // The Cluster is established first, and the Appliance is admitted
+            // beside its virtual address.
+            publish_claim(
+                &runtime,
+                CLUSTER_FIRST,
+                LeaseKind::Ipsec,
+                &cluster_claim(fixture::LOCAL),
+            );
+            cluster_receipt(&runtime, CLUSTER_FIRST, 1, 8, fixture::LOCAL, true, false);
+            establish_cluster(
+                &mut rig.kernel.lock().unwrap(),
+                "vpnti1",
+                8,
+                1,
+                &format!("vpnt:{CLUSTER_FIRST}"),
+            );
+            let mut running = rig.launch(&launcher, &entry).unwrap();
+            assert_eq!(running.state(), State::NetworkReady);
+            assert_eq!(
+                running
+                    .fortinet_proof_scope()
+                    .expect("an active session with a transferred observer")
+                    .shared_address(),
+                Some(fixture::LOCAL.parse().unwrap()),
+                "the session must hold the address it was admitted to share"
+            );
+            let unit = started_unit(&rig.harness.log).unwrap();
+            let generation = generation_of(&unit);
+            // The round that proves the session with the Cluster as it stands.
+            // Each round runs inside a reader's view of the registry: that is
+            // the state of the host a background proof round sees, with no
+            // writer in place and the sibling's rows present.
+            let proven = NetworkLock::peek_with(&runtime, |_view| {
+                let round = Instant::now();
+                let horizon = round + crate::tunneld::observer::WINDOW;
+                assert!(
+                    running.launch_proof(round).unwrap(),
+                    "the session must launch its round"
+                );
+                await_round(running.as_mut());
+                assert!(
+                    !running.process_completion_wake(Instant::now()),
+                    "a round beside the established Cluster must not stop the session"
+                );
+                assert!(
+                    !running.proof_window_expired(horizon),
+                    "the round of the sibling the session holds must renew the window"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(proven.is_some(), "the runtime holds a lock file to read");
+            // The very same state, read while a writer holds the lock: the
+            // shared read gives up, so the round holds no registry evidence and
+            // the sibling's row names no owner. That is one round that did not
+            // converge, never a teardown of this session.
+            let busy = NetworkLock::peek_with(&runtime, |_view| Ok(()))
+                .unwrap()
+                .is_some();
+            assert!(busy, "the registry is readable between the rounds");
+            {
+                let writer =
+                    NetworkLock::acquire_test(&runtime, Instant::now() + Duration::from_secs(2))
+                        .unwrap();
+                let round = Instant::now();
+                let horizon = round + crate::tunneld::observer::WINDOW;
+                assert!(running.launch_proof(round).unwrap());
+                await_round(running.as_mut());
+                assert!(
+                    !running.process_completion_wake(Instant::now()),
+                    "a writer in place must not stop the session"
+                );
+                assert!(
+                    running.proof_window_expired(horizon),
+                    "a round with no registry evidence proves nothing"
+                );
+                drop(writer);
+            }
+
+            let ops = rig.kernel.lock().unwrap().ops.len();
+            // The Cluster disconnects and reconnects: the same virtual address,
+            // another interface, another kernel index, another generation. While
+            // its claim is only pending, the round cannot name the new identity,
+            // so it does not converge — and one such round keeps the session.
+            {
+                let guard =
+                    NetworkLock::acquire_test(&runtime, Instant::now() + Duration::from_secs(2))
+                        .unwrap();
+                guard.withdraw(CLUSTER_FIRST).unwrap();
+                guard.register(CLUSTER_SECOND).unwrap();
+            }
+            take_cluster(&mut rig.kernel.lock().unwrap(), "vpnti1", 8);
+            establish_cluster(
+                &mut rig.kernel.lock().unwrap(),
+                "vpnti2",
+                11,
+                2,
+                &format!("vpnt:{CLUSTER_SECOND}"),
+            );
+            let pending = NetworkLock::peek_with(&runtime, |_view| {
+                let round = Instant::now();
+                let horizon = round + crate::tunneld::observer::WINDOW;
+                assert!(running.launch_proof(round).unwrap());
+                await_round(running.as_mut());
+                assert!(
+                    !running.process_completion_wake(Instant::now()),
+                    "a Cluster that is reconnecting must not stop the session"
+                );
+                assert!(
+                    running.proof_window_expired(horizon),
+                    "a round that could not name the new identity proves nothing"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(pending.is_some());
+            // The new Cluster publishes its claim. The address is the one this
+            // session was authorized to share, and the round must follow the
+            // identity it comes back with: the same proof, not a refusal.
+            {
+                let guard =
+                    NetworkLock::acquire_test(&runtime, Instant::now() + Duration::from_secs(2))
+                        .unwrap();
+                guard
+                    .publish(
+                        CLUSTER_SECOND,
+                        LeaseKind::Ipsec,
+                        &cluster_claim(fixture::LOCAL),
+                    )
+                    .unwrap();
+            }
+            cluster_receipt(&runtime, CLUSTER_SECOND, 2, 11, fixture::LOCAL, true, false);
+            let returned = NetworkLock::peek_with(&runtime, |_view| {
+                let round = Instant::now();
+                let horizon = round + crate::tunneld::observer::WINDOW;
+                assert!(running.launch_proof(round).unwrap());
+                await_round(running.as_mut());
+                assert!(
+                    !running.process_completion_wake(Instant::now() + Duration::from_secs(1)),
+                    "the returning Cluster is the session's own proof, not a foreign row"
+                );
+                assert!(
+                    !running.proof_window_expired(horizon),
+                    "the round of the returned identity must renew the session's window"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(returned.is_some());
+            let ops = rig.kernel.lock().unwrap().ops[ops..].to_vec();
+            assert!(
+                !ops.iter().any(|op| op.contains("route add")
+                    || op.contains("route del")
+                    || op.contains("link set")),
+                "the proof must never write beside the returning Cluster: {ops:?}"
+            );
+            assert_eq!(running.stop(), State::Stopped);
+            assert_eq!(
+                rig.harness.leases(),
+                vec![CLUSTER_SECOND.to_string()],
+                "the proof may withdraw its own claim, never the Cluster's"
+            );
+            assert_eq!(rig.receipt(&generation)["complete"], true);
+        }
+
+        /// The same host with the order the field also produces: the Appliance
+        /// connects alone, and the Cluster arrives, leaves and returns while the
+        /// session is up. The admission saw no sibling, so the session holds no
+        /// standing authorization to share anything, and every round from here
+        /// rests on the identity the registry and the kernel show now.
+        #[test]
+        fn the_fortinet_round_follows_a_cluster_that_arrives_after_the_appliance() {
+            if !namespaced_in(
+                "the_fortinet_round_follows_a_cluster_that_arrives_after_the_appliance",
+                "tests::fortinet_tests",
+            ) {
+                return;
+            }
+            const CLUSTER_FIRST: &str = "11111111111111111111111111111111";
+            const CLUSTER_SECOND: &str = "22222222222222222222222222222222";
+            let rig = Rig::new();
+            let runtime = rig.harness.runtime.clone();
+            rig.instance(Script::Ready(standard_events()));
+            let launcher = rig.launcher(false);
+            let mut running = rig.launch(&launcher, &policy(&[])).unwrap();
+            assert_eq!(running.state(), State::NetworkReady);
+            assert_eq!(
+                running
+                    .fortinet_proof_scope()
+                    .expect("an active session with a transferred observer")
+                    .shared_address(),
+                None,
+                "the Appliance was admitted with no sibling to share with"
+            );
+            let unit = started_unit(&rig.harness.log).unwrap();
+            let generation = generation_of(&unit);
+            // Alone, the round proves the session with no exception at all.
+            prove_round(&runtime, running.as_mut(), "the session alone");
+            // The Cluster arrives on the address this session holds: its claim,
+            // its receipt and the rows it installed. The row of that address on
+            // another link is the sibling's own, and the round must read it as
+            // the sibling's, not as a foreign row in the session's local scope.
+            publish_claim(
+                &runtime,
+                CLUSTER_FIRST,
+                LeaseKind::Ipsec,
+                &cluster_claim(fixture::LOCAL),
+            );
+            cluster_receipt(&runtime, CLUSTER_FIRST, 1, 8, fixture::LOCAL, true, false);
+            establish_cluster(
+                &mut rig.kernel.lock().unwrap(),
+                "vpnti1",
+                8,
+                1,
+                &format!("vpnt:{CLUSTER_FIRST}"),
+            );
+            prove_round(&runtime, running.as_mut(), "the Cluster that arrived");
+            // The Cluster leaves: claim withdrawn, rows gone. The session's own
+            // proof never depended on the sibling being there.
+            {
+                let guard =
+                    NetworkLock::acquire_test(&runtime, Instant::now() + Duration::from_secs(2))
+                        .unwrap();
+                guard.withdraw(CLUSTER_FIRST).unwrap();
+            }
+            take_cluster(&mut rig.kernel.lock().unwrap(), "vpnti1", 8);
+            prove_round(&runtime, running.as_mut(), "the Cluster gone");
+            // The Cluster returns under another generation, name and index, and
+            // the round follows it: the same proof, not a refusal.
+            publish_claim(
+                &runtime,
+                CLUSTER_SECOND,
+                LeaseKind::Ipsec,
+                &cluster_claim(fixture::LOCAL),
+            );
+            cluster_receipt(&runtime, CLUSTER_SECOND, 2, 11, fixture::LOCAL, true, false);
+            establish_cluster(
+                &mut rig.kernel.lock().unwrap(),
+                "vpnti2",
+                11,
+                2,
+                &format!("vpnt:{CLUSTER_SECOND}"),
+            );
+            let ops = rig.kernel.lock().unwrap().ops.len();
+            prove_round(&runtime, running.as_mut(), "the Cluster that returned");
+            let writes = rig.kernel.lock().unwrap().ops[ops..]
+                .iter()
+                .filter(|op| {
+                    op.contains("route add") || op.contains("route del") || op.contains("link set")
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                writes.is_empty(),
+                "the proof must never write beside the returning Cluster: {writes:?}"
+            );
+            assert_eq!(running.stop(), State::Stopped);
+            assert_eq!(
+                rig.harness.leases(),
+                vec![CLUSTER_SECOND.to_string()],
+                "the proof may withdraw its own claim, never the Cluster's"
+            );
+            assert_eq!(rig.receipt(&generation)["complete"], true);
+        }
+
+        /// What the witness of a proof round may, and may not, take as the
+        /// sibling's identity. The registry and the receipt are the only
+        /// evidence: every case that leaves one of them short authorizes nothing,
+        /// exactly as the admission refuses on the same state.
+        #[test]
+        fn the_sibling_witness_trusts_only_a_ready_claim_with_its_confirmed_receipt() {
+            const SIBLING: &str = "33333333333333333333333333333333";
+            const ANOTHER: &str = "44444444444444444444444444444444";
+            let shared: std::net::Ipv4Addr = fixture::LOCAL.parse().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let reads_nothing = |runtime: &Path, message: &str| {
+                let seen = SiblingWitness {
+                    runtime: runtime.to_path_buf(),
+                }
+                .read(shared, deadline);
+                assert!(matches!(seen, Ok(None)), "{message}: {seen:?}");
+            };
+            let owner = |runtime: &Path, generation: &str| {
+                publish_claim(
+                    runtime,
+                    generation,
+                    LeaseKind::Ipsec,
+                    &cluster_claim(fixture::LOCAL),
+                );
+                cluster_receipt(runtime, generation, 1, 8, fixture::LOCAL, true, false);
+            };
+
+            // No writer ever ran here: no lock file, no registry, no evidence —
+            // and a reader never creates the lock it reads.
+            let bare = Harness::new();
+            reads_nothing(&bare.runtime, "no writer ever ran here");
+            assert_eq!(fs::read_dir(&bare.runtime).unwrap().count(), 0);
+
+            // The claim published and its own confirmed record: the identity the
+            // round must look for in the kernel.
+            let ready = Harness::new();
+            owner(&ready.runtime, SIBLING);
+            let witness = SiblingWitness {
+                runtime: ready.runtime.clone(),
+            };
+            assert_eq!(
+                witness.read(shared, deadline).unwrap(),
+                Some(SharedVip {
+                    address: shared,
+                    interface: "vpnti1".into(),
+                    ifindex: 8,
+                    if_id: 1,
+                    generation: SIBLING.to_owned(),
+                }),
+                "a READY claim and its confirmed receipt name the sibling"
+            );
+            // A round that arrives after its own deadline reports the failure
+            // rather than a proof.
+            assert_eq!(
+                witness
+                    .read(shared, Instant::now() - Duration::from_secs(1))
+                    .err()
+                    .map(|error| error.kind()),
+                Some(io::ErrorKind::TimedOut)
+            );
+
+            // A writer at this instant: the shared, non-blocking read gives up
+            // and the round holds no evidence.
+            let busy = Harness::new();
+            owner(&busy.runtime, SIBLING);
+            let writer =
+                NetworkLock::acquire_test(&busy.runtime, Instant::now() + Duration::from_secs(2))
+                    .unwrap();
+            reads_nothing(&busy.runtime, "a writer holds the lock at this instant");
+            drop(writer);
+            assert_eq!(
+                SiblingWitness {
+                    runtime: busy.runtime.clone(),
+                }
+                .read(shared, deadline)
+                .unwrap()
+                .map(|seen| seen.generation),
+                Some(SIBLING.to_owned()),
+                "the same state reads once the writer is gone"
+            );
+
+            // An empty marker: the sibling is installing, and a row it may have
+            // written is not yet its claim.
+            let pending = Harness::new();
+            {
+                let guard = NetworkLock::acquire_test(
+                    &pending.runtime,
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap();
+                guard.register(SIBLING).unwrap();
+            }
+            cluster_receipt(&pending.runtime, SIBLING, 1, 8, fixture::LOCAL, true, false);
+            reads_nothing(
+                &pending.runtime,
+                "a pending marker is never an authorized link",
+            );
+
+            // Each of these is the published claim with its record short of an
+            // established session, or a registry the reader cannot judge.
+            for (state, setup) in [
+                (
+                    "a receipt still unconfirmed",
+                    Box::new(|runtime: &Path, generation: &str| {
+                        publish_claim(
+                            runtime,
+                            generation,
+                            LeaseKind::Ipsec,
+                            &cluster_claim(fixture::LOCAL),
+                        );
+                        cluster_receipt(runtime, generation, 1, 8, fixture::LOCAL, false, false);
+                    }) as Box<dyn Fn(&Path, &str)>,
+                ),
+                (
+                    "a receipt of a sibling already cleaned up",
+                    Box::new(|runtime: &Path, generation: &str| {
+                        publish_claim(
+                            runtime,
+                            generation,
+                            LeaseKind::Ipsec,
+                            &cluster_claim(fixture::LOCAL),
+                        );
+                        cluster_receipt(runtime, generation, 1, 8, fixture::LOCAL, true, true);
+                    }) as Box<dyn Fn(&Path, &str)>,
+                ),
+                (
+                    "a receipt whose address is not this one",
+                    Box::new(|runtime: &Path, generation: &str| {
+                        publish_claim(
+                            runtime,
+                            generation,
+                            LeaseKind::Ipsec,
+                            &cluster_claim(fixture::LOCAL),
+                        );
+                        cluster_receipt(runtime, generation, 1, 8, "10.99.0.3", true, false);
+                    }) as Box<dyn Fn(&Path, &str)>,
+                ),
+                (
+                    "a claim of another address",
+                    Box::new(|runtime: &Path, generation: &str| {
+                        publish_claim(
+                            runtime,
+                            generation,
+                            LeaseKind::Ipsec,
+                            &claim_scope(
+                                &["10.50.0.0/16", "10.99.0.3/32"],
+                                &["192.168.9.1"],
+                                &[],
+                                None,
+                            ),
+                        );
+                        cluster_receipt(runtime, generation, 1, 8, "10.99.0.3", true, false);
+                    }) as Box<dyn Fn(&Path, &str)>,
+                ),
+            ] {
+                let case = Harness::new();
+                setup(&case.runtime, SIBLING);
+                reads_nothing(&case.runtime, state);
+            }
+
+            // Two siblings naming one address prove nothing about ownership.
+            let both = Harness::new();
+            owner(&both.runtime, SIBLING);
+            owner(&both.runtime, ANOTHER);
+            reads_nothing(&both.runtime, "two READY claims name no owner");
+
+            // An entry the reader cannot judge is not an absent entry: it is
+            // exactly the entry that might name this address.
+            let malformed = Harness::new();
+            owner(&malformed.runtime, SIBLING);
+            let registry = malformed.runtime.join("tunnel-leases");
+            fs::write(
+                registry.join("legacy-helper"),
+                b"not a vpnt-lease/1 payload\n",
+            )
+            .unwrap();
+            fs::set_permissions(
+                registry.join("legacy-helper"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            reads_nothing(
+                &malformed.runtime,
+                "a malformed entry blocks the exception, as it blocks admission",
+            );
+
+            // The claim is READY and the directory is gone: the sibling withdrew
+            // and left, which is the absence of a sibling.
+            let gone = Harness::new();
+            owner(&gone.runtime, SIBLING);
+            fs::remove_dir_all(gone.runtime.join(INSTANCE_DIRECTORY).join(SIBLING)).unwrap();
+            reads_nothing(&gone.runtime, "the sibling withdrew and left");
+        }
+
+        /// One production round, read as the field reads it: no writer in place,
+        /// the registry read shared and non-blocking. A round that proves keeps
+        /// the session and renews its window.
+        fn prove_round(runtime: &Path, running: &mut dyn Running, state: &str) {
+            let proven = NetworkLock::peek_with(runtime, |_view| {
+                let round = Instant::now();
+                let horizon = round + crate::tunneld::observer::WINDOW;
+                assert!(
+                    running.launch_proof(round).unwrap(),
+                    "{state}: the session must launch its round"
+                );
+                await_round(running);
+                assert!(
+                    !running.process_completion_wake(Instant::now()),
+                    "{state}: a round of the session's own must not stop it"
+                );
+                assert!(
+                    !running.proof_window_expired(horizon),
+                    "{state}: the round must renew the session's window"
+                );
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                proven.is_some(),
+                "{state}: the runtime holds a lock file to read"
             );
         }
 
@@ -4946,6 +5843,12 @@ mod tests {
             marked_state: bool,
             foreign_policy: Option<&'static str>,
             inbound_policy: bool,
+            /// Foreign FIB rows the dump answers beside the fixture's own: a
+            /// sibling's host row, an established helper route.
+            foreign: Vec<serde_json::Value>,
+            /// Foreign link rows the inventory answers beside the fixture's
+            /// own: a sibling's marked PPP link, the helper's TUN.
+            links: Vec<serde_json::Value>,
             before_install: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
         }
 
@@ -4986,6 +5889,7 @@ mod tests {
                         resume.recv_timeout(Duration::from_secs(4)).unwrap();
                     }
                     let mut links = vec![serde_json::json!({"ifname":"eth-fixture","ifindex":2,"flags":["UP"]})];
+                    links.extend(k.links.iter().cloned());
                     if k.link {
                         links.push(serde_json::json!({
                             "ifname":"vpnti1","ifindex":7,"flags":if k.up { vec!["UP"] } else { vec![] },
@@ -4998,7 +5902,7 @@ mod tests {
                 ["-4", "-j", "-d", "route", "show", "table", "all"] => serde_json::json!(
                     k.routes.iter().map(|dst| serde_json::json!({
                         "dst":dst,"dev":"vpnti1","type":"unicast","table":"main","protocol":"boot","scope":"link"
-                    })).collect::<Vec<_>>()
+                    })).chain(k.foreign.iter().cloned()).collect::<Vec<_>>()
                 ),
                 ["-6", "-j", "-d", "route", "show", "table", "all"] => serde_json::json!([]),
                 ["-j", "addr", "show", "dev", "vpnti1"] => serde_json::json!([{
@@ -6728,6 +7632,684 @@ mod tests {
             let kernel = kernel.lock().unwrap();
             assert!(kernel.routes.is_empty() && !kernel.link && !kernel.address);
             assert_eq!(harness.leases(), ["vpnt0"]);
+        }
+
+        /// A generation identity for the established Fortinet sibling.
+        const FORTINET: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        /// A second ready generation that can name the same address.
+        const OTHER_FORTINET: &str = "1f2e3d4c5b6a798897a6b5c4d3e2f10b";
+        /// The kernel index of the sibling's PPP link, and of the helper TUN.
+        const PPP_INDEX: u32 = 9;
+        const TUN_INDEX: u32 = 11;
+
+        /// The sibling's PPP link as `ip -d link show` lists it once the
+        /// session is established and the writer marked it with its generation.
+        fn ppp_link(ifindex: u32, alias: &str, up: bool) -> serde_json::Value {
+            serde_json::json!({
+                "ifname": "vpntp1", "ifindex": ifindex, "link_type": "ppp",
+                "flags": if up { vec!["UP"] } else { vec![] }, "ifalias": alias
+            })
+        }
+
+        /// The kernel host row of an address installed on a sibling's link.
+        fn sibling_local_route(address: &str, dev: &str, table: &str) -> serde_json::Value {
+            serde_json::json!({
+                "dst": address, "dev": dev, "type": "local", "table": table,
+                "protocol": "kernel", "scope": "host", "prefsrc": address, "flags": []
+            })
+        }
+
+        /// The helper-owned TUN an OpenVPN claim names.
+        fn helper_tun(ifindex: u32) -> serde_json::Value {
+            serde_json::json!({
+                "ifname": "vpnt0", "ifindex": ifindex, "flags": ["UP"],
+                "ifalias": "vpnt-helper", "linkinfo": {"info_kind": "tun"}
+            })
+        }
+
+        /// A route of the helper over its TUN. `ip route add <prefix> dev
+        /// vpnt<n>` leaves the boot protocol and no source; the connected range
+        /// of the same link carries the kernel protocol and a preferred source.
+        fn helper_route(dst: &str, connected: bool) -> serde_json::Value {
+            if connected {
+                serde_json::json!({
+                    "dst": dst, "dev": "vpnt0", "type": "unicast", "table": "main",
+                    "protocol": "kernel", "scope": "link", "prefsrc": "10.88.0.2", "flags": []
+                })
+            } else {
+                serde_json::json!({
+                    "dst": dst, "dev": "vpnt0", "type": "unicast", "table": "main",
+                    "protocol": "boot", "scope": "link", "flags": []
+                })
+            }
+        }
+
+        /// The receipt an established Fortinet sibling left under its own
+        /// generation, with the local address and link identity it proved.
+        fn sibling_fortinet_receipt(
+            runtime: &Path,
+            generation: &str,
+            local: &str,
+            ifindex: u32,
+            confirmed: bool,
+        ) {
+            let directory = runtime.join(INSTANCE_DIRECTORY).join(generation);
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&directory)
+                .unwrap();
+            let netns = fs::File::open("/proc/self/ns/net").unwrap();
+            let netns = netns.metadata().unwrap();
+            let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+            let receipt: fortinet_network::Receipt = serde_json::from_value(serde_json::json!({
+                "generation": generation,
+                "boot": boot.trim(),
+                "netns": [netns.dev(), netns.ino()],
+                "ifname": "vpntp1",
+                "remote": "192.0.2.20",
+                "egress": {"dev": "eth-fixture", "prefsrc": "192.0.2.2",
+                           "gateway": "192.0.2.1", "ifindex": 2},
+                "approved": ["192.0.2.20"],
+                "ifindex": ifindex,
+                "local": local,
+                "peer": "169.254.2.1",
+                "routes": [],
+                "routes_intended": 0,
+                "dns": null,
+                "dns_intended": false,
+                "refused_routes": 0,
+                "refused_dns": 0,
+                "confirmed": confirmed,
+                "complete": false
+            }))
+            .unwrap();
+            let guard = NetworkLock::acquire_test(runtime, Instant::now() + Duration::from_secs(2))
+                .unwrap();
+            receipt.save(&directory, &guard).unwrap();
+        }
+
+        /// The claim of the established Fortinet sibling: the routes its gateway
+        /// delivered, the local /32 it proved, the fixed PPP peer and its own
+        /// physical next hop.
+        fn fortinet_claim(address: &str) -> LeaseScope {
+            claim_scope(
+                &["10.30.0.0/16", address, "169.254.2.1/32"],
+                &["192.168.9.1"],
+                &[],
+                None,
+            )
+        }
+
+        /// The kernel state an established Fortinet leaves: its marked link and
+        /// the host row of the address this session is about to negotiate.
+        fn establish_fortinet_in(kernel: &mut Kernel, address: &str) {
+            kernel
+                .foreign
+                .push(sibling_local_route(address, "vpntp1", "local"));
+            kernel
+                .links
+                .push(ppp_link(PPP_INDEX, &format!("vpnt:{FORTINET}"), true));
+        }
+
+        /// What one IPsec attempt answered, with the kernel state as it stood
+        /// while the session was ready — before the stop reverted it.
+        struct RunState {
+            outcome: Result<(), ErrorCode>,
+            ops: Vec<String>,
+            link: bool,
+            address: bool,
+            up: bool,
+            routes: Vec<String>,
+            /// The registry as the session left it while ready: what this run
+            /// and its siblings published, read before the stop withdrew it.
+            published: Option<netlease::LeaseState>,
+            /// The kernel once this session stopped, when it ever got ready.
+            left: Option<Leftover>,
+        }
+
+        /// Revert operations and effects still on the session's own link after
+        /// the worker finished. The mock rejects writes to a sibling's link.
+        #[derive(Debug)]
+        struct Leftover {
+            revert: Vec<String>,
+            address: bool,
+            link: bool,
+            routes: Vec<String>,
+        }
+
+        impl RunState {
+            fn assert_cleaned_only_its_own_link(&self) {
+                let left = self.left.as_ref().expect("a ready session stopped");
+                for op in &left.revert {
+                    assert!(
+                        !op.contains("vpntp1") && !op.contains("vpnt0"),
+                        "the revert named a sibling's interface: {op}"
+                    );
+                }
+                assert!(
+                    !left.address && !left.link && left.routes.is_empty(),
+                    "the session left an effect of its own: {left:?}"
+                );
+            }
+
+            /// No effect of this session at all: no link, no address, no route.
+            fn assert_no_effect(&self) {
+                assert!(!self.link && !self.address && self.routes.is_empty());
+                assert!(
+                    !self
+                        .ops
+                        .iter()
+                        .any(|operation| operation.starts_with("link add ")),
+                    "{:?}",
+                    self.ops
+                );
+            }
+        }
+
+        /// Brings one IPsec session up beside the fixture's siblings, stops it
+        /// when it was admitted, and reports the outcome with that snapshot.
+        /// `producer` says whether the refusal can come after the unit started:
+        /// a refusal at admission means no producer was ever queued.
+        fn admit_ipsec_beside(
+            harness: &Harness,
+            launcher: &Launcher<FakeNetwork, FakeAttestor>,
+            kernel: &Mutex<Kernel>,
+            producer: bool,
+        ) -> RunState {
+            use crate::tunneld::server::serve_cleanup_fixture;
+            let policy = PolicyFixture::new();
+            policy.install();
+            let cleanup = Store::open(&harness.runtime).unwrap();
+            let process = producer.then(|| supervisor(harness));
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            let session = thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    serve_cleanup_fixture(stream, 1000, &policy.store, launcher, &cleanup)
+                });
+                v2_prepare(&mut client);
+                client_credentials(&mut client);
+                // The refusal travels as a pushed error, which also closes the
+                // channel; the ready state arrives when the client asks.
+                let until = Instant::now() + Duration::from_secs(8);
+                let outcome = loop {
+                    let _ = client.write_all(b"{\"op\":\"status\"}\n");
+                    match response_with_timeout(&client, Duration::from_secs(1)) {
+                        Response::NetworkReady { .. } => break Ok(()),
+                        Response::Error { code } => break Err(code),
+                        Response::Status {
+                            state: State::NetworkReady,
+                        } => break Ok(()),
+                        Response::Status {
+                            state: State::Starting,
+                        } if Instant::now() < until => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        reply => panic!("unexpected reply: {reply:?}"),
+                    }
+                };
+                let published = outcome.is_ok().then(|| lease_records(&harness.runtime));
+                let effects;
+                let mut session = {
+                    let armed = kernel.lock().unwrap();
+                    effects = armed.ops.len();
+                    RunState {
+                        outcome,
+                        ops: armed.ops.clone(),
+                        link: armed.link,
+                        address: armed.address,
+                        up: armed.up,
+                        routes: armed.routes.clone(),
+                        published,
+                        left: None,
+                    }
+                };
+                if session.outcome.is_ok() {
+                    command(&mut client, b"{\"op\":\"stop\"}\n", State::Stopping);
+                }
+                drop(client);
+                worker.join().unwrap().unwrap();
+                let after = kernel.lock().unwrap();
+                session.left = session.outcome.is_ok().then(|| Leftover {
+                    revert: after.ops[effects..].to_vec(),
+                    address: after.address,
+                    link: after.link,
+                    routes: after.routes.clone(),
+                });
+                drop(after);
+                session
+            });
+            if let Some(mut process) = process {
+                assert!(process.0.wait().unwrap().success());
+            }
+            session
+        }
+
+        #[test]
+        fn an_ipsec_session_shares_the_virtual_address_of_an_established_fortinet() {
+            let name = "an_ipsec_session_shares_the_virtual_address_of_an_established_fortinet";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            harness.flag("negotiated-route", true);
+            publish_claim(
+                &harness.runtime,
+                FORTINET,
+                LeaseKind::Fortinet,
+                &fortinet_claim("10.99.0.2/32"),
+            );
+            let sibling = harness.runtime.join("tunnel-leases").join(FORTINET);
+            let sibling_before = fs::read(&sibling).unwrap();
+            sibling_fortinet_receipt(&harness.runtime, FORTINET, "10.99.0.2", PPP_INDEX, true);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            establish_fortinet_in(&mut kernel.lock().unwrap(), "10.99.0.2");
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let session = admit_ipsec_beside(&harness, &launcher, &kernel, true);
+            assert!(
+                session.outcome.is_ok(),
+                "the shared /32 must be admitted on the sibling's own proof: {:?} {:?}",
+                session.outcome,
+                session.ops
+            );
+            let records = session
+                .published
+                .as_ref()
+                .expect("a ready session publishes a claim");
+            assert!(
+                records.pending.is_empty() && records.malformed.is_empty(),
+                "{records:?}"
+            );
+            let own = records
+                .ready
+                .iter()
+                .find(|claim| claim.kind == LeaseKind::Ipsec)
+                .expect("the session publishes its own claim");
+            assert!(
+                own.scope
+                    .routes
+                    .iter()
+                    .any(|route| route.prefix() == 32 && route.network().to_string() == "10.99.0.2"),
+                "{:?}",
+                own.scope.routes
+            );
+            // The shared row is installed on the XFRM link of this generation,
+            // beside the sibling's own, and only the session's route is added.
+            assert!(
+                session.address && session.link && session.up,
+                "{:?}",
+                session.ops
+            );
+            assert_eq!(session.routes, ["10.20.0.0/16"]);
+            assert!(
+                session
+                    .ops
+                    .iter()
+                    .any(|op| op == "-4 addr add 10.99.0.2/32 dev vpnti1 noprefixroute")
+            );
+            // The sibling's claim is byte-identical: sharing protected its row
+            // without rewriting what the sibling published.
+            assert_eq!(
+                fs::read(&sibling).unwrap(),
+                sibling_before,
+                "a sibling's protected row must stay its own"
+            );
+            // The stop gave back only this session's effects: the sibling's
+            // marked link and its host row of the shared address are still
+            // there for the next admission of either side.
+            session.assert_cleaned_only_its_own_link();
+        }
+
+        #[test]
+        fn an_ipsec_session_beside_an_established_fortinet_keeps_its_distinct_address() {
+            let name = "an_ipsec_session_beside_an_established_fortinet_keeps_its_distinct_address";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            harness.flag("negotiated-route", true);
+            publish_claim(
+                &harness.runtime,
+                FORTINET,
+                LeaseKind::Fortinet,
+                &fortinet_claim("10.99.0.7/32"),
+            );
+            sibling_fortinet_receipt(&harness.runtime, FORTINET, "10.99.0.7", PPP_INDEX, true);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            establish_fortinet_in(&mut kernel.lock().unwrap(), "10.99.0.7");
+            let mut launcher = harness.launcher(false);
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            // Two distinct /32s need no exception at all: the addresses never
+            // meet, and each session holds its own row.
+            let session = admit_ipsec_beside(&harness, &launcher, &kernel, true);
+            assert!(
+                session.outcome.is_ok(),
+                "{:?} {:?}",
+                session.outcome,
+                session.ops
+            );
+            assert!(session.address);
+            assert!(
+                session
+                    .ops
+                    .iter()
+                    .any(|op| op == "-4 addr add 10.99.0.2/32 dev vpnti1 noprefixroute")
+            );
+            assert!(
+                !session.ops.iter().any(|op| op.contains("10.99.0.7")),
+                "{:?}",
+                session.ops
+            );
+        }
+
+        #[test]
+        fn an_ipsec_session_takes_precedence_over_a_broader_established_openvpn_route() {
+            let name = "an_ipsec_session_takes_precedence_over_a_broader_established_openvpn_route";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            harness.flag("negotiated-route", true);
+            publish_claim(
+                &harness.runtime,
+                "vpnt0",
+                LeaseKind::Openvpn,
+                &claim_scope(
+                    &["10.0.0.0/8", "10.88.0.0/24", "10.88.0.2/32"],
+                    &["192.168.9.1"],
+                    &["sibling.example"],
+                    Some(TUN_INDEX),
+                ),
+            );
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            {
+                let mut kernel = kernel.lock().unwrap();
+                kernel.foreign.push(helper_route("10.0.0.0/8", false));
+                kernel.foreign.push(helper_route("10.88.0.0/24", true));
+                kernel.links.push(helper_tun(TUN_INDEX));
+            }
+            let network = FakeNetwork::default();
+            set_inventory(&network, &[("vpnt0", TUN_INDEX)]);
+            let mut launcher =
+                harness.launcher_with(network, false, harness.lock(), Limits::default());
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let session = admit_ipsec_beside(&harness, &launcher, &kernel, true);
+            assert!(
+                session.outcome.is_ok(),
+                "a proven helper superprefix must not keep the narrower tunnel out: {:?} {:?}",
+                session.outcome,
+                session.ops
+            );
+            let records = session
+                .published
+                .as_ref()
+                .expect("a ready session publishes a claim");
+            let own = records
+                .ready
+                .iter()
+                .find(|claim| claim.kind == LeaseKind::Ipsec)
+                .expect("the session publishes its own claim");
+            assert!(
+                own.scope
+                    .routes
+                    .iter()
+                    .any(|route| route.network().to_string() == "10.20.0.0" && route.prefix() == 16),
+                "{:?}",
+                own.scope.routes
+            );
+            assert_eq!(session.routes, ["10.20.0.0/16"]);
+        }
+
+        #[test]
+        fn an_ipsec_session_shares_an_address_under_a_broader_openvpn_route() {
+            let name = "an_ipsec_session_shares_an_address_under_a_broader_openvpn_route";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            let harness = Harness::new();
+            harness.flag("negotiated-route", true);
+            publish_claim(
+                &harness.runtime,
+                FORTINET,
+                LeaseKind::Fortinet,
+                &fortinet_claim("10.99.0.2/32"),
+            );
+            publish_claim(
+                &harness.runtime,
+                "vpnt0",
+                LeaseKind::Openvpn,
+                &claim_scope(
+                    &["10.0.0.0/8", "10.88.0.0/24", "10.88.0.2/32"],
+                    &["192.168.9.1"],
+                    &["sibling.example"],
+                    Some(TUN_INDEX),
+                ),
+            );
+            sibling_fortinet_receipt(&harness.runtime, FORTINET, "10.99.0.2", PPP_INDEX, true);
+            let kernel = Arc::new(Mutex::new(Kernel::default()));
+            establish_fortinet_in(&mut kernel.lock().unwrap(), "10.99.0.2");
+            {
+                let mut kernel = kernel.lock().unwrap();
+                kernel.foreign.push(helper_route("10.0.0.0/8", false));
+                kernel.foreign.push(helper_route("10.88.0.0/24", true));
+                kernel.links.push(helper_tun(TUN_INDEX));
+            }
+            let network = FakeNetwork::default();
+            set_inventory(&network, &[("vpnt0", TUN_INDEX)]);
+            let mut launcher =
+                harness.launcher_with(network, false, harness.lock(), Limits::default());
+            launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+            let session = admit_ipsec_beside(&harness, &launcher, &kernel, true);
+            assert!(
+                session.outcome.is_ok(),
+                "{:?} {:?}",
+                session.outcome,
+                session.ops
+            );
+            let records = session
+                .published
+                .as_ref()
+                .expect("a ready session publishes a claim");
+            let names: Vec<&str> = records
+                .ready
+                .iter()
+                .map(|claim| claim.name.as_str())
+                .collect();
+            assert_eq!(names.len(), 3, "both siblings and this session: {names:?}");
+            assert_eq!(session.routes, ["10.20.0.0/16"]);
+            // Both siblings keep what they leave: the Fortinet row and link and
+            // the helper's two routes plus its TUN. Only this session's device
+            // was touched by its own stop.
+            session.assert_cleaned_only_its_own_link();
+        }
+
+        /// How the proof of an established sibling can be absent, replaced or
+        /// ambiguous. Each one must refuse the shared address with no effect of
+        /// the new session at all.
+        #[derive(Clone, Copy, Debug)]
+        enum SiblingFlaw {
+            /// The claim and the receipt are there; the kernel row is not.
+            NoRow,
+            /// The same destination is held by a foreign main-table route.
+            ForeignTable,
+            /// The host row is on another interface.
+            ForeignInterface,
+            /// The link answers to another generation's marker.
+            ReplacedLink,
+            /// The link is down.
+            DownLink,
+            /// A second link carries the sibling's index.
+            AmbiguousLink,
+            /// The sibling's receipt never confirmed an address.
+            Unconfirmed,
+            /// The receipt proved another address than the claim names.
+            OtherAddress,
+            /// Two ready claims name the negotiated address.
+            TwoOwners,
+        }
+
+        #[test]
+        fn an_unproven_sibling_address_is_refused_before_any_effect() {
+            let name = "an_unproven_sibling_address_is_refused_before_any_effect";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            for flaw in [
+                SiblingFlaw::NoRow,
+                SiblingFlaw::ForeignTable,
+                SiblingFlaw::ForeignInterface,
+                SiblingFlaw::ReplacedLink,
+                SiblingFlaw::DownLink,
+                SiblingFlaw::AmbiguousLink,
+                SiblingFlaw::Unconfirmed,
+                SiblingFlaw::OtherAddress,
+                SiblingFlaw::TwoOwners,
+            ] {
+                let harness = Harness::new();
+                harness.flag("negotiated-route", true);
+                publish_claim(
+                    &harness.runtime,
+                    FORTINET,
+                    LeaseKind::Fortinet,
+                    &fortinet_claim("10.99.0.2/32"),
+                );
+                if matches!(flaw, SiblingFlaw::TwoOwners) {
+                    publish_claim(
+                        &harness.runtime,
+                        OTHER_FORTINET,
+                        LeaseKind::Fortinet,
+                        &fortinet_claim("10.99.0.2/32"),
+                    );
+                }
+                sibling_fortinet_receipt(
+                    &harness.runtime,
+                    FORTINET,
+                    if matches!(flaw, SiblingFlaw::OtherAddress) {
+                        "10.99.0.7"
+                    } else {
+                        "10.99.0.2"
+                    },
+                    PPP_INDEX,
+                    !matches!(flaw, SiblingFlaw::Unconfirmed),
+                );
+                let kernel = Arc::new(Mutex::new(Kernel::default()));
+                {
+                    let mut kernel = kernel.lock().unwrap();
+                    match flaw {
+                        SiblingFlaw::NoRow => {}
+                        SiblingFlaw::ForeignTable => {
+                            kernel
+                                .foreign
+                                .push(sibling_local_route("10.99.0.2", "vpntp1", "main"))
+                        }
+                        SiblingFlaw::ForeignInterface => {
+                            kernel
+                                .foreign
+                                .push(sibling_local_route("10.99.0.2", "veth9", "local"))
+                        }
+                        other => {
+                            kernel.foreign.push(sibling_local_route(
+                                "10.99.0.2",
+                                "vpntp1",
+                                "local",
+                            ));
+                            let alias = if matches!(other, SiblingFlaw::ReplacedLink) {
+                                format!("vpnt:{OTHER_FORTINET}")
+                            } else {
+                                format!("vpnt:{FORTINET}")
+                            };
+                            kernel.links.push(ppp_link(
+                                PPP_INDEX,
+                                &alias,
+                                !matches!(other, SiblingFlaw::DownLink),
+                            ));
+                            if matches!(other, SiblingFlaw::AmbiguousLink) {
+                                kernel.links.push(ppp_link(PPP_INDEX, "other", true));
+                            }
+                        }
+                    }
+                }
+                let mut launcher = harness.launcher(false);
+                launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+                let session = admit_ipsec_beside(&harness, &launcher, &kernel, true);
+                assert_eq!(
+                    session.outcome,
+                    Err(ErrorCode::TunnelLeasePresent),
+                    "flaw {flaw:?}"
+                );
+                assert!(
+                    harness.root.join("instance-stopped").is_file(),
+                    "flaw {flaw:?}: the started producer must be stopped"
+                );
+                session.assert_no_effect();
+                let records = lease_records(&harness.runtime);
+                let names: Vec<String> = records
+                    .ready
+                    .iter()
+                    .map(|claim| claim.name.clone())
+                    .collect();
+                if matches!(flaw, SiblingFlaw::TwoOwners) {
+                    assert_eq!(names, [FORTINET.to_owned(), OTHER_FORTINET.to_owned()]);
+                } else {
+                    assert_eq!(names, [FORTINET.to_owned()]);
+                }
+            }
+        }
+
+        /// A row that is not the shape the helper leaves — the connected range
+        /// of the same TUN, or a right-shaped row on a link no inventory proves
+        /// — keeps the refusal of the broad overlap.
+        #[test]
+        fn an_unproven_broader_helper_route_is_refused_before_any_effect() {
+            let name = "an_unproven_broader_helper_route_is_refused_before_any_effect";
+            if !namespaced_in(name, "tests::xfrm_tests") {
+                return;
+            }
+            for unproven in ["connected", "unlisted"] {
+                let harness = Harness::new();
+                harness.flag("negotiated-route", true);
+                publish_claim(
+                    &harness.runtime,
+                    "vpnt0",
+                    LeaseKind::Openvpn,
+                    &claim_scope(
+                        &["10.0.0.0/8", "10.88.0.0/24", "10.88.0.2/32"],
+                        &["192.168.9.1"],
+                        &["sibling.example"],
+                        Some(TUN_INDEX),
+                    ),
+                );
+                let kernel = Arc::new(Mutex::new(Kernel::default()));
+                {
+                    let mut kernel = kernel.lock().unwrap();
+                    kernel
+                        .foreign
+                        .push(helper_route("10.0.0.0/8", unproven == "connected"));
+                    kernel.foreign.push(helper_route("10.88.0.0/24", true));
+                    if unproven == "connected" {
+                        kernel.links.push(helper_tun(TUN_INDEX));
+                    } else {
+                        // Right shape, but the interface carrying it is not the
+                        // helper link the claim and the inventory agree on.
+                        kernel.links.push(ppp_link(TUN_INDEX, "vpnt:x", true));
+                    }
+                }
+                let network = FakeNetwork::default();
+                set_inventory(&network, &[("vpnt0", TUN_INDEX)]);
+                let mut launcher =
+                    harness.launcher_with(network, false, harness.lock(), Limits::default());
+                launcher.xfrm = fake_network(harness.runtime.clone(), kernel.clone());
+                let session = admit_ipsec_beside(&harness, &launcher, &kernel, false);
+                assert_eq!(
+                    session.outcome,
+                    Err(ErrorCode::TunnelLeasePresent),
+                    "unproven {unproven:?}"
+                );
+                assert!(harness.log().is_empty(), "{:?}", harness.log());
+                session.assert_no_effect();
+                assert_eq!(harness.leases(), ["vpnt0"]);
+            }
         }
 
         #[test]

@@ -189,6 +189,33 @@ fn approval_domains_reconfigure_and_cleanup_retry() {
     assert_eq!(s.stops, 1);
 }
 
+/// The helper took the write but could not publish the scoped claim: it
+/// answers Backend and confirms that delegated cleanup only once its own
+/// queue proved the withdrawal. The refusal in between keeps the worker in
+/// cleanup, and the retry on the same channel reopens, reconfigures and
+/// re-authenticates nothing.
+#[test]
+fn a_backend_configure_failure_ends_cleanup_only_on_the_confirmed_close() {
+    let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
+    state.lock().unwrap().configure_error = Some(NetFailure::Backend);
+    assert_eq!(a.ready().unwrap_err().step, Step::Routes);
+    state.lock().unwrap().close_error = Some(NetFailure::Other);
+    assert!(
+        !a.cleanup(),
+        "an unconfirmed withdrawal must not end cleanup"
+    );
+    assert!(
+        a.cleanup(),
+        "the confirmed close on the same channel ends cleanup"
+    );
+    let s = state.lock().unwrap();
+    assert_eq!(s.closes, 2);
+    assert_eq!(s.stops, 1, "the tunnel is stopped once, not per retry");
+    assert!(s.opened.is_empty());
+    assert_eq!(s.configs.len(), 1, "cleanup never reconfigures");
+    assert_eq!(s.events, ["close", "close"], "nothing is reopened");
+}
+
 #[test]
 fn connected_clears_approval_without_an_up_event() {
     let (mut a, observed) = attempt(profile(), vec![Progress::Up(network())], None);

@@ -15,8 +15,8 @@ use super::{
         ConfirmationQueue, MAX_CONFIRMATION_ATTEMPTS, MarkedRouteProof, PolicyInventory,
         RouteRefusal, SetupCancellation, bounded_confirmation, check_deadline, check_ipv4_rules,
         check_shadow, cidr_text, collision, fib_destination, holder, is_connected_network,
-        lease_scope, overlaps, prefix, probe_addresses, refusal_error, rollback_error, route_key,
-        valid_generation, verify_tunnel_routes,
+        lease_scope, number, overlaps, prefix, probe_addresses, refusal_error, rollback_error,
+        route_key, valid_generation, verify_tunnel_routes,
     },
     policy::Entry,
     protocol::{CidrV4, Generation, ProbeBinding},
@@ -241,6 +241,18 @@ impl Receipt {
         &self.generation
     }
 
+    /// The local address, the interface that proved it and that link's kernel
+    /// index, once the session was confirmed on a link the kernel identified.
+    /// `None` while no address is proven, or while the link has no identity.
+    /// This is evidence the receipt already carries for its own cleanup path,
+    /// exposed for a sibling's proof: it authorizes nothing by itself.
+    pub(super) fn proven_local_identity(&self) -> Option<(Ipv4Addr, &str, u32)> {
+        if !self.confirmed {
+            return None;
+        }
+        Some((self.local?, self.ifname.as_str(), self.ifindex?))
+    }
+
     fn marker(&self) -> String {
         format!("vpnt:{}", self.generation)
     }
@@ -375,6 +387,10 @@ pub(super) struct SharedVip {
     pub address: Ipv4Addr,
     pub interface: String,
     pub ifindex: u32,
+    /// The XFRM interface id the sibling's receipt reserves: the kernel link of
+    /// the identity must answer to it, which is what makes the row's link an
+    /// XFRM interface of this VPN and not merely a link with our alias.
+    pub if_id: u32,
     pub generation: String,
 }
 
@@ -395,6 +411,43 @@ impl SharedVip {
             && address.local == self.address
             && address.prefixlen == 32
             && address.address.is_none()
+    }
+}
+
+/// Which identity authorizes the sibling's local host row in one read of the
+/// FIB. The row is exempt only while the identity behind it is the one this
+/// read holds, so a session that outlives the sibling it was admitted beside
+/// must bring the sibling's live identity rather than the one the admission
+/// saw.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SiblingAuthority<'s> {
+    /// The identity the admission proved for this session, retained in memory.
+    /// The setup, its planning and its confirmation run under the writer lock,
+    /// where no fresh read of the registry is possible.
+    Retained,
+    /// The identity read live for this round from the sibling's READY claim and
+    /// its receipt. `None` means the live state names no owner for the shared
+    /// address: the row stays a foreign row, and the retained identity does not
+    /// fall back into place — a sibling that left, was replaced or is still
+    /// installing must not be authorized by a pin of an earlier moment.
+    Live(Option<&'s SharedVip>),
+}
+
+impl<'s> SiblingAuthority<'s> {
+    /// The identity that exempts a row in this read, judged against the address
+    /// this session itself holds. A live identity of some other address owns
+    /// nothing here: the exemption covers the row of one address, and an address
+    /// recreated under a different identity carries no proof of this session's
+    /// sibling.
+    fn identity<'b>(self, scope: &'b ActiveScope) -> Option<&'b SharedVip>
+    where
+        's: 'b,
+    {
+        match self {
+            Self::Retained => scope.shared_vip.as_ref(),
+            Self::Live(Some(fresh)) if scope.proves_own_address(fresh.address) => Some(fresh),
+            Self::Live(_) => None,
+        }
     }
 }
 
@@ -697,6 +750,34 @@ pub(super) struct ActiveScope {
 }
 
 impl ActiveScope {
+    /// The address this session was authorized to share with a sibling, if
+    /// any. Only the address is a standing authorization: the identity behind
+    /// it is whatever a given read brings — the one the admission proved for
+    /// the setup, the sibling's live one for a proof round. Production reads the
+    /// identity itself through [`SiblingAuthority`], never this projection, so
+    /// it exists to pin what the admission recorded.
+    #[cfg(test)]
+    pub(super) fn shared_address(&self) -> Option<Ipv4Addr> {
+        self.shared_vip.as_ref().map(|shared| shared.address)
+    }
+
+    /// The address a live sibling lookup is keyed on: this session's own
+    /// confirmed local address, which the receipt proved on the PPP link. The
+    /// proof never asks what the admission was told to share — a sibling that
+    /// arrives after this session was admitted alone was no claim to share at
+    /// that moment, and the row it leaves is this session's own address. Only
+    /// the confirmed /32 is a key: the planning scope is a range, and a range
+    /// names no address whose owner a row could prove.
+    pub(super) fn proof_address(&self) -> Option<Ipv4Addr> {
+        (self.local_cidr.prefix() == 32).then(|| self.local_cidr.network())
+    }
+
+    /// Whether an address is the one this session holds, and so the only one a
+    /// live sibling identity may be authorized for.
+    fn proves_own_address(&self, address: Ipv4Addr) -> bool {
+        contains(&self.local_cidr, address)
+    }
+
     /// The planning projection, before PPP: the approved local range still
     /// stands for an address the session has not observed yet, so the plan
     /// protects the whole of it. Parse the grant's approved destinations once,
@@ -770,6 +851,28 @@ impl Default for FortinetNetwork {
 #[derive(Deserialize)]
 struct LinkInfo {
     info_kind: Option<String>,
+    #[serde(default)]
+    info_data: Option<serde_json::Value>,
+}
+
+impl LinkInfo {
+    /// The XFRM interface id the kernel reports for this link, when the link is
+    /// an XFRM interface at all. `info_kind` names the interface kind —
+    /// `link_type` is the layer-two type, which every link reports — so it is
+    /// what distinguishes a tunnel interface from a link wearing its alias. A
+    /// link that claims to be XFRM without an id is not a judgment to guess.
+    fn xfrm_id(&self) -> io::Result<Option<u32>> {
+        if self.info_kind.as_deref() != Some("xfrm") {
+            return Ok(None);
+        }
+        let id = self
+            .info_data
+            .as_ref()
+            .and_then(|data| data.get("if_id"))
+            .and_then(|id| id.as_str())
+            .ok_or_else(|| invalid("unrecognized XFRM link ID"))?;
+        number(id).map(Some)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1139,6 +1242,18 @@ impl FortinetNetwork {
         self.json_until(&["-j", "-d", "link", "show"], deadline, cancel, mode)
     }
 
+    /// The sibling's link as this round sees it, under its own absolute
+    /// deadline and after the FIB read that found the row: one link answers to
+    /// the name or the index of the identity, and it answers to both, carries
+    /// the alias of the generation it claims, and is up. An alias names no XFRM
+    /// interface — any link can be given one — so the link must also answer to
+    /// the XFRM interface id its receipt reserves: the same kernel confirmation
+    /// the admission takes from `Network::probe_binding` before it shares an
+    /// address. The link read is a separate subprocess from the row read, so a
+    /// sibling that changes state between the two leaves the row exempted by an
+    /// identity the later read no longer confirms, and the round answers with
+    /// the refusal it already has — never with a write or a teardown of its
+    /// own.
     fn shared_link_is_live(
         &self,
         shared: &SharedVip,
@@ -1150,13 +1265,25 @@ impl FortinetNetwork {
         let mut possible = links
             .iter()
             .filter(|link| link.ifname == shared.interface || link.ifindex == shared.ifindex);
+        let Some(link) = possible.next() else {
+            return Ok(false);
+        };
+        if possible.next().is_some() {
+            // Two links answer to one identity: the row names no sibling.
+            return Ok(false);
+        }
         let marker = format!("vpnt:{}", shared.generation);
-        Ok(possible.next().is_some_and(|link| {
-            link.ifname == shared.interface
-                && link.ifindex == shared.ifindex
-                && link.ifalias.as_deref() == Some(marker.as_str())
-                && link.flags.iter().any(|flag| flag == "UP")
-        }) && possible.next().is_none())
+        let xfrm = link
+            .linkinfo
+            .as_ref()
+            .map(LinkInfo::xfrm_id)
+            .transpose()?
+            .flatten();
+        Ok(link.ifname == shared.interface
+            && link.ifindex == shared.ifindex
+            && link.ifalias.as_deref() == Some(marker.as_str())
+            && link.flags.iter().any(|flag| flag == "UP")
+            && xfrm == Some(shared.if_id))
     }
 
     fn egress(&self, remote: Ipv4Addr) -> io::Result<Egress> {
@@ -1445,8 +1572,14 @@ impl FortinetNetwork {
     }
 
     fn fib_clear(&self, receipt: &Receipt, scope: &ActiveScope) -> io::Result<PolicyInventory> {
-        let (inventory, _) =
-            self.fib_clear_until(receipt, scope, None, None, RunMode::Protected)?;
+        let (inventory, _) = self.fib_clear_until(
+            receipt,
+            scope,
+            SiblingAuthority::Retained,
+            None,
+            None,
+            RunMode::Protected,
+        )?;
         Ok(inventory)
     }
 
@@ -1458,6 +1591,7 @@ impl FortinetNetwork {
         &self,
         receipt: &Receipt,
         scope: &ActiveScope,
+        sibling: SiblingAuthority<'_>,
         deadline: Option<Instant>,
         cancel: Option<&SetupCancellation>,
         mode: RunMode,
@@ -1477,7 +1611,7 @@ impl FortinetNetwork {
         )?;
         let bytes = self.routes_bytes_until(deadline, cancel, mode)?;
         let routes: Vec<Route> = decode(&bytes)?;
-        let shared = match &scope.shared_vip {
+        let shared = match sibling.identity(scope) {
             Some(shared) if routes.iter().any(|route| shared.owns_local_route(route)) => self
                 .shared_link_is_live(shared, deadline, cancel, mode)?
                 .then_some(shared),
@@ -1748,11 +1882,12 @@ impl FortinetNetwork {
         &self,
         receipt: &Receipt,
         scope: &ActiveScope,
+        sibling: SiblingAuthority<'_>,
         deadline: Option<Instant>,
         cancel: Option<&SetupCancellation>,
         mode: RunMode,
     ) -> io::Result<(PolicyInventory, Vec<u8>)> {
-        self.fib_clear_until(receipt, scope, deadline, cancel, mode)
+        self.fib_clear_until(receipt, scope, sibling, deadline, cancel, mode)
     }
 
     /// Read-only active proof for one proof round: the confirmed session
@@ -1773,10 +1908,24 @@ impl FortinetNetwork {
     /// proven afterwards. Without recorded DNS (the policy with no DNS) the
     /// DNS leg is skipped; recorded DNS intent without recorded DNS is
     /// refused.
+    ///
+    /// A session admitted beside a sibling's address brings that sibling's
+    /// identity for this round through [`SiblingAuthority::Live`], read by the
+    /// caller from the live READY claim and receipt before the first query here:
+    /// the row is then exempt only while the kernel still shows that identity's
+    /// row on its live, marked and unambiguous link. `SiblingAuthority::Retained`
+    /// keeps the identity the admission proved, which is what the setup and its
+    /// confirmation use because they hold the writer lock and cannot re-read it.
+    /// A round that brings no live identity for a shared address refuses, so the
+    /// window between the sibling's first address write and its READY
+    /// publication, and the same window on its way out, reads as one round that
+    /// did not converge — never as a proven round, and never as a teardown of
+    /// this session on its own.
     pub(super) fn prove_active_scope(
         &self,
         receipt: &Receipt,
         scope: &ActiveScope,
+        sibling: SiblingAuthority<'_>,
         deadline: Option<Instant>,
         cancel: Option<&SetupCancellation>,
     ) -> io::Result<()> {
@@ -1800,8 +1949,14 @@ impl FortinetNetwork {
         // inventory and the same dump come
         // from it, and the plan is validated against the budget before any
         // selection query — tunnel or egress, marked or zero class.
-        let (inventory, dump) =
-            self.prove_inventory(receipt, scope, deadline, cancel, RunMode::Abortable)?;
+        let (inventory, dump) = self.prove_inventory(
+            receipt,
+            scope,
+            sibling,
+            deadline,
+            cancel,
+            RunMode::Abortable,
+        )?;
         let requested: Vec<(u32, u8)> = receipt.routes.iter().map(route_key).collect();
         let proof = MarkedRouteProof::from_dump(&dump, &requested, &inventory, receipt.remote)?;
         // The zero-class egress proof is the one unmarked read; the shared
@@ -1994,7 +2149,14 @@ impl FortinetNetwork {
             self.prove_dns(&current.ifname, dns, None, None, RunMode::Protected)?;
         }
         let confirmation = self
-            .prove_inventory(receipt, &active_scope, None, None, RunMode::Protected)
+            .prove_inventory(
+                receipt,
+                &active_scope,
+                SiblingAuthority::Retained,
+                None,
+                None,
+                RunMode::Protected,
+            )
             .and_then(|(current_inventory, _)| inventory.require_unchanged(&current_inventory));
         if let Err(error) = confirmation {
             return Err(rollback_error(error, self.clean(guard, directory, receipt)));
@@ -2077,7 +2239,13 @@ impl FortinetNetwork {
     ) -> io::Result<()> {
         let mut round = || -> io::Result<()> {
             let scope = ActiveScope::from_proven(receipt, grant)?;
-            self.prove_active_scope(receipt, &scope, deadline, Some(cancel))
+            self.prove_active_scope(
+                receipt,
+                &scope,
+                SiblingAuthority::Retained,
+                deadline,
+                Some(cancel),
+            )
         };
         let rollback = |error| error;
         bounded_confirmation(
@@ -2289,6 +2457,9 @@ pub(super) mod fixture {
         pub local_route: bool,
         pub routes: Vec<String>,
         pub host_address: &'static str,
+        /// Extra address rows the host inventory answers besides the fixture's
+        /// own egress: a sibling's local /32 as `ip -4 addr show` lists it.
+        pub host_addresses: Vec<serde_json::Value>,
         pub foreign: Vec<serde_json::Value>,
         pub wrong_tunnel_path: bool,
         pub default_override: Option<Vec<serde_json::Value>>,
@@ -2334,6 +2505,7 @@ pub(super) mod fixture {
                 local_route: true,
                 routes: Vec::new(),
                 host_address: "192.0.2.2",
+                host_addresses: Vec::new(),
                 foreign: Vec::new(),
                 wrong_tunnel_path: false,
                 default_override: None,
@@ -2638,10 +2810,14 @@ pub(super) mod fixture {
                 "ifindex": k.ifindex,
                 "addr_info": [{"family": "inet", "local": LOCAL, "address": k.peer, "prefixlen": 32}]
             }])),
-            ["-j", "-4", "addr", "show"] => say(json!([{
-                "ifindex": k.egress_index,
-                "addr_info": [{"family": "inet", "local": k.host_address, "prefixlen": 24}]
-            }])),
+            ["-j", "-4", "addr", "show"] => {
+                let mut rows = vec![json!({
+                    "ifindex": k.egress_index,
+                    "addr_info": [{"family": "inet", "local": k.host_address, "prefixlen": 24}]
+                })];
+                rows.extend(k.host_addresses.iter().cloned());
+                say(json!(rows))
+            }
             ["-4", "-j", "rule", "show"] => say(json!(k.rules)),
             ["-4", "-j", "route", "show", "table", table] => say(json!(
                 k.foreign
@@ -2939,6 +3115,7 @@ mod tests {
             address: LOCAL.parse().unwrap(),
             interface: "vpnti1".into(),
             ifindex: 8,
+            if_id: 1,
             generation: "fedcba9876543210fedcba9876543210".into(),
         };
         let address = json!({"ifindex": shared.ifindex, "addr_info": [
@@ -2949,8 +3126,12 @@ mod tests {
         } else {
             "foreign".into()
         };
+        // The link of an established IPsec sibling: its name, its index, the
+        // alias of its generation and the XFRM interface id its receipt
+        // reserves. An alias alone is not an XFRM interface.
         let link = json!({"ifname": shared.interface, "ifindex": shared.ifindex,
-            "ifalias": alias, "flags": ["UP"]});
+            "ifalias": alias, "flags": ["UP"],
+            "linkinfo": { "info_kind": "xfrm", "info_data": { "if_id": "0x1" } }});
         let base = fixture.network.clone();
         fixture.network =
             FortinetNetwork(Arc::new(move |program, args, cancel, deadline, mode| {
@@ -3150,6 +3331,7 @@ mod tests {
             address: LOCAL.parse().unwrap(),
             interface: "vpnti1".into(),
             ifindex: 8,
+            if_id: 1,
             generation: "fedcba9876543210fedcba9876543210".into(),
         };
         let entry = entry(&["10.20.0.0/16"], &["198.51.100.53"], &["vpn.example"]);
@@ -3238,6 +3420,7 @@ mod tests {
             address: LOCAL.parse().unwrap(),
             interface: "vpnti1".into(),
             ifindex: 8,
+            if_id: 1,
             generation: "fedcba9876543210fedcba9876543210".into(),
         };
         // The sibling's claim: the shared /32 (excused by the proof), its own
@@ -4833,6 +5016,7 @@ mod tests {
                 address: LOCAL.parse().unwrap(),
                 interface: "vpnti1".into(),
                 ifindex: 8,
+                if_id: 1,
                 generation: "fedcba9876543210fedcba9876543210".into(),
             })
             .unwrap();
@@ -4869,6 +5053,255 @@ mod tests {
         }
         let _guard = fixture.guard();
         active_proof(&fixture, &receipt, &grant, None).unwrap();
+    }
+
+    /// The host state a Cluster leaves for one identity: the host row of the
+    /// address it holds on its own link, the marked XFRM link, and the address
+    /// row of the host inventory. What the round reads afterwards is the same
+    /// state an admission reads, minus the lock it cannot take.
+    fn establish_cluster(fixture: &Fixture, identity: &SharedVip, alias: &str) {
+        let mut kernel = fixture.kernel.lock().unwrap();
+        kernel.foreign.push(json!({
+            "dst": identity.address, "dev": identity.interface, "table": "local",
+            "type": "local", "protocol": "kernel", "scope": "host",
+            "prefsrc": identity.address, "flags": []
+        }));
+        kernel.links.push(cluster_link(identity, alias));
+        kernel.host_addresses.push(json!({
+            "ifindex": identity.ifindex,
+            "addr_info": [{ "family": "inet", "local": identity.address, "prefixlen": 32 }]
+        }));
+    }
+
+    /// The marked XFRM link of a Cluster: name, index, alias of its generation
+    /// and the XFRM interface id its receipt reserves.
+    fn cluster_link(identity: &SharedVip, alias: &str) -> Value {
+        json!({
+            "ifname": identity.interface, "ifindex": identity.ifindex, "ifalias": alias,
+            "flags": ["UP"], "link": "eth-fixture",
+            "linkinfo": {
+                "info_kind": "xfrm",
+                "info_data": { "if_id": format!("0x{:x}", identity.if_id) }
+            }
+        })
+    }
+
+    #[test]
+    fn a_live_cluster_identity_exempts_its_own_row_on_its_own_xfrm_link() {
+        // The Cluster arrived after this session was admitted, so nothing was
+        // shared at the admission: the row of the session's own address on the
+        // sibling's link stands or falls on the identity this round brings.
+        let identity = SharedVip {
+            address: LOCAL.parse().unwrap(),
+            interface: "vpnti1".into(),
+            ifindex: 8,
+            if_id: 1,
+            generation: "fedcba9876543210fedcba9876543210".into(),
+        };
+        let alias = format!("vpnt:{}", identity.generation);
+        let (fixture, receipt, grant) = proof_fixture();
+        establish_cluster(&fixture, &identity, &alias);
+        let mark = fixture.ops().len();
+        let _guard = fixture.guard();
+        active_proof_with(
+            &fixture,
+            &receipt,
+            &grant,
+            SiblingAuthority::Live(Some(&identity)),
+            None,
+        )
+        .expect("the row of the identity the round reads is that sibling's own");
+        assert!(fixture.writes_since(mark).is_empty());
+    }
+
+    #[test]
+    fn a_live_cluster_identity_exempts_nothing_the_kernel_cannot_confirm() {
+        let identity = SharedVip {
+            address: LOCAL.parse().unwrap(),
+            interface: "vpnti1".into(),
+            ifindex: 8,
+            if_id: 1,
+            generation: "fedcba9876543210fedcba9876543210".into(),
+        };
+        let alias = format!("vpnt:{}", identity.generation);
+        // Each of these is the row of an address beside a link that no longer
+        // answers to the identity the record names. The alias is not enough:
+        // only an XFRM interface answering to the reserved id is that sibling.
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "a plain device wearing the alias",
+                json!({"ifname": identity.interface, "ifindex": identity.ifindex,
+                       "ifalias": &alias, "flags": ["UP"]}),
+            ),
+            (
+                "a device of another kind",
+                json!({"ifname": identity.interface, "ifindex": identity.ifindex,
+                       "ifalias": &alias, "flags": ["UP"],
+                       "linkinfo": {"info_kind": "tun"}}),
+            ),
+            (
+                "the XFRM id of another interface",
+                json!({"ifname": identity.interface, "ifindex": identity.ifindex,
+                       "ifalias": &alias, "flags": ["UP"],
+                       "linkinfo": {"info_kind": "xfrm", "info_data": {"if_id": "0x9"}}}),
+            ),
+            (
+                "the alias of another generation",
+                json!({"ifname": identity.interface, "ifindex": identity.ifindex,
+                       "ifalias": "vpnt:00000000000000000000000000000000", "flags": ["UP"],
+                       "linkinfo": {"info_kind": "xfrm", "info_data": {"if_id": "0x1"}}}),
+            ),
+            (
+                "a link that is not up",
+                json!({"ifname": identity.interface, "ifindex": identity.ifindex,
+                       "ifalias": &alias, "flags": [],
+                       "linkinfo": {"info_kind": "xfrm", "info_data": {"if_id": "0x1"}}}),
+            ),
+            (
+                "the link of another index",
+                json!({"ifname": identity.interface, "ifindex": 12, "ifalias": &alias,
+                       "flags": ["UP"],
+                       "linkinfo": {"info_kind": "xfrm", "info_data": {"if_id": "0x1"}}}),
+            ),
+        ];
+        for (state, link) in cases {
+            let (fixture, receipt, grant) = proof_fixture();
+            establish_cluster(&fixture, &identity, &alias);
+            let mark = fixture.ops().len();
+            fixture.kernel.lock().unwrap().links = vec![link];
+            let _guard = fixture.guard();
+            let error = active_proof_with(
+                &fixture,
+                &receipt,
+                &grant,
+                SiblingAuthority::Live(Some(&identity)),
+                None,
+            )
+            .unwrap_err();
+            assert!(local_scope_overlap(&error), "{state}: {error}");
+            assert!(fixture.writes_since(mark).is_empty(), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_live_view_without_the_sibling_falls_back_to_nothing_and_the_row_stays_foreign() {
+        // The row is there and the live view names no owner for it: the pin of
+        // an earlier admission is not evidence of who installed it now.
+        let mut fixture = Fixture::new();
+        let shared = add_shared_ipsec_address(&mut fixture, true);
+        let entry = entry(&["10.20.0.0/16"], &[], &[]);
+        let mut grant = Grant::from_entry(&entry).unwrap();
+        grant.pin_shared_vip(shared.clone()).unwrap();
+        let guard = fixture.guard();
+        let mut receipt = fixture
+            .network
+            .plan(&guard, GENERATION, REMOTE, &grant)
+            .unwrap();
+        up(&fixture);
+        fixture
+            .network
+            .apply(
+                &guard,
+                &fixture.directory,
+                &mut receipt,
+                &ready(&[("10.20.0.0", 16)], &[]),
+                &Scope {
+                    entry: &entry,
+                    grant: &grant,
+                    siblings: &[LeaseClaim {
+                        name: shared.generation.clone(),
+                        kind: LeaseKind::Ipsec,
+                        scope: lease_scope(
+                            [(shared.address, 32)],
+                            ["192.0.2.21".parse().unwrap()],
+                            vec![],
+                        ),
+                    }],
+                },
+                &SetupCancellation::default(),
+            )
+            .unwrap();
+        drop(guard);
+        let active = ActiveScope::from_proven(&receipt, &grant).unwrap();
+        let _guard = fixture.guard();
+        let error = fixture
+            .network
+            .prove_active_scope(&receipt, &active, SiblingAuthority::Live(None), None, None)
+            .unwrap_err();
+        assert!(
+            local_scope_overlap(&error),
+            "a row with no live owner is a foreign row: {error}"
+        );
+        // The same row gone, and the round needs no exception at all: the
+        // session proves itself, with or without a live view.
+        let mut kernel = fixture.kernel.lock().unwrap();
+        kernel.foreign.clear();
+        kernel.links.clear();
+        kernel.host_addresses.clear();
+        drop(kernel);
+        fixture
+            .network
+            .prove_active_scope(&receipt, &active, SiblingAuthority::Live(None), None, None)
+            .expect("the session proves itself with the sibling gone");
+    }
+
+    #[test]
+    fn a_live_identity_of_another_address_authorizes_no_row_of_this_one() {
+        let alias = "vpnt:fedcba9876543210fedcba9876543210".to_string();
+        let mut kernel_identity = SharedVip {
+            address: LOCAL.parse().unwrap(),
+            interface: "vpnti1".into(),
+            ifindex: 8,
+            if_id: 1,
+            generation: "fedcba9876543210fedcba9876543210".into(),
+        };
+        let (fixture, receipt, grant) = proof_fixture();
+        establish_cluster(&fixture, &kernel_identity, &alias);
+        // The same link, the same alias, another address: the exemption names
+        // one address, and this session holds a different one.
+        kernel_identity.address = "10.99.0.3".parse().unwrap();
+        let _guard = fixture.guard();
+        let error = active_proof_with(
+            &fixture,
+            &receipt,
+            &grant,
+            SiblingAuthority::Live(Some(&kernel_identity)),
+            None,
+        )
+        .unwrap_err();
+        assert!(local_scope_overlap(&error), "{error}");
+    }
+
+    #[test]
+    fn a_sibling_row_outside_the_local_table_is_foreign_under_a_live_identity() {
+        let identity = SharedVip {
+            address: LOCAL.parse().unwrap(),
+            interface: "vpnti1".into(),
+            ifindex: 8,
+            if_id: 1,
+            generation: "fedcba9876543210fedcba9876543210".into(),
+        };
+        let alias = format!("vpnt:{}", identity.generation);
+        let (fixture, receipt, grant) = proof_fixture();
+        establish_cluster(&fixture, &identity, &alias);
+        // The same destination, prefix and source in another table is not the
+        // kernel's host route of that address: the exemption is for the row the
+        // kernel itself installs for a local address, table included.
+        fixture.kernel.lock().unwrap().foreign = vec![json!({
+            "dst": identity.address, "dev": identity.interface, "table": "main",
+            "type": "unicast", "protocol": "boot", "scope": "global",
+            "prefsrc": identity.address, "flags": []
+        })];
+        let _guard = fixture.guard();
+        let error = active_proof_with(
+            &fixture,
+            &receipt,
+            &grant,
+            SiblingAuthority::Live(Some(&identity)),
+            None,
+        )
+        .unwrap_err();
+        assert!(local_scope_overlap(&error), "{error}");
     }
 
     /// A connected network of the host, as the kernel lists it.
@@ -6387,10 +6820,27 @@ mod tests {
         grant: &Grant,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
+        active_proof_with(
+            fixture,
+            receipt,
+            grant,
+            SiblingAuthority::Retained,
+            deadline,
+        )
+    }
+
+    /// The same round with the sibling authority a proof worker would bring.
+    fn active_proof_with(
+        fixture: &Fixture,
+        receipt: &Receipt,
+        grant: &Grant,
+        sibling: SiblingAuthority<'_>,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         let scope = ActiveScope::from_proven(receipt, grant).unwrap();
         fixture
             .network
-            .prove_active_scope(receipt, &scope, deadline, None)
+            .prove_active_scope(receipt, &scope, sibling, deadline, None)
     }
 
     /// Plan, apply and return the confirmed receipt, the session's full grant
@@ -6671,7 +7121,13 @@ mod tests {
         let _guard = fixture.guard();
         let scope = ActiveScope::from_proven(&receipt, &grant).unwrap();
         let error = proof_network
-            .prove_active_scope(&receipt, &scope, Some(deadline), Some(cancel.as_ref()))
+            .prove_active_scope(
+                &receipt,
+                &scope,
+                SiblingAuthority::Retained,
+                Some(deadline),
+                Some(cancel.as_ref()),
+            )
             .expect_err("cancellation after the first read must refuse the proof");
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted, "{error}");
         assert_eq!(error.to_string(), "client canceled setup");

@@ -121,6 +121,74 @@ impl NetworkLock {
         unsafe { Self::acquire_at(path, libc::geteuid(), libc::getegid(), deadline) }
     }
 
+    /// Read the registry as a reader that may not wait for a writer: the same
+    /// validated directory and lock file the writer uses, taken shared and
+    /// never created here. `Ok(None)` means the read holds no registry
+    /// evidence: a writer holds the lock at this instant, or no writer has ever
+    /// run (no lock file, so no registry either). A caller on a read-only path
+    /// must treat that as the absence of evidence, never as the absence of
+    /// tunnels.
+    ///
+    /// The `read` closure gets a [`RegistryView`] — the classified state and the
+    /// reading of one instance's record, with no mutation reachable from it —
+    /// and the shared lock is dropped when it returns: a reader cannot keep the
+    /// lock, so whatever it returns must not depend on a lock it no longer
+    /// holds. Kernel queries belong after this call, not inside it.
+    ///
+    /// The expectations are the writer's, taken from the reader's own effective
+    /// credentials: for the daemon (uid 0, the owner `acquire` requires) they
+    /// are the same check.
+    pub(crate) fn peek_with<T>(
+        path: &Path,
+        read: impl FnOnce(&RegistryView<'_>) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        // SAFETY: geteuid and getegid have no preconditions.
+        let guard = match unsafe { Self::peek_at(path, libc::geteuid(), libc::getegid()) }? {
+            Some(guard) => guard,
+            None => return Ok(None),
+        };
+        read(&RegistryView {
+            guard: &guard,
+            path,
+        })
+        .map(Some)
+    }
+
+    fn peek_at(path: &Path, owner: u32, group: u32) -> io::Result<Option<NetworkGuard>> {
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = directory.metadata()?;
+        require(meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0)?;
+        // The reader never creates the lock: an absent lock file means no
+        // writer state exists to read.
+        let lock = match open_at(&directory, LOCK, libc::O_RDONLY, 0) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        validate_file(&lock, owner, false)?;
+        // SAFETY: lock is a live descriptor; LOCK_SH with LOCK_NB never blocks.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            // A writer at this instant: the round simply holds no evidence.
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Ok(Some(NetworkGuard {
+            directory,
+            owner,
+            group,
+            _lock: lock,
+        }))
+    }
+
     fn acquire_at(
         path: &Path,
         owner: u32,
@@ -177,6 +245,36 @@ pub struct NetworkGuard {
     owner: u32,
     group: u32,
     _lock: File,
+}
+
+/// A reader's view of the registry, held only while the shared lock is held.
+/// It exposes the classified state and the reading of one instance's record,
+/// and no mutation: an effect on the registry or on the network needs a
+/// writer's `NetworkGuard`, which only `acquire` hands out. The view borrows
+/// the lock, so a caller cannot hold it past the read it was made for.
+pub(crate) struct RegistryView<'g> {
+    guard: &'g NetworkGuard,
+    path: &'g Path,
+}
+
+impl RegistryView<'_> {
+    /// The registry exactly as a writer would classify it, with the admission's
+    /// own fail-closed reading of a malformed entry.
+    pub(crate) fn lease_state(&self) -> io::Result<LeaseState> {
+        self.guard.lease_state()
+    }
+
+    /// Read one instance's record while the shared lock excludes a writer. The
+    /// caller names the record directory and brings its own read of the path,
+    /// which sees no mutation method here.
+    pub(crate) fn read_record<T>(
+        &self,
+        records: &str,
+        generation: &str,
+        read: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        read(&self.path.join(records).join(generation))
+    }
 }
 
 impl NetworkGuard {
