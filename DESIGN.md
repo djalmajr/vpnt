@@ -315,16 +315,31 @@ permanecem visíveis.
 
 ### Ícone da bandeja no Linux
 
+A bandeja tem quatro leituras com formas legíveis distintas: cadeado aberto (nenhum
+túnel verificado, ou ainda sem snapshot autoritativo — inclusive demo, que nunca
+pretende túnel real), um cadeado fechado (exatamente um túnel verificado), o par
+empilhado (dois ou mais — perfis da mesma família contam um por perfil) e o triângulo
+(de alerta). Só `connected` conta como túnel; falha real, condição sem resposta ou de
+limpeza, helper não instalado e operação de componente em curso têm precedência sobre
+qualquer túnel; um reply que falha não prova túnel. O card fecha aviso elegível com a
+identidade do card (estado, comprimento do log, carimbo da última entrada): o perfil
+lê como desligado e as demais leituras voltam na hora; log, estado ou perfil novo
+reapresentam o alerta. As quatro máscaras são monocromáticas em branco com alpha,
+32×32, sem token novo de cor ou tamanho, e cada SVG empacotado coincide pixel a pixel
+com a máscara que o código desenha.
+
 Por indicação do Djalma em 2026-12-01, a bandeja sob o Omarchy usa o padrão da
-bandeja do Omarchy: o mesmo cadeado do vpnt e a aparência dada pelo tema. O app
-registra o **caminho absoluto** do recurso simbólico instalado — o mesmo
-`vpnt-symbolic` do tema, sem extensão, para preservar o sufixo que a regra da barra
-lê — quando detecta Omarchy e o arquivo coincide com a arte empacotada. Nos
-demais casos, publica o pixmap RGBA atual, sem nome. O caminho é lido do disco pela
+bandeja do Omarchy: o recurso simbólico do tema e a aparência dada pelo tema. O app
+registra o **caminho absoluto** do recurso simbólico instalado da leitura atual — o
+arquivo sem extensão do tema (`vpnt-symbolic`, `vpnt-one-symbolic`,
+`vpnt-stack-symbolic`, `vpnt-warn-symbolic`), para preservar o sufixo que a regra da
+barra lê — quando detecta Omarchy e o arquivo coincide com a arte empacotada. Nos
+demais casos, publica o pixmap RGBA da leitura, sem nome. O caminho é lido do disco pela
 barra, o que tira esse caminho da busca por nome temático que um shell em execução
-pode manter marcada como ausente. `TRAY_ID`, alvo de clique, tooltip e clique são
-os mesmos nos dois caminhos, e nenhum token novo entra aí. Mecanismo, empacotamento,
-limitação da dependência e prova em pixels estão em
+pode manter marcada como ausente. A troca de leitura é dinâmica e substitui só o
+payload do item: `TRAY_ID`, alvo de clique, tooltip, título e clique são os mesmos em
+todas as leituras e nos dois caminhos, e o item nunca se recria para trocar arte.
+Mecanismo, empacotamento, limitação da dependência e prova em pixels estão em
 [design/linux-omarchy.md](design/linux-omarchy.md#ícone-simbólico-na-bandeja).
 
 ## Do's and Don'ts

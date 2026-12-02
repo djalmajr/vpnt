@@ -33,26 +33,36 @@ Por indicação do Djalma em 2026-12-01, a bandeja sob o Omarchy segue o padrão
 bandeja do Omarchy: o mesmo ícone do produto e a aparência determinada pelo tema.
 O mecanismo é o do próprio shell, sem paleta nem arte especial do Omarchy.
 
-- O recurso é o cadeado do vpnt: `packaging/linux/vpnt.svg`, a mesma arte do
-  lançador. Rasterizado em 32×32, sua máscara alpha coincide pixel a pixel com os
-  1.024 pixels que `icon::open_lock_rgba` desenha (347 opacos, sem semi-transparência),
-  então o desenho preservado é o mesmo nos dois caminhos.
-- O PKGBUILD instala essa arte duas vezes em `usr/share/icons/hicolor/symbolic/apps`:
-  como `vpnt-symbolic.svg`, o recurso temático de sempre, e como `vpnt-symbolic`,
-  o mesmo arquivo sem extensão. Hicolor é o tema de reserva de toda busca por nome,
+- O recurso de cada leitura é a arte do vpnt daquela leitura: `vpnt.svg` (cadeado
+  aberto), `vpnt-one.svg` (um túnel), `vpnt-stack.svg` (dois ou mais) e
+  `vpnt-warn.svg` (alerta), todas em `packaging/linux`. Rasterizadas em 32×32, suas
+  máscaras alpha coincidem pixel a pixel com as máscaras de 1.024 pixels que
+  `icon::TrayState::rgba` desenha (o cadeado aberto são os mesmos 347 opacos de
+  sempre, sem semi-transparência), então o desenho preservado é o mesmo nos dois
+  caminhos, por leitura.
+- O PKGBUILD instala cada arte duas vezes em `usr/share/icons/hicolor/symbolic/apps`:
+  como `<nome>.svg`, o recurso temático de sempre, e como `<nome>`, o mesmo arquivo
+  sem extensão (`vpnt-symbolic`, `vpnt-one-symbolic`, `vpnt-stack-symbolic`,
+  `vpnt-warn-symbolic`). Hicolor é o tema de reserva de toda busca por nome,
   inclusive a do provedor de imagens da barra.
-- Quando `omarchy::detect` reconhece o Omarchy, o tray procura o arquivo sem extensão
-  nos diretórios do caminho de ícones (`$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, com os
-  padrões da spec). Para uma cópia da arte empacotada em caminho absoluto,
-  UTF-8 e sem `?` nem `%`, registra
-  **o caminho absoluto dele** como `IconName` por `with_native_icon`. A versão
-  travada (`tray-icon 0.26.1`, KSNI) publica esse nome e esvazia o `IconPixmap`.
-  Um `?` esconde o sufixo da regra de cor da barra, e um `%` altera o caminho
-  que o Quickshell abre. Recursos inválidos e caminhos incompatíveis são pulados.
-  Sem cópia utilizável, publica-se o pixmap RGBA.
-- Fora do Omarchy, publica-se o pixmap RGBA atual, sem nome nenhum: o que foi
+- Quando `omarchy::detect` reconhece o Omarchy, o tray procura, **para a leitura
+  atual**, o arquivo sem extensão nos diretórios do caminho de ícones
+  (`$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, com os padrões da spec). Para uma cópia da
+  arte empacotada daquela leitura em caminho absoluto, UTF-8 e sem `?` nem `%`,
+  registra **o caminho absoluto dele** como `IconName` por `with_native_icon`. A
+  versão travada (`tray-icon 0.26.1`, KSNI) publica esse nome e esvazia o
+  `IconPixmap`. Um `?` esconde o sufixo da regra de cor da barra, e um `%` altera o
+  caminho que o Quickshell abre. Recursos inválidos e caminhos incompatíveis são
+  pulados. Sem cópia utilizável daquela leitura, publica-se o pixmap RGBA dela —
+  uma variante corrompida não arrasta as outras.
+- Fora do Omarchy, publica-se o pixmap RGBA da leitura, sem nome nenhum: o que foi
   medido aqui é o comportamento da barra do Omarchy, e nenhum outro host é
   instado a resolver um nome.
+- A troca de leitura é dinâmica e substitui só o payload do item (`set_icon` /
+  `set_native_icon` no mesmo `TrayIcon`): o item criado no arranque com a leitura
+  aberta é o único do processo, e a busca do alias e a checagem de conteúdo se
+  refazem a cada publicação, de modo que arte instalada ou corrompida depois do
+  arranque é seguida sem reabrir o app.
 - Por que o caminho e não o nome `vpnt-symbolic`: no shell já em execução, a busca
   pelo nome temático ficou registrada como ausente e não se refaz no mesmo
   processo — é o quadrado liso do relatório, com `Could not load icon
@@ -94,6 +104,15 @@ A URL que a barra pediu foi `image://icon//<caminho>/vpnt-symbolic`, com
 idêntica pixel a pixel aos 347 de 1.024 pixels da arte. O controle anterior à
 checagem de conteúdo reproduziu o quadrado com um aviso de carga para o caminho
 do alias. O aviso da barra real identificava o nome temático.
+
+Aceite das quatro leituras (host Omarchy do Djalma, 2026-12-01, no candidato
+desta fatia): as quatro transições e a dispensa com reapresentação rodaram no
+pipeline GTK/Tray real com D-Bus privado e snapshots sintéticos — zero, um, dois
+perfis da mesma família, alerta, alias inválido → pixmap e volta ao simbólico,
+painel oculto incluído; o pixmap ARGB publicado no D-Bus coincidiu nos 1.024
+pixels com a máscara empilhada e o ID do item SNI não mudou em nenhuma troca. A
+receita Arch com o PKGBUILD das oito entradas simbólicas foi construída e o
+pacote conferido contra os SVGs de `packaging/linux`.
 
 ## Mapa de cores
 

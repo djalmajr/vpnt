@@ -37,6 +37,11 @@ mod backend;
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub use backend::Backend as TestBackend;
+/// The dismissal identity contract shared with macOS: the same file, included
+/// directly so both hosts record and match a closed notice identically. Its
+/// tests exercise the macOS selector and run only there.
+#[path = "../desktop/dismissed.rs"]
+mod dismissed;
 mod icon;
 mod omarchy;
 mod placement;
@@ -46,9 +51,12 @@ mod tests;
 
 use crate::{
     assets::{CONTENT_SECURITY_POLICY, asset},
-    bridge::{Command, Reply, parse_request, trusted_origin},
+    bridge::{Command, Reply, Request, parse_request, trusted_origin},
+    model::Snapshot,
 };
 use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -95,10 +103,9 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
     // The Omarchy bar tints the `-symbolic` icon it can resolve, so under it the
-    // theme owns the icon's color and contrast, live across theme changes. Chosen
-    // once at startup; see icon::tray_art.
-    let alias = detected.then(|| icon::symbolic_installed(&home)).flatten();
-    let tray_art = icon::tray_art(detected, alias);
+    // theme owns the icon's color and contrast, live across theme changes. The
+    // tray starts on the open lock (no snapshot has proved anything yet) and the
+    // reading follows every authoritative reply; see `Tray::publish`.
     let initial_theme = if detected {
         let theme_proxy = event_loop.create_proxy();
         omarchy::start(omarchy::Paths::new(&home), move |theme| {
@@ -189,7 +196,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let backend = backend::Backend::new(demo, move |reply| {
         let _ = reply_proxy.send_event(UserEvent::Reply(reply));
     })?;
-    let mut tray = None;
+    let mut tray: Option<Tray> = None;
     let mut open = false;
     let mut opening = 0;
     let mut anchor = None;
@@ -201,10 +208,8 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         *control_flow = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let result = tray_builder(tray_art.clone())
-                    .and_then(|builder| builder.build().map_err(|error| error.to_string()));
-                match result {
-                    Ok(icon) => tray = Some(icon),
+                match Tray::new(detected, home.clone()) {
+                    Ok(created) => tray = Some(created),
                     Err(error) => {
                         eprintln!("Could not create tray icon: {error}");
                         *control_flow = ControlFlow::Exit;
@@ -303,8 +308,14 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                             fix_height(&window, placement::unplaced_height(height));
                         }
                     }
+                    if let Some(tray) = &mut tray {
+                        tray.note_request(&request);
+                    }
                     let id = request.id.clone();
                     if backend.send(request, received).is_err() {
+                        if let Some(tray) = &mut tray {
+                            tray.note_send_failure(&id);
+                        }
                         send_reply(&webview, &Reply::error(id, "backend_unavailable"));
                     }
                 }
@@ -314,6 +325,9 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // with no error, authorizes the close. The pending placement
                 // generation is invalidated before the loop exits.
                 let exit = crate::bridge::exit_authorized(&reply);
+                if let Some(tray) = &mut tray {
+                    tray.note_reply(&reply);
+                }
                 send_reply(&webview, &reply);
                 if exit {
                     placement::advance(&generation);
@@ -537,7 +551,7 @@ fn apply_placed(
 /// the Omarchy bar mask the icon with the bar's foreground. The name under Omarchy
 /// is the installed file itself, so the bar reads it from disk instead of going
 /// through a themed lookup a running shell can keep cached as a miss.
-fn tray_builder(art: icon::TrayArt) -> Result<TrayIconBuilder, String> {
+fn tray_builder(art: &icon::TrayArt) -> Result<TrayIconBuilder, String> {
     let builder = TrayIconBuilder::new()
         .with_id(TRAY_ID)
         .with_tooltip(PRODUCT_NAME)
@@ -551,6 +565,188 @@ fn tray_builder(art: icon::TrayArt) -> Result<TrayIconBuilder, String> {
         }
         icon::TrayArt::Pixmap => {
             Ok(builder.with_icon(icon::open_lock().map_err(|error| error.to_string())?))
+        }
+    }
+}
+
+/// The live tray item and its reading. The item is created once, with the open
+/// lock — before any snapshot can claim a tunnel — and every later reading only
+/// replaces the payload (`set_native_icon` / `set_icon` on the same item), so
+/// the KSNI id, the click target and the tooltip never change. Under Omarchy
+/// the payload is the verified extension-less `-symbolic` file for the reading,
+/// re-looked-up and content-checked on every publish: a missing or corrupted
+/// variant switches to that reading's RGBA pixmap instead of claiming art the
+/// bar cannot load. Anywhere else the pixmap is what always was.
+struct Tray {
+    item: tray_icon::TrayIcon,
+    omarchy: bool,
+    home: PathBuf,
+    /// The last payload published: an unchanged reading does no work.
+    published: Option<(icon::TrayState, icon::TrayArt)>,
+    routes: TrayRoutes,
+}
+
+/// What one event proves to the tray's reading.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Route {
+    /// Nothing this event carries speaks for the reading: it stays as it is.
+    Keep,
+    /// Publish this reading now.
+    Publish(icon::TrayState),
+}
+
+/// The pure half of the tray: which reading each request and reply proves,
+/// without a tray item or a display to talk to. `Tray` only applies what this
+/// decides, so every routing rule is testable as a plain function (tests).
+#[derive(Default)]
+struct TrayRoutes {
+    /// The newest authoritative snapshot, so a dismissal re-applies the reading
+    /// of the remaining tunnels before the next reply arrives.
+    last_snapshot: Option<Snapshot>,
+    /// Notices the owner closed, keyed by profile id (shared contract in
+    /// `dismissed`).
+    dismissed_notices: HashMap<String, dismissed::Dismissed>,
+    /// Request ids whose answer comes from a metadata source: certificate
+    /// listings and OpenVPN inspections. Their replies are delivered to the
+    /// webview but never move the tray, in success or in failure.
+    pending_metadata: HashSet<String>,
+}
+
+impl TrayRoutes {
+    /// The reading the newest snapshot proves right now.
+    fn reading(&self) -> icon::TrayState {
+        icon::tray_state(self.last_snapshot.as_ref(), false, &self.dismissed_notices)
+    }
+
+    /// Records what the request answers before it is sent: metadata answers are
+    /// recognized by id when they come back, and a closed notice is recorded
+    /// here so the tray follows the notice the webview closed immediately —
+    /// the dismissed profile reads as off at once, and the reading of the
+    /// remaining tunnels shows before the next reply.
+    fn note_request(&mut self, request: &Request) -> Route {
+        if matches!(
+            request.command,
+            Command::InspectOvpn { .. } | Command::ListCertificates { .. }
+        ) {
+            self.pending_metadata.insert(request.id.clone());
+        }
+        if let Command::Dismiss {
+            id,
+            state,
+            log_len,
+            last_timestamp,
+        } = &request.command
+        {
+            // An ineligible state is refused by the contract, exactly as on
+            // macOS: only a closed eligible notice reads the profile as off.
+            dismissed::record(
+                &mut self.dismissed_notices,
+                id,
+                *state,
+                *log_len,
+                *last_timestamp,
+            );
+            return Route::Publish(self.reading());
+        }
+        Route::Keep
+    }
+
+    /// The request never reached the actor: its answer will not arrive, and a
+    /// failed request proves no tunnel.
+    fn note_send_failure(&mut self, id: &str) -> Route {
+        if self.pending_metadata.remove(id) {
+            return Route::Keep;
+        }
+        Route::Publish(icon::TrayState::Warning)
+    }
+
+    /// Routes one actor reply. A metadata answer never moves the reading. A
+    /// reply carrying the snapshot replaces it and prunes the closed notices
+    /// against it. A failed reply is attention whatever it carries. A reply
+    /// with neither snapshot nor error (a resize echo, a hide) proves nothing
+    /// either way: the snapshot is kept and the reading stays put.
+    fn note_reply(&mut self, reply: &Reply) -> Route {
+        if self.pending_metadata.remove(&reply.id) {
+            return Route::Keep;
+        }
+        if let Some(snapshot) = &reply.snapshot {
+            self.last_snapshot = Some(snapshot.clone());
+            dismissed::prune(&mut self.dismissed_notices, snapshot);
+        }
+        if reply.snapshot.is_some() || reply.error.is_some() {
+            return Route::Publish(icon::tray_state(
+                reply.snapshot.as_ref(),
+                reply.error.is_some(),
+                &self.dismissed_notices,
+            ));
+        }
+        Route::Keep
+    }
+}
+
+impl Tray {
+    fn new(omarchy: bool, home: PathBuf) -> Result<Self, String> {
+        let published = Self::art_for(omarchy, &home, icon::TrayState::Open);
+        let item = tray_builder(&published)?
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            item,
+            omarchy,
+            home,
+            published: Some((icon::TrayState::Open, published)),
+            routes: TrayRoutes::default(),
+        })
+    }
+
+    fn note_request(&mut self, request: &Request) {
+        if let Route::Publish(state) = self.routes.note_request(request) {
+            self.publish(state);
+        }
+    }
+
+    fn note_send_failure(&mut self, id: &str) {
+        if let Route::Publish(state) = self.routes.note_send_failure(id) {
+            self.publish(state);
+        }
+    }
+
+    fn note_reply(&mut self, reply: &Reply) {
+        if let Route::Publish(state) = self.routes.note_reply(reply) {
+            self.publish(state);
+        }
+    }
+
+    fn art_for(omarchy: bool, home: &Path, state: icon::TrayState) -> icon::TrayArt {
+        let alias = omarchy
+            .then(|| icon::symbolic_installed(home, state))
+            .flatten();
+        icon::tray_art(omarchy, alias)
+    }
+
+    /// Applies the reading the reply proves, replacing the payload of the same
+    /// item. An unchanged payload is skipped; a rejected publish keeps the
+    /// previous payload recorded, so the next event retries it.
+    fn publish(&mut self, state: icon::TrayState) {
+        let art = Self::art_for(self.omarchy, &self.home, state);
+        if self.published == Some((state, art.clone())) {
+            return;
+        }
+        let result = match &art {
+            icon::TrayArt::SymbolicPath(path) => self
+                .item
+                .set_native_icon(Some(tray_icon::NativeIcon::from_name(
+                    path.display().to_string(),
+                )))
+                .map_err(|error| error.to_string()),
+            icon::TrayArt::Pixmap => state
+                .icon()
+                .map_err(|error| error.to_string())
+                .and_then(|icon| self.item.set_icon(Some(icon)).map_err(|e| e.to_string())),
+        };
+        match result {
+            Ok(()) => self.published = Some((state, art)),
+            Err(error) => eprintln!("Could not update tray icon: {error}"),
         }
     }
 }
