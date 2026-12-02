@@ -391,6 +391,24 @@ fn activating_an_update_removes_only_the_empty_stage_retired_by_the_receipt() {
 }
 
 #[test]
+fn activating_an_update_preserves_an_empty_retired_stage_with_nonprivate_mode() {
+    let mut f = Fixture::new();
+    let prior = f.source.inspect().unwrap();
+    f.executor.activate(&prior).unwrap();
+
+    let staging = prepare_staging(&f.executor.tree);
+    let retired = staging.join(&prior.summary().id);
+    fs::create_dir(&retired).unwrap();
+    fs::set_permissions(&retired, fs::Permissions::from_mode(0o755)).unwrap();
+
+    f.revise();
+    let next = f.source.inspect().unwrap();
+    let result = f.executor.activate(&next).unwrap();
+    assert!(!result.cleanup_pending);
+    assert!(retired.is_dir(), "a nonprivate retired stage is preserved");
+}
+
+#[test]
 fn activating_an_update_sweeps_retired_staging_and_keeps_the_active_payload() {
     let mut f = Fixture::new();
     let first = f.source.inspect().unwrap();
