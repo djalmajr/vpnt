@@ -1,6 +1,9 @@
 # Independent fictional administrative peer. No sudo, privileged paths or VPN.
 import json, os, select, socket, sys, time
 mode, marker = sys.argv[1:3]
+# Version compiled into the Rust test caller, passed by the harness (the admin
+# worker scrubs the child environment, so it cannot arrive as a variable).
+peer_version = sys.argv[4]
 s = socket.socket(fileno=0)
 assert s.getsockname()=="" and s.getpeername()==""
 assert os.getcwd()=="/" and os.environ["LANG"]=="C"
@@ -18,7 +21,7 @@ try:
         until=time.monotonic()+30
         while not os.path.exists(marker+".allow_ready") and time.monotonic()<until:
             if select.select([s],[],[],0.005)[0] and not s.recv(1,socket.MSG_PEEK):break
-    send(dict(type="admin_ready",protocol_version=999 if mode=="protocol" else 3,version="old" if mode=="version" else "0.1.0"))
+    send(dict(type="admin_ready",protocol_version=999 if mode=="protocol" else 3,version="old" if mode=="version" else peer_version))
     open(marker+".ready","w").close()
     f=s.makefile("rb",buffering=0)
     line=f.readline()

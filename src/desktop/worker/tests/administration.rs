@@ -78,7 +78,10 @@ fn administrative_reply_waits_for_commit_while_native_commands_and_the_keychain_
                                 .join("tests/fixtures/broker-admin/peer.py"),
                         )
                         .arg(&marker)
-                        .arg("save");
+                        .arg("save")
+                        // The admin worker scrubs the child environment, so
+                        // the fixture learns the version from the harness argv.
+                        .arg(env!("CARGO_PKG_VERSION"));
                     Admin::fixture(command, request, locale, expires)
                 },
             );

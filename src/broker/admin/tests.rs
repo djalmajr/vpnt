@@ -103,7 +103,10 @@ impl Harness {
                         .join("tests/fixtures/broker-admin/peer.py"),
                 )
                 .arg(&marker)
-                .arg(&mode);
+                .arg(&mode)
+                // The admin worker scrubs the child environment, so the
+                // fixture learns the current version from the harness argv.
+                .arg(env!("CARGO_PKG_VERSION"));
             Admin::fixture(command, request, locale, expires)
         });
         Self {
