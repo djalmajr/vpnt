@@ -43,8 +43,11 @@ def mutations():
     persistence = prefix + 'install_repeat_and_remove_preserve_profiles_and_the_controller_lock_inode'
     empty_runtime = prefix + 'removing_the_last_user_removes_empty_runtime_directories_and_keeps_state'
     staging_activation = prefix + 'activating_an_update_sweeps_retired_staging_and_keeps_the_active_payload'
+    staging_empty = prefix + 'activating_an_update_removes_only_the_empty_stage_retired_by_the_receipt'
+    staging_nonprivate = prefix + 'activating_an_update_preserves_an_empty_retired_stage_with_nonprivate_mode'
     staging_removal = prefix + 'removing_the_last_user_sweeps_staging_and_preserves_unknown_and_runtime_content'
     staging_gate = '        let preserved = Some(name.as_str()) == keep_build || Some(name.as_str()) != retired_build;'
+    empty_stage_guard = 'payload::files::directory(&candidate, tree.owner, true).is_ok()'
     staging_activation_call = '        outcome.cleanup_pending |=\n            cleanup_obsolete_staging(&self.tree, Some(&payload.summary().id), retired);'
     staging_removal_call = '            outcome.cleanup_pending |=\n                cleanup_obsolete_staging(&self.tree, None, Some(old.build.as_str()));'
     staging_unsafe = prefix + 'unsafe_malformed_and_foreign_staging_entries_are_preserved_without_a_pendencia'
@@ -77,6 +80,8 @@ def mutations():
         ('empty-runtime-kept', base + '.rs', lambda s: operation(s, 'remove', 'outcome.cleanup_pending |= cleanup_empty_runtime(&self.tree, old.app_version.as_str());', 'outcome.cleanup_pending |= false;'), empty_runtime),
         ('staging-obsolescence-gate-bypassed', base + '.rs', lambda s: replace(s, staging_gate, '        let preserved = true;'), staging_activation),
         ('staging-obsolescence-gate-reversed', base + '.rs', lambda s: replace(s, staging_gate, '        let preserved = false;'), staging_activation),
+        ('staging-empty-retired-kept', base + '.rs', lambda s: replace(s, empty_stage_guard, 'false'), staging_empty),
+        ('staging-nonprivate-empty-retired-removed', base + '.rs', lambda s: replace(s, empty_stage_guard, 'payload::files::directory(&candidate, tree.owner, false).is_ok()'), staging_nonprivate),
         ('staging-sweep-skipped-on-activation', base + '.rs', lambda s: operation(s, 'activate', staging_activation_call, 'outcome.cleanup_pending |= false;'), staging_activation),
         ('staging-sweep-skipped-on-removal', base + '.rs', lambda s: operation(s, 'remove', staging_removal_call, 'outcome.cleanup_pending |= false;'), staging_removal),
         ('staging-own-build-unretired-on-removal', base + '.rs', lambda s: replace(s, staging_removal_call, '            outcome.cleanup_pending |= cleanup_obsolete_staging(&self.tree, None, None);'), staging_removal),
