@@ -304,16 +304,11 @@ fn attempt_empty_runtime_branch(tree: &Tree, candidate: &std::path::Path, pendin
 /// this transaction — is ever a candidate, even when both builds share one app
 /// version; age alone never retires, because a complete older copy that no
 /// receipt identifies may belong to a concurrent PackageKit transaction still
-/// uploading it. Being named is not enough: the entry is removed only after
-/// `payload::staged_complete` proves the full staging contract on disk — the
-/// directory is a trusted chain named by the sha256 of its own `payload.json`,
-/// the manifest is format 1 with a `version_ok` app version, and the tree
-/// holds exactly the declared inventory (no missing files, no foreign entries,
-/// no tampered digests, no links, bounded and owner-trusted) through
-/// `payload::staged_complete`. A manifest that arrived before its files, a
-/// tampered payload, a foreign entry or an unsafe directory therefore survives
-/// even when its build was just retired: the manifest's own valid hash says
-/// nothing about the declared files.
+/// uploading it. Recursive removal requires `payload::staged_complete` to
+/// prove the manifest and its exact inventory in a trusted directory. When
+/// PackageKit has already removed that inventory, a trusted private directory
+/// for the retired build can be removed with an atomic `rmdir`. That also
+/// preserves incomplete uploads, tampered files and foreign content.
 /// `keep_build` (the payload an active activation runs from) is preserved
 /// first; on last-user removal it is `None`, because `remove_inherited` proved
 /// the caller is the installed executable before the executor ran, and that
@@ -374,14 +369,17 @@ fn cleanup_obsolete_staging(
         if preserved {
             continue;
         }
-        let app_version = match payload::staged_complete(&candidate, tree.owner, &name) {
-            Ok(app_version) => app_version,
-            Err(_) => continue,
+        let removal = match payload::staged_complete(&candidate, tree.owner, &name) {
+            Ok(app_version) if tree::version_ok(&app_version) => fs::remove_dir_all(&candidate),
+            Err(_) if payload::files::directory(&candidate, tree.owner, true).is_ok() => {
+                match fs::remove_dir(&candidate) {
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => continue,
+                    result => result,
+                }
+            }
+            _ => continue,
         };
-        if !tree::version_ok(&app_version) {
-            continue;
-        }
-        match fs::remove_dir_all(&candidate) {
+        match removal {
             Ok(()) => {
                 if tree.sync(&root).is_err() {
                     pending = true;

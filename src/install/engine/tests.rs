@@ -355,6 +355,42 @@ fn stage_copy(staging: &Path, payload_root: &Path, manifest: &[u8]) -> PathBuf {
 }
 
 #[test]
+fn activating_an_update_removes_only_the_empty_stage_retired_by_the_receipt() {
+    let mut f = Fixture::new();
+    let prior = f.source.inspect().unwrap();
+    let retired_build = prior.summary().id.clone();
+    f.executor.activate(&prior).unwrap();
+
+    let staging = prepare_staging(&f.executor.tree);
+    // PackageKit has already removed the old package's staged inventory.
+    let retired = staging.join(retired_build);
+    let unrelated = staging.join(image::hash(b"unrelated empty stage"));
+    for directory in [&retired, &unrelated] {
+        fs::create_dir(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    f.revise();
+    let next = f.source.inspect().unwrap();
+    let active = stage_copy(
+        &staging,
+        &f.source.root,
+        &fs::read(f.source.root.join("payload.json")).unwrap(),
+    );
+    let result = f.executor.activate(&next).unwrap();
+    assert!(!result.cleanup_pending);
+    assert!(
+        !retired.exists(),
+        "the directory left by PackageKit blocks reinstalling the retired build"
+    );
+    assert!(
+        unrelated.is_dir(),
+        "an unknown empty stage may still be in use"
+    );
+    assert!(active.join("payload.json").is_file());
+}
+
+#[test]
 fn activating_an_update_sweeps_retired_staging_and_keeps_the_active_payload() {
     let mut f = Fixture::new();
     let first = f.source.inspect().unwrap();
