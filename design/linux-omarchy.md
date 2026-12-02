@@ -27,6 +27,93 @@ em todos os hosts. Sem geometria do monitor (posicionador ausente ou com falha),
 o host não sabe a altura disponível e mantém o teto de 720 px
 (`placement::unplaced_height`). No macOS nada muda: o teto de 720 px continua.
 
+## Ícone simbólico na bandeja
+
+Por indicação do Djalma em 2026-12-01, a bandeja sob o Omarchy segue o padrão da
+bandeja do Omarchy: o mesmo ícone do produto e a aparência determinada pelo tema.
+O mecanismo é o do próprio shell, sem paleta nem arte especial do Omarchy.
+
+- O recurso de cada leitura é a arte do vpnt daquela leitura: `vpnt.svg` (cadeado
+  aberto), `vpnt-one.svg` (um túnel), `vpnt-stack.svg` (dois ou mais) e
+  `vpnt-warn.svg` (alerta), todas em `packaging/linux`. Rasterizadas em 32×32, suas
+  máscaras alpha coincidem pixel a pixel com as máscaras de 1.024 pixels que
+  `icon::TrayState::rgba` desenha (o cadeado aberto são os mesmos 347 opacos de
+  sempre, sem semi-transparência), então o desenho preservado é o mesmo nos dois
+  caminhos, por leitura.
+- O PKGBUILD instala cada arte duas vezes em `usr/share/icons/hicolor/symbolic/apps`:
+  como `<nome>.svg`, o recurso temático de sempre, e como `<nome>`, o mesmo arquivo
+  sem extensão (`vpnt-symbolic`, `vpnt-one-symbolic`, `vpnt-stack-symbolic`,
+  `vpnt-warn-symbolic`). Hicolor é o tema de reserva de toda busca por nome,
+  inclusive a do provedor de imagens da barra.
+- Quando `omarchy::detect` reconhece o Omarchy, o tray procura, **para a leitura
+  atual**, o arquivo sem extensão nos diretórios do caminho de ícones
+  (`$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, com os padrões da spec). Para uma cópia da
+  arte empacotada daquela leitura em caminho absoluto, UTF-8 e sem `?` nem `%`,
+  registra **o caminho absoluto dele** como `IconName` por `with_native_icon`. A
+  versão travada (`tray-icon 0.26.1`, KSNI) publica esse nome e esvazia o
+  `IconPixmap`. Um `?` esconde o sufixo da regra de cor da barra, e um `%` altera o
+  caminho que o Quickshell abre. Recursos inválidos e caminhos incompatíveis são
+  pulados. Sem cópia utilizável daquela leitura, publica-se o pixmap RGBA dela —
+  uma variante corrompida não arrasta as outras.
+- Fora do Omarchy, publica-se o pixmap RGBA da leitura, sem nome nenhum: o que foi
+  medido aqui é o comportamento da barra do Omarchy, e nenhum outro host é
+  instado a resolver um nome.
+- A troca de leitura é dinâmica e substitui só o payload do item (`set_icon` /
+  `set_native_icon` no mesmo `TrayIcon`): o item criado no arranque com a leitura
+  aberta é o único do processo, e a busca do alias e a checagem de conteúdo se
+  refazem a cada publicação, de modo que arte instalada ou corrompida depois do
+  arranque é seguida sem reabrir o app.
+- Por que o caminho e não o nome `vpnt-symbolic`: no shell já em execução, a busca
+  pelo nome temático ficou registrada como ausente e não se refaz no mesmo
+  processo — é o quadrado liso do relatório, com `Could not load icon
+  vpnt-symbolic` no log. Um caminho é lido do disco, e a URL `image://icon//…`
+  dele é nova para a barra, portanto a reserva envenenada não o alcança.
+- O caminho convencional (`IconThemePath`) exigiria patch na dependência: o
+  backend KSNI do `tray-icon 0.26.1` (`src/platform_impl/ksni/mod.rs:181`) não
+  implementa `icon_theme_path`, que fica no vazio padrão do ksni
+  (`ksni-0.3.7/src/lib.rs:151`); `set_icon_theme_path` só existe no backend
+  libappindicator. Um nome terminado em `.svg` perderia o sufixo que a regra da
+  barra lê, daí o arquivo sem extensão.
+- O `Tray.qml` da barra reconhece o sufixo `-symbolic` (`iconIsSymbolic`) e pinta
+  `root.foreground` — o texto da barra, `[bar].text` — através da máscara alpha do
+  ícone (`TrayIcon`). O caminho publicado termina em `-symbolic`, então a regra vale
+  nele. Cor, contraste e opacidade ficam com o tema e se refazem na troca de tema
+  sem reabrir o app.
+- Invariantes nos dois caminhos: identificação `TRAY_ID` (`vpnt`), alvo de clique,
+  tooltip, título e o clique que abre o painel. Nenhum token novo entra aqui; as
+  janelas, os catálogos, os perfis e o estado dos túneis não mudam.
+
+### Prova do caminho simbólico
+
+Sonda de pixel real: Quickshell aninhado (`qs 0.3.2.r7.g2b4501a`, o instalado
+aqui), D-Bus de sessão privado, `HOME` e tema privados, o widget `Tray.qml` da
+barra instalado renderizado ao pé da letra, o app de verdade no barramento, e o slot
+da bandeja capturado e medido pixel a pixel (`Image.grabToImage`). O tema da sonda põe
+`[bar].text = #ff00aa` e um verde discrepante em `colors.toml/foreground`, para que
+uma fonte errada de cor aparecesse nos pixels. Em `.soho/vpt59/probe/`:
+
+| caso | publicado | `Could not load icon` | pixels |
+| --- | --- | --- | --- |
+| `path-present` | `IconName` = caminho absoluto do alias, `IconPixmap` vazio | 0 | cadeado, 30,54% do slot, 4 cantos transparentes, tinta `#ff00aa` |
+| `no-alias` | `IconName` vazio, `IconPixmap` 1× 32×32 RGBA | 0 | cadeado, 27,08%, 4 cantos, tinta `#ffffff` (a desenhada) |
+| `alias-hostile` (diretório com `%`) | idem ao de cima | 0 | idem ao de cima |
+| Alias corrompido | `IconName` vazio, `IconPixmap` 1× 32×32 RGBA | 0 | cadeado desenhado pelo app |
+
+A URL que a barra pediu foi `image://icon//<caminho>/vpnt-symbolic`, com
+`iconIsSymbolic` verdadeiro; a máscara GPU do mesmo arquivo, medida à parte, é
+idêntica pixel a pixel aos 347 de 1.024 pixels da arte. O controle anterior à
+checagem de conteúdo reproduziu o quadrado com um aviso de carga para o caminho
+do alias. O aviso da barra real identificava o nome temático.
+
+Aceite das quatro leituras (host Omarchy do Djalma, 2026-12-01, no candidato
+desta fatia): as quatro transições e a dispensa com reapresentação rodaram no
+pipeline GTK/Tray real com D-Bus privado e snapshots sintéticos — zero, um, dois
+perfis da mesma família, alerta, alias inválido → pixmap e volta ao simbólico,
+painel oculto incluído; o pixmap ARGB publicado no D-Bus coincidiu nos 1.024
+pixels com a máscara empilhada e o ID do item SNI não mudou em nenhuma troca. A
+receita Arch com o PKGBUILD das oito entradas simbólicas foi construída e o
+pacote conferido contra os SVGs de `packaging/linux`.
+
 ## Mapa de cores
 
 `<original>` representa o último fallback da coluna à direita (claro / escuro). Valores iguais em ambos são repetidos. Os nomes são os tokens de cor de `styles.css`.
@@ -71,6 +158,10 @@ Separador usa 25% do foreground sobre o fundo do popup; controles normais usam 4
 ## Geometria e animação
 
 O painel não tem borda no CSS: ele é uma janela do Hyprland, que já desenha a borda com a cor do tema e `general:border_size` (hoje 2 px). Decisão do Djalma, 16/11/2026: a borda própria era redundante. `--omarchy-border-width` e `--omarchy-popup-border` continuam injetadas, sem uso no contorno externo. O raio externo usa `--omarchy-radius` (fallback 0 px). Os raios internos `sm`, `control`, `card`, `panel` e `popover`, além do switch, seu botão e abas, seguem o mesmo raio; isso evita cantos residuais quando o tema é reto. O posicionador nativo calcula o respiro como metade de `general:gaps_out` do Hyprland, hoje 5 px abaixo da barra e nas laterais, e soma `general:border_size`, porque o Hyprland desenha a borda da janela por fora da geometria, enquanto o cartão do Omarchy a desenha por dentro. Assim o espaço visível entre a barra e a borda fica igual ao dos popovers do Omarchy (hoje a janela fica a 7 px). Não é margem CSS. A entrada usa fade pela regra de janela `popin 100%`. Num workspace flutuante, o Omarchy carrega o plugin hyprbars e desenha uma barra de título de 30 px acima de cada janela. Acima do painel, essa barra ficava atrás da barra do topo e aparecia como uma faixa no respiro. Por isso, a regra de abertura pede `hyprbars:no_bar` enquanto o plugin está carregado. Quando a altura muda com o painel visível, quem redimensiona e reposiciona a janela é o Hyprland. Antes disso, o GTK solta os limites de tamanho. O Hyprland mantém o centro de uma janela flutuante que muda o próprio tamanho; se o GTK seguisse preso à altura antiga, recusaria o pedido e o painel cresceria em torno do centro, subindo para trás da barra.
+
+## Identidade da janela e a dock da barra
+
+Sob Omarchy com Hyprland, o processo do painel define `dev.djalmajr.vpnt.panel` como program name antes de inicializar o GTK (`panel_prgname` em `src/desktop_linux/mod.rs`). O GTK 3 copia o program name no id que a dock consulta (`Dock.qml`, `DockModel.js`): a janela só entra na dock quando o id casa uma entrada desktop visível. A entrada correspondente, `packaging/linux/dev.djalmajr.vpnt.panel.desktop`, é empacotada com `NoDisplay=true`, então abrir o popover pela bandeja não acrescenta ícone à dock nem ao app grid, e o lançador normal segue sendo `vpnt.desktop`, que permanece visível. Fora desse ambiente o processo mantém o program name `vpnt`. A identidade da bandeja (`TRAY_ID`) e a do GApplication (criado sem app id) não mudam. As regras de janela do Hyprland — preparação, abertura e alternativas, todas geradas de `WINDOW_MATCH_TABLE` em `src/desktop_linux/placement.rs` — casam as duas classes (`vpnt` e `dev.djalmajr.vpnt.panel`, com os pontos escapados) e o título `VPN Tray`, para continuarem valendo com qualquer uma das identidades.
 
 ## Contraste no tema atual
 

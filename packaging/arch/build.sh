@@ -19,7 +19,7 @@ if [[ -z $version || $version != "$recipe_version" ]]; then
     exit 1
 fi
 
-for asset in packaging/linux/vpnt.desktop packaging/linux/vpnt.svg; do
+for asset in packaging/linux/vpnt.desktop packaging/linux/dev.djalmajr.vpnt.panel.desktop packaging/linux/vpnt.svg; do
     if ! git -C "$repo" cat-file -e "HEAD:$asset"; then
         printf 'Required package asset is missing from HEAD: %s\n' "$asset" >&2
         exit 1

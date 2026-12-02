@@ -13,7 +13,7 @@ mod worker;
 
 use crate::{
     assets::{CONTENT_SECURITY_POLICY, asset},
-    bridge::{Command, Reply, parse_request, trusted_origin},
+    bridge::{Command, QuitResult, Reply, parse_request, trusted_origin},
     model::Snapshot,
 };
 use std::{
@@ -27,13 +27,18 @@ use tao::{
     platform::macos::{ActivationPolicy, EventLoopExtMacOS},
     window::{Window, WindowBuilder},
 };
-use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::MenuEvent};
 use wry::{NewWindowResponse, WebViewBuilder, http::Response};
 use zeroize::Zeroizing;
 
 enum UserEvent {
     /// The click's cursor anchor is read inside the callback, not here.
     Tray(TrayIconEvent, placement::Anchor),
+    /// The native menu's fixed Quit event: a query for the typed quit flow,
+    /// with no payload, never confirmed ids, never an automatic close. The
+    /// anchor is the menu-click cursor position, kept for the panel
+    /// confirmation or error that opens at it.
+    MenuQuit(placement::Anchor),
     Ipc(Zeroizing<String>, std::time::Instant),
     /// A reply that may carry the authoritative snapshot.
     Reply(Reply),
@@ -62,13 +67,28 @@ fn reply_event(reply: Reply, pending: &Mutex<HashSet<String>>) -> UserEvent {
     }
 }
 
+fn quit_reply_needs_panel(reply: &Reply, pending: &mut HashSet<String>) -> bool {
+    pending.remove(&reply.id)
+        && (matches!(reply.quit, Some(QuitResult::Confirm { .. })) || reply.error.is_some())
+}
+
 pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = event_loop.create_proxy();
     let tray_proxy = proxy.clone();
+    let menu_proxy = proxy.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_proxy.send_event(UserEvent::Tray(event, placement::capture()));
+    }));
+    // The only menu id the host forwards: a query for the same requestQuit
+    // the footer uses. It carries no arguments — never confirmed ids, never
+    // a close — and it never reaches the actor. The anchor is read at the
+    // moment the item is clicked, not when the reply opens the panel.
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if edit_menu::is_quit_event(event.id()) {
+            let _ = menu_proxy.send_event(UserEvent::MenuQuit(placement::capture()));
+        }
     }));
     let window = WindowBuilder::new()
         .with_title(PRODUCT_NAME)
@@ -121,6 +141,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut icons = None;
     let mut native_edit = None;
     let mut open = false;
+    let mut pending_quit = HashSet::new();
     // Cursor at the last open, and the height the web UI last asked for.
     let mut anchor = None;
     let mut height = placement::DEFAULT_HEIGHT;
@@ -135,12 +156,17 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 // Cmd+V/C/X/A/Z reach the focused field through AppKit's
-                // responder chain only when a main menu binds them.
+                // responder chain only when a main menu binds them. The status
+                // item's context menu is taken over by the tray; it starts
+                // disabled and is armed once the renderer has mounted.
                 match edit_menu::EditMenu::install(Default::default()) {
                     Ok(menu) => native_edit = Some(menu),
                     Err(error) => eprintln!("Could not create edit menu: {error}"),
                 }
-                if let Err(error) = create_tray(&mut icons) {
+                let context_menu = native_edit
+                    .as_mut()
+                    .and_then(|menu| menu.take_context_menu());
+                if let Err(error) = create_tray(&mut icons, context_menu) {
                     eprintln!("Could not create tray icon: {error}");
                     *control_flow = ControlFlow::Exit;
                 }
@@ -152,9 +178,12 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     open = true;
                 }
             }
+            // Left click toggles the panel. Right click only opens the native
+            // context menu — the event still arrives, and never changes the
+            // visibility flag.
             Event::UserEvent(UserEvent::Tray(
                 TrayIconEvent::Click {
-                    button: MouseButton::Left | MouseButton::Right,
+                    button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
                 },
@@ -171,8 +200,32 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     window.set_focus();
                 }
             }
+            Event::UserEvent(UserEvent::MenuQuit(click_anchor)) => {
+                // The menu-click anchor drives the confirmation or error panel
+                // when it opens at the menu's screen; it never moves the panel
+                // by itself, and a hidden panel only re-anchors then.
+                if !open {
+                    anchor = Some(click_anchor);
+                }
+                // The fixed event the UI listens to: the same quit flow the
+                // footer uses, without any menu-supplied argument.
+                let _ =
+                    webview.evaluate_script("window.dispatchEvent(new CustomEvent('vpnt:quit'))");
+            }
             Event::UserEvent(UserEvent::Ipc(body, received)) => {
-                if let Ok(request) = parse_request(&body) {
+                if let Ok(mut request) = parse_request(&body) {
+                    // The first valid snapshot request is the renderer's
+                    // bootstrap signal: the quit listener is installed, so the
+                    // status-item gesture can arm. One-shot and idempotent.
+                    if matches!(request.command, Command::GetSnapshot { .. })
+                        && let Some(menu) = native_edit.as_mut()
+                    {
+                        menu.arm_context_item();
+                    }
+                    // A legacy Quit from a WebView is a selection query, never
+                    // an automatic confirmation: normalize it before anything
+                    // else sees the request.
+                    request.command = crate::bridge::normalize_legacy_quit(request.command);
                     // The request carries the UI's effective language; the
                     // menu relabels only when it changes.
                     if let (Some(menu), Some(locale)) = (native_edit.as_mut(), request.locale) {
@@ -188,9 +241,6 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         // Metadata replies do not change the authoritative tray snapshot.
                         return;
-                    }
-                    if matches!(request.command, Command::Quit {}) {
-                        *control_flow = ControlFlow::Exit;
                     }
                     if matches!(request.command, Command::Hide {}) {
                         open = false;
@@ -208,6 +258,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         height = requested;
                         reposition(&window, anchor, height);
                     }
+                    let quit_request = matches!(request.command, Command::RequestQuit { .. });
                     if let Command::Dismiss {
                         id,
                         state,
@@ -217,7 +268,9 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     {
                         // The close is recorded here (and the command then
                         // follows to the actor, like resize), so the tray
-                        // follows the notice the webview closed.
+                        // follows the notice the webview closed. Dismiss
+                        // never touches the pending quit state: it is not a
+                        // quit request, and it does not authorize exit.
                         dismissed::record(
                             &mut dismissed_notices,
                             id,
@@ -233,12 +286,18 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                     let id = request.id.clone();
+                    if quit_request {
+                        pending_quit.insert(id.clone());
+                    }
                     let metadata = metadata_request(&request.command);
                     if metadata && let Ok(mut pending) = pending_metadata.lock() {
                         // Recorded before the send: the actor may answer first.
                         pending.insert(id.clone());
                     }
                     if application.send(request, received).is_err() {
+                        if quit_request {
+                            pending_quit.remove(&id);
+                        }
                         if metadata && let Ok(mut pending) = pending_metadata.lock() {
                             pending.remove(&id);
                         }
@@ -252,6 +311,14 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                                 reply.error.is_some(),
                                 &dismissed_notices,
                             );
+                        }
+                        // A quit request that never reaches the actor must not be
+                        // read as silence: keep the app open and readable.
+                        if quit_request && !open {
+                            reposition(&window, anchor, height);
+                            window.set_visible(true);
+                            window.set_focus();
+                            open = true;
                         }
                         if let Ok(json) = serde_json::to_string(&reply) {
                             let _ =
@@ -275,8 +342,25 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     reply.error.is_some(),
                     &dismissed_notices,
                 );
+                // A typed confirmation, or a quit request that errored, is
+                // readable in the panel: when the window is closed, open it
+                // first — the reply is never delivered silently to a hidden
+                // webview. A metadata answer or an unrelated reply keeps the
+                // window hidden.
+                let readable = quit_reply_needs_panel(&reply, &mut pending_quit);
+                if readable && !open {
+                    reposition(&window, anchor, height);
+                    window.set_visible(true);
+                    window.set_focus();
+                    open = true;
+                }
                 if let Ok(json) = serde_json::to_string(&reply) {
                     let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                }
+                // The reply is delivered first; only the typed exit mark,
+                // with no error, authorizes the close.
+                if crate::bridge::exit_authorized(&reply) {
+                    *control_flow = ControlFlow::Exit;
                 }
             }
             Event::UserEvent(UserEvent::Metadata(reply)) => {
@@ -317,16 +401,24 @@ fn reposition(window: &Window, anchor: Option<placement::Anchor>, height: u32) {
 }
 
 /// Builds the status item at menu-bar size and puts the open lock on it, before
-/// the item first draws and before any snapshot proves otherwise.
-fn create_tray(icons: &mut Option<icon::Controller>) -> Result<(), String> {
+/// the item first draws and before any snapshot proves otherwise. The context
+/// menu is the status item's only reachable Quit gesture: left click toggles
+/// the panel, right click opens the menu without touching the visibility flag.
+fn create_tray(
+    icons: &mut Option<icon::Controller>,
+    context_menu: Option<Box<dyn tray_icon::menu::ContextMenu>>,
+) -> Result<(), String> {
     let placeholder = icon::placeholder().map_err(|error| error.to_string())?;
-    let tray = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::new()
         .with_icon_templated(placeholder)
         .with_tooltip(icon::TOOLTIP)
-        .with_menu_on_left_click(false)
-        .with_menu_on_right_click(false)
-        .build()
-        .map_err(|error| error.to_string())?;
+        .with_menu_on_left_click(false);
+    if let Some(menu) = context_menu {
+        // Right click shows the context menu (the default); the left click
+        // toggles the panel and never opens the menu.
+        builder = builder.with_menu(menu);
+    }
+    let tray = builder.build().map_err(|error| error.to_string())?;
     *icons = Some(icon::Controller::new(tray).map_err(|error| error.to_string())?);
     Ok(())
 }
@@ -350,6 +442,17 @@ fn show_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unrelated_reply_cannot_consume_a_pending_quit() {
+        let mut pending = HashSet::from(["quit-fixture".into()]);
+        let poll = Reply::error("poll-fixture".into(), "backend_unavailable");
+        let quit = Reply::error("quit-fixture".into(), "backend_unavailable");
+        assert!(!quit_reply_needs_panel(&poll, &mut pending));
+        assert!(quit_reply_needs_panel(&quit, &mut pending));
+        assert!(!quit_reply_needs_panel(&quit, &mut pending));
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn the_window_callback_answers_only_metadata_that_cannot_block() {
@@ -474,5 +577,121 @@ mod tests {
             prior
         );
         drop(application);
+    }
+
+    #[test]
+    fn the_typed_exit_reply_is_the_only_reply_that_closes_the_host() {
+        use crate::{
+            app::App,
+            bridge::{QuitResult, QuitTargetView, exit_authorized, normalize_legacy_quit},
+        };
+        let snapshot = App::demo().snapshot();
+
+        // A valid exit, carrying the normal snapshot, authorizes the close.
+        let exit = Reply::exit_quit("exit".into(), snapshot.clone());
+        assert!(exit_authorized(&exit));
+
+        // A confirmation with fictional targets does not.
+        let confirm = Reply::confirm_quit(
+            "confirm".into(),
+            snapshot.clone(),
+            vec![
+                QuitTargetView {
+                    id: "one".into(),
+                    name: "One".into(),
+                },
+                QuitTargetView {
+                    id: "two".into(),
+                    name: "Two".into(),
+                },
+            ],
+        );
+        assert!(!exit_authorized(&confirm));
+
+        // An error never authorizes the close.
+        let error = Reply::error("error".into(), "backend_unavailable");
+        assert!(!exit_authorized(&error));
+
+        // The common result of any other action cannot close the host either.
+        let common = Reply::from_result("common".into(), Ok(snapshot.clone()));
+        assert!(!exit_authorized(&common));
+
+        // Hostile synthetic replies: the typed exit mark with an error attached,
+        // or a confirmation with an error attached, never authorize the close.
+        let exit_with_error = Reply {
+            error: Some("backend_unavailable".into()),
+            quit: Some(QuitResult::Exit {}),
+            snapshot: Some(snapshot.clone()),
+            ..Reply::default()
+        };
+        assert!(!exit_authorized(&exit_with_error));
+        let confirm_with_error = Reply {
+            error: Some("backend_unavailable".into()),
+            quit: Some(QuitResult::Confirm {
+                targets: vec![QuitTargetView {
+                    id: "one".into(),
+                    name: "One".into(),
+                }],
+            }),
+            snapshot: Some(snapshot.clone()),
+            ..Reply::default()
+        };
+        assert!(!exit_authorized(&confirm_with_error));
+
+        // The legacy WebView call is retired at the boundary: it normalizes to
+        // a selection query with no confirmed ids -- never an automatic
+        // confirmation -- while the typed variants pass through unchanged.
+        let normalized = normalize_legacy_quit(Command::Quit {});
+        assert!(matches!(
+            normalized,
+            Command::RequestQuit {
+                confirmed_ids: None
+            }
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::RequestQuit {
+                confirmed_ids: None,
+            }),
+            Command::RequestQuit {
+                confirmed_ids: None
+            }
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::RequestQuit {
+                confirmed_ids: Some(vec!["one".into(), "two".into()]),
+            }),
+            Command::RequestQuit {
+                confirmed_ids: Some(ids)
+            } if ids.len() == 2 && ids[0] == "one" && ids[1] == "two"
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::GetSnapshot {}),
+            Command::GetSnapshot {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::Hide {}),
+            Command::Hide {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::OpenProject {}),
+            Command::OpenProject {}
+        ));
+        assert!(matches!(
+            normalize_legacy_quit(Command::Resize { height: 320 }),
+            Command::Resize { height: 320 }
+        ));
+
+        // The typed exit remains the only close: a reply to the normalized
+        // legacy request that asks for confirmation with targets does not
+        // close the host, and neither does a typed confirmation with an error.
+        let legacy_confirm = Reply::confirm_quit(
+            "legacy-query".into(),
+            snapshot.clone(),
+            vec![QuitTargetView {
+                id: "one".into(),
+                name: "One".into(),
+            }],
+        );
+        assert!(!exit_authorized(&legacy_confirm));
     }
 }

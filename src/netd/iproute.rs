@@ -1,10 +1,12 @@
 //! Fixed-path iproute2/resolved backend. Each command has a separate deadline.
 use super::protocol::{Config, TunName};
+use crate::netlease::{LeaseClaim, LeaseKind, RouteRange};
 use serde::Deserialize;
 use std::{
     error::Error,
     fmt,
     io::{self, Read},
+    net::Ipv4Addr,
     num::NonZeroU32,
     os::fd::AsRawFd,
     path::PathBuf,
@@ -18,6 +20,23 @@ pub trait Backend: Send + Sync {
     fn configure(&self, config: &Config) -> io::Result<()>;
     fn delete_tun(&self, name: &TunName) -> io::Result<()>;
     fn existing(&self) -> io::Result<Vec<Existing>>;
+    /// Bounded read-only kernel route lookup proving the egress for one
+    /// destination. `Ok(None)` means the kernel proved nothing usable (no
+    /// route); a real command failure surfaces so the caller can keep it
+    /// apart from an absent proof. The default proves nothing, so a backend
+    /// that never opted in can only ever keep the singleton path.
+    fn transport_egress(&self, _destination: Ipv4Addr) -> io::Result<Option<Egress>> {
+        Ok(None)
+    }
+    /// Prove the narrower destinations already installed by this tunneld
+    /// generation before granting them precedence over a new OpenVPN route.
+    fn proves_partner_routes(
+        &self,
+        _partner: &LeaseClaim,
+        _routes: &[RouteRange],
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
     fn retry_wait(&self) -> Duration {
         Duration::from_secs(5)
     }
@@ -28,6 +47,17 @@ pub struct Existing {
     pub owned: bool,
     pub ifindex: NonZeroU32,
     pub is_tun: bool,
+}
+
+/// The egress a read-only kernel route lookup proved for a destination:
+/// the egress interface name, the IPv4 next hop when the route names one,
+/// and the IPv4 preferred source the kernel will use. Metadata for an
+/// admission decision; never an authorization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Egress {
+    pub dev: String,
+    pub via: Option<Ipv4Addr>,
+    pub src: Option<Ipv4Addr>,
 }
 
 #[derive(Debug)]
@@ -255,6 +285,56 @@ fn alias_args(name: &TunName) -> Vec<String> {
 fn exact_route_args(prefix: &str) -> Vec<String> {
     strings(&["-j", "route", "show", "exact", prefix, "table", "main"])
 }
+fn route_get_args(destination: Ipv4Addr) -> Vec<String> {
+    strings(&["-j", "-4", "route", "get", &destination.to_string()])
+}
+/// A failing `ip` run carries its exit status in the bounded diagnostic. A
+/// route lookup with no matching route fails this way (for example
+/// `Network is unreachable`); it proves absence, not a broken backend.
+fn is_no_route(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<CommandFailure>())
+        .is_some_and(|failure| failure.detail.starts_with("status "))
+}
+fn parse_route_get(bytes: &[u8]) -> io::Result<Option<Egress>> {
+    #[derive(Deserialize)]
+    struct RouteGet {
+        dev: Option<String>,
+        // iproute2 spelled the next hop `via` in older releases and
+        // `gateway` in current JSON; accept both, trust neither alone.
+        via: Option<String>,
+        gateway: Option<String>,
+        prefsrc: Option<String>,
+    }
+    let routes: Vec<RouteGet> = serde_json::from_slice(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ip: invalid route JSON"))?;
+    // More than one answer (for example multipath) is an ambiguous
+    // observation: it can never authorize sharing.
+    let Ok(route) = <[RouteGet; 1]>::try_from(routes) else {
+        return Ok(None);
+    };
+    let route = route.into_iter().next().expect("one entry");
+    let Some(dev) = route.dev.filter(|dev| !dev.is_empty()) else {
+        return Ok(None);
+    };
+    let parse = |text: &str, what: &str| {
+        text.parse::<Ipv4Addr>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("ip: invalid {what}")))
+    };
+    let via = route
+        .via
+        .as_deref()
+        .or(route.gateway.as_deref())
+        .map(|via| parse(via, "route gateway"))
+        .transpose()?;
+    let src = route
+        .prefsrc
+        .as_deref()
+        .map(|src| parse(src, "route source"))
+        .transpose()?;
+    Ok(Some(Egress { dev, via, src }))
+}
 struct NetworkCommand {
     dns: bool,
     args: Vec<String>,
@@ -357,6 +437,126 @@ fn parse_existing(bytes: &[u8]) -> io::Result<Vec<Existing>> {
         })
         .collect())
 }
+
+#[derive(Deserialize)]
+struct PartnerLink {
+    ifname: String,
+    ifindex: NonZeroU32,
+    ifalias: Option<String>,
+    flags: Vec<String>,
+    link_type: Option<String>,
+    linkinfo: Option<PartnerLinkInfo>,
+}
+
+#[derive(Deserialize)]
+struct PartnerLinkInfo {
+    info_kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PartnerRoute {
+    dst: String,
+    dev: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    protocol: Option<String>,
+    scope: Option<String>,
+    table: Option<String>,
+    prefsrc: Option<Ipv4Addr>,
+    #[serde(default)]
+    flags: Vec<String>,
+    #[serde(flatten)]
+    other: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+fn partner_routes_match(
+    links: &[PartnerLink],
+    routes: &[PartnerRoute],
+    partner: &LeaseClaim,
+    expected: &[RouteRange],
+) -> bool {
+    if partner.name.len() != 32
+        || !partner
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let marker = format!("vpnt:{}", partner.name);
+    let mut matching = links
+        .iter()
+        .filter(|link| link.ifalias.as_deref() == Some(marker.as_str()));
+    let Some(link) = matching.next() else {
+        return false;
+    };
+    if matching.next().is_some()
+        || links
+            .iter()
+            .filter(|item| item.ifindex == link.ifindex || item.ifname == link.ifname)
+            .count()
+            != 1
+        || !link.flags.iter().any(|flag| flag == "UP")
+    {
+        return false;
+    }
+    let family = match partner.kind {
+        LeaseKind::Ipsec
+            if link
+                .linkinfo
+                .as_ref()
+                .and_then(|info| info.info_kind.as_deref())
+                == Some("xfrm") =>
+        {
+            "vpnti"
+        }
+        LeaseKind::Fortinet if link.link_type.as_deref() == Some("ppp") => "vpntp",
+        _ => return false,
+    };
+    if !link.ifname.strip_prefix(family).is_some_and(|ordinal| {
+        ordinal
+            .parse::<u16>()
+            .is_ok_and(|value| value != 0 && value.to_string() == ordinal)
+    }) {
+        return false;
+    }
+    expected.iter().all(|range| {
+        let cidr = format!("{}/{}", range.network(), range.prefix());
+        let address = range.network().to_string();
+        let same_destination = |route: &PartnerRoute| {
+            route.dst == cidr || range.prefix() == 32 && route.dst == address
+        };
+        let mut matching = routes.iter().filter(|route| {
+            route.dev.as_deref() == Some(link.ifname.as_str()) && same_destination(route)
+        });
+        let Some(route) = matching.next() else {
+            return false;
+        };
+        matching.next().is_none()
+            && route.flags.is_empty()
+            && route.other.is_empty()
+            && match (
+                route.table.as_deref(),
+                route.kind.as_deref(),
+                route.protocol.as_deref(),
+                route.scope.as_deref(),
+            ) {
+                (Some("main"), Some("unicast"), Some("boot"), Some("link")) => {
+                    route.prefsrc.is_none()
+                        && !routes.iter().any(|row| {
+                            row.table.as_deref() == Some("main")
+                                && row.dev != route.dev
+                                && same_destination(row)
+                        })
+                }
+                (Some("local"), Some("local"), Some("kernel"), Some("host")) => {
+                    range.prefix() == 32 && route.prefsrc == Some(range.network())
+                }
+                _ => false,
+            }
+    })
+}
+
 impl Backend for IpRoute {
     fn create_tun(&self, name: &TunName, owner: u32) -> io::Result<()> {
         self.run(false, &create_args(name, owner))?;
@@ -422,6 +622,27 @@ impl Backend for IpRoute {
     }
     fn existing(&self) -> io::Result<Vec<Existing>> {
         parse_existing(&self.run(false, &existing_args())?)
+    }
+    fn transport_egress(&self, destination: Ipv4Addr) -> io::Result<Option<Egress>> {
+        match self.run(false, &route_get_args(destination)) {
+            Ok(output) => parse_route_get(&output),
+            Err(error) if is_no_route(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    fn proves_partner_routes(
+        &self,
+        partner: &LeaseClaim,
+        expected: &[RouteRange],
+    ) -> io::Result<bool> {
+        let links = self.run(false, &strings(&["-j", "-d", "link", "show"]))?;
+        let routes = self.run(
+            false,
+            &strings(&["-4", "-j", "-d", "route", "show", "table", "all"]),
+        )?;
+        let links = serde_json::from_slice::<Vec<PartnerLink>>(&links)?;
+        let routes = serde_json::from_slice::<Vec<PartnerRoute>>(&routes)?;
+        Ok(partner_routes_match(&links, &routes, partner, expected))
     }
     fn retry_wait(&self) -> Duration {
         self.deadline

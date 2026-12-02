@@ -1,6 +1,6 @@
 # Fictional administrative writer for the application broker's subprocess tests.
 import json,os,select,socket,sys,time
-marker,mode=sys.argv[1:]
+marker,mode,peer_version=sys.argv[1:]
 s=socket.socket(fileno=0)
 open(marker+".admin_started","w").close()
 try:
@@ -9,7 +9,9 @@ try:
         if select.select([s],[],[],0.005)[0]:
             if s.recv(1,socket.MSG_PEEK):raise AssertionError("document before ready")
             break
-    s.sendall(b'{"type":"admin_ready","protocol_version":3,"version":"0.1.0"}\n')
+    # The admin worker scrubs the child environment, so the version compiled
+    # into the Rust test caller arrives as a harness-controlled argument.
+    s.sendall((json.dumps(dict(type="admin_ready",protocol_version=3,version=peer_version))+"\n").encode())
     f=s.makefile('rb',buffering=0);line=f.readline()
     if line:
         request=json.loads(line);assert not f.read(1)

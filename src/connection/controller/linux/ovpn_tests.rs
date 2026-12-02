@@ -189,6 +189,33 @@ fn approval_domains_reconfigure_and_cleanup_retry() {
     assert_eq!(s.stops, 1);
 }
 
+/// The helper took the write but could not publish the scoped claim: it
+/// answers Backend and confirms that delegated cleanup only once its own
+/// queue proved the withdrawal. The refusal in between keeps the worker in
+/// cleanup, and the retry on the same channel reopens, reconfigures and
+/// re-authenticates nothing.
+#[test]
+fn a_backend_configure_failure_ends_cleanup_only_on_the_confirmed_close() {
+    let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
+    state.lock().unwrap().configure_error = Some(NetFailure::Backend);
+    assert_eq!(a.ready().unwrap_err().step, Step::Routes);
+    state.lock().unwrap().close_error = Some(NetFailure::Other);
+    assert!(
+        !a.cleanup(),
+        "an unconfirmed withdrawal must not end cleanup"
+    );
+    assert!(
+        a.cleanup(),
+        "the confirmed close on the same channel ends cleanup"
+    );
+    let s = state.lock().unwrap();
+    assert_eq!(s.closes, 2);
+    assert_eq!(s.stops, 1, "the tunnel is stopped once, not per retry");
+    assert!(s.opened.is_empty());
+    assert_eq!(s.configs.len(), 1, "cleanup never reconfigures");
+    assert_eq!(s.events, ["close", "close"], "nothing is reopened");
+}
+
 #[test]
 fn connected_clears_approval_without_an_up_event() {
     let (mut a, observed) = attempt(profile(), vec![Progress::Up(network())], None);
@@ -377,6 +404,85 @@ fn repeated_reconnecting_withdraws_only_once() {
     assert_eq!(a.reconnect_started, started);
     assert_eq!(a.restart_epoch(), epoch + 1);
     assert_eq!(observed.lock().unwrap().configs.len(), 2);
+}
+
+#[test]
+fn observed_transport_survives_withdrawal_and_follows_the_next_up() {
+    let endpoint: std::net::Ipv4Addr = "203.0.113.7".parse().unwrap();
+    let first = NetworkConfig {
+        server: Some(endpoint),
+        ..pushed_network()
+    };
+    let (mut a, observed) = attempt(profile(), vec![Progress::Up(first)], None);
+    assert!(a.ready().unwrap());
+    assert_eq!(
+        observed.lock().unwrap().configs[0].transport,
+        Some(endpoint)
+    );
+    // A reconnect withdrawal keeps the observed endpoint so follow-on
+    // shared scope checks can still protect the transport while the
+    // routes are pulled.
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    {
+        let s = observed.lock().unwrap();
+        let withdrawn = &s.configs[1];
+        assert!(withdrawn.routes.is_empty());
+        assert_eq!(withdrawn.transport, Some(endpoint));
+    }
+    // The Connected re-apply of the original config carries it again.
+    process_health(&mut a, [state_event(Phase::Connected)]).unwrap();
+    {
+        let s = observed.lock().unwrap();
+        let restored = &s.configs[2];
+        assert!(!restored.routes.is_empty());
+        assert_eq!(restored.transport, Some(endpoint));
+    }
+    // A new UP updates it to the newly observed endpoint…
+    let second = NetworkConfig {
+        server: Some("198.51.100.7".parse().unwrap()),
+        ..pushed_network()
+    };
+    process_health(&mut a, [Progress::Down, Progress::Up(second)]).unwrap();
+    assert_eq!(
+        observed.lock().unwrap().configs.last().unwrap().transport,
+        Some("198.51.100.7".parse().unwrap())
+    );
+    // …and drops it when the new UP observes none.
+    let third = NetworkConfig {
+        server: None,
+        ..pushed_network()
+    };
+    process_health(&mut a, [Progress::Down, Progress::Up(third)]).unwrap();
+    let s = observed.lock().unwrap();
+    assert_eq!(s.configs.last().unwrap().transport, None);
+    assert!(
+        !String::from_utf8(wire(s.applied.as_ref().unwrap()))
+            .unwrap()
+            .contains("transport")
+    );
+}
+
+#[test]
+fn unsupported_transport_observations_keep_the_single_tunnel() {
+    for observation in ["127.0.0.1", "0.1.2.3", "224.0.0.1", "255.255.255.255"] {
+        let net = NetworkConfig {
+            server: observation.parse().ok(),
+            ..pushed_network()
+        };
+        assert!(net.server.is_some());
+        let (mut a, observed) = attempt(profile(), vec![Progress::Up(net)], None);
+        assert!(a.ready().unwrap(), "{observation}");
+        let s = observed.lock().unwrap();
+        assert_eq!(s.configs.len(), 1, "{observation}");
+        assert_eq!(s.configs[0].transport, None, "{observation}");
+        assert!(s.applied.is_some(), "{observation}");
+        assert!(
+            !String::from_utf8(wire(s.applied.as_ref().unwrap()))
+                .unwrap()
+                .contains("transport"),
+            "{observation}"
+        );
+    }
 }
 
 #[test]

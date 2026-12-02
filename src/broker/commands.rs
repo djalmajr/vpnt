@@ -1,6 +1,31 @@
 use super::*;
 
 impl<S: SecretStore> Broker<S> {
+    /// The shared finalization both the legacy Quit and the typed
+    /// `RequestQuit` path execute once the broker proves the teardown is
+    /// done: close the component, drop the retry loop, mark the helper lost,
+    /// and read the resulting snapshot.
+    ///
+    /// The legacy Quit returns its snapshot straight from here; the typed
+    /// path calls it once `poll_quit` reports the conclusion, with no new
+    /// `poll()` between the proof and the finalization.
+    pub(crate) fn finalize_quit(&mut self) -> Snapshot {
+        self.component.close();
+        self.retry = None;
+        self.lost(false);
+        self.refresh_actions();
+        self.snapshot()
+    }
+
+    /// True while an admin operation is running. The actor refuses a new
+    /// quit with the existing admin-busy code while one is in flight.
+    /// Only compiled with the configurations that mount the normal actor: its
+    /// sole caller is the desktop actor.
+    #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
+    pub(crate) fn admin_in_progress(&self) -> bool {
+        self.administration.busy()
+    }
+
     pub fn dispatch(
         &mut self,
         command: Command,
@@ -44,11 +69,7 @@ impl<S: SecretStore> Broker<S> {
             | Command::Dismiss { .. }
             | Command::Hide {}
             | Command::OpenProject {} => {}
-            Command::Quit {} => {
-                self.component.close();
-                self.retry = None;
-                self.lost(false);
-            }
+            Command::Quit {} => return Ok(self.finalize_quit()),
             Command::Connect { id } => {
                 let state = self.connections.get(&id).ok_or("not_found")?.view.state;
                 if !self.ready {
@@ -149,6 +170,10 @@ impl<S: SecretStore> Broker<S> {
                 }
             }
             Command::SetDemoState { .. } => return Err("invalid_request"),
+            // The actor intercepts the typed contract before dispatch; the
+            // bridge must never route it here. The arm keeps the enum's
+            // exhaustiveness honest.
+            Command::RequestQuit { .. } => return Err("invalid_request"),
             Command::InspectOvpn { .. } | Command::ListCertificates { .. } => {
                 return Err("unsupported");
             }

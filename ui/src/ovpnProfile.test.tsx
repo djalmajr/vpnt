@@ -52,6 +52,7 @@ let App: typeof import("./App").App;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 let commands: Command[];
+let snapshot: Snapshot;
 let replyFor: (command: Command) => Omit<Reply, "id"> | undefined;
 const originalFetch = globalThis.fetch;
 
@@ -98,7 +99,7 @@ async function mount(vpns: VpnView[] = [], locale = "en-US") {
     if (command.type === "list_certificates")
       return { certificates: [certificate] };
   };
-  let snapshot: Snapshot = {
+  snapshot = {
     version: "0.1.0",
     demo: false,
     helper: "installed",
@@ -127,6 +128,84 @@ async function mount(vpns: VpnView[] = [], locale = "en-US") {
   document.body.append(container);
   root = createRoot(container);
   await act(async () => root?.render(createElement(App)));
+}
+
+/** Replaces the snapshot the fake backend answers with, so the next command
+ * reply republishes these views to the live app. */
+function pushVpns(vpns: VpnView[]) {
+  snapshot = { ...snapshot, vpns };
+}
+
+type Held = {
+  id: number;
+  delay: number;
+  at: number;
+  run: () => void;
+  cleared: boolean;
+  fired: boolean;
+};
+
+/**
+ * Test-controlled clock: after VPT-58 the card arms no presentation timer
+ * at all, so any held timer of one second or more is a regression. Shorter
+ * scheduler and flush timers keep the real clock. `restore` always returns
+ * the globals.
+ */
+function installClock() {
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const passthrough = realSet as unknown as (
+    callback: TimerHandler,
+    ms: number,
+    ...args: unknown[]
+  ) => ReturnType<typeof setTimeout>;
+  const held: Held[] = [];
+  const ids = new Map<number, Held>();
+  let now = 0;
+  globalThis.setTimeout = ((
+    callback: TimerHandler,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    const delay = ms ?? 0;
+    if (delay < 1000) return passthrough(callback, delay, ...args);
+    const timer: Held = {
+      id: ids.size + 1,
+      delay,
+      at: now + delay,
+      run: callback as () => void,
+      cleared: false,
+      fired: false,
+    };
+    held.push(timer);
+    ids.set(timer.id, timer);
+    return timer.id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((handle?: ReturnType<typeof setTimeout>) => {
+    const timer = ids.get(handle as unknown as number);
+    if (timer) {
+      timer.cleared = true;
+      return;
+    }
+    return realClear(handle);
+  }) as typeof clearTimeout;
+  return {
+    holds: () =>
+      held.map((timer) => ({ delay: timer.delay, cleared: timer.cleared })),
+    async advance(ms: number) {
+      now += ms;
+      for (const timer of held) {
+        if (!timer.cleared && !timer.fired && timer.at <= now) {
+          timer.fired = true;
+          await act(async () => timer.run());
+        }
+      }
+    },
+    restore() {
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+    },
+  };
 }
 
 function button(text: string): HTMLButtonElement {
@@ -382,33 +461,273 @@ test("Editing OVPN without importing omits the config and never prompts for secr
   expect(save).not.toHaveProperty("ovpn_config");
 });
 
-for (const [locale, status, detail, cancel] of [
+function helpTrigger(label: string): HTMLElement | null {
+  return document.querySelector(`.help-trigger[aria-label="${label}"]`);
+}
+
+function tooltip(): HTMLElement | null {
+  return document.querySelector('[role="tooltip"]');
+}
+
+/** Opens the passive Help the way the component opens it for a reader: the
+ * pointer entering the trigger (React synthesizes pointerenter from both the
+ * direct event and the bubbling pointerover). */
+async function openHelp(trigger: HTMLElement) {
+  await act(async () => {
+    trigger.dispatchEvent(new PointerEvent("pointerenter"));
+    trigger.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+  });
+}
+
+async function closeHelpWithEscape() {
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+}
+
+for (const [
+  locale,
+  connecting,
+  status,
+  approval,
+  cancel,
+  off,
+  connected,
+  rejected,
+  refused,
+  detailsLabel,
+  backLabel,
+] of [
   [
     "en-US",
+    "Connecting…",
     "Waiting for approval",
-    "Approve the request in your certificate app",
+    "If your certificate app asks for approval, confirm it there.",
     "Cancel",
+    "Disconnected",
+    "Connected",
+    "Could not connect",
+    "Certificate authentication was rejected.",
+    "Details for Example OVPN",
+    "Back",
   ],
   [
     "pt-BR",
+    "Conectando…",
     "Aguardando aprovação",
-    "Aprove o acesso no app do seu certificado",
+    "Se o app do seu certificado pedir aprovação, confirme por lá.",
     "Cancelar",
+    "Desligado",
+    "Conectado",
+    "Não conectou",
+    "A autenticação por certificado foi recusada.",
+    "Detalhes de Example OVPN",
+    "Voltar",
   ],
-]) {
-  test(`OVPN approval is visible and cancelable in ${locale}`, async () => {
+] as const) {
+  test(`OVPN approval wait starts neutral with an immediate Cancel and passive help with no timer in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      // Without proof of a delivered phone request the card stays plain
+      // connecting from the first instant: no approval label, no approval
+      // text injected, and the passive Help closed.
+      expect(document.body.textContent).toContain(connecting);
+      expect(document.body.textContent).not.toContain(status);
+      expect(document.body.textContent).not.toContain(approval);
+      expect(helpTrigger(approval)).not.toBeNull();
+      expect(tooltip()).toBeNull();
+      // The presentation timer is gone: nothing is armed, so nothing can
+      // rewrite the card while the signature stays pending.
+      expect(clock.holds()).toEqual([]);
+      expect(button(`Example OVPN: ${connecting}`).disabled).toBe(true);
+      const cancelButton = button(cancel);
+      expect(cancelButton.querySelector("svg")).not.toBeNull();
+      await click(cancelButton);
+      expect(commands).toContainEqual({
+        type: "disconnect",
+        id: existing.profile.id,
+      });
+      expect(document.querySelector("dialog")).toBeNull();
+    } finally {
+      clock.restore();
+    }
+  });
+  test(`OVPN the passive help opens by pointer or focus and closes with Escape in ${locale}`, async () => {
     await mount([{ ...existing, state: "awaiting_approval" }], locale);
-    expect(document.body.textContent).toContain(status);
-    expect(document.body.textContent).toContain(detail);
-    expect(button(`Example OVPN: ${status}`).disabled).toBe(true);
-    const cancelButton = button(cancel);
-    expect(cancelButton.querySelector("svg")).not.toBeNull();
-    await click(cancelButton);
+    const trigger = helpTrigger(approval);
+    if (!trigger) throw new Error("Passive help missing");
+    expect(tooltip()).toBeNull();
+    await openHelp(trigger);
+    expect(tooltip()?.textContent).toContain(approval);
+    await closeHelpWithEscape();
+    expect(tooltip()).toBeNull();
+    await act(async () => {
+      trigger.focus();
+      trigger.dispatchEvent(new Event("focusin", { bubbles: true }));
+    });
+    expect(tooltip()?.textContent).toContain(approval);
+  });
+  test(`OVPN leaving the wait and a new wait never inherit an open hint in ${locale}`, async () => {
+    await mount([{ ...existing, state: "awaiting_approval" }], locale);
+    const trigger = helpTrigger(approval);
+    if (!trigger) throw new Error("Passive help missing");
+    await openHelp(trigger);
+    expect(tooltip()).not.toBeNull();
+    pushVpns([{ ...existing, state: "off" }]);
+    await click(button(cancel));
     expect(commands).toContainEqual({
       type: "disconnect",
       id: existing.profile.id,
     });
-    expect(document.querySelector("dialog")).toBeNull();
+    expect(document.body.textContent).toContain(off);
+    expect(helpTrigger(approval)).toBeNull();
+    expect(tooltip()).toBeNull();
+    pushVpns([{ ...existing, state: "awaiting_approval" }]);
+    await click(button(`Example OVPN: ${off}`));
+    expect(
+      commands.filter((command) => command.type === "connect"),
+    ).toHaveLength(1);
+    expect(document.body.textContent).toContain(connecting);
+    expect(document.body.textContent).not.toContain(status);
+    expect(document.body.textContent).not.toContain(approval);
+    // A fresh wait offers the help again, closed: no inherited open hint.
+    expect(helpTrigger(approval)).not.toBeNull();
+    expect(tooltip()).toBeNull();
+  });
+  test(`OVPN a republication of the same wait keeps the card neutral and passive in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      expect(clock.holds()).toEqual([]);
+      pushVpns([
+        {
+          ...existing,
+          state: "awaiting_approval",
+          log: [{ timestamp: 1764597000000, state: "awaiting_approval" }],
+        },
+      ]);
+      await click(button(cancel));
+      // The republication reached the card and changed nothing observable.
+      expect(document.body.textContent).toContain(connecting);
+      expect(document.body.textContent).not.toContain(status);
+      expect(document.body.textContent).not.toContain(approval);
+      expect(helpTrigger(approval)).not.toBeNull();
+      expect(tooltip()).toBeNull();
+      expect(clock.holds()).toEqual([]);
+    } finally {
+      clock.restore();
+    }
+  });
+  test(`OVPN connecting without an approval wait arms no timer and offers no help in ${locale}`, async () => {
+    const clock = installClock();
+    try {
+      await mount([{ ...existing, state: "connecting" }], locale);
+      expect(clock.holds()).toEqual([]);
+      expect(document.body.textContent).toContain(connecting);
+      expect(document.body.textContent).not.toContain(approval);
+      expect(helpTrigger(approval)).toBeNull();
+      expect(button(cancel).querySelector("svg")).not.toBeNull();
+    } finally {
+      clock.restore();
+    }
+  });
+  // Post-limit matrix over the states the Linux backend really emits after
+  // an approval wait (src/connection/ovpn/session.rs, controller/linux/
+  // ovpn.rs): success -> connected, cancel -> off; a refusal and a window
+  // expiration both surface as SignError::Canceled and reach the UI as
+  // credentials_rejected with failure invalid_secret/tunnel, so the two
+  // rows below are the same snapshot reached through different backends —
+  // the card cannot tell them apart and must not pretend to. The open hint
+  // leaves the DOM with the wait in every one of them.
+  for (const [outcome, next, label, notice] of [
+    ["a connected tunnel", { state: "connected" }, connected, null],
+    ["a cancellation", { state: "off" }, off, null],
+    [
+      "a refusal",
+      {
+        state: "credentials_rejected",
+        failure: { code: "invalid_secret", step: "tunnel" },
+      },
+      rejected,
+      refused,
+    ],
+    [
+      "an expired approval window",
+      {
+        state: "credentials_rejected",
+        failure: { code: "invalid_secret", step: "tunnel" },
+      },
+      rejected,
+      refused,
+    ],
+  ] as const) {
+    test(`OVPN the passive help leaves the DOM when the wait ends with ${outcome} in ${locale}`, async () => {
+      await mount([{ ...existing, state: "awaiting_approval" }], locale);
+      const trigger = helpTrigger(approval);
+      if (!trigger) throw new Error("Passive help missing");
+      // The hint is open when the wait ends: it must not outlive the card.
+      await openHelp(trigger);
+      expect(tooltip()).not.toBeNull();
+      pushVpns([{ ...existing, ...next }]);
+      await click(button(cancel));
+      expect(helpTrigger(approval)).toBeNull();
+      expect(tooltip()).toBeNull();
+      expect(document.body.textContent).not.toContain(approval);
+      expect(document.body.textContent).not.toContain(status);
+      // The switch keeps carrying the state in its accessible name; with a
+      // Notice the card shows no status line, so that name is the only
+      // place the state label is audible.
+      expect(button(`Example OVPN: ${label}`)).toBeDefined();
+      if (notice) {
+        // The refusal or expiry surfaces as the card's own Notice; the
+        // status line is gone with the wait, the notice carries the state.
+        expect(document.querySelector(".notice")?.textContent).toContain(
+          notice,
+        );
+      } else {
+        expect(document.body.textContent).toContain(label);
+      }
+    });
+  }
+  test(`OVPN closing the card discards the open hint and a reopened card waits neutrally in ${locale}`, async () => {
+    await mount([{ ...existing, state: "awaiting_approval" }], locale);
+    const trigger = helpTrigger(approval);
+    if (!trigger) throw new Error("Passive help missing");
+    await openHelp(trigger);
+    expect(tooltip()).not.toBeNull();
+    await click(button(detailsLabel));
+    // The card unmounts with the panel view: the hint and its open portal
+    // die with it, and the reopened card shows the help closed again.
+    expect(tooltip()).toBeNull();
+    expect(helpTrigger(approval)).toBeNull();
+    await click(button(backLabel));
+    expect(helpTrigger(approval)).not.toBeNull();
+    expect(tooltip()).toBeNull();
+    expect(document.body.textContent).toContain(connecting);
+    expect(document.body.textContent).not.toContain(status);
+    expect(document.body.textContent).not.toContain(approval);
+  });
+  test(`A non-OVPN profile reaching awaiting keeps its label and gets no help in ${locale}`, async () => {
+    await mount(
+      [
+        {
+          ...existing,
+          profile: { ...existing.profile, kind: "ipsec" },
+          state: "awaiting_approval",
+        },
+      ],
+      locale,
+    );
+    expect(document.body.textContent).toContain(status);
+    expect(document.body.textContent).not.toContain(approval);
+    expect(helpTrigger(approval)).toBeNull();
   });
 }
 

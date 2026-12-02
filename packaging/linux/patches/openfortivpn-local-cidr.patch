@@ -1,4 +1,7 @@
-Check the approved Fortinet IPv4 local scope on every inbound IPCP frame.
+Check the approved Fortinet IPv4 local scope on every inbound IPCP
+frame, and after the first accepted ConfAck pin the receive path to
+that confirmed address (exact /32) before the frame is forwarded to
+pppd.
 
 diff --git a/Makefile.am b/Makefile.am
 --- a/Makefile.am
@@ -73,7 +76,26 @@ diff --git a/src/io.c b/src/io.c
  #define printable_char(c) \
  	(c == '\t' || c == '\n' || (c >= ' ' && c <= '~'))
  
-@@ -495,29 +459,22 @@
+@@ -440,6 +404,18 @@
+ 
+ 	log_debug("%s thread\n", __func__);
+ 
++	/*
++	 * vpnt: the local IPCP scope this reader enforces (host byte order).
++	 * It starts as the approved administrative range from the
++	 * configuration and, once vpnt_ipcp_check() accepts the first
++	 * ConfAck with a non-zero local address, narrows to that address's
++	 * exact /32 and stays there until the attempt ends. The variable is
++	 * private to this one execution of the client's receive path: no
++	 * configuration shared with another thread changes, and a new
++	 * process or a new attempt starts again on the approved range.
++	 */
++	struct vpnt_ipcp_local_scope scope = tunnel->config->fortinet_local_cidr;
++
+ 	while (1) {
+ 		struct ppp_packet *packet;
+ 		int ret;
+@@ -495,29 +471,44 @@
  		log_debug("gateway ---> %s (%lu bytes)\n", PPP_DAEMON, packet->len);
  		log_packet("gtw:    ", packet->len, pkt_data(packet));
  
@@ -100,13 +122,35 @@ diff --git a/src/io.c b/src/io.c
 -				log_info("Negotiation complete.\n");
 -				SEM_POST(&sem_if_config);
 +		struct vpnt_ipcp_ack ack;
-+		if (!vpnt_ipcp_check(&tunnel->config->fortinet_local_cidr,
++		if (!vpnt_ipcp_check(&scope,
 +		                    pkt_data(packet), packet->len, &ack)) {
 +			tunnel->vpnt_ipcp_denied = true;
 +			log_error("IPCP rejected by the Fortinet local IPv4 policy.\n");
 +			free(packet);
 +			break;
 +		}
++
++		/*
++		 * vpnt: the first accepted ConfAck pins this reader to its
++		 * local address, before the frame is handed to pppd and
++		 * before the address is announced ready. The same validator
++		 * then refuses every other local proposal of the session, in
++		 * a ConfAck, in a ConfNak or in a legacy CI_ADDRS offer
++		 * alike, so pppd never sees a frame that would move the
++		 * address; a repeated ConfAck of the same address keeps
++		 * passing and pins the same /32 again. The guarantee that the
++		 * first confirmed address is never overwritten is the
++		 * existing sequence: the assignment of tunnel->ipv4.ip_addr
++		 * below runs only while the tunnel is still STATE_CONNECTING,
++		 * if_config() reports readiness only when
++		 * ppp_interface_is_up() matches the interface's own IPv4
++		 * against that address, and only then does the client
++		 * announce the interface name and the state leave
++		 * STATE_CONNECTING; from that point no later frame rewrites
++		 * the address, and until that point the pin lets only the
++		 * same address through, so a re-ack repeats the same value.
++		 */
++		vpnt_ipcp_scope_confirm(&scope, &ack);
 +
 +		if (tunnel->state == STATE_CONNECTING && ack.local) {
 +			tunnel->ipv4.ip_addr.s_addr = htonl(ack.local);
@@ -225,7 +269,7 @@ diff --git a/src/vpnt_ipcp_policy.c b/src/vpnt_ipcp_policy.c
 new file mode 100644
 --- /dev/null
 +++ b/src/vpnt_ipcp_policy.c
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,184 @@
 +#include "vpnt_ipcp_policy.h"
 +
 +#include <arpa/inet.h>
@@ -396,11 +440,25 @@ new file mode 100644
 +
 +	return vpnt_ipcp_check(scope, frame, size, &ack);
 +}
++
++void vpnt_ipcp_scope_confirm(struct vpnt_ipcp_local_scope *scope,
++                            const struct vpnt_ipcp_ack *ack)
++{
++	/*
++	 * Only an accepted ConfAck fills ack->local (a refused frame leaves
++	 * it zero), so this pins on the first confirmed local address of the
++	 * session and on nothing else. A zero prefix is never produced: the
++	 * pin is always the exact /32 of a non-zero address, and it survives
++	 * until the caller's read path ends.
++	 */
++	if (ack->local)
++		*scope = (struct vpnt_ipcp_local_scope){ ack->local, 32 };
++}
 diff --git a/src/vpnt_ipcp_policy.h b/src/vpnt_ipcp_policy.h
 new file mode 100644
 --- /dev/null
 +++ b/src/vpnt_ipcp_policy.h
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,43 @@
 +#ifndef VPNT_IPCP_POLICY_H
 +#define VPNT_IPCP_POLICY_H
 +
@@ -428,5 +486,19 @@ new file mode 100644
 +bool vpnt_ipcp_check(const struct vpnt_ipcp_local_scope *scope,
 +                    const uint8_t *frame, size_t size,
 +                    struct vpnt_ipcp_ack *ack);
++
++/*
++ * Narrow a reader's own copy of the scope to the exact /32 of the first
++ * confirmed local address, after vpnt_ipcp_check() accepted the frame that
++ * carries it in ack->local. Only an accepted ConfAck fills ack->local, so
++ * this pins on the first confirmed address and on nothing else; pinning
++ * again with the same address is the identity. From then on the same
++ * validator refuses any other local offer of the session — ConfAck, ConfNak
++ * or a legacy CI_ADDRS address alike — while the pinned address keeps
++ * passing. The caller keeps the result in its own copy; the configuration
++ * scope stays the administrative range.
++ */
++void vpnt_ipcp_scope_confirm(struct vpnt_ipcp_local_scope *scope,
++                            const struct vpnt_ipcp_ack *ack);
 +
 +#endif

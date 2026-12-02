@@ -12,7 +12,7 @@ use crate::{
     model::{OvpnSettings, OvpnTls, Profile, VpnKind},
     netd::{
         client::{Client, ClientError, SOCKET_PATH},
-        protocol::{Config, Dns, ErrorCode as NetCode, Route, TunName},
+        protocol::{Config, Dns, ErrorCode as NetCode, Route, TunName, supported_transport},
     },
     session::ConnectionState,
     storage::ProfileStore,
@@ -419,6 +419,11 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                 servers: net.dns_servers,
                 domains,
             },
+            // The observed server endpoint from this UP. It describes the
+            // connection and carries no ownership; an observation that is
+            // not a usable unicast IPv4 is ignored and the single-tunnel
+            // configuration stands as before.
+            transport: net.server.filter(|address| supported_transport(*address)),
         };
         Self::apply_config(&mut self.network, &config)?;
         self.last_config = Some(config);
@@ -453,6 +458,10 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                 servers: Vec::new(),
                 domains: Vec::new(),
             },
+            // The observed endpoint survives the withdrawal: routes and DNS
+            // are what the withdrawal removes, the transport observation is
+            // what follow-on checks protect with.
+            transport: config.transport,
         };
         Self::apply_config(&mut self.network, &withdrawn).map_err(|_| Failure::at(Step::Routes))?;
         self.config_withdrawn = true;

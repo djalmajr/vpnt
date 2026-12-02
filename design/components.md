@@ -24,6 +24,25 @@ Cancelar, antes do rótulo, e há um único spinner por cartão.
 Cancelar é um botão real com foco próprio, menu-hover, raio de controle e
 recuo horizontal space-xs.
 
+Na espera de aprovação OpenVPN (correção VPT-58, 2026-12-01), a orientação não
+antecede a evidência: sem confirmação de entrega de uma solicitação ao celular,
+o estado `awaiting_approval` não reescreve o cartão. A linha de status mantém o
+texto `state.connecting` e o interruptor conserva esse nome acessível, com
+Cancelar e o spinner desde o primeiro instante, sem timer: por mais que a
+assinatura PKCS#11 demore, o texto de aprovação nunca aparece por conta própria
+e a espera é neutra do começo ao fim. O apoio é o `Help` compartilhado, ao lado
+do rótulo na linha de status: a dica abre por ponteiro ou foco, fecha com
+Escape e usa o texto traduzido `ovpnApprovalHint` como nome acessível, sem
+`title`, sem controle novo e sem token visual novo. A mera espera jamais abre a
+dica nem injeta a ordem de aprovar na linha de status. Espera, cancelamento,
+saída e objeto de perfil seguem o snapshot: ao terminar a espera (conclusão,
+cancelamento, recusa ou expiração) ou ao desmontar o cartão, uma dica aberta sai
+do DOM junto, e uma espera nova não herda dica aberta. O estado autoritativo, as
+ações, os estilos e os prazos de autenticação seguem o snapshot. A neutralização
+é específica do OpenVPN: outro protocolo que chegue a esse estado mantém o
+rótulo `state.awaiting_approval` e não recebe a ajuda, e o estado atual dos
+demais protocolos segue o contrato existente.
+
 A seção Segredos do perfil conserva uma linha de status por segredo e usa
 um único botão no cabeçalho: Trocar quando algum segredo aplicável existe,
 Informar quando nenhum existe. O mesmo diálogo atende IPsec (PSK e senha) e

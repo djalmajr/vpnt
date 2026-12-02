@@ -1,3 +1,4 @@
+import menuCatalogs from "./locales/menus.json";
 import nativeCatalogs from "./locales/native.json";
 
 export type Locale = "pt-BR" | "en-US";
@@ -117,7 +118,8 @@ const en = {
   ovpnTlsPkcs1: "PKCS#1 only",
   ovpnTlsAny: "Any supported signature",
   ovpnTlsHint: "TLS 1.3 with RSA-PSS does not work with some cloud tokens.",
-  ovpnApprovalHint: "Approve the request in your certificate app",
+  ovpnApprovalHint:
+    "If your certificate app asks for approval, confirm it there.",
   ovpnRejected: "Certificate authentication was rejected.",
   "state.awaiting_approval": "Waiting for approval",
   programsHint: "The VPN component includes the required clients.",
@@ -171,7 +173,13 @@ const en = {
   viewLog: "View log",
   disconnectAll: "Disconnect all",
   testNow: "Test now",
-  quit: "Quit",
+  quit: menuCatalogs["en-US"].quit,
+  quitConfirmOne: "1 VPN will be disconnected.",
+  quitConfirmMany: "{count} VPNs will be disconnected.",
+  disconnectAndQuit: "Disconnect and quit",
+  quitWaiting: "Waiting for disconnection",
+  quitError: "Could not confirm the disconnection. VPN Tray remains open.",
+  quitErrorClose: "Close notice",
   emptyTitle: "No VPNs configured",
   emptyHint: "Add an IPsec IKEv2 or Fortinet SSL VPN to connect here.",
   helperBanner:
@@ -233,8 +241,7 @@ const en = {
   addressDeniedHint:
     "The gateway assigned an address outside the approved range. Verify the new local range and approve the policy again.",
   leaseHint:
-    "Another tunnel holds the reservation. Linux supports one tunnel at a time.",
-  leaseConnectedHint: "{name} is connected. Disconnect it before trying again.",
+    "Another VPN is using or updating reserved network resources. Check the active connections and try again.",
   routeConflictHint:
     "A VPN route or DNS server conflicts with a local network. Check the routes for the VPN, LAN, Wi-Fi or containers.",
   "step.profile": "profile",
@@ -388,7 +395,8 @@ const pt: Record<MessageKey, string> = {
   ovpnTlsPkcs1: "Só PKCS#1",
   ovpnTlsAny: "Qualquer assinatura compatível",
   ovpnTlsHint: "TLS 1.3 com RSA-PSS não funciona com alguns tokens em nuvem.",
-  ovpnApprovalHint: "Aprove o acesso no app do seu certificado",
+  ovpnApprovalHint:
+    "Se o app do seu certificado pedir aprovação, confirme por lá.",
   ovpnRejected: "A autenticação por certificado foi recusada.",
   "state.awaiting_approval": "Aguardando aprovação",
   programsHint: "O componente de VPN inclui os clientes necessários.",
@@ -442,7 +450,14 @@ const pt: Record<MessageKey, string> = {
   viewLog: "Ver log",
   disconnectAll: "Desligar tudo",
   testNow: "Testar agora",
-  quit: "Sair",
+  quit: menuCatalogs["pt-BR"].quit,
+  quitConfirmOne: "1 VPN será desconectada.",
+  quitConfirmMany: "{count} VPNs serão desconectadas.",
+  disconnectAndQuit: "Desconectar e sair",
+  quitWaiting: "Aguardando a desconexão",
+  quitError:
+    "Não foi possível confirmar a desconexão. O VPN Tray continua aberto.",
+  quitErrorClose: "Fechar aviso",
   emptyTitle: "Nenhuma VPN cadastrada",
   emptyHint:
     "Cadastre uma VPN IPsec IKEv2 ou SSL VPN Fortinet para ligar por aqui.",
@@ -505,9 +520,7 @@ const pt: Record<MessageKey, string> = {
   addressDeniedHint:
     "O gateway atribuiu um endereço fora da faixa aprovada. Confira a nova faixa local e aprove a política novamente.",
   leaseHint:
-    "Outro túnel já ocupa a reserva. O Linux permite um túnel por vez.",
-  leaseConnectedHint:
-    "A VPN {name} está ligada. Desconecte-a antes de tentar novamente.",
+    "Outra VPN está usando ou atualizando recursos de rede reservados. Confira as conexões ativas e tente novamente.",
   routeConflictHint:
     "Uma rota ou um servidor DNS da VPN conflita com uma rede local. Confira as rotas da VPN, da LAN, do Wi-Fi ou de contêineres.",
   "step.profile": "perfil",

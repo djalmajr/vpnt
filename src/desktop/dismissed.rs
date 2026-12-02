@@ -88,7 +88,9 @@ pub(crate) fn prune(entries: &mut HashMap<String, Dismissed>, snapshot: &Snapsho
     });
 }
 
-#[cfg(test)]
+// The macOS selector fixtures; the contract itself is shared with Linux,
+// which exercises it through its own reading (desktop_linux::tests).
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::desktop::icon::{Icon, icon_for};

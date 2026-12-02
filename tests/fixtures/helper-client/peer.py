@@ -4,7 +4,9 @@ s = socket.socket(fileno=0)
 assert s.type == socket.SOCK_STREAM and s.getsockname() == "" and s.getpeername() == ""
 assert os.environ.get("VPNT_MUST_NOT_REACH_HELPER") is None
 assert os.getcwd() == "/" and os.environ["LANG"] == "C"
-mode, marker = sys.argv[1:]
+mode, marker, peer_version = sys.argv[1:]
+# peer_version is the version compiled into the Rust test caller, passed by the
+# harness because the helper client worker scrubs the child environment.
 f = s.makefile("rb",buffering=0)
 def send(value):
     s.sendall(json.dumps(value).encode() + b"\n")
@@ -65,7 +67,7 @@ while True:
                     current=states.get(p["id"],dict(generation=0))
                     states[p["id"]]=dict(id=p["id"],generation=current["generation"]+1,state="off",failures=0)
             profiles=new_profiles
-        snapshot=dict(type="snapshot",id=request["id"],protocol_version=999 if mode=="protocol" else (2 if mode=="old" else 3),version="old" if mode=="version" else "0.1.0",profiles=profiles,connections=[dict(id=p["id"],generation=0,state="connected",failures=0) if mode=="unearned" else states.get(p["id"],dict(id=p["id"],generation=0,state="off",failures=0)) for p in profiles])
+        snapshot=dict(type="snapshot",id=request["id"],protocol_version=999 if mode=="protocol" else (2 if mode=="old" else 3),version="old" if mode=="version" else ("0.1.0" if mode in ["old","protocol"] else peer_version),profiles=profiles,connections=[dict(id=p["id"],generation=0,state="connected",failures=0) if mode=="unearned" else states.get(p["id"],dict(id=p["id"],generation=0,state="off",failures=0)) for p in profiles])
         if mode!="build-missing":snapshot["build"]=("b" if mode=="build-different" else "a")*64
         send(snapshot)
     elif command["type"]=="diagnostics":

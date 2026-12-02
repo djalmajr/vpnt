@@ -141,10 +141,8 @@ sed -i "s|/usr/sbin/pppd|$T/fake-pppd|g" "$BUILD/Makefile"
 # VPT-38 B: instrument the fixture build copy only, never the prepared tree.
 # The client reports a ready interface synthetically and marks the real STATE_UP
 # transition right after the assignment, with a local, address-free file in
-# VPNT_FAKE_PPPD_DIR — but only when the case's environment opts in (the two
-# state-up cases). With no opt-in, the previous real interface-read behavior
-# applies, so the 17 existing cases behave exactly as before. Kept out of the
-# production sources and out of any release artifact.
+# VPNT_FAKE_PPPD_DIR when the STATE_UP case opts in. The other cases retain
+# the real interface read. This instrumentation belongs to the fixture build.
 python3 -I - "$BUILD" <<'PY'
 import sys
 build = sys.argv[1]
