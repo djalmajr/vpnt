@@ -54,27 +54,7 @@ impl Payload {
         if expected != manifest.files.keys().cloned().collect() {
             return Err(Error::InvalidManifest);
         }
-        let mut dirs = BTreeSet::new();
-        for name in &expected {
-            for parent in Path::new(name)
-                .ancestors()
-                .skip(1)
-                .filter(|p| !p.as_os_str().is_empty())
-            {
-                dirs.insert(parent.to_str().ok_or(Error::InvalidManifest)?.to_owned());
-            }
-        }
-        let (actual, actual_dirs) = files::inventory(root, owner)?;
-        let mut all = expected.clone();
-        all.insert("payload.json".into());
-        if actual != all || actual_dirs != dirs {
-            return Err(Error::Integrity);
-        }
-        for (name, expected) in &manifest.files {
-            if hash(&files::read(&root.join(name), owner, 64 * 1024 * 1024)?) != *expected {
-                return Err(Error::Integrity);
-            }
-        }
+        verify_manifest(root, owner, &manifest)?;
         for name in ADAPTERS {
             Runtime::inspect_adapter(&root.join("adapters").join(name), owner)
                 .map_err(|_| Error::Incompatible)?;
@@ -136,6 +116,67 @@ impl Payload {
         self.revalidate()?;
         Ok(data)
     }
+}
+
+/// Prove that the tree on disk is exactly the inventory one manifest
+/// declares: the declared files, the manifest itself, the ancestor directories
+/// those paths need and nothing else, each declared file readable through the
+/// owner-checked, link-free reader with its declared digest. A missing,
+/// tampered or foreign entry fails the proof; this is the staging contract
+/// `inspect` enforces, reusable for builds whose app version is not the
+/// running crate's.
+fn verify_manifest(root: &Path, owner: u32, manifest: &Manifest) -> Result<(), Error> {
+    let expected: BTreeSet<String> = manifest.files.keys().cloned().collect();
+    let mut dirs = BTreeSet::new();
+    for name in &expected {
+        for parent in Path::new(name)
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            dirs.insert(parent.to_str().ok_or(Error::InvalidManifest)?.to_owned());
+        }
+    }
+    let (actual, actual_dirs) = files::inventory(root, owner)?;
+    let mut all = expected;
+    all.insert("payload.json".into());
+    if actual != all || actual_dirs != dirs {
+        return Err(Error::Integrity);
+    }
+    for (name, expected) in &manifest.files {
+        if hash(&files::read(&root.join(name), owner, 64 * 1024 * 1024)?) != *expected {
+            return Err(Error::Integrity);
+        }
+    }
+    Ok(())
+}
+/// Prove a staged build is complete, for the post-transaction staging sweep
+/// that may retire it. Unlike `inspect`, no app-version, runtime or policy
+/// admission is required: a retired build may predate the running crate. The
+/// proof is the staging contract itself: a trusted private directory named by
+/// the sha256 of its own `payload.json`, a format-1 manifest whose digests are
+/// well-formed, and the exact declared inventory on disk (no missing, no
+/// foreign entries, no tampered digests). Returns the declared app version so
+/// the caller keeps its own syntactic admission; the digest of the manifest
+/// bytes binding the directory name is checked here because a directory can
+/// always be renamed behind a sweep between listing and proving.
+#[cfg(target_os = "macos")]
+pub(crate) fn staged_complete(
+    root: &Path,
+    owner: u32,
+    expected_hash: &str,
+) -> Result<String, Error> {
+    files::directory(root, owner, false)?;
+    let bytes = files::read(&root.join("payload.json"), owner, 65_536)?;
+    if hash(&bytes) != expected_hash {
+        return Err(Error::Integrity);
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidManifest)?;
+    if manifest.format != 1 || manifest.files.values().any(|h| !valid_hash(h)) {
+        return Err(Error::InvalidManifest);
+    }
+    verify_manifest(root, owner, &manifest)?;
+    Ok(manifest.app_version)
 }
 
 fn hash(bytes: &[u8]) -> String {

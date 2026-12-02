@@ -976,7 +976,7 @@ payload de 17 arquivos, vínculo de hashes e licenças. O runtime local requer
 macOS 26.0. As 59 mutações de instalação passaram num checkpoint anterior; não
 foram repetidas localmente após as novas arestas opcionais de dependências
 nativas e não são apresentadas como campanha fresca desse grafo Cargo. As
-campanhas atuais de engine (33 mutantes) e rotas (67), no início deste
+campanhas atuais de engine (43 mutantes) e rotas (67), no início deste
 checkpoint, são recibos separados e não se somam a essa contagem.
 
 [PASS, instalação e admissão nativas] O Installer real concluiu a instalação

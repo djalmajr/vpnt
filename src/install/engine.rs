@@ -2,6 +2,7 @@ use super::{Error, payload, policy, valid_hash};
 use payload::Payload;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::Path,
 };
 mod checks;
@@ -52,7 +53,22 @@ impl Executor {
         }
         let plan = plan::Plan::activate(&self.tree, old.as_ref(), payload)?;
         self.tree.user(payload.summary().uid)?;
-        self.apply(plan)
+        let mut outcome = self.apply(plan)?;
+        // Only a settled transaction retires staging copies. The sweep runs
+        // under the same lock, keeps the directory named by the confirmed
+        // receipt build (the payload this activation runs from), and retires
+        // exactly the build named by the previous verified receipt — by
+        // causality, even when the two builds share one app version; age alone
+        // never retires, because an older complete copy that no receipt names
+        // may belong to a concurrent PackageKit transaction still uploading
+        // it. Obsolescence is then proved per entry against its own manifest.
+        let retired = old
+            .as_ref()
+            .filter(|receipt| receipt.build != payload.summary().id)
+            .map(|receipt| receipt.build.as_str());
+        outcome.cleanup_pending |=
+            cleanup_obsolete_staging(&self.tree, Some(&payload.summary().id), retired);
+        Ok(outcome)
     }
     fn remove(&mut self, uid: u32) -> Result<Outcome, Error> {
         policy::account(uid)?;
@@ -63,7 +79,21 @@ impl Executor {
         let old = Receipt::load(&self.tree)?.ok_or(Error::Conflict)?;
         old.verify(&self.tree)?;
         let plan = plan::Plan::remove(&self.tree, &old, uid)?;
-        self.apply(plan)
+        let mut outcome = self.apply(plan)?;
+        // The sweep runs once, under the same lock, and only after the
+        // transaction is confirmed: the JSON Outcome reports zero users. The
+        // version comes from `old`, which was loaded and verified above.
+        if outcome.users.is_empty() {
+            outcome.cleanup_pending |= cleanup_empty_runtime(&self.tree, old.app_version.as_str());
+            // Teardown retires the receipt's own build by the same causal
+            // rule: the removal channel is only served by the installed
+            // executable, which remove_inherited proved from its own path
+            // before this executor ran, so no staged payload serves the
+            // execution. Copies no receipt names still stand.
+            outcome.cleanup_pending |=
+                cleanup_obsolete_staging(&self.tree, None, Some(old.build.as_str()));
+        }
+        Ok(outcome)
     }
     fn apply(&mut self, plan: plan::Plan) -> Result<Outcome, Error> {
         let policy_paths = plan
@@ -157,6 +187,213 @@ fn rank(key: &str) -> u8 {
     } else {
         0
     }
+}
+/// Sweep the empty, provably-owned runtime branches of one channel and one
+/// version after a settled removal. The channel root and the version dir are
+/// validated before any access inside the runtime. `lib` is never entered, not
+/// even for inspection, until it is proved a normal directory. `rmdir` is the
+/// atomic proof of emptiness: occupied dirs are preserved on `DirectoryNotEmpty`,
+/// missing dirs are idempotent on `NotFound`, and everything else records a
+/// sweep pendência without blocking the remaining valid branches. Only empty
+/// directories with validated ancestors are removed, bottom-up, each accepted
+/// removal followed by a sync of the parent.
+fn cleanup_empty_runtime(tree: &Tree, version: &str) -> bool {
+    let root = tree.tools.join(crate::identifiers::RUNTIME);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+    if payload::files::directory(&root, tree.owner, false).is_err() {
+        return true;
+    }
+    let mut pending = false;
+    let version_dir = root.join(version);
+    match fs::symlink_metadata(&version_dir) {
+        Ok(_) => {
+            if payload::files::directory(&version_dir, tree.owner, false).is_err() {
+                pending = true;
+            } else {
+                // `lib` is the only branch entered after an extra probe: it is
+                // proved a valid directory before `lib/ossl-modules` is touched.
+                let lib = version_dir.join("lib");
+                match fs::symlink_metadata(&lib) {
+                    Ok(_) => {
+                        if payload::files::directory(&lib, tree.owner, false).is_err() {
+                            pending = true;
+                        } else {
+                            attempt_empty_runtime_branch(
+                                tree,
+                                &lib.join("ossl-modules"),
+                                &mut pending,
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        pending = true;
+                    }
+                }
+                attempt_empty_runtime_branch(tree, &version_dir.join("bin"), &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir.join("certs"), &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir.join("licenses"), &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir.join("run"), &mut pending);
+                attempt_empty_runtime_branch(tree, &lib, &mut pending);
+                attempt_empty_runtime_branch(tree, &version_dir, &mut pending);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            pending = true;
+        }
+    }
+    // The channel root only leaves once every version-known branch is gone;
+    // rmdir keeps empty parents and preserves anything occupied, including
+    // branches of other versions or other channels.
+    attempt_empty_runtime_branch(tree, &root, &mut pending);
+    pending
+}
+fn attempt_empty_runtime_branch(tree: &Tree, candidate: &std::path::Path, pending: &mut bool) {
+    match fs::symlink_metadata(candidate) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            *pending = true;
+            return;
+        }
+    }
+    if payload::files::directory(candidate, tree.owner, false).is_err() {
+        *pending = true;
+        return;
+    }
+    match fs::remove_dir(candidate) {
+        Ok(()) => {
+            if tree.sync(candidate.parent().unwrap()).is_err() {
+                *pending = true;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            *pending = true;
+        }
+    }
+}
+/// Sweep the provably-retired per-build staging copies of this channel after a
+/// settled transaction. The root is derived from the approved installer tree,
+/// so a fixture never reaches another channel's sibling path. Obsolescence is
+/// causal: only `retired_build` — the build a verified receipt named before
+/// this transaction — is ever a candidate, even when both builds share one app
+/// version; age alone never retires, because a complete older copy that no
+/// receipt identifies may belong to a concurrent PackageKit transaction still
+/// uploading it. Being named is not enough: the entry is removed only after
+/// `payload::staged_complete` proves the full staging contract on disk — the
+/// directory is a trusted chain named by the sha256 of its own `payload.json`,
+/// the manifest is format 1 with a `version_ok` app version, and the tree
+/// holds exactly the declared inventory (no missing files, no foreign entries,
+/// no tampered digests, no links, bounded and owner-trusted) through
+/// `payload::staged_complete`. A manifest that arrived before its files, a
+/// tampered payload, a foreign entry or an unsafe directory therefore survives
+/// even when its build was just retired: the manifest's own valid hash says
+/// nothing about the declared files.
+/// `keep_build` (the payload an active activation runs from) is preserved
+/// first; on last-user removal it is `None`, because `remove_inherited` proved
+/// the caller is the installed executable before the executor ran, and that
+/// site also retires an emptied staging root with plain `rmdir`. Foreign or
+/// non-hash names, links and unfinished payloads from any transaction stay in
+/// place. Missing paths are idempotent, `remove_dir_all` is confined to the
+/// proven inventory, each accepted sweep syncs the staging root, and any
+/// failure after the proof records a sweep pendência without blocking the
+/// remaining candidates.
+fn cleanup_obsolete_staging(
+    tree: &Tree,
+    keep_build: Option<&str>,
+    retired_build: Option<&str>,
+) -> bool {
+    let root = tree.tools.join(
+        Path::new(crate::helper::paths::STAGING)
+            .file_name()
+            .expect("the compiled staging path has a file name"),
+    );
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    }
+    if payload::files::directory(&root, tree.owner, false).is_err() {
+        return true;
+    }
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(_) => return true,
+    };
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if let Ok(name) = entry.file_name().into_string() {
+                    names.insert(name);
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    let mut pending = false;
+    for name in names {
+        if !valid_hash(&name) {
+            continue;
+        }
+        let candidate = root.join(&name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                pending = true;
+                continue;
+            }
+        }
+        let preserved = Some(name.as_str()) == keep_build || Some(name.as_str()) != retired_build;
+        if preserved {
+            continue;
+        }
+        let app_version = match payload::staged_complete(&candidate, tree.owner, &name) {
+            Ok(app_version) => app_version,
+            Err(_) => continue,
+        };
+        if !tree::version_ok(&app_version) {
+            continue;
+        }
+        match fs::remove_dir_all(&candidate) {
+            Ok(()) => {
+                if tree.sync(&root).is_err() {
+                    pending = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                pending = true;
+            }
+        }
+    }
+    // The last removal (the one site with no active staged payload) also
+    // retires the staging root once nothing else lives in it. Plain `rmdir`
+    // proves emptiness: an unknown or unfinished payload keeps the directory
+    // standing, exactly like the entry loop above.
+    if keep_build.is_none() {
+        match fs::remove_dir(&root) {
+            Ok(()) => {
+                if tree.sync(&tree.tools).is_err() {
+                    pending = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                pending = true;
+            }
+        }
+    }
+    pending
 }
 fn outcome(receipt: &Receipt, cleanup_pending: bool) -> Outcome {
     Outcome {
