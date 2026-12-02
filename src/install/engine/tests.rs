@@ -810,3 +810,159 @@ fn empty_lib_ossl_modules_and_run_branches_are_removed_after_the_last_removal() 
         "the version dir is removed once its branches are empty"
     );
 }
+
+/// The cross-version shape of the field proof (0.1.0 -> 0.3.0, told without
+/// hardcoding the running crate): a prior receipt validly names an older app
+/// version, the update replaces every file that lived under it, and only the
+/// sweep of the receipt-named version may retire what remains.
+#[test]
+fn upgrade_and_removal_clear_the_receipt_owned_old_runtime_directories() {
+    let mut f = Fixture::new();
+    let current = env!("CARGO_PKG_VERSION").to_owned();
+    let legacy = "0.0.1";
+    assert_ne!(
+        legacy, current,
+        "the fixture needs a version older than the running crate"
+    );
+    f.activate().unwrap();
+
+    let tree = &f.executor.tree;
+    let runtime = |version: &str| {
+        tree.resolve(&format!("runtime/{version}/manifest.json"))
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    };
+    let current_runtime = runtime(&current);
+    let legacy_runtime = runtime(legacy);
+    fs::rename(&current_runtime, &legacy_runtime).unwrap();
+    // A version no receipt names: the sweep is driven by the verified
+    // receipt, never by an enumeration of the versions it finds.
+    let unclaimed = runtime("9.9.9");
+    fs::create_dir_all(unclaimed.join("bin")).unwrap();
+    fs::write(unclaimed.join("bin/stray"), b"foreign fixture content").unwrap();
+    let lock = tree.state.join(".controller.lock");
+    let lock_inode = fs::metadata(&lock).unwrap().ino();
+    let runtime_root = tree.tools.join(crate::identifiers::RUNTIME);
+
+    let staging = prepare_staging(tree);
+    let mut legacy_manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.source.root.join("payload.json")).unwrap()).unwrap();
+    legacy_manifest["appVersion"] = legacy.into();
+    let legacy_manifest = serde_json::to_vec(&legacy_manifest).unwrap();
+    let legacy_stage = stage_copy(&staging, &f.source.root, &legacy_manifest);
+    assert_eq!(
+        legacy_stage.file_name().unwrap(),
+        image::hash(&legacy_manifest).as_str()
+    );
+
+    // The earlier receipt: same users and stamps, files re-based under the
+    // legacy version, build named by the legacy staged manifest. Admission is
+    // proved before any transaction touches it.
+    let mut receipt = Receipt::load(tree).unwrap().unwrap();
+    receipt.app_version = legacy.into();
+    receipt.build = image::hash(&legacy_manifest);
+    let prefix = format!("runtime/{current}/");
+    receipt.files = receipt
+        .files
+        .into_iter()
+        .map(|(key, stamp)| {
+            let key = key
+                .strip_prefix(&prefix)
+                .map_or(key.clone(), |name| format!("runtime/{legacy}/{name}"));
+            (key, stamp)
+        })
+        .collect();
+    fs::write(
+        tree.resolve("receipt").unwrap(),
+        receipt.image().unwrap().bytes,
+    )
+    .unwrap();
+    Receipt::load(tree).unwrap().unwrap().verify(tree).unwrap();
+
+    // A failed/rolled-back activation must not sweep the old runtime: the
+    // rollback leaves the receipt-owned files installed, so there is nothing
+    // of ours to retire and no successful cleanup to report.
+    f.executor.fault = Some(Fault {
+        remaining: 0,
+        crash: false,
+    });
+    assert_eq!(f.activate().unwrap_err(), Error::Io);
+    assert!(
+        legacy_runtime.join("bin/charon").exists(),
+        "a rolled-back activation leaves the still-installed old runtime alone"
+    );
+    assert!(
+        legacy_stage.exists(),
+        "a failed activation retires nothing it would sweep on success"
+    );
+    f.executor.fault = None;
+
+    // The settled cross-version activation retires the empty legacy branches
+    // immediately, keeps the active runtime, and reports no pendência.
+    let updated = f.activate().unwrap();
+    assert!(
+        !updated.cleanup_pending,
+        "the cross-version sweep completes without a pendência"
+    );
+    assert!(
+        !legacy_stage.exists(),
+        "the staged build the prior receipt named is retired"
+    );
+    assert!(
+        current_runtime.join("bin/charon").is_file(),
+        "the active runtime serves the update"
+    );
+    assert!(
+        !legacy_runtime.join("bin/charon").exists(),
+        "receipt-owned old files are replaced"
+    );
+    assert!(
+        !legacy_runtime.exists(),
+        "the empty old runtime dir is retired right after the update"
+    );
+    assert!(
+        unclaimed.join("bin/stray").exists(),
+        "a version no receipt names is never swept"
+    );
+
+    // A same-version repeated activation preserves the active runtime: after
+    // the commit the receipt names the active version, and the guard refuses
+    // to sweep it even though a sweep would find it non-empty.
+    let repeated = f.activate().unwrap();
+    assert!(!repeated.cleanup_pending);
+    assert!(
+        current_runtime.join("bin/charon").is_file(),
+        "a same-version activation never sweeps the active runtime"
+    );
+
+    // The final removal leaves no empty runtime from either transaction; the
+    // unclaimed foreign version and the lock inode stand.
+    let removed = f.executor.remove(601).unwrap();
+    assert!(
+        !removed.cleanup_pending,
+        "the final sweep completes without a pendência"
+    );
+    assert!(
+        !current_runtime.exists(),
+        "the active runtime retires with the last user"
+    );
+    assert!(
+        !legacy_runtime.exists(),
+        "retired old runtime directory remains after final removal"
+    );
+    assert!(
+        unclaimed.join("bin/stray").exists(),
+        "the foreign version survives the final removal"
+    );
+    assert!(
+        runtime_root.exists(),
+        "the channel root stands while the unclaimed version does"
+    );
+    assert_eq!(
+        fs::metadata(&lock).unwrap().ino(),
+        lock_inode,
+        "the controller lock inode is untouched"
+    );
+}

@@ -68,6 +68,24 @@ impl Executor {
             .map(|receipt| receipt.build.as_str());
         outcome.cleanup_pending |=
             cleanup_obsolete_staging(&self.tree, Some(&payload.summary().id), retired);
+        // The same settled transaction retires the empty runtime branches of
+        // the prior app version the verified receipt named: the update just
+        // replaced every receipt-owned file that lived under it, so a leftover
+        // empty dir there is residue of this very transaction. The argument is
+        // only ever that verified version — never an enumeration of guesses —
+        // and only when it differs from the version just installed, so a
+        // same-version or repeated activation never sweeps the active runtime.
+        // cleanup_empty_runtime re-validates every ancestor, enters `lib` only
+        // after proving it a directory, and lets the atomic `rmdir` prove
+        // emptiness, so foreign content, links and versions no receipt names
+        // stand, and a swept branch that resists records a pendência instead
+        // of claiming a cleanup that did not happen.
+        if let Some(prior) = old
+            .as_ref()
+            .filter(|receipt| receipt.app_version != payload.summary().app_version)
+        {
+            outcome.cleanup_pending |= cleanup_empty_runtime(&self.tree, &prior.app_version);
+        }
         Ok(outcome)
     }
     fn remove(&mut self, uid: u32) -> Result<Outcome, Error> {
