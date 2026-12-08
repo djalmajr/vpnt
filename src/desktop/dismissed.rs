@@ -143,6 +143,8 @@ mod tests {
             component_operation: None,
             preferences: Preferences::default(),
             vpns,
+            ovpn_route_diagnostics_available: None,
+            ovpn_route_diagnostic: None,
         }
     }
 

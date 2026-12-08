@@ -425,11 +425,11 @@ fn run_with_exit<F: Factory>(
                             request.id = crate::helper::protocol::CLEANUP_ACK_SNAPSHOT_ID.into();
                         }
                         #[cfg(target_os = "linux")]
-                        if matches!(request.command, Command::Snapshot {})
+                        let route_evidence_probe = matches!(request.command, Command::Snapshot {})
                             && request.id
-                                == crate::helper::protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID
-                        {
-                            route_evidence_capable = true;
+                                == crate::helper::protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID;
+                        #[cfg(target_os = "linux")]
+                        if route_evidence_probe {
                             request.id =
                                 crate::helper::protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID.into();
                         }
@@ -461,6 +461,10 @@ fn run_with_exit<F: Factory>(
                             // both sides, so only a successful ack enables it.
                             if note_probe {
                                 failure_capable = true;
+                            }
+                            #[cfg(target_os = "linux")]
+                            if route_evidence_probe {
+                                route_evidence_capable = true;
                             }
                             dispatch(
                                 request,

@@ -120,6 +120,8 @@ impl App {
                     log: connection.log.clone(),
                 })
                 .collect(),
+            ovpn_route_diagnostics_available: None,
+            ovpn_route_diagnostic: None,
         }
     }
 
@@ -283,6 +285,10 @@ impl App {
             Command::InspectOvpn { .. } | Command::ListCertificates { .. } => {
                 return Err("unsupported");
             }
+            // The route check reads a live Linux helper attempt; the demo has
+            // no such observation, so it refuses the command without effects.
+            #[cfg(target_os = "linux")]
+            Command::InspectOvpnRoute { .. } => return Err("unsupported"),
             // The actor intercepts the typed contract before dispatch; the
             // bridge must never route it here. The arm keeps the enum's
             // exhaustiveness honest.
@@ -610,6 +616,29 @@ mod explicit_intent_tests {
             app.snapshot_at(now + Duration::from_secs(3)).vpns[0].state,
             ConnectionState::Off
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn demo_refuses_route_inspection_without_effects() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        let before = serde_json::to_value(app.snapshot_at(now)).unwrap();
+        assert_eq!(
+            app.dispatch_at(
+                Command::InspectOvpnRoute {
+                    id: "cluster".into(),
+                    destination: "192.0.2.1".into(),
+                },
+                now,
+            )
+            .err(),
+            Some("unsupported")
+        );
+        let after = serde_json::to_value(app.snapshot_at(now)).unwrap();
+        assert_eq!(before, after);
+        assert!(after.get("ovpnRouteDiagnosticsAvailable").is_none());
+        assert!(after.get("ovpnRouteDiagnostic").is_none());
     }
 
     #[test]

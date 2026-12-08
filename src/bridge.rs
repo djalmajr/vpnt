@@ -50,6 +50,14 @@ pub enum Command {
     InspectOvpn {
         content: String,
     },
+    /// Explicit, on-demand route check for one OpenVPN profile: the broker
+    /// validates the IPv4 unicast destination and answers through the
+    /// snapshot. Linux-only, like the runtime observation it reads.
+    #[cfg(target_os = "linux")]
+    InspectOvpnRoute {
+        id: String,
+        destination: String,
+    },
     ListCertificates {
         module: String,
     },
@@ -282,6 +290,31 @@ mod explicit_intent_tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parser_accepts_the_ovpn_route_intent_and_rejects_extra_fields() {
+        let request = parse_request(
+            r#"{"id":"request-1","command":{"type":"inspect_ovpn_route","id":"one","destination":"192.0.2.1"}}"#,
+        )
+        .unwrap();
+        let Command::InspectOvpnRoute { id, destination } = request.command else {
+            panic!("wrong typed command");
+        };
+        assert_eq!(id, "one");
+        assert_eq!(destination, "192.0.2.1");
+        // The broker validates the id and the IPv4; the shape stays exact.
+        for command in [
+            r#"{"type":"inspect_ovpn_route","id":"one"}"#,
+            r#"{"type":"inspect_ovpn_route","destination":"192.0.2.1"}"#,
+            r#"{"type":"inspect_ovpn_route","id":"one","destination":"192.0.2.1","generation":3}"#,
+        ] {
+            assert!(
+                parse_request(&format!(r#"{{"id":"request-1","command":{command}}}"#)).is_err(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

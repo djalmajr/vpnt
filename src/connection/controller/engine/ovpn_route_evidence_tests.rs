@@ -41,6 +41,8 @@ struct EvidenceSpec {
 struct EvidenceKernel {
     specs: BTreeMap<(String, u64), EvidenceSpec>,
     started: BTreeSet<(String, u64)>,
+    /// The metadata refresh behind a snapshot request fails while this is set.
+    fail_profiles: bool,
 }
 
 /// The OpenVPN credentials are empty on both secrets, which the shared
@@ -50,6 +52,12 @@ impl Factory for EvidenceFactory {
     type Attempt = EvidenceAttempt;
     fn supports(&self, kind: VpnKind) -> bool {
         matches!(kind, VpnKind::Ovpn | VpnKind::Ssl)
+    }
+    fn profiles(&self) -> Result<Option<Vec<Profile>>, ErrorCode> {
+        if self.0.lock().unwrap().fail_profiles {
+            return Err(ErrorCode::Unavailable);
+        }
+        Ok(None)
     }
     fn create(
         &self,
@@ -719,4 +727,49 @@ fn ovpn_route_evidence_reports_not_observed_before_an_up() {
     assert_eq!(interface.as_deref(), None);
     assert_eq!(*coverage, RouteCoverage::NotObserved);
     assert_eq!(*configuration, RouteConfiguration::NotAttempted);
+}
+
+#[test]
+fn a_refused_refresh_never_arms_the_route_evidence() {
+    let kernel = Arc::new(Mutex::new(EvidenceKernel::default()));
+    kernel.lock().unwrap().fail_profiles = true;
+    let mut harness = evidence_harness(vec![ovpn_profile("evidence-g")], kernel.clone());
+    // The app advertises the probe, but the refresh behind it fails: the
+    // helper answers with `Failed` under the ack id and must not arm the
+    // capability.
+    harness
+        .input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    harness.wait(|h| {
+        h.seen.iter().any(|message| {
+            matches!(
+                message,
+                Message::Failed { id, .. } if id == OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID
+            )
+        })
+    });
+    // Without a Snapshot ack no evidence query is served, even one that names
+    // a generation the runtime never had.
+    let refused = query(&mut harness, "evidence-g", 1, "198.51.100.7");
+    harness.wait(|h| {
+        h.seen.iter().any(|message| {
+            matches!(
+                message,
+                Message::Failed { id, error: ErrorCode::Unavailable } if *id == refused
+            )
+        })
+    });
+    assert!(
+        !harness
+            .seen
+            .iter()
+            .any(|message| matches!(message, Message::OvpnRouteEvidence { .. })),
+        "no evidence answer may leave after a refused refresh"
+    );
 }
