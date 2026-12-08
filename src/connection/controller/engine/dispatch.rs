@@ -1,5 +1,12 @@
+#[cfg(target_os = "linux")]
+use super::super::ovpn_route_evidence;
 use super::*;
 use crate::diagnostic_sink::{self, Sink};
+#[cfg(target_os = "linux")]
+use crate::{
+    helper::protocol::{RouteConfiguration, RouteCoverage},
+    netd::protocol::supported_transport,
+};
 
 #[cfg(target_os = "macos")]
 pub(super) fn dispatch_sign_reply(
@@ -30,6 +37,10 @@ pub(super) fn dispatch_sign_reply(
     None
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the capabilities travel with the request they gate"
+)]
 pub(super) fn dispatch<F: Factory>(
     request: Request,
     factory: &F,
@@ -38,6 +49,7 @@ pub(super) fn dispatch<F: Factory>(
     interval: &ProbeClock,
     cleanup_capable: bool,
     failure_capable: bool,
+    route_evidence_capable: bool,
 ) {
     dispatch_with_diagnostics(
         request,
@@ -47,6 +59,7 @@ pub(super) fn dispatch<F: Factory>(
         interval,
         cleanup_capable,
         failure_capable,
+        route_evidence_capable,
         &mut &diagnostic_sink::ENGINE,
     );
 }
@@ -63,6 +76,7 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
     interval: &ProbeClock,
     cleanup_capable: bool,
     failure_capable: bool,
+    route_evidence_capable: bool,
     diagnostics: &mut impl Sink,
 ) {
     let fail = |output: &mut VecDeque<_>, error| {
@@ -107,6 +121,85 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
         output.push_back(Message::Accepted { id: request.id });
         return;
     }
+    // A private read-only query: it starts no attempt, changes no route and
+    // probes no TCP. Only the negotiated Linux capability admits it, and only
+    // the queried generation's own OpenVPN attempt answers.
+    #[cfg(target_os = "linux")]
+    if let Command::OvpnRouteEvidence {
+        profile,
+        generation,
+        destination,
+    } = &request.command
+    {
+        if !route_evidence_capable {
+            fail(output, ErrorCode::Unavailable);
+            return;
+        }
+        if !valid_profile_id(profile) || !supported_transport(*destination) {
+            fail(output, ErrorCode::InvalidRequest);
+            return;
+        }
+        let Some(slot) = slots.get(profile.as_str()) else {
+            fail(output, ErrorCode::ProfileNotFound);
+            return;
+        };
+        if *generation == 0 {
+            fail(output, ErrorCode::InvalidRequest);
+            return;
+        }
+        // Any mismatch yields unknown evidence without data of another
+        // generation or kind. The live worker answers only for its own
+        // generation; a generation whose worker is gone keeps only the
+        // terminal classification of its failed attempt, tagged with the
+        // generation.
+        let (interface, coverage, configuration) =
+            if slot.profile.kind != VpnKind::Ovpn || *generation != slot.generation {
+                (None, RouteCoverage::Unknown, RouteConfiguration::Unknown)
+            } else if let Some(worker) = slot
+                .worker
+                .as_ref()
+                .filter(|worker| worker.generation == *generation)
+            {
+                match worker.evidence.get() {
+                    Some(observation) => {
+                        let observed = observation
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let coverage = match observed.covers(*destination) {
+                            Some(true) => RouteCoverage::Covered,
+                            Some(false) => RouteCoverage::NotCovered,
+                            None => RouteCoverage::NotObserved,
+                        };
+                        (
+                            observed.interface.clone(),
+                            coverage,
+                            wire_configuration(observed.configuration),
+                        )
+                    }
+                    // An empty cell is unknown data, never another attempt's.
+                    None => (None, RouteCoverage::Unknown, RouteConfiguration::Unknown),
+                }
+            } else {
+                match slot.evidence_terminal {
+                    Some((terminal, configuration)) if terminal == *generation => (
+                        None,
+                        RouteCoverage::NotObserved,
+                        wire_configuration(configuration),
+                    ),
+                    _ => (None, RouteCoverage::Unknown, RouteConfiguration::Unknown),
+                }
+            };
+        output.push_back(Message::OvpnRouteEvidence {
+            id: request.id.clone(),
+            profile: profile.clone(),
+            generation: *generation,
+            destination: *destination,
+            interface,
+            coverage,
+            configuration,
+        });
+        return;
+    }
     let (command, id, generation) = match &request.command {
         Command::Diagnostics {} => {
             // The authenticated helper handles this before forwarding requests.
@@ -132,6 +225,8 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
         Command::Connect { id, generation, .. } => ("connect", id, *generation),
         Command::Disconnect { id, generation } => ("disconnect", id, *generation),
         Command::Probe { id, generation } => ("probe", id, *generation),
+        #[cfg(target_os = "linux")]
+        Command::OvpnRouteEvidence { .. } => unreachable!(),
         Command::SetProbeInterval { .. } | Command::VerifyCleanup { .. } => unreachable!(),
     };
     let diagnostic_id = if valid_profile_id(id) {
@@ -191,6 +286,11 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
             slot.cleaning = false;
             // A new attempt clears the previous attempt's note.
             slot.failure = None;
+            // The generation moved: no observation of it may survive.
+            #[cfg(target_os = "linux")]
+            {
+                slot.evidence_terminal = None;
+            }
             slot.state = if replacing {
                 ConnectionState::Reconnecting
             } else {
@@ -205,6 +305,11 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
             slot.failures = 0;
             slot.cleaning = false;
             slot.failure = None;
+            // The generation moved: no observation of it may survive.
+            #[cfg(target_os = "linux")]
+            {
+                slot.evidence_terminal = None;
+            }
             slot.state = if worker {
                 ConnectionState::Disconnecting
             } else {
@@ -232,6 +337,8 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
         }
         #[cfg(unix)]
         Command::SignReply { .. } => unreachable!(),
+        #[cfg(target_os = "linux")]
+        Command::OvpnRouteEvidence { .. } => unreachable!(),
         Command::Snapshot {}
         | Command::Diagnostics {}
         | Command::SetProbeInterval { .. }
@@ -274,5 +381,20 @@ fn snapshot<F: Factory>(
                 }
             })
             .collect(),
+    }
+}
+
+/// The internal classification maps one-to-one onto the closed wire enum;
+/// `Unknown` stays an engine-level answer with no observation at all.
+#[cfg(target_os = "linux")]
+fn wire_configuration(configuration: ovpn_route_evidence::Configuration) -> RouteConfiguration {
+    use ovpn_route_evidence::Configuration;
+    match configuration {
+        Configuration::NotAttempted => RouteConfiguration::NotAttempted,
+        Configuration::ParserRejected => RouteConfiguration::ParserRejected,
+        Configuration::LocalRejected => RouteConfiguration::LocalRejected,
+        Configuration::HelperRejected => RouteConfiguration::HelperRejected,
+        Configuration::Applied => RouteConfiguration::Applied,
+        Configuration::Withdrawn => RouteConfiguration::Withdrawn,
     }
 }

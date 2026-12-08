@@ -5,7 +5,11 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod ovpn_route_evidence;
+#[cfg(target_os = "linux")]
 pub use linux::run_linux;
+#[cfg(target_os = "linux")]
+use ovpn_route_evidence::Observation;
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "macos")]
@@ -76,6 +80,13 @@ trait Attempt {
     /// Stop only owned children; return true only after observed cleanup.
     /// Repeated calls must retain all uncertain resources.
     fn cleanup(&mut self) -> bool;
+    /// The attempt's route-evidence observation, when it keeps one; the
+    /// default attempt keeps none. The engine installs it into the worker's
+    /// cell before the worker runs; prefixes never leave the attempt.
+    #[cfg(target_os = "linux")]
+    fn route_evidence(&self) -> Option<Arc<Mutex<Observation>>> {
+        None
+    }
     /// Without a durable inventory, retain the existing cleanup lock.
     #[allow(dead_code)] // The worker is intentionally unchanged in this slice.
     fn abandon(&mut self, _reason: Reason) -> Result<(), AbandonError> {

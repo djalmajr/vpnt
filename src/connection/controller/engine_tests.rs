@@ -2161,6 +2161,10 @@ fn engine_prepares_the_diagnostic_sink_at_startup() {
 #[path = "engine/capabilities_tests.rs"]
 mod capabilities_tests;
 
+#[cfg(target_os = "linux")]
+#[path = "engine/ovpn_route_evidence_tests.rs"]
+mod ovpn_route_evidence_tests;
+
 #[cfg(target_os = "macos")]
 #[test]
 fn idle_helper_process_fixture() {

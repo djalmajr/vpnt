@@ -1,5 +1,8 @@
 //! The worker thread owns the OpenVPN child for its entire lifetime. This is
 //! required because Linux PDEATHSIG follows the thread that spawned it.
+use super::super::ovpn_route_evidence::{
+    Configuration, MAX_OBSERVED_PREFIXES, Observation, Prefix,
+};
 use super::super::{Attempt, Failure};
 use crate::{
     connection::ovpn::{
@@ -303,6 +306,10 @@ pub(super) struct OvpnAttempt<N, T, S = RealStart> {
     probe_busy: bool,
     starter: S,
     config_path: Option<PathBuf>,
+    /// The generation's route-evidence observation. The engine installs it
+    /// into the worker's cell before the worker runs; it lives in memory only
+    /// while the attempt lives and never crosses the wire as a CIDR list.
+    evidence: Arc<Mutex<Observation>>,
 }
 fn probe_connection(host: String, port: u16, deadline: Instant) -> bool {
     let addresses = match (host.as_str(), port).to_socket_addrs() {
@@ -321,6 +328,7 @@ fn probe_connection(host: String, port: u16, deadline: Instant) -> bool {
 }
 impl<N, T, S> OvpnAttempt<N, T, S> {
     fn with_start(profile: Profile, uid: u32, config_path: Option<PathBuf>, starter: S) -> Self {
+        let evidence = Arc::new(Mutex::new(Observation::fresh()));
         Self {
             profile,
             uid,
@@ -339,7 +347,40 @@ impl<N, T, S> OvpnAttempt<N, T, S> {
             probe_busy: false,
             starter,
             config_path,
+            evidence,
         }
+    }
+    /// Update the generation's in-memory observation. Nothing recorded here
+    /// crosses the wire; queries map it to the closed enums.
+    fn record(&self, update: impl FnOnce(&mut Observation)) {
+        update(
+            &mut self
+                .evidence
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+    }
+    /// Observe the latest UP's pushed routes before any profile union: the
+    /// coverage is what the server pushed, capped at the network limit. A
+    /// replaced offer invalidates the previous `Applied` state first;
+    /// `Applied` follows only the acceptance of `configure`.
+    fn observe_up(&self, net: &NetworkConfig) {
+        let interface = self.name.clone();
+        let routes: Vec<Prefix> = net
+            .routes
+            .iter()
+            .take(MAX_OBSERVED_PREFIXES)
+            .map(|route| Prefix::new(route.network, route.prefix))
+            .collect();
+        self.record(|observation| {
+            if observation.routes.as_ref() != Some(&routes) {
+                observation.interface = interface;
+                observation.routes = Some(routes);
+                if observation.configuration == Configuration::Applied {
+                    observation.configuration = Configuration::NotAttempted;
+                }
+            }
+        });
     }
 }
 impl OvpnAttempt<RealNetwork, RealTunnel> {
@@ -374,6 +415,10 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
             .open_tun()
             .map_err(|_| Failure::at(Step::Tunnel))?;
         self.name = Some(name.clone());
+        // The attempt's own interface becomes readable; a name from the
+        // profile is never a substitute.
+        let interface = self.name.clone();
+        self.record(|observation| observation.interface = interface);
         let bytes = settings
             .certificate_id
             .as_bytes()
@@ -391,12 +436,21 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
         Ok(())
     }
     fn configure(&mut self, net: NetworkConfig) -> Result<(), Failure> {
-        let name = TunName::parse(
-            self.name
-                .as_deref()
-                .ok_or_else(|| Failure::at(Step::Routes))?,
-        )
-        .map_err(|_| Failure::at(Step::Routes))?;
+        let Some(raw_name) = self.name.as_deref() else {
+            self.record_local_rejection();
+            return Err(Failure::at(Step::Routes));
+        };
+        let name = match TunName::parse(raw_name) {
+            Ok(name) => name,
+            Err(_) => {
+                self.record_local_rejection();
+                return Err(Failure::at(Step::Routes));
+            }
+        };
+        if self.network.is_none() {
+            self.record_local_rejection();
+            return Err(Failure::at(Step::Routes));
+        }
         let domains = if self.profile.dns_domains.is_empty() {
             net.dns_domains
         } else {
@@ -425,25 +479,43 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
             // configuration stands as before.
             transport: net.server.filter(|address| supported_transport(*address)),
         };
-        Self::apply_config(&mut self.network, &config)?;
-        self.last_config = Some(config);
-        self.config_withdrawn = false;
-        Ok(())
+        match Self::apply_config(&mut self.network, &config) {
+            Ok(()) => {
+                self.last_config = Some(config);
+                self.config_withdrawn = false;
+                self.record(|observation| observation.configuration = Configuration::Applied);
+                Ok(())
+            }
+            // The network daemon refused the configuration. A transport
+            // failure carries no distinct wire classification.
+            Err(NetFailure::Dns) => {
+                self.record_helper_rejection();
+                Err(Failure::at(Step::Dns))
+            }
+            Err(NetFailure::RouteConflict) | Err(NetFailure::Backend) | Err(NetFailure::Other) => {
+                self.record_helper_rejection();
+                Err(Failure::at(Step::Routes))
+            }
+            Err(NetFailure::Transport) => Err(Failure::at(Step::Routes)),
+        }
     }
-    fn apply_config(network: &mut Option<N>, config: &Config) -> Result<(), Failure> {
+    fn record_local_rejection(&self) {
+        self.record(|observation| observation.configuration = Configuration::LocalRejected);
+    }
+    fn record_helper_rejection(&self) {
+        self.record(|observation| observation.configuration = Configuration::HelperRejected);
+    }
+    fn apply_config(network: &mut Option<N>, config: &Config) -> Result<(), NetFailure> {
         network
             .as_mut()
-            .ok_or_else(|| Failure::at(Step::Routes))?
-            .configure(config)
-            .map_err(|e| {
-                Failure::at(if matches!(e, NetFailure::Dns) {
-                    Step::Dns
-                } else {
-                    Step::Routes
-                })
-            })
+            .ok_or(NetFailure::Other)
+            .and_then(|network| network.configure(config))
     }
     fn withdraw_config(&mut self) -> Result<(), Failure> {
+        // The epoch change discards the coverage before the helper is waited
+        // on; a failed withdrawal must not claim Withdrawn, and `Withdrawn`
+        // follows only a proven withdrawal.
+        self.record(|observation| observation.routes = None);
         let Some(config) = &self.last_config else {
             return Ok(());
         };
@@ -465,6 +537,9 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
         };
         Self::apply_config(&mut self.network, &withdrawn).map_err(|_| Failure::at(Step::Routes))?;
         self.config_withdrawn = true;
+        self.record(|observation| {
+            observation.configuration = Configuration::Withdrawn;
+        });
         Ok(())
     }
     fn process(&mut self, ready: bool) -> Result<bool, Failure> {
@@ -475,6 +550,9 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                 }
                 Progress::AwaitingApproval => {}
                 Progress::Up(net) => {
+                    // The coverage is the UP's pushed routes, observed before
+                    // any profile union and before the configure decision.
+                    self.observe_up(&net);
                     self.phase = None;
                     if ready || self.down || self.config_withdrawn {
                         self.configure(net)?;
@@ -485,7 +563,14 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                     }
                 }
                 Progress::Down => self.down = true,
-                Progress::BadNetwork(_) => return Err(Failure::at(Step::Routes)),
+                Progress::BadNetwork(_) => {
+                    // The parser rejection eliminates the old coverage too.
+                    self.record(|observation| {
+                        observation.configuration = Configuration::ParserRejected;
+                        observation.routes = None;
+                    });
+                    return Err(Failure::at(Step::Routes));
+                }
                 Progress::Refused(SignError::Canceled) => return Err(rejected(Step::Tunnel)),
                 Progress::Refused(_) => return Err(Failure::at(Step::Tunnel)),
                 Progress::State(s) if s.reason == Some(Reason::AuthFailure) => {
@@ -512,8 +597,20 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                     if self.config_withdrawn
                         && let Some(config) = &self.last_config
                     {
-                        Self::apply_config(&mut self.network, config)?;
+                        Self::apply_config(&mut self.network, config).map_err(|error| {
+                            Failure::at(if matches!(error, NetFailure::Dns) {
+                                Step::Dns
+                            } else {
+                                Step::Routes
+                            })
+                        })?;
                         self.config_withdrawn = false;
+                        // Re-applying the withdrawn configuration is not a
+                        // fresh UP: the coverage stays discarded until one
+                        // arrives.
+                        self.record(|observation| {
+                            observation.configuration = Configuration::Applied
+                        });
                     }
                     self.reconnect_started = None;
                     self.phase = None;
@@ -649,6 +746,11 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> Attempt for OvpnAttempt<N, T, S> {
         self.network = None;
         self.name = None;
         true
+    }
+    /// The attempt's own observation, published through the worker's cell;
+    /// prefixes never leave the attempt.
+    fn route_evidence(&self) -> Option<Arc<Mutex<Observation>>> {
+        Some(self.evidence.clone())
     }
 }
 #[cfg(test)]

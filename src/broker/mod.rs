@@ -568,6 +568,12 @@ impl<S: SecretStore> Broker<S> {
                 self.lost(false);
             }
             Message::AdminReady { .. } => return Err(()),
+            #[cfg(target_os = "linux")]
+            Message::OvpnRouteEvidence { .. } => {
+                // The command is not enabled for the UI yet: an answer for it
+                // can only arrive from a broker that negotiated the
+                // capability, so it is accepted and ignored safely.
+            }
         }
         Ok(())
     }

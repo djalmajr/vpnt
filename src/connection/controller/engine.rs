@@ -2,6 +2,8 @@ mod dispatch;
 mod metadata;
 #[cfg(target_os = "macos")]
 use super::native::remote_signer::RemoteSigners;
+#[cfg(target_os = "linux")]
+use super::ovpn_route_evidence::{Configuration, Observation};
 use super::{
     worker::{self, ExitRequested, Finished, Progress, Signals},
     *,
@@ -13,6 +15,8 @@ use crate::{
     model::valid_profile_id,
 };
 use dispatch::dispatch;
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
@@ -117,6 +121,11 @@ struct Worker<'scope> {
     generation: u64,
     request: String,
     signals: Signals,
+    /// The attempt's route-evidence cell, installed by the launch closure
+    /// before the worker runs. The dispatcher reads it only for a query of
+    /// this worker's own generation; `None` is unknown data.
+    #[cfg(target_os = "linux")]
+    evidence: Arc<OnceLock<Arc<Mutex<Observation>>>>,
     thread: ScopedJoinHandle<'scope, Finished>,
 }
 struct Slot<'scope> {
@@ -127,6 +136,11 @@ struct Slot<'scope> {
     cleaning: bool,
     /// Note of this generation's failed attempt; a new attempt clears it.
     failure: Option<FailureNote>,
+    /// Terminal classification of this generation's failed attempt, tagged
+    /// with the generation; prefixes and interface never reach the slot and
+    /// a generation change clears it.
+    #[cfg(target_os = "linux")]
+    evidence_terminal: Option<(u64, Configuration)>,
     interval: ProbeClock,
     worker: Option<Worker<'scope>>,
     pending: Option<Pending>,
@@ -211,6 +225,13 @@ fn launch<'scope, 'env: 'scope, F: Factory>(
     let generation = slot.generation;
     let interval = slot.interval.clone();
     let worker_canceled = canceled.clone();
+    // The evidence cell belongs to this launch: the attempt's observation is
+    // installed before the worker runs, and the Worker carries the cell with
+    // its generation, so a late thread can never answer a newer query.
+    #[cfg(target_os = "linux")]
+    let evidence = Arc::new(OnceLock::new());
+    #[cfg(target_os = "linux")]
+    let evidence_for_attempt = evidence.clone();
     let thread = scope.spawn(move || {
         let attempt = factory.create(
             profile,
@@ -219,6 +240,10 @@ fn launch<'scope, 'env: 'scope, F: Factory>(
             pending.credentials,
             worker_canceled,
         );
+        #[cfg(target_os = "linux")]
+        if let Some(observation) = attempt.route_evidence() {
+            let _ = evidence_for_attempt.set(observation);
+        }
         worker::run(attempt, signals, timing, interval)
     });
     slot.worker = Some(Worker {
@@ -230,6 +255,8 @@ fn launch<'scope, 'env: 'scope, F: Factory>(
             state,
             exit: exit.clone(),
         },
+        #[cfg(target_os = "linux")]
+        evidence,
         thread,
     });
 }
@@ -353,6 +380,8 @@ fn run_with_exit<F: Factory>(
                         failures: 0,
                         cleaning: false,
                         failure: None,
+                        #[cfg(target_os = "linux")]
+                        evidence_terminal: None,
                         interval: ProbeClock::new(interval.get()),
                         worker: None,
                         pending: None,
@@ -364,6 +393,10 @@ fn run_with_exit<F: Factory>(
         let mut closing = false;
         let mut cleanup_capable = false;
         let mut failure_capable = false;
+        // The route-evidence capability exists only on the Linux runtime; the
+        // probe recognition below is the only way to set it.
+        #[allow(unused_mut, reason = "the Linux capability gate mutates it")]
+        let mut route_evidence_capable = false;
         let mut panicked = false;
         loop {
             if crate::helper::ppp_supervisor::signals::INTERRUPTED.load(Ordering::Acquire) {
@@ -390,6 +423,15 @@ fn run_with_exit<F: Factory>(
                         {
                             cleanup_capable = true;
                             request.id = crate::helper::protocol::CLEANUP_ACK_SNAPSHOT_ID.into();
+                        }
+                        #[cfg(target_os = "linux")]
+                        if matches!(request.command, Command::Snapshot {})
+                            && request.id
+                                == crate::helper::protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID
+                        {
+                            route_evidence_capable = true;
+                            request.id =
+                                crate::helper::protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID.into();
                         }
                         let note_probe = matches!(request.command, Command::Snapshot {})
                             && request.id
@@ -428,6 +470,7 @@ fn run_with_exit<F: Factory>(
                                 &interval,
                                 cleanup_capable,
                                 failure_capable,
+                                route_evidence_capable,
                             );
                         }
                     }
@@ -482,6 +525,21 @@ fn run_with_exit<F: Factory>(
                             }
                         }
                     };
+                    #[cfg(target_os = "linux")]
+                    if finished.error.is_some() && slot.generation == worker.generation {
+                        // The failed attempt of the current generation keeps
+                        // only its terminal classification, tagged with the
+                        // generation; prefixes and interface never reach the
+                        // slot. A stale or cancelled attempt publishes
+                        // nothing.
+                        if let Some(observation) = worker.evidence.get() {
+                            let configuration = observation
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .configuration;
+                            slot.evidence_terminal = Some((slot.generation, configuration));
+                        }
+                    }
                     if slot.pending.is_none() {
                         let current = slot.generation == worker.generation;
                         slot.state = if current {
