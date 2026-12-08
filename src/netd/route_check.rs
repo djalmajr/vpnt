@@ -547,4 +547,62 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
+
+    #[test]
+    fn the_bound_source_reaches_the_accepted_peer_on_loopback() {
+        // Loopback only: a listener on 127.0.0.1 and an origin on the other
+        // loopback address. No remote destination is ever touched.
+        let lo =
+            NonZeroU32::new(unsafe { libc::if_nametoindex(c"lo".as_ptr()) }).expect("lo exists");
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let source = Ipv4Addr::new(127, 0, 0, 2);
+        SocketConnector
+            .connect(
+                lo,
+                source,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                Duration::from_secs(1),
+            )
+            .expect("the loopback attempt completes");
+        // The kernel completes the handshake from the backlog; accepting the
+        // stream proves which source address the socket actually bound.
+        let (stream, peer) = listener.accept().unwrap();
+        drop(stream);
+        match peer {
+            std::net::SocketAddr::V4(peer) => {
+                // Without the source bind the kernel would have chosen the
+                // route default 127.0.0.1 instead of the bound 127.0.0.2.
+                assert_eq!(*peer.ip(), source);
+                assert_ne!(peer.port(), 0);
+            }
+            std::net::SocketAddr::V6(_) => panic!("the loopback peer must be IPv4"),
+        }
+    }
+
+    #[test]
+    fn an_invalid_ifindex_never_reaches_a_local_listener() {
+        // Loopback only: the listener accepts an attempt without the device
+        // bind, so silence here proves the invalid index stopped the attempt.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let invalid = NonZeroU32::new(u32::MAX).expect("u32::MAX is nonzero");
+        let error = SocketConnector
+            .connect(
+                invalid,
+                Ipv4Addr::LOCALHOST,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                Duration::from_secs(1),
+            )
+            .expect_err("the kernel rejects an unknown device index");
+        // A bind failure carries no TCP evidence, and it is not a refusal.
+        assert_ne!(error.kind(), io::ErrorKind::ConnectionRefused);
+        listener.set_nonblocking(true).unwrap();
+        match listener.accept() {
+            Err(rejected) if rejected.kind() == io::ErrorKind::WouldBlock => {}
+            accepted => {
+                panic!("the listener saw a connection with an invalid ifindex: {accepted:?}")
+            }
+        }
+    }
 }
