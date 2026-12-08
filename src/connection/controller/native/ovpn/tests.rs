@@ -460,6 +460,30 @@ fn start_rejects_user_group_and_chroot_before_launch() {
 }
 
 #[test]
+fn start_refuses_profiles_with_additional_routes_before_launch() {
+    with_launch_fixture(LAUNCH_CONFIG, |attempt, store| {
+        attempt.profile.networks = vec!["192.0.2.10/32".into()];
+        store.save(attempt.profile.clone()).unwrap();
+        let failure = attempt
+            .start_using(
+                &AtomicBool::new(false),
+                Instant::now() + Duration::from_secs(5),
+                |_, _, _| panic!("unsupported additional routes reached launch"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            (failure.state, failure.error, failure.step),
+            (
+                ConnectionState::Dropped,
+                ErrorCode::Unavailable,
+                Step::Profile,
+            )
+        );
+        assert!(attempt.profile_use.is_none());
+    });
+}
+
+#[test]
 fn start_strips_persist_tun_from_launch_copy_and_preserves_stored_bytes() {
     with_launch_fixture(LAUNCH_CONFIG, |attempt, store| {
         let mut launched = false;
@@ -774,6 +798,7 @@ fn restart(epoch: u64, reason: Option<OvpnReason>) -> Progress {
             phase: Phase::Reconnecting,
             reason,
             tunnel_ipv4: None,
+            remote_ipv4: None,
         },
     }
 }
@@ -1264,6 +1289,7 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
             phase: Phase::Exiting,
             reason: Some(OvpnReason::AuthFailure),
             tunnel_ipv4: None,
+            remote_ipv4: None,
         }),
     ] {
         let mut cycle = fixture();

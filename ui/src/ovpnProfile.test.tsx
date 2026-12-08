@@ -461,6 +461,154 @@ test("Editing OVPN without importing omits the config and never prompts for secr
   expect(save).not.toHaveProperty("ovpn_config");
 });
 
+const withRoutes: VpnView = {
+  ...existing,
+  profile: {
+    ...existing.profile,
+    networks: ["192.0.2.0/24", "198.51.100.0/24"],
+  },
+};
+
+test("OVPN on Linux loads the existing additional routes, edits them and saves the typed value", async () => {
+  document.documentElement.dataset.platform = "linux";
+  await mount([withRoutes]);
+  await click(button("Details for Example OVPN"));
+  const routes = field("Additional IPv4 routes");
+  expect(routes.value).toBe("192.0.2.0/24, 198.51.100.0/24");
+  expect(routes.placeholder).toBe("192.0.2.10/32");
+  expect(document.body.textContent).toContain(
+    "Separate CIDRs with commas. These routes are added to the routes sent by the server.",
+  );
+  await edit("Additional IPv4 routes", " 203.0.113.0/24 , , 192.0.2.50/32 ");
+  expect(button("Save").disabled).toBe(false);
+  await click(button("Save"));
+  const save = commands.find((command) => command.type === "save_profile");
+  expect(save).toMatchObject({
+    type: "save_profile",
+    profile: {
+      kind: "ovpn",
+      networks: ["203.0.113.0/24", "192.0.2.50/32"],
+    },
+  });
+});
+
+test("OVPN on Linux saves a cleared additional-routes field as an empty list", async () => {
+  document.documentElement.dataset.platform = "linux";
+  await mount([withRoutes]);
+  await click(button("Details for Example OVPN"));
+  await edit("Additional IPv4 routes", "");
+  expect(button("Save").disabled).toBe(false);
+  await click(button("Save"));
+  const save = commands.find((command) => command.type === "save_profile");
+  expect(save).toMatchObject({
+    profile: { kind: "ovpn", networks: [] },
+  });
+});
+
+test("Outside Linux the additional-routes field stays hidden and an unrelated save keeps the list", async () => {
+  await mount([withRoutes]);
+  await click(button("Details for Example OVPN"));
+  const labels = [...document.querySelectorAll("label.field > span")].map(
+    (el) => el.textContent,
+  );
+  expect(labels).not.toContain("Additional IPv4 routes");
+  await edit("Name", "Renamed OVPN");
+  await click(button("Save"));
+  const save = commands.find((command) => command.type === "save_profile");
+  expect(save).toMatchObject({
+    profile: {
+      kind: "ovpn",
+      name: "Renamed OVPN",
+      networks: ["192.0.2.0/24", "198.51.100.0/24"],
+    },
+  });
+});
+
+test("Switching from SSL to OVPN on Linux does not turn the SSL network list into OpenVPN routes", async () => {
+  document.documentElement.dataset.platform = "linux";
+  await mount([
+    {
+      ...existing,
+      profile: {
+        ...existing.profile,
+        kind: "ssl",
+        networks: ["10.20.0.0/24"],
+      },
+    },
+  ]);
+  await click(button("Details for Example OVPN"));
+  await selectKind("ovpn");
+  expect(field("Additional IPv4 routes").value).toBe("");
+  await chooseFile(content);
+  expect(button("Save").disabled).toBe(false);
+  await click(button("Save"));
+  const save = commands.find((command) => command.type === "save_profile");
+  expect(save).toMatchObject({
+    profile: { kind: "ovpn", networks: [] },
+  });
+});
+
+test("Switching an OVPN profile to SSL on Linux does not apply its routes to the SSL list", async () => {
+  document.documentElement.dataset.platform = "linux";
+  await mount([withRoutes]);
+  await click(button("Details for Example OVPN"));
+  await selectKind("ssl");
+  expect(field("Networks").value).toBe("");
+  await click(button("Save"));
+  const save = commands.find((command) => command.type === "save_profile");
+  expect(save).toMatchObject({
+    profile: { kind: "ssl", networks: [] },
+  });
+});
+
+test("Outside Linux a profile converted to OVPN does not inherit the previous networks", async () => {
+  await mount([
+    {
+      ...existing,
+      profile: {
+        ...existing.profile,
+        kind: "ssl",
+        networks: ["10.20.0.0/24"],
+      },
+    },
+  ]);
+  await click(button("Details for Example OVPN"));
+  await selectKind("ovpn");
+  await chooseFile(content);
+  expect(button("Save").disabled).toBe(false);
+  await click(button("Save"));
+  const save = commands.find((command) => command.type === "save_profile");
+  expect(save).toMatchObject({
+    profile: { kind: "ovpn", networks: [] },
+  });
+});
+
+test("pt-BR shows the localized additional-routes label on Linux", async () => {
+  document.documentElement.dataset.platform = "linux";
+  await mount([withRoutes], "pt-BR");
+  await click(button("Detalhes de Example OVPN"));
+  expect(field("Rotas IPv4 adicionais").value).toBe(
+    "192.0.2.0/24, 198.51.100.0/24",
+  );
+});
+
+test("The additional-routes draft feeds the navigation guard", async () => {
+  document.documentElement.dataset.platform = "linux";
+  await mount([withRoutes]);
+  await click(button("Details for Example OVPN"));
+  // Control: an untouched form navigates away without the discard dialog.
+  await click(button("Back"));
+  expect(document.querySelector("dialog")).toBeNull();
+  await click(button("Details for Example OVPN"));
+  await edit("Additional IPv4 routes", "203.0.113.0/24");
+  await click(button("Back"));
+  expect(document.querySelector("dialog")).not.toBeNull();
+  expect(document.body.textContent).toContain("Discard changes?");
+  await click(button("Keep editing"));
+  expect(document.querySelector("dialog")).toBeNull();
+  expect(field("Additional IPv4 routes").value).toBe("203.0.113.0/24");
+});
+
 function helpTrigger(label: string): HTMLElement | null {
   return document.querySelector(`.help-trigger[aria-label="${label}"]`);
 }

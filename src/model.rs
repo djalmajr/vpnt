@@ -3,7 +3,7 @@ use crate::preferences::Preferences;
 use crate::session::ConnectionState;
 use serde::{Deserialize, Serialize};
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::{Component, Path},
 };
 
@@ -94,10 +94,7 @@ impl Profile {
         match (self.kind, &self.ovpn) {
             (VpnKind::Ovpn, None) => return Err("invalid_profile"),
             (VpnKind::Ovpn, Some(settings)) => {
-                if !settings.is_valid()
-                    || !self.username.is_empty()
-                    || !self.networks.is_empty()
-                    || !self.certificate.is_empty()
+                if !settings.is_valid() || !self.username.is_empty() || !self.certificate.is_empty()
                 {
                     return Err("invalid_profile");
                 }
@@ -109,7 +106,14 @@ impl Profile {
         if self.username.len() > username_limit || self.username.chars().any(char::is_control) {
             return Err("invalid_profile");
         }
-        if self.networks.len() > 64 || self.networks.iter().any(|network| !valid_network(network)) {
+        if self.networks.len() > 64
+            || self.networks.iter().any(|network| !valid_network(network))
+            || (self.kind == VpnKind::Ovpn
+                && self
+                    .networks
+                    .iter()
+                    .any(|network| !valid_ovpn_network(network)))
+        {
             return Err("invalid_network");
         }
         if (!matches!(self.kind, VpnKind::Ssl | VpnKind::Ovpn) && !self.dns_domains.is_empty())
@@ -208,6 +212,32 @@ fn valid_network(value: &str) -> bool {
         (Ok(IpAddr::V6(_)), Ok(number)) => number <= 128 && prefix == number.to_string(),
         _ => false,
     }
+}
+
+/// The network address rules a route in an UP block must satisfy: a prefix
+/// from /8 to /32, a canonical network address without host bits, and no
+/// 0/8, loopback or multicast range. The OpenVPN profile's extra networks
+/// are held to the same bar; this stays in the portable model so neither
+/// platform's modules are a dependency.
+pub(crate) fn valid_route_network(ip: Ipv4Addr, prefix: u8) -> bool {
+    if !(8..=32).contains(&prefix) {
+        return false;
+    }
+    let bits = u32::from(ip);
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    bits & !mask == 0 && ip.octets()[0] != 0 && !ip.is_loopback() && !ip.is_multicast()
+}
+
+/// An OpenVPN profile's extra network: an IPv4 CIDR in the UP route range,
+/// with canonical address and prefix text.
+fn valid_ovpn_network(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let (Ok(IpAddr::V4(ip)), Ok(number)) = (address.parse(), prefix.parse::<u8>()) else {
+        return false;
+    };
+    prefix == number.to_string() && valid_route_network(ip, number)
 }
 
 /// `FailureView` in `ui/src/model.ts`: the helper's note on a failed attempt.
@@ -363,9 +393,11 @@ mod failure_tests {
 
     #[test]
     fn ovpn_rejects_legacy_fields_without_relaxing_gateway_or_probe() {
+        // `networks` is no longer a legacy-only field for OpenVPN: canonical
+        // IPv4 CIDRs are admitted and a malformed one is reported as
+        // `invalid_network` by ovpn_networks_admit_only_canonical_ipv4_route_ranges.
         for (field, value) in [
             ("username", serde_json::json!("unused")),
-            ("networks", serde_json::json!(["not-a-network"])),
             ("certificate", serde_json::json!("unused")),
         ] {
             let mut wire = serde_json::to_value(ovpn_profile()).unwrap();
@@ -379,6 +411,51 @@ mod failure_tests {
         let mut profile = ovpn_profile();
         profile.probe_port = 22;
         assert_eq!(profile.validate(), Err("invalid_probe"));
+    }
+
+    #[test]
+    fn ovpn_networks_admit_only_canonical_ipv4_route_ranges() {
+        // An empty list keeps today's behavior.
+        assert_eq!(ovpn_profile().validate(), Ok(()));
+        // Up to 64 canonical entries; the /8 and /32 bounds are inside.
+        let mut boundary = ovpn_profile();
+        boundary.networks = (0..64).map(|i| format!("192.0.2.{}/30", i * 4)).collect();
+        assert_eq!(boundary.validate(), Ok(()));
+        let mut ranged = ovpn_profile();
+        ranged.networks = ["8.0.0.0/8", "192.0.2.0/24", "203.0.113.7/32"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(ranged.validate(), Ok(()));
+        let mut overflow = ovpn_profile();
+        overflow.networks = boundary.networks.clone();
+        overflow.networks.push("198.51.100.0/30".into());
+        assert_eq!(overflow.validate(), Err("invalid_network"));
+        for invalid in [
+            "192.0.2.0/0",   // wider than /8
+            "192.0.2.0/7",   // wider than /8
+            "fd00::/8",      // IPv6
+            "2001:db8::/64", // IPv6
+            "192.0.2.5/29",  // host bits
+            "192.0.2.0/33",  // beyond /32
+            "192.0.2.0/08",  // non-canonical prefix
+            "0.1.0.0/24",    // the 0/8 range
+            "127.0.0.0/8",   // loopback
+            "224.0.1.0/24",  // multicast
+            "not-a-network", //
+            "192.0.2.0",     // no prefix
+        ] {
+            let mut profile = ovpn_profile();
+            profile.networks = vec![invalid.into()];
+            assert_eq!(profile.validate(), Err("invalid_network"), "{invalid}");
+        }
+        // The stricter range stays specific to OpenVPN: the other kinds keep
+        // the legacy network rules, host bits and IPv6 included.
+        for kind in [VpnKind::Ipsec, VpnKind::Ssl] {
+            let mut legacy = profile();
+            legacy.kind = kind;
+            legacy.networks = vec!["192.0.2.5/29".into(), "2001:db8::/64".into()];
+            assert_eq!(legacy.validate(), Ok(()), "{kind:?}");
+        }
     }
 
     #[test]
