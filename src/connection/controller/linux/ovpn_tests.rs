@@ -516,6 +516,11 @@ fn failed_reapplication_keeps_the_routes_and_dns_error_mapping() {
         observed.lock().unwrap().configure_error = Some(error);
         let failure = process_health(&mut a, [state_event(Phase::Connected)]).unwrap_err();
         assert_eq!(failure.step, step);
+        assert_eq!(
+            observed_route_evidence(&a).configuration,
+            Configuration::HelperRejected,
+            "{error:?}"
+        );
         assert_eq!(a.phase(), Some(ConnectionState::Reconnecting));
         {
             let s = observed.lock().unwrap();
@@ -2555,14 +2560,20 @@ fn ovpn_route_evidence_local_validation_is_distinct_from_helper_refusal() {
         );
     }
     // A refusal answered by the helper keeps its own classification.
-    let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
-    state.lock().unwrap().configure_error = Some(NetFailure::RouteConflict);
-    let failure = a.ready().unwrap_err();
-    assert_eq!(failure.step, Step::Routes);
-    assert_eq!(
-        observed_route_evidence(&a).configuration,
-        Configuration::HelperRejected
-    );
+    for (error, step) in [
+        (NetFailure::RouteConflict, Step::Routes),
+        (NetFailure::Dns, Step::Dns),
+    ] {
+        let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
+        state.lock().unwrap().configure_error = Some(error);
+        let failure = a.ready().unwrap_err();
+        assert_eq!(failure.step, step, "{error:?}");
+        assert_eq!(
+            observed_route_evidence(&a).configuration,
+            Configuration::HelperRejected,
+            "{error:?}"
+        );
+    }
     // The adapter preserves the origin of the client error.
     assert!(matches!(
         net_error(ClientError::Validation(NetCode::InvalidDns)),
