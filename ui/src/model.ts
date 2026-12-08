@@ -77,6 +77,25 @@ export type NativePreferences = {
   reconnect: boolean;
   startup: boolean;
 };
+/** Evidence of one explicit `inspect_ovpn_route` request, published by the
+ * broker inside the snapshot. The UI shows it only while it still answers the
+ * request being made (selected profile and destination); `ready` carries the
+ * three independent readings, each optional and possibly `unknown`. */
+export type OvpnRouteDiagnostic = {
+  profileId: string;
+  destination: string;
+  status: "pending" | "ready" | "unavailable";
+  interface?: string | null;
+  coverage?: "unknown" | "not_observed" | "covered" | "not_covered";
+  configuration?:
+    | "unknown"
+    | "not_attempted"
+    | "parser_rejected"
+    | "local_rejected"
+    | "helper_rejected"
+    | "applied"
+    | "withdrawn";
+};
 export type Snapshot = {
   version: string;
   demo: boolean;
@@ -87,6 +106,11 @@ export type Snapshot = {
   // poll) has arrived; it never caches or replays a native choice.
   preferences: NativePreferences;
   vpns: VpnView[];
+  // Linux-only OpenVPN route diagnostics, decided by the broker: the UI never
+  // infers support from the interface name, the profile or the browser.
+  // Absent means unavailable.
+  ovpnRouteDiagnosticsAvailable?: boolean;
+  ovpnRouteDiagnostic?: OvpnRouteDiagnostic;
 };
 export type QuitTarget = {
   id: string;
@@ -118,6 +142,9 @@ export type Command =
   | { type: "connect" | "disconnect"; id: string }
   | { type: "save_profile"; profile: Profile; ovpn_config?: string }
   | { type: "inspect_ovpn"; content: string }
+  // Explicit, on-demand route check for one OpenVPN profile: the broker
+  // validates the IPv4 unicast destination and answers through the snapshot.
+  | { type: "inspect_ovpn_route"; id: string; destination: string }
   | { type: "list_certificates"; module: string }
   | { type: "save_secrets"; id: string; password: string; psk: string }
   | { type: "set_preferences"; preferences: NativePreferences }
