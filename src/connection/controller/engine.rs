@@ -532,16 +532,25 @@ fn run_with_exit<F: Factory>(
                     #[cfg(target_os = "linux")]
                     if finished.error.is_some() && slot.generation == worker.generation {
                         // The failed attempt of the current generation keeps
-                        // only its terminal classification, tagged with the
-                        // generation; prefixes and interface never reach the
-                        // slot. A stale or cancelled attempt publishes
-                        // nothing.
+                        // only a legitimate refusal classification, tagged
+                        // with the generation; prefixes and interface never
+                        // reach the slot. Application or withdrawal
+                        // certainties and cleanup inferences do not survive
+                        // the join, and a stale or cancelled attempt
+                        // publishes nothing.
                         if let Some(observation) = worker.evidence.get() {
                             let configuration = observation
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .configuration;
-                            slot.evidence_terminal = Some((slot.generation, configuration));
+                            if matches!(
+                                configuration,
+                                Configuration::ParserRejected
+                                    | Configuration::LocalRejected
+                                    | Configuration::HelperRejected
+                            ) {
+                                slot.evidence_terminal = Some((slot.generation, configuration));
+                            }
                         }
                     }
                     if slot.pending.is_none() {

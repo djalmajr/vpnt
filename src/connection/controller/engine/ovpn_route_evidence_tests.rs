@@ -773,3 +773,85 @@ fn a_refused_refresh_never_arms_the_route_evidence() {
         "no evidence answer may leave after a refused refresh"
     );
 }
+
+#[test]
+fn ovpn_route_evidence_the_join_keeps_only_a_refusal_classification() {
+    // A joined attempt publishes a terminal classification only for a
+    // legitimate refusal; application or withdrawal certainties, and an
+    // unconfirmed operation, become unknown.
+    for (configuration, expected_coverage, expected) in [
+        (
+            Configuration::Applied,
+            RouteCoverage::Unknown,
+            RouteConfiguration::Unknown,
+        ),
+        (
+            Configuration::Withdrawn,
+            RouteCoverage::Unknown,
+            RouteConfiguration::Unknown,
+        ),
+        (
+            Configuration::Unknown,
+            RouteCoverage::Unknown,
+            RouteConfiguration::Unknown,
+        ),
+        (
+            Configuration::NotAttempted,
+            RouteCoverage::Unknown,
+            RouteConfiguration::Unknown,
+        ),
+        (
+            Configuration::LocalRejected,
+            RouteCoverage::NotObserved,
+            RouteConfiguration::LocalRejected,
+        ),
+        (
+            Configuration::HelperRejected,
+            RouteCoverage::NotObserved,
+            RouteConfiguration::HelperRejected,
+        ),
+        (
+            Configuration::ParserRejected,
+            RouteCoverage::NotObserved,
+            RouteConfiguration::ParserRejected,
+        ),
+    ] {
+        let kernel = Arc::new(Mutex::new(EvidenceKernel::default()));
+        script(
+            &kernel,
+            "evidence-g",
+            1,
+            EvidenceSpec {
+                observation: Some(spec_observation(
+                    Some("vpnt-g"),
+                    &[("198.51.100.0".parse().unwrap(), 24)],
+                    configuration,
+                )),
+                fail: true,
+                ..Default::default()
+            },
+        );
+        let mut harness = evidence_harness(vec![ovpn_profile("evidence-g")], kernel);
+        advertise_evidence(&mut harness);
+        let connecting = connected_ovpn(&mut harness, "evidence-g", 1);
+        harness.wait(|h| {
+            h.seen
+                .iter()
+                .any(|message| matches!(message, Message::Failed { id, .. } if *id == connecting))
+        });
+        let terminal = query(&mut harness, "evidence-g", 1, "198.51.100.7");
+        harness.wait(|h| has_evidence_answer(h, &terminal));
+        let Message::OvpnRouteEvidence {
+            interface,
+            coverage,
+            configuration,
+            ..
+        } = evidence_answer(&harness, &terminal)
+        else {
+            unreachable!("matched above");
+        };
+        assert_eq!(interface.as_deref(), None, "{expected:?}");
+        assert_eq!(*coverage, expected_coverage, "{expected:?}");
+        assert_eq!(*configuration, expected);
+    }
+}

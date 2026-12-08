@@ -33,14 +33,17 @@ impl Prefix {
     }
 }
 
-/// Where the network configuration of one attempt stands. The wire adds
-/// `Unknown` for a generation with no observation at all; an observation here
-/// always belongs to an attempt that was created.
+/// Where the network configuration of one attempt stands. An observation here
+/// always belongs to an attempt that was created; `Unknown` states that its
+/// configuration is not known, whether because an operation is in flight, its
+/// outcome was lost, or the attempt ended without a usable result.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Configuration {
     /// The attempt exists but no network configuration was attempted yet.
     #[default]
     NotAttempted,
+    /// The netd operation is in flight or its result is unconfirmed.
+    Unknown,
     /// The session parser rejected the UP's network block.
     ParserRejected,
     /// The attempt itself could not prepare the configuration.

@@ -367,7 +367,7 @@ fn client_rejects_unsupported_transport_before_writing() {
         client.open_tun().unwrap();
         let error = client.configure(&config(Some(address))).unwrap_err();
         assert!(
-            matches!(&error, ClientError::Refused(ErrorCode::InvalidAddress)),
+            matches!(&error, ClientError::Validation(ErrorCode::InvalidAddress)),
             "{address}: {error:?}"
         );
         drop(client);
@@ -378,6 +378,47 @@ fn client_rejects_unsupported_transport_before_writing() {
             .collect();
         assert!(lines.is_empty(), "{address}: {lines:?}");
     }
+}
+
+#[test]
+fn invalid_configuration_is_local_validation_without_a_wire_write() {
+    use std::io::Read;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let mut client = Client {
+        stream: Some(stream),
+        version: VERSION,
+    };
+    let mut invalid = config(None);
+    invalid.dns.domains.push("example.test".into());
+    let error = client.configure(&invalid).unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Validation(ErrorCode::InvalidDns)),
+        "{error:?}"
+    );
+    // The helper's end of the socket received nothing at all.
+    let mut byte = [0u8; 1];
+    assert_eq!(
+        peer.read(&mut byte).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_refusal_from_the_other_end_stays_a_helper_refusal() {
+    use std::io::Write;
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let mut client = Client {
+        stream: Some(stream),
+        version: VERSION,
+    };
+    peer.write_all(b"{\"ok\":false,\"error\":\"route_conflict\"}\n")
+        .unwrap();
+    let error = client.configure(&config(None)).unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Refused(ErrorCode::RouteConflict)),
+        "{error:?}"
+    );
 }
 
 #[test]

@@ -54,6 +54,8 @@ struct Observed {
     stops: usize,
     close_error: Option<NetFailure>,
     configure_error: Option<NetFailure>,
+    /// The helper applies the configuration and the reply is lost.
+    applied_error: Option<NetFailure>,
     before_configure: Option<Box<dyn FnOnce() + Send>>,
 }
 struct FakeNetwork(Arc<Mutex<Observed>>);
@@ -78,6 +80,9 @@ impl Network for FakeNetwork {
             return Err(error);
         }
         s.applied = Some(c.clone());
+        if let Some(error) = s.applied_error.take() {
+            return Err(error);
+        }
         Ok(())
     }
     fn close_tun(&mut self, _: &str) -> Result<(), NetFailure> {
@@ -2200,13 +2205,13 @@ fn ovpn_route_evidence_parser_rejection_is_distinct_from_helper_rejection() {
     );
 
     // A transport failure carries no distinct wire classification and never
-    // a helper rejection.
+    // a helper rejection: it leaves the application unknown.
     let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
     state.lock().unwrap().configure_error = Some(NetFailure::Transport);
     assert!(a.ready().is_err());
     assert_eq!(
         observed_route_evidence(&a).configuration,
-        Configuration::NotAttempted
+        Configuration::Unknown
     );
 }
 
@@ -2279,7 +2284,7 @@ fn ovpn_route_evidence_a_replaced_offer_invalidates_the_applied_state() {
         let observed = evidence.lock().unwrap();
         assert_eq!(
             observed.configuration,
-            Configuration::NotAttempted,
+            Configuration::Unknown,
             "the replaced offer invalidated the Applied state before configure"
         );
         assert_eq!(
@@ -2334,10 +2339,10 @@ fn ovpn_route_evidence_withdrawal_invalidates_coverage_before_the_helper() {
             observed.routes, None,
             "the coverage is discarded before waiting for the helper"
         );
-        assert_ne!(
+        assert_eq!(
             observed.configuration,
-            Configuration::Withdrawn,
-            "Withdrawn follows only a proven withdrawal"
+            Configuration::Unknown,
+            "the withdrawal in flight is not a certainty"
         );
     }));
     a.tunnel
@@ -2373,5 +2378,211 @@ fn ovpn_route_evidence_observation_keeps_the_network_limit() {
         observed.routes.as_ref().map(Vec::len),
         Some(MAX_OBSERVED_PREFIXES),
         "the observation keeps the same limit as the network"
+    );
+}
+
+#[test]
+fn ovpn_route_evidence_lost_ack_after_the_effect_is_unknown() {
+    let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
+    state.lock().unwrap().applied_error = Some(NetFailure::Transport);
+    assert!(a.ready().is_err());
+    assert!(
+        state.lock().unwrap().applied.is_some(),
+        "the helper applied the configuration before the reply was lost"
+    );
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Unknown,
+        "a sent and applied request is not unattempted, and the lost reply proves nothing"
+    );
+}
+
+#[test]
+fn ovpn_route_evidence_same_routes_with_a_new_address_invalidate_applied() {
+    let (mut a, state) = attempt(profile(), vec![Progress::Up(pushed_network())], None);
+    assert!(a.ready().unwrap());
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Applied
+    );
+    // The second offer pushes the same routes but a new address and MTU: the
+    // previous application result is not combined with this observation.
+    let mut offer = pushed_network();
+    offer.address = "10.42.0.7".parse().unwrap();
+    offer.mtu = Some(1400);
+    let evidence = a.route_evidence().unwrap();
+    state.lock().unwrap().before_configure = Some(Box::new(move || {
+        assert_eq!(
+            evidence.lock().unwrap().configuration,
+            Configuration::Unknown,
+            "observation and the previous result are not combined during application"
+        );
+    }));
+    state.lock().unwrap().configure_error = Some(NetFailure::Transport);
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .extend([Progress::Down, Progress::Up(offer)]);
+    assert!(a.healthy().is_err());
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Unknown,
+        "the failed application of the new offer leaves no certainty"
+    );
+
+    // Control: the same reoffer with a working helper returns to Applied.
+    let (mut a, _state) = attempt(profile(), vec![Progress::Up(pushed_network())], None);
+    assert!(a.ready().unwrap());
+    let mut offer = pushed_network();
+    offer.address = "10.42.0.7".parse().unwrap();
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .extend([Progress::Down, Progress::Up(offer)]);
+    a.healthy().unwrap();
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Applied
+    );
+}
+
+#[test]
+fn ovpn_route_evidence_an_observed_offer_the_flow_does_not_apply_is_not_applied() {
+    let (mut a, _state) = configured_attempt();
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Applied
+    );
+    // A new offer with identical routes arrives while the tunnel is healthy:
+    // the flow reconfigures nothing, so the previous application result is
+    // not kept as if it described this observation.
+    let mut offer = pushed_network();
+    offer.address = "10.42.0.7".parse().unwrap();
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Up(offer));
+    a.healthy().unwrap();
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Unknown,
+        "an observed offer the flow does not apply does not keep `Applied`"
+    );
+}
+
+#[test]
+fn ovpn_route_evidence_connected_reapply_is_unknown_until_acknowledged() {
+    let (mut a, state) = configured_attempt();
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Withdrawn
+    );
+    // The fallback re-application without a fresh UP is unknown until the
+    // helper acknowledges it.
+    let evidence = a.route_evidence().unwrap();
+    state.lock().unwrap().before_configure = Some(Box::new(move || {
+        assert_eq!(
+            evidence.lock().unwrap().configuration,
+            Configuration::Unknown,
+            "the re-application is not yet applied"
+        );
+    }));
+    process_health(&mut a, [state_event(Phase::Connected)]).unwrap();
+    let observed = observed_route_evidence(&a);
+    assert_eq!(observed.configuration, Configuration::Applied);
+    assert_eq!(
+        observed.covers("192.0.2.5".parse().unwrap()),
+        None,
+        "applied does not imply a fresh UP"
+    );
+}
+
+#[test]
+fn ovpn_route_evidence_failed_connected_reapply_is_unknown() {
+    let (mut a, state) = configured_attempt();
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    state.lock().unwrap().configure_error = Some(NetFailure::Transport);
+    let failure = process_health(&mut a, [state_event(Phase::Connected)]).unwrap_err();
+    assert_eq!(failure.step, Step::Routes);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Unknown,
+        "a lost reply on the re-application proves nothing"
+    );
+}
+
+#[test]
+fn ovpn_route_evidence_failed_withdrawal_and_cleanup_leave_no_certainty() {
+    let (mut a, state) = configured_attempt();
+    state.lock().unwrap().configure_error = Some(NetFailure::Transport);
+    let failure = process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap_err();
+    assert_eq!(failure.step, Step::Routes);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Unknown
+    );
+    assert!(a.cleanup());
+    let observed = observed_route_evidence(&a);
+    assert_eq!(observed.interface, None);
+    assert_eq!(observed.routes, None);
+    assert_eq!(
+        observed.configuration,
+        Configuration::Unknown,
+        "cleanup is no proof of application or withdrawal"
+    );
+}
+
+#[test]
+fn ovpn_route_evidence_local_validation_is_distinct_from_helper_refusal() {
+    // The client refuses the configuration before the wire: the attempt's own
+    // rejection, not the helper's. The DNS step keeps its classification.
+    for (code, step) in [
+        (NetCode::InvalidDns, Step::Dns),
+        (NetCode::InvalidRoute, Step::Routes),
+    ] {
+        let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
+        state.lock().unwrap().configure_error = Some(NetFailure::Validation(code));
+        let failure = a.ready().unwrap_err();
+        assert_eq!(failure.step, step, "{code:?}");
+        assert_eq!(
+            observed_route_evidence(&a).configuration,
+            Configuration::LocalRejected,
+            "{code:?}"
+        );
+    }
+    // A refusal answered by the helper keeps its own classification.
+    let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
+    state.lock().unwrap().configure_error = Some(NetFailure::RouteConflict);
+    let failure = a.ready().unwrap_err();
+    assert_eq!(failure.step, Step::Routes);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::HelperRejected
+    );
+    // The adapter preserves the origin of the client error.
+    assert!(matches!(
+        net_error(ClientError::Validation(NetCode::InvalidDns)),
+        NetFailure::Validation(NetCode::InvalidDns)
+    ));
+    assert!(matches!(
+        net_error(ClientError::Refused(NetCode::InvalidDns)),
+        NetFailure::Dns
+    ));
+}
+
+#[test]
+fn ovpn_route_evidence_connected_reapply_classifies_local_validation() {
+    let (mut a, state) = configured_attempt();
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    state.lock().unwrap().configure_error = Some(NetFailure::Validation(NetCode::InvalidDns));
+    let failure = process_health(&mut a, [state_event(Phase::Connected)]).unwrap_err();
+    assert_eq!(failure.step, Step::Dns);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::LocalRejected
     );
 }

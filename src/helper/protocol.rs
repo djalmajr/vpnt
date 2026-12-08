@@ -329,6 +329,7 @@ pub enum RouteCoverage {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteConfiguration {
+    /// No confirmed result, including while configuration is in flight.
     Unknown,
     NotAttempted,
     ParserRejected,

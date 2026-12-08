@@ -384,12 +384,12 @@ fn snapshot<F: Factory>(
     }
 }
 
-/// The internal classification maps one-to-one onto the closed wire enum;
-/// `Unknown` stays an engine-level answer with no observation at all.
+/// The internal classification maps one-to-one onto the closed wire enum.
 #[cfg(target_os = "linux")]
 fn wire_configuration(configuration: ovpn_route_evidence::Configuration) -> RouteConfiguration {
     use ovpn_route_evidence::Configuration;
     match configuration {
+        Configuration::Unknown => RouteConfiguration::Unknown,
         Configuration::NotAttempted => RouteConfiguration::NotAttempted,
         Configuration::ParserRejected => RouteConfiguration::ParserRejected,
         Configuration::LocalRejected => RouteConfiguration::LocalRejected,
