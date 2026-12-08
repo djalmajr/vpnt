@@ -262,8 +262,10 @@ pub struct Snapshot {
     /// browser. Absent means unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ovpn_route_diagnostics_available: Option<bool>,
+    /// Boxed so one optional diagnostic does not widen every `Reply` the UI
+    /// event carries; serde serializes the inner value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ovpn_route_diagnostic: Option<OvpnRouteDiagnostic>,
+    pub ovpn_route_diagnostic: Option<Box<OvpnRouteDiagnostic>>,
 }
 
 /// `OvpnRouteDiagnostic` in `ui/src/model.ts`: the broker's answer to one

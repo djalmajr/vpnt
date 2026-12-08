@@ -126,7 +126,7 @@ impl Wire {
         assert_eq!(route.id, protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID);
         assert!(matches!(route.command, protocol::Command::Snapshot {}));
         replies
-            .send(reply(&protocol::CLEANUP_ACK_SNAPSHOT_ID, &profiles, &idle))
+            .send(reply(protocol::CLEANUP_ACK_SNAPSHOT_ID, &profiles, &idle))
             .unwrap();
         // The failure-note probe is echoed: route evidence does not depend on
         // another probe's ack.
@@ -358,7 +358,7 @@ fn a_full_pipe_refuses_the_optional_probe_without_ending_the_channel() {
     // session survives.
     replies
         .send(reply(
-            &protocol::CLEANUP_ACK_SNAPSHOT_ID,
+            protocol::CLEANUP_ACK_SNAPSHOT_ID,
             &profiles,
             &[(0, State::Off)],
         ))

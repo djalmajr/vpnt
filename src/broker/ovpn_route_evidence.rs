@@ -80,12 +80,12 @@ impl From<RouteConfiguration> for OvpnRouteConfiguration {
 }
 
 impl<S: SecretStore> Broker<S> {
-    pub(super) fn route_diagnostics(&self) -> (Option<bool>, Option<OvpnRouteDiagnostic>) {
+    pub(super) fn route_diagnostics(&self) -> (Option<bool>, Option<Box<OvpnRouteDiagnostic>>) {
         (
             self.route_evidence_capable.then_some(true),
             self.route_evidence
                 .as_ref()
-                .map(|evidence| evidence.diagnostic.clone()),
+                .map(|evidence| Box::new(evidence.diagnostic.clone())),
         )
     }
 
@@ -241,9 +241,7 @@ impl<S: SecretStore> Broker<S> {
         profile: String,
         generation: u64,
         destination: Ipv4Addr,
-        interface: Option<String>,
-        coverage: RouteCoverage,
-        configuration: RouteConfiguration,
+        (interface, coverage, configuration): (Option<String>, RouteCoverage, RouteConfiguration),
     ) {
         let Some(evidence) = &mut self.route_evidence else {
             return;

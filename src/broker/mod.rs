@@ -619,9 +619,7 @@ impl<S: SecretStore> Broker<S> {
                 profile,
                 generation,
                 destination,
-                interface,
-                coverage,
-                configuration,
+                (interface, coverage, configuration),
             ),
         }
         Ok(())
@@ -664,7 +662,7 @@ impl<S: SecretStore> Broker<S> {
 /// and the helper protocol has no observation for them.
 #[cfg(not(target_os = "linux"))]
 impl<S: SecretStore> Broker<S> {
-    fn route_diagnostics(&self) -> (Option<bool>, Option<crate::model::OvpnRouteDiagnostic>) {
+    fn route_diagnostics(&self) -> (Option<bool>, Option<Box<crate::model::OvpnRouteDiagnostic>>) {
         (None, None)
     }
     fn take_route_probe(&mut self, _: &str) -> Option<BTreeMap<String, u64>> {
