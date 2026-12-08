@@ -27,6 +27,49 @@ fn malformed_networks_cannot_expand_the_root_configuration_or_inject_client_opti
 }
 
 #[test]
+fn openvpn_additional_routes_survive_profile_serialization() {
+    let legacy = serde_json::json!({
+        "id": "ovpn",
+        "name": "Example",
+        "kind": "ovpn",
+        "gateway": "vpn.example.com",
+        "username": "",
+        "networks": [],
+        "port": 1194,
+        "certificate": "",
+        "probeHost": "192.0.2.2",
+        "probePort": 443,
+        "probeMethod": "tcp",
+        "ovpn": {
+            "module": "/example/libtoken.so",
+            "certificateId": "00"
+        }
+    });
+    let mut profile: Profile = serde_json::from_value(legacy).unwrap();
+    assert!(profile.networks.is_empty());
+    profile.validate().unwrap();
+    let empty = serde_json::to_vec(&profile).unwrap();
+    assert_eq!(serde_json::from_slice::<Profile>(&empty).unwrap(), profile);
+
+    let routes = ["198.51.100.0/24", "203.0.113.5/32"];
+    profile.networks = routes.map(str::to_owned).into();
+    profile.validate().unwrap();
+    let saved = serde_json::to_vec(&profile).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(stored["networks"], serde_json::json!(routes));
+    assert_eq!(serde_json::from_slice::<Profile>(&saved).unwrap(), profile);
+
+    let mut invalid = stored;
+    invalid["networks"] = serde_json::json!(["198.51.100.1/24"]);
+    assert_eq!(
+        serde_json::from_value::<Profile>(invalid)
+            .unwrap()
+            .validate(),
+        Err("invalid_network")
+    );
+}
+
+#[test]
 fn ssl_profile_rejects_native_username_truncation_and_invalid_fingerprints() {
     let mut profile: Profile = serde_json::from_value(serde_json::json!({
         "id":"a","name":"Example","kind":"ssl","gateway":"vpn.example.com",
