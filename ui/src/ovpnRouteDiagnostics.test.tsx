@@ -226,11 +226,9 @@ const statuses = () =>
   );
 /** Value cell text of each `.setting-row`, in order. */
 const rowValues = () =>
-  [...document.querySelectorAll<HTMLElement>(".setting-row")].map((row) => {
-    const clone = row.cloneNode(true) as HTMLElement;
-    clone.querySelector("span")?.remove();
-    return (clone.textContent ?? "").trim();
-  });
+  [...document.querySelectorAll(".setting-row")].map(
+    (row) => row.querySelector("small")?.textContent ?? "",
+  );
 const rowLabels = () =>
   [...document.querySelectorAll(".setting-label")].map(
     (item) => item.textContent ?? "",

@@ -267,15 +267,23 @@ export function Log({
               )}
               {readyDiagnostic && (
                 <>
-                  <Row label={t("ovpnRouteInterface")}>
-                    {readyDiagnostic.interface || t("ovpnRouteUnavailable")}
-                  </Row>
-                  <Row label={t("ovpnRouteCoverage")}>
-                    {routeCoverageText(readyDiagnostic.coverage, t)}
-                  </Row>
-                  <Row label={t("ovpnRouteConfiguration")}>
-                    {routeConfigurationText(readyDiagnostic.configuration, t)}
-                  </Row>
+                  <Row
+                    label={t("ovpnRouteInterface")}
+                    hint={
+                      readyDiagnostic.interface || t("ovpnRouteUnavailable")
+                    }
+                  />
+                  <Row
+                    label={t("ovpnRouteCoverage")}
+                    hint={routeCoverageText(readyDiagnostic.coverage, t)}
+                  />
+                  <Row
+                    label={t("ovpnRouteConfiguration")}
+                    hint={routeConfigurationText(
+                      readyDiagnostic.configuration,
+                      t,
+                    )}
+                  />
                 </>
               )}
             </Group>
