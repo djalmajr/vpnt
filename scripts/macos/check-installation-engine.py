@@ -116,6 +116,7 @@ def mutations():
         ('unknown-garbage-collected', base + '/journal/settlement.rs', lambda s: replace(s, 'return Err(Error::RecoveryRequired);\n            }\n            fs::remove_dir(&root)', 'fs::remove_dir_all(&root).map_err(|_| Error::RecoveryRequired)?;\n                return Ok(());\n            }\n            fs::remove_dir(&root)'), journal + 'interrupted_collection_accepts_only_recorded_terminal_contents'),
         ('ipc-unknown-fields-accepted', 'src/install/protocol.rs', lambda s: replace(s, '#[serde(deny_unknown_fields)]\n', ''), channel),
         ('unregistered-user-admitted', base + '/access.rs', lambda s: replace(s, '|| !receipt.users.contains_key(&uid)', '|| false'), inventory),
+        ('enroll-sudo-identity-not-compared', base + '/access/channel.rs', lambda s: replace(s, 'if sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {', 'if cfg!(test) || sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {'), prefix + 'channel::enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer'),
     ]
     return [(label, file, mutate, ['--lib', test], test) for label, file, mutate, test in cases] + [
         ('root-admission-skipped', base + '.rs', lambda s: replace(s, 'libc::getuid() != 0 || libc::geteuid() != 0', 'false'), ['--test', 'install_preparation', 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'], 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'),

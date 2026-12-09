@@ -1,7 +1,7 @@
 use super::*;
 use crate::helper::{paths, server::caller::Caller};
 use std::{
-    ffi::CStr,
+    ffi::{CStr, OsString},
     os::fd::{FromRawFd, OwnedFd},
 };
 pub(super) mod channel;
@@ -44,12 +44,12 @@ pub unsafe fn remove_inherited() -> Result<(), Error> {
 }
 
 /// Serve enrollment on the authenticated capability inherited by the helper.
-pub(crate) fn enroll_inherited(caller: Caller) -> Result<(), Error> {
+pub(crate) fn enroll_inherited(caller: Caller, sudo_uid: Option<OsString>) -> Result<(), Error> {
     root()?;
     if std::env::current_exe().map_err(|_| Error::UntrustedPath)? != Path::new(paths::HELPER) {
         return Err(Error::UntrustedPath);
     }
-    channel::serve(caller, &mut system(), channel::Action::Enroll)
+    channel::serve(caller, &mut system(), channel::Action::Enroll { sudo_uid })
 }
 
 pub(super) fn account(uid: u32) -> Result<(), Error> {

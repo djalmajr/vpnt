@@ -2,15 +2,12 @@
 use std::process::{Command, Stdio};
 #[test]
 fn helper_executable_rejects_unprivileged_modes_and_environment_identity_overrides() {
-    assert_ne!(
-        unsafe { libc::geteuid() },
-        0,
-        "run these fixtures as an ordinary user"
-    );
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0, "run these fixtures as an ordinary user");
     for mode in ["runtime", "admin", "enroll"] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpnt-helper"))
             .arg(mode)
-            .env("SUDO_UID", "0")
+            .env("SUDO_UID", uid.to_string())
             .env("SUDO_USER", "root")
             .stdin(Stdio::null())
             .output()

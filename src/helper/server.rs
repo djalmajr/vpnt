@@ -342,11 +342,14 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
     let mut caller = Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) })
         .map_err(|_| ErrorCode::PermissionDenied)?;
     if mode == Mode::Enroll {
-        return crate::install::engine::enroll_inherited(caller).map_err(|error| match error {
-            crate::install::Error::PermissionDenied | crate::install::Error::UntrustedPath => {
-                ErrorCode::PermissionDenied
+        let sudo_uid = std::env::var_os("SUDO_UID");
+        return crate::install::engine::enroll_inherited(caller, sudo_uid).map_err(|error| {
+            match error {
+                crate::install::Error::PermissionDenied | crate::install::Error::UntrustedPath => {
+                    ErrorCode::PermissionDenied
+                }
+                _ => ErrorCode::Unavailable,
             }
-            _ => ErrorCode::Unavailable,
         });
     }
     let _signals = signals::Guard::install().map_err(|_| ErrorCode::Unavailable)?;

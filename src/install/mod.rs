@@ -26,6 +26,7 @@ pub enum Error {
     PolicyRejected,
     InvalidRequest,
     AlreadyEnrolled,
+    IdentityMismatch,
 }
 
 pub(crate) fn valid_hash(value: &str) -> bool {

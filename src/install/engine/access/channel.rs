@@ -1,13 +1,14 @@
 use super::*;
 use crate::install::protocol::{FORMAT, Reply, Request};
 use std::{
+    ffi::{OsStr, OsString},
     io::{Read, Write},
     time::{Duration, Instant},
 };
 
 pub(in crate::install::engine) enum Action {
     Remove,
-    Enroll,
+    Enroll { sudo_uid: Option<OsString> },
 }
 
 pub(in crate::install::engine) fn serve(
@@ -52,7 +53,7 @@ pub(in crate::install::engine) fn serve(
             }
         }
         if bytes.last() != Some(&b'\n')
-            || (matches!(action, Action::Enroll) && !bytes.ends_with(b"}\n"))
+            || (matches!(action, Action::Enroll { .. }) && !bytes.ends_with(b"}\n"))
         {
             return Err(Error::InvalidRequest);
         }
@@ -71,9 +72,17 @@ pub(in crate::install::engine) fn serve(
     let reply = match request {
         Ok(Request { id }) => {
             let uid = caller.uid;
-            let result = match action {
+            let result = match &action {
                 Action::Remove => executor.remove(uid),
-                Action::Enroll => executor.enroll(uid),
+                Action::Enroll { sudo_uid } => {
+                    // Comparing with the kernel UID's canonical spelling also
+                    // rejects missing, nondecimal, padded and overflowing values.
+                    if sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {
+                        executor.enroll(uid)
+                    } else {
+                        Err(Error::IdentityMismatch)
+                    }
+                }
             };
             match result {
                 Ok(outcome) => match action {
@@ -81,7 +90,7 @@ pub(in crate::install::engine) fn serve(
                         id,
                         component_present: outcome.files != 0,
                     },
-                    Action::Enroll => Reply::Enrolled { id, uid },
+                    Action::Enroll { .. } => Reply::Enrolled { id, uid },
                 },
                 Err(error) => Reply::Failed {
                     id: Some(id),
