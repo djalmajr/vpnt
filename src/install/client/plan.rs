@@ -6,6 +6,7 @@ use crate::{
 use std::{path::Path, process::Command};
 pub(super) struct Plan {
     pub command: Command,
+    kind: Kind,
     component: Option<Component>,
     #[cfg(test)]
     fixture: bool,
@@ -17,14 +18,20 @@ impl Plan {
         } else {
             None
         };
-        let command = if let Some(component) = &component {
-            install_command(component.package())
-        } else {
-            removal_admission()?;
-            remove_command()
+        let command = match kind {
+            Kind::Install => install_command(component.as_ref().ok_or(Error::Untrusted)?.package()),
+            Kind::Remove => {
+                removal_admission()?;
+                remove_command()
+            }
+            Kind::Enroll => {
+                enrollment_admission()?;
+                enroll_command()
+            }
         };
         Ok(Self {
             command,
+            kind,
             component,
             #[cfg(test)]
             fixture: false,
@@ -37,6 +44,8 @@ impl Plan {
         }
         if let Some(c) = &self.component {
             c.revalidate().map_err(|_| Error::Untrusted)
+        } else if self.kind == Kind::Enroll {
+            enrollment_admission()
         } else {
             removal_admission()
         }
@@ -61,13 +70,19 @@ impl Plan {
         })
     }
     #[cfg(test)]
-    pub fn fixture(command: Command) -> Self {
+    pub fn fixture(kind: Kind, command: Command) -> Self {
         Self {
             command,
+            kind,
             component: None,
             fixture: true,
         }
     }
+}
+fn enrollment_admission() -> Result<(), Error> {
+    Runtime::verify_helper()
+        .and_then(|_| Runtime::verify_askpass())
+        .map_err(|_| Error::Untrusted)
 }
 fn removal_admission() -> Result<(), Error> {
     Runtime::verify_installer()
@@ -83,5 +98,10 @@ pub(super) fn install_command(package: &Path) -> Command {
 pub(super) fn remove_command() -> Command {
     let mut c = Command::new("/usr/bin/sudo");
     c.args(["-A", "-k", "--", paths::INSTALLER, "remove"]);
+    c
+}
+pub(super) fn enroll_command() -> Command {
+    let mut c = Command::new("/usr/bin/sudo");
+    c.args(["-A", "-k", "--", paths::HELPER, "enroll"]);
     c
 }

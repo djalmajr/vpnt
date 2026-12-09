@@ -26,6 +26,7 @@ import {
 export function reconcileRoute(previous: Route, snapshot: Snapshot): Route {
   if (
     snapshot.demo ||
+    snapshot.enrollment ||
     (snapshot.helper !== "installed" &&
       snapshot.helper !== "previous_session_finishing")
   )
@@ -40,7 +41,10 @@ export function reconcileComponentError(
   if (
     !snapshot.demo &&
     snapshot.helper === "installed" &&
-    (error === "componentExpired" || error === "componentUnconfirmed")
+    !snapshot.enrollment &&
+    (error === "componentExpired" ||
+      error === "componentUnconfirmed" ||
+      error === "enrollFailed")
   ) {
     return undefined;
   }
@@ -48,15 +52,20 @@ export function reconcileComponentError(
 }
 
 export type InstallSource = "panel" | "onboarding" | "preferences";
-export type InstallAttempt = { source: InstallSource; updating: boolean };
+export type InstallAttempt = {
+  source: InstallSource;
+  updating: boolean;
+  enrolling: boolean;
+};
 
 export function componentBlocked(snapshot: Snapshot): boolean {
   return (
     snapshot.helper === "previous_session_finishing" ||
-    snapshot.vpns.some(
-      (vpn) =>
-        active(vpn.state) || vpn.state === "disconnecting" || vpn.cleaning,
-    )
+    (!snapshot.enrollment &&
+      snapshot.vpns.some(
+        (vpn) =>
+          active(vpn.state) || vpn.state === "disconnecting" || vpn.cleaning,
+      ))
   );
 }
 
@@ -91,9 +100,14 @@ export function useAppState() {
   const firstSnapshot = useRef(true);
   const receive = useCallback((snapshot: Snapshot) => {
     receivedSnapshot.current = snapshot;
-    if (snapshot.helper === "previous_session_finishing")
+    if (snapshot.helper === "previous_session_finishing" || snapshot.enrollment)
       setComponentAction(undefined);
-    if (!snapshot.demo && snapshot.helper === "installed")
+    if (snapshot.enrollment) setModal(undefined);
+    if (
+      !snapshot.demo &&
+      snapshot.helper === "installed" &&
+      !snapshot.enrollment
+    )
       setInstallFailure(undefined);
     setError((previous) => reconcileComponentError(previous, snapshot));
     setSnapshot((previous) =>
@@ -150,6 +164,10 @@ export function useAppState() {
           component_canceled: "componentUnconfirmed",
           component_unconfirmed: "componentUnconfirmed",
           component_incompatible: "componentIncompatible",
+          enroll_expired: "enrollFailed",
+          enroll_canceled: "enrollFailed",
+          enroll_unconfirmed: "enrollFailed",
+          enroll_incompatible: "enrollFailed",
         };
         setError(code ? (keys[code] ?? "error") : undefined);
       }),
@@ -160,21 +178,33 @@ export function useAppState() {
       const current = receivedSnapshot.current;
       if (
         !current ||
-        current.helper === "installed" ||
+        current.demo ||
+        (current.helper === "installed" && !current.enrollment) ||
+        current.enrollment === "pending" ||
         current.componentOperation ||
         componentBlocked(current) ||
         installLock.current
       )
         return;
+      const enrolling = current.enrollment === "required";
       installLock.current = true;
-      setInstallAttempt({ source, updating: current.helper === "outdated" });
+      setInstallAttempt({
+        source,
+        updating: current.helper === "outdated",
+        enrolling,
+      });
       setInstallFailure(undefined);
       try {
-        const ok = await flow.run({ type: "install_helper" });
+        const ok = await flow.run({
+          type: enrolling ? "enroll_helper" : "install_helper",
+        });
         if (!liveRef.current) return;
         if (ok) {
           const destination: Route = {
-            page: receivedSnapshot.current?.vpns.length ? "panel" : "new",
+            page:
+              enrolling || receivedSnapshot.current?.vpns.length
+                ? "panel"
+                : "new",
           };
           navigate((previous) =>
             previous.page === source ? destination : previous,
@@ -255,7 +285,8 @@ export function useAppState() {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      await flow.poll(() => !disposed);
+      if (installLock.current) await flow.pollComponent(() => !disposed);
+      else await flow.poll(() => !disposed);
       if (!disposed) timer = setTimeout(() => void poll(), 500);
     };
     void poll();

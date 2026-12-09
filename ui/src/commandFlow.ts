@@ -16,8 +16,11 @@ export function commandFlow(
 ) {
   let running = 0;
   let revision = 0;
+  let componentRevision: number | undefined;
   const dispatch = async (command: Command): Promise<RunResult> => {
     const started = ++revision;
+    if (command.type === "install_helper" || command.type === "enroll_helper")
+      componentRevision = started;
     fail();
     running += 1;
     try {
@@ -35,6 +38,7 @@ export function commandFlow(
       return { ok: false, code, superseded };
     } finally {
       running -= 1;
+      if (componentRevision === started) componentRevision = undefined;
     }
   };
   return {
@@ -42,6 +46,17 @@ export function commandFlow(
     run: async (command: Command): Promise<boolean> =>
       (await dispatch(command)).ok,
     dispatch,
+    async pollComponent(live: () => boolean): Promise<void> {
+      const started = componentRevision;
+      if (started === undefined || started !== revision) return;
+      try {
+        const snapshot = await invoke({ type: "get_snapshot" });
+        if (live() && started === componentRevision && started === revision)
+          receive(snapshot);
+      } catch {
+        // The action owns its error. A pending read may be retried.
+      }
+    },
     /** One read-only refresh of the authoritative state. It keeps the action
      * guards (paused while an action runs, dropped when a newer action starts)
      * but never bumps the revision itself, so refreshing cannot cancel a user

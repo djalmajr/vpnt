@@ -247,7 +247,15 @@ impl<S: SecretStore> Broker<S> {
             })
             .is_err()
         }) {
-            self.lost(false);
+            // A startup probe can reject before the first request reaches
+            // its worker. Read that fault before treating the closed queue
+            // as an ordinary transport loss.
+            let error = self
+                .client
+                .as_mut()
+                .and_then(|client| client.poll().err())
+                .unwrap_or(Error::Unavailable);
+            self.runtime_failed(error);
         }
     }
     fn resume(&mut self) {
@@ -272,9 +280,18 @@ impl<S: SecretStore> Broker<S> {
                 self.startup = Instant::now() + Duration::from_secs(5);
                 self.begin();
             }
-            Some(Err(error)) => self.lost(error == Error::Incompatible),
+            Some(Err(error)) => self.runtime_failed(error),
             None => {}
         }
+    }
+    fn runtime_failed(&mut self, error: Error) {
+        #[cfg(target_os = "macos")]
+        if error == Error::EnrollmentRequired {
+            self.component.probe_refused();
+        }
+        #[cfg(target_os = "macos")]
+        self.component.runtime_failed();
+        self.lost(error == Error::Incompatible);
     }
     fn lost(&mut self, outdated: bool) {
         if !self.dead
@@ -372,7 +389,7 @@ impl<S: SecretStore> Broker<S> {
                 if !self.ready && error == Error::PreviousSessionFinishing {
                     self.waiting_previous = true;
                 }
-                self.lost(error == Error::Incompatible);
+                self.runtime_failed(error);
             }
             None => {}
         }
@@ -602,7 +619,7 @@ impl<S: SecretStore> Broker<S> {
                 // `waiting_previous` before erasing the transitory state, and
                 // labels the helper `previous_session_finishing` for the same
                 // reason. `lost` performs the clear at the end.
-                self.lost(false);
+                self.runtime_failed(Error::Unavailable);
             }
             Message::AdminReady { .. } => return Err(()),
             #[cfg(target_os = "linux")]
@@ -642,6 +659,10 @@ impl<S: SecretStore> Broker<S> {
                 .as_ref()
                 .map_or(self.helper, linux::NetdProbe::status),
             component_operation: self.component.status(),
+            #[cfg(target_os = "macos")]
+            enrollment: self.component.enrollment(),
+            #[cfg(target_os = "linux")]
+            enrollment: None,
             preferences: self.preferences,
             vpns: self
                 .connections

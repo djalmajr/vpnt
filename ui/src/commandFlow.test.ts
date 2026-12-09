@@ -138,3 +138,21 @@ test("a rejected stale reply is superseded and cannot own the newer action's ban
   // The hook must not override the newer action's error for a stale reply.
   expect(s.error()).toBe("invalid_name");
 });
+
+test("the install progress read cannot restore enrolling after confirmation", async () => {
+  const s = scenario();
+  const install = s.flow.run({ type: "install_helper" });
+  const progress = s.flow.pollComponent(() => true);
+  expect(s.pending[1].command).toEqual({ type: "get_snapshot" });
+  s.pending[1].resolve({ ...s.snapshot("pending"), enrollment: "pending" });
+  await progress;
+  expect(s.current()?.enrollment).toBe("pending");
+
+  const stale = s.flow.pollComponent(() => true);
+  s.pending[0].resolve(s.snapshot("confirmed"));
+  expect(await install).toBe(true);
+  s.pending[2].resolve({ ...s.snapshot("stale"), enrollment: "pending" });
+  await stale;
+  expect(s.current()?.version).toBe("confirmed");
+  expect(s.current()?.enrollment).toBeUndefined();
+});

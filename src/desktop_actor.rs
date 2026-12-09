@@ -187,6 +187,7 @@ fn is_mutable_request(command: &Command) -> bool {
             | Command::RemoveProfile { .. }
             | Command::SaveSecrets { .. }
             | Command::InstallHelper {}
+            | Command::EnrollHelper {}
             | Command::RemoveHelper {}
             | Command::Quit {}
             | Command::RequestQuit { .. }
@@ -275,7 +276,7 @@ impl<S: SecretStore> Runtime for Broker<S> {
     ) -> Result<u64, &'static str> {
         if matches!(
             &command,
-            Command::InstallHelper {} | Command::RemoveHelper {}
+            Command::InstallHelper {} | Command::EnrollHelper {} | Command::RemoveHelper {}
         ) {
             #[cfg(target_os = "macos")]
             return self.begin_component(command, locale, expires);
@@ -628,6 +629,7 @@ impl Actor {
                                     crate::bridge::Command::SaveProfile { .. }
                                         | crate::bridge::Command::RemoveProfile { .. }
                                         | crate::bridge::Command::InstallHelper {}
+                                        | crate::bridge::Command::EnrollHelper {}
                                         | crate::bridge::Command::RemoveHelper {}
                                 ) {
                                     let normal = normal.as_mut().unwrap();
@@ -689,6 +691,7 @@ impl Actor {
                 | crate::bridge::Command::RemoveProfile { .. }
                 | crate::bridge::Command::SaveSecrets { .. }
                 | crate::bridge::Command::InstallHelper {}
+                | crate::bridge::Command::EnrollHelper {}
                 | crate::bridge::Command::RemoveHelper {}
                 | crate::bridge::Command::Quit {}
         ) || matches!(&request.command, crate::bridge::Command::SetPreferences { preferences } if !preferences.reconnect)
@@ -700,7 +703,9 @@ impl Actor {
         // second to deliver its reply before the 120-second client timeout.
         let seconds = if matches!(
             request.command,
-            crate::bridge::Command::InstallHelper {} | crate::bridge::Command::RemoveHelper {}
+            crate::bridge::Command::InstallHelper {}
+                | crate::bridge::Command::EnrollHelper {}
+                | crate::bridge::Command::RemoveHelper {}
         ) {
             599
         } else if matches!(

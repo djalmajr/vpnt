@@ -230,12 +230,13 @@ async function mountComponentScenario(
   harness = false,
   locale: Locale = "en-US",
   componentError?: string,
+  theme: "light" | "dark" = "light",
 ) {
   commands = [];
   snapshot = initial;
   localStorage.setItem(
     "vpnt.preferences.v1",
-    JSON.stringify({ locale, theme: "light" }),
+    JSON.stringify({ locale, theme }),
   );
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const request = JSON.parse(String(init?.body)) as {
@@ -243,7 +244,11 @@ async function mountComponentScenario(
       command: Command;
     };
     commands.push(request.command);
-    if (request.command.type === "install_helper") {
+    if (
+      request.command.type === "install_helper" ||
+      request.command.type === "enroll_helper"
+    ) {
+      const enrollmentRequest = request.command.type === "enroll_helper";
       if (componentError)
         return new Response(
           JSON.stringify({ id: request.id, error: componentError }),
@@ -253,18 +258,34 @@ async function mountComponentScenario(
         const settle = (success: boolean) => {
           pendingInstalls.delete(settle);
           if (pendingInstall === settle) pendingInstall = undefined;
-          if (success)
+          const enrolling =
+            enrollmentRequest || snapshot.enrollment === "pending";
+          if (success) {
             snapshot = {
               ...snapshot,
               helper: "installed",
               componentOperation: undefined,
+              enrollment: undefined,
             };
+          } else if (enrolling) {
+            snapshot = {
+              ...snapshot,
+              helper: "missing",
+              componentOperation: undefined,
+              enrollment: "required",
+            };
+          }
           resolve(
             new Response(
               JSON.stringify(
                 success
                   ? { id: request.id, snapshot }
-                  : { id: request.id, error: "component_unconfirmed" },
+                  : {
+                      id: request.id,
+                      error: enrolling
+                        ? "enroll_unconfirmed"
+                        : "component_unconfirmed",
+                    },
               ),
               { status: 200, headers: { "Content-Type": "application/json" } },
             ),
@@ -1453,3 +1474,87 @@ for (const [state, cleaning] of [
     }
   });
 }
+
+test("enrollment blocks tunnel start and profile editing on the real panel fixture", async () => {
+  await mountComponentScenario({
+    ...componentSnapshot("missing"),
+    enrollment: "required",
+  });
+  const control = byLabel(`${vpn.profile.name}: ${t("en-US", "state.off")}`);
+  expect(control.disabled).toBe(true);
+  await click(control);
+  expect(actions()).toEqual([]);
+  const profile = byLabel(
+    t("en-US", "profileDetails", { name: vpn.profile.name }),
+  );
+  expect(profile.disabled).toBe(true);
+  await click(profile);
+  expect(document.querySelector("form.profile-form")).toBeNull();
+  expect(document.body.textContent).toContain(t("en-US", "enrollBanner"));
+  expect(byText(t("en-US", "enroll")).disabled).toBe(false);
+  await click(byLabel(t("en-US", "preferences")));
+  expect(byText(t("en-US", "addVpn")).disabled).toBe(true);
+  expect(byText(t("en-US", "enroll")).disabled).toBe(false);
+  expect(byLabel(t("en-US", "startAtLogin")).disabled).toBe(false);
+});
+
+for (const [locale, theme] of [
+  ["pt-BR", "dark"],
+  ["en-US", "light"],
+] as const) {
+  test(`${locale}: authorization refusal exposes retry and success restores the panel`, async () => {
+    await mountComponentScenario(
+      { ...componentSnapshot("missing", []), enrollment: "required" },
+      false,
+      locale,
+      undefined,
+      theme,
+    );
+    expect(document.documentElement.classList.contains("dark")).toBe(
+      theme === "dark",
+    );
+    expect(document.body.textContent).toContain(t(locale, "enrollBanner"));
+    await click(byText(t(locale, "enroll")));
+    expect(actions()).toEqual([{ type: "enroll_helper" }]);
+    expect(byText(t(locale, "enroll")).getAttribute("aria-busy")).toBe("true");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe(
+      t(locale, "enrollPending"),
+    );
+    await act(async () => pendingInstall?.(false));
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+      t(locale, "enrollFailed"),
+    );
+    await click(byText(t(locale, "tryAgain")));
+    expect(actions()).toEqual([
+      { type: "enroll_helper" },
+      { type: "enroll_helper" },
+    ]);
+    await act(async () => pendingInstall?.(true));
+    expect(heading()).toBe(t(locale, "vpns"));
+    expect(byText(t(locale, "addVpn")).disabled).toBe(false);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.textContent).not.toContain(t(locale, "enrollBanner"));
+  });
+}
+
+test("one install request publishes the enrollment phase before fresh confirmation", async () => {
+  await mountComponentScenario(componentSnapshot("missing"));
+  await click(byText(t("en-US", "install")));
+  expect(document.querySelector('[role="status"]')?.textContent).toBe(
+    t("en-US", "componentInstallPending"),
+  );
+  snapshot = {
+    ...snapshot,
+    enrollment: "pending",
+    componentOperation: "enrolling",
+  };
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 650)));
+  expect(document.querySelector('[role="status"]')?.textContent).toBe(
+    t("en-US", "enrollPending"),
+  );
+  expect(byText(t("en-US", "enroll")).disabled).toBe(true);
+  expect(actions()).toEqual([{ type: "install_helper" }]);
+  await act(async () => pendingInstall?.(true));
+  expect(heading()).toBe(t("en-US", "vpns"));
+  expect(document.body.textContent).not.toContain(t("en-US", "enrollBanner"));
+});

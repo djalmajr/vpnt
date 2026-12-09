@@ -60,8 +60,10 @@ def diagnostics(log,limit=80):
 def report_unexpected(label,log):
     print(f"{label}: unexpected result; failing tests and panics:\n{diagnostics(log)}",file=sys.stderr,flush=True)
 
-def run_ui(copy,label,failed=None):
-    command=["bun","test","src/commandFlow.test.ts"]
+def run_ui(copy,label,failed=None,test_file="src/commandFlow.test.ts",test_name=None):
+    command=["bun","test",test_file]
+    if test_name:
+        command += ["--test-name-pattern", test_name]
     result=subprocess.run(command,cwd=copy/"ui",capture_output=True,timeout=30)
     log=result.stdout+result.stderr
     (REPORTS/(label+".log")).write_bytes(log)
@@ -73,6 +75,16 @@ def run_ui(copy,label,failed=None):
         raise RuntimeError(f"{label}: expected executed UI assertion, not build/timeout failure")
     print(f"{label}: exit {result.returncode}",flush=True)
     return {"exit":result.returncode,"command":command,"assertion":failed}
+
+def install_ui_dependencies(copy):
+    command=["bun","install","--offline","--frozen-lockfile","--ignore-scripts"]
+    result=subprocess.run(command,cwd=copy/"ui",capture_output=True,timeout=60)
+    log=result.stdout+result.stderr
+    (REPORTS/"enrollment-ui-dependencies.log").write_bytes(log)
+    if result.returncode != 0:
+        report_unexpected("enrollment-ui-dependencies", log)
+        raise RuntimeError(f"enrollment-ui-dependencies: unexpected exit {result.returncode}")
+    return {"exit":result.returncode,"command":command}
 
 def run(copy,label,filter,failed=None,desktop=False):
     command=["cargo","test","--locked","--offline", "--all-features" if desktop else "--no-default-features","--lib",filter]
@@ -100,7 +112,13 @@ def main():
     actor="desktop::worker::tests::expired_native_requests_cannot_start_a_demo_or_replay_after_a_ui_timeout"
     recovery="broker::tests::recovery::runtime_restarts_only_after_its_child_exits_and_never_replays_a_connection"
     pacing="broker::tests::recovery::runtime_recovery_revalidates_every_snapshot_and_backs_off_on_unavailable_launchers"
+    enrollment="broker::component::tests"
+    tunnel_gate="enrollment blocks tunnel start and profile editing on the real panel fixture"
+    dom_tests="src/profileOrigin.test.tsx"
     mutations=[
+        ("enroll-probe-ignored",worker,lambda s:replace(s,"Some(_) => Err(Error::EnrollmentRequired),","Some(_) => Ok(()),"),"helper::client::tests::enrollment_probe_uses_fixed_args_and_gates_runtime_on_exit_status",False),
+        ("enroll-required-not-detected",model,lambda s:replace(s,"if error == Error::EnrollmentRequired {","if false && error == Error::EnrollmentRequired {"),enrollment+"::enrollment_probe_refusal_requires_authorization_while_other_failures_do_not",False),
+        ("enroll-refusal-optimistic","src/broker/component.rs",lambda s:replace(s,"self.component.completion = Some((op.token, Err(operation_error(op.kind, error))));","if op.kind == Kind::Enroll { self.component.enrollment_required = false; } self.component.completion = Some((op.token, Err(operation_error(op.kind, error))));"),enrollment+"::enrollment_refusal_keeps_required_then_retry_waits_for_fresh_runtime",False),
         ("version-admission-omitted","src/broker/snapshot.rs",lambda s:replace(s,'if version != env!("CARGO_PKG_VERSION") {','if false {'),denied,False),
         ("accepted-substitutes-traffic-proof",model,lambda s:replace(s,"p.accepted = true;","p.accepted = true; set_state(c, State::Connected);"),flow,False),
         ("stale-generation-invalidates-session",model,lambda s:replace(s,"                if generation < c.generation {\n                    if !state.active() {\n                        self.revoke_suspended_signing(&profile_id, generation);\n                    }\n                    return Ok(());\n                }\n",""),flow,False),
@@ -134,6 +152,8 @@ def main():
         ("disposed-poll-publishes-error",ui,lambda s:replace(s,'if (live() && started === revision) fail("backend_unavailable");','if (started === revision) fail("backend_unavailable");'),"disposed polling cannot affect the active page"),
     ]
     source = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for base in ["src", "tests", "ui/src"] for p in sorted((ROOT / base).rglob("*")) if p.is_file()}
+    for name in ["ui/package.json", "ui/bun.lock", "scripts/macos/check-broker.py"]:
+        source[name] = hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
     for key, digest in build_inputs.source_hashes(ROOT).items():
         if key in source and source[key] != digest:
             raise RuntimeError(f"conflicting build input hash: {key}")
@@ -144,9 +164,11 @@ def main():
             copy = Path(temporary)
             for name in ["Cargo.toml", "Cargo.lock"]: shutil.copy2(ROOT / name, copy / name)
             for name in ["src", "tests", "scripts/macos/patches", "ui/dist", "ui/src"]: shutil.copytree(ROOT / name, copy / name)
-            shutil.copy2(ROOT / "ui/package.json", copy / "ui/package.json")
+            for name in ["ui/package.json", "ui/bun.lock"]:
+                shutil.copy2(ROOT / name, copy / name)
             build_inputs.copy_into(ROOT, copy)
-            baselines = [("broker", "broker::tests", False), ("client", "helper::client", False), ("actor", actor, True)]
+            receipt["enrollment-ui-dependencies"]=install_ui_dependencies(copy)
+            baselines = [("broker", "broker::tests", False), ("client", "helper::client", False), ("actor", actor, True), ("enrollment", enrollment, False)]
             for label,filter,desktop in baselines:receipt["baseline-"+label]=run(copy,"baseline-"+label,filter,desktop=desktop)
             for label,file,mutate,expected,desktop in mutations:
                 path=copy/file;original=path.read_text()
@@ -161,7 +183,16 @@ def main():
                     path.write_text(mutate(original));receipt[label]=run_ui(copy,label,expected)
                 finally:path.write_text(original)
             receipt["restored-ui"]=run_ui(copy,"restored-ui")
+            receipt["baseline-enrollment-ui"]=run_ui(copy,"baseline-enrollment-ui",test_file=dom_tests,test_name=tunnel_gate)
+            panel=copy/"ui/src/App.tsx"
+            original=panel.read_text()
+            label="enroll-tunnel-start-allowed"
+            try:
+                panel.write_text(replace(original,"enrollmentBlocked={!!enrollment}","enrollmentBlocked={false}"))
+                receipt[label]=run_ui(copy,label,tunnel_gate,dom_tests,tunnel_gate)
+            finally: panel.write_text(original)
+            receipt["restored-enrollment-ui"]=run_ui(copy,"restored-enrollment-ui",test_file=dom_tests,test_name=tunnel_gate)
     finally:(REPORTS/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
-    print(f"Killed {len(mutations)} broker and {len(ui_mutations)} UI mutations; eight baselines/restorations passed; copy removed")
+    print(f"Killed {len(mutations)} broker and {len(ui_mutations) + 1} UI mutations; {len(baselines) * 2 + 4} baselines/restorations passed; copy removed")
 
 if __name__=="__main__":main()

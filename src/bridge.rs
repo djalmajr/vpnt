@@ -78,6 +78,7 @@ pub enum Command {
         preferences: Preferences,
     },
     InstallHelper {},
+    EnrollHelper {},
     RemoveHelper {},
     Hide {},
     OpenProject {},

@@ -92,6 +92,9 @@ export function App() {
   }, [snapshot]);
   const installBusy = !!installAttempt || !!snapshot?.componentOperation;
   const installBlocked = snapshot ? componentBlocked(snapshot) : false;
+  const enrollment = snapshot?.demo ? undefined : snapshot?.enrollment;
+  const enrollPending = enrollment === "pending";
+  const profileRoute = route.page === "new" || route.page === "profile";
   const updating = installAttempt?.updating ?? snapshot?.helper === "outdated";
   const [navigationGuard, registerNavigationGuard] =
     useState<NavigationGuard>();
@@ -136,6 +139,7 @@ export function App() {
             <ComponentStatus
               snapshot={snapshot}
               installing={!!installAttempt}
+              enrolling={installAttempt?.enrolling}
               t={t}
             />
             {route.page === "panel" && (
@@ -161,10 +165,19 @@ export function App() {
                     </p>
                   </Notice>
                 ) : (
-                  (snapshot.helper !== "installed" ||
+                  (enrollment ||
+                    snapshot.helper !== "installed" ||
                     installAttempt?.source === "panel") && (
                     <Notice>
-                      <p>{t(updating ? "helperOutdated" : "helperBanner")}</p>
+                      <p>
+                        {t(
+                          enrollment
+                            ? "enrollBanner"
+                            : updating
+                              ? "helperOutdated"
+                              : "helperBanner",
+                        )}
+                      </p>
                       {installBlocked && (
                         <small>
                           {t(
@@ -177,9 +190,12 @@ export function App() {
                       <InstallButton
                         className="primary"
                         install={() => void installComponent("panel")}
-                        pending={installAttempt?.source === "panel"}
+                        pending={
+                          enrollPending || installAttempt?.source === "panel"
+                        }
                         disabled={installBusy || installBlocked}
                         updating={updating}
+                        enrolling={!!enrollment}
                         failed={installFailure === "panel"}
                         t={t}
                       />
@@ -191,6 +207,7 @@ export function App() {
                     <VpnCard
                       key={vpn.profile.id}
                       vpn={vpn}
+                      enrollmentBlocked={!!enrollment}
                       dismissed={
                         dismissedNotices[vpn.profile.id]?.identity ===
                         JSON.stringify([
@@ -242,6 +259,7 @@ export function App() {
                     <button
                       type="button"
                       className="primary block"
+                      disabled={!!enrollment}
                       onClick={() => navigate({ page: "new", origin: "home" })}
                     >
                       {t("addVpn")}
@@ -258,7 +276,9 @@ export function App() {
                 navigate={navigate}
                 removeComponent={() => setComponentAction("remove")}
                 install={() => void installComponent("preferences")}
-                installPending={installAttempt?.source === "preferences"}
+                installPending={
+                  enrollPending || installAttempt?.source === "preferences"
+                }
                 installBusy={installBusy}
                 installBlocked={installBlocked}
                 updating={updating}
@@ -266,7 +286,29 @@ export function App() {
                 t={t}
               />
             )}
-            {route.page === "new" && (
+            {enrollment && profileRoute && (
+              <>
+                <Header
+                  title={t("vpns")}
+                  back={() => navigate(profileOriginRoute(route.origin))}
+                  t={t}
+                />
+                <Notice>
+                  <p>{t("enrollBanner")}</p>
+                  <InstallButton
+                    className="primary"
+                    install={() => void installComponent("panel")}
+                    pending={enrollPending || !!installAttempt}
+                    disabled={installBusy || installBlocked}
+                    updating={false}
+                    enrolling
+                    failed={installFailure === "panel"}
+                    t={t}
+                  />
+                </Notice>
+              </>
+            )}
+            {!enrollment && route.page === "new" && (
               <>
                 <Header
                   title={t("newVpn")}
@@ -298,7 +340,7 @@ export function App() {
                 <p className="hint">{t("programsHint")}</p>
               </>
             )}
-            {route.page === "profile" && (
+            {!enrollment && route.page === "profile" && (
               <Profile
                 key={route.id ?? route.kind}
                 vpn={selected}
@@ -334,10 +376,13 @@ export function App() {
               <Onboarding
                 navigate={navigate}
                 install={() => void installComponent("onboarding")}
-                pending={installAttempt?.source === "onboarding"}
+                pending={
+                  enrollPending || installAttempt?.source === "onboarding"
+                }
                 busy={installBusy}
                 blocked={installBlocked}
                 outdated={updating}
+                enrolling={!!enrollment}
                 failed={installFailure === "onboarding"}
                 t={t}
               />

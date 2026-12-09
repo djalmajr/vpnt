@@ -7,6 +7,41 @@ use std::{
     time::{Duration, Instant},
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn enrollment_peer(root: &Path, outcome: &str, held: bool) -> Command {
+    let mut command = Command::new("/usr/bin/python3");
+    command
+        .args([
+            "-c",
+            r#"import json,os,pathlib,socket,sys,time
+root=pathlib.Path(sys.argv[1])
+outcome,version,held=sys.argv[2:]
+with socket.socket(fileno=0) as channel:
+    def send(reply):
+        channel.sendall((json.dumps(reply)+'\n').encode())
+    (root/'enrolling').touch()
+    if held == 'hold':
+        until=time.monotonic()+10
+        while not (root/'enroll-release').exists() and time.monotonic()<until:
+            time.sleep(0.005)
+        assert (root/'enroll-release').exists()
+    send(dict(type='ready',format=1,version=version))
+    request=json.loads(channel.makefile('rb').read())
+    assert set(request)=={'id'}
+    if outcome == 'enrolled':
+        send(dict(type='enrolled',id=request['id'],uid=os.getuid()))
+    else:
+        send(dict(type='failed',id=request['id'],error=outcome))
+"#,
+        ])
+        .arg(root)
+        .args([
+            outcome,
+            env!("CARGO_PKG_VERSION"),
+            if held { "hold" } else { "go" },
+        ]);
+    command
+}
 struct Fixture {
     root: PathBuf,
 }
@@ -334,6 +369,68 @@ fn component_launches_have_fixed_programs_arguments_and_no_shell_or_saved_state_
         remove.get_args().collect::<Vec<_>>(),
         ["-A", "-k", "--", crate::helper::paths::INSTALLER, "remove"]
     );
+    let enroll = plan::enroll_command();
+    assert_eq!(enroll.get_program(), "/usr/bin/sudo");
+    assert_eq!(
+        enroll.get_args().collect::<Vec<_>>(),
+        ["-A", "-k", "--", crate::helper::paths::HELPER, "enroll"]
+    );
+}
+
+#[test]
+fn enrollment_accepts_only_the_account_and_validated_already_enrolled_reply() {
+    use crate::install::Error as Refusal;
+    let source = r#"import json,os,socket,sys
+s=socket.socket(fileno=0)
+def send(reply):
+    s.sendall((json.dumps(reply)+'\n').encode())
+assert os.environ['SUDO_ASKPASS'] == sys.argv[4]
+assert os.environ['VPNT_AUTH_LOCALE'] == 'pt-BR'
+assert int(os.environ['VPNT_AUTH_UNTIL_NS']) > 0
+case=sys.argv[2]
+send(dict(type='ready',format=1,version=sys.argv[3]))
+req=json.loads(s.makefile('rb').read())
+assert req == {'id':'enroll-1'}
+id = 'other' if case == 'wrong-id' else req['id']
+if case in ('success', 'wrong-uid'):
+    send(dict(type='enrolled',id=id,uid=os.getuid() + (case == 'wrong-uid')))
+elif case == 'wrong-kind':
+    send(dict(type='removed',id=id,component_present=True))
+else:
+    error = 'identity_mismatch' if case == 'identity' else 'already_enrolled'
+    send(dict(type='failed',id=id,error=error))
+    if case == 'extra':
+        send(dict(type='failed',id=id,error=error))
+"#;
+    for (case, expected) in [
+        ("success", Ok(Receipt::Enrolled)),
+        ("already", Ok(Receipt::Enrolled)),
+        ("identity", Err(Error::Rejected(Refusal::IdentityMismatch))),
+        ("wrong-id", Err(Error::InvalidReply)),
+        ("wrong-uid", Err(Error::InvalidReply)),
+        ("wrong-kind", Err(Error::InvalidReply)),
+        ("extra", Err(Error::InvalidReply)),
+    ] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(source);
+        command.args([
+            case,
+            env!("CARGO_PKG_VERSION"),
+            crate::helper::paths::ASKPASS,
+        ]);
+        let mut op = Operation::fixture(
+            Kind::Enroll,
+            command,
+            "enroll-1".into(),
+            Locale::PtBr,
+            Instant::now() + Duration::from_secs(15),
+        )
+        .unwrap();
+        until(|| op.prepared());
+        op.proceed();
+        until(|| op.finished());
+        assert_eq!(op.poll(), Some(expected), "{case}");
+    }
 }
 
 #[test]

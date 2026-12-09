@@ -21,6 +21,12 @@ const en = {
     "Complete or cancel in macOS Installer, then close its window. Waiting for the installed component to confirm it is ready.",
   componentRemovePending:
     "Authorize or cancel in the macOS password dialog. Waiting for removal to finish.",
+  enrollBanner:
+    "The component is installed. Authorize this account to start tunnels.",
+  enroll: "Authorize this account",
+  enrollPending:
+    "Authorize in the macOS password dialog. Waiting for the account to be registered.",
+  enrollFailed: "This account was not authorized. Try again.",
   componentSettling:
     "Waiting for the previous operation to finish. Another installation or removal cannot start yet.",
   componentBusy: "A component change is still pending.",
@@ -320,6 +326,12 @@ const pt: Record<MessageKey, string> = {
     "Conclua ou cancele no Instalador do macOS e feche a janela dele. Aguardando o componente instalado confirmar que está pronto.",
   componentRemovePending:
     "Autorize ou cancele no diálogo de senha do macOS. Aguardando o término da remoção.",
+  enrollBanner:
+    "O componente está instalado. Autorize esta conta para ligar túneis.",
+  enroll: "Autorizar esta conta",
+  enrollPending:
+    "Autorize na janela de senha do macOS. Aguardando o cadastro da conta.",
+  enrollFailed: "Esta conta não foi autorizada. Tente de novo.",
   componentSettling:
     "Aguardando o encerramento da operação anterior. Ainda não é possível iniciar outra instalação ou remoção.",
   componentBusy: "Uma alteração do componente ainda está pendente.",

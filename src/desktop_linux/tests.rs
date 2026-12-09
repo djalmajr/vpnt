@@ -871,6 +871,7 @@ fn tray_snapshot(vpns: Vec<crate::model::VpnView>) -> crate::model::Snapshot {
         demo: false,
         helper: "installed",
         component_operation: None,
+        enrollment: None,
         preferences: crate::preferences::Preferences::default(),
         vpns,
         ovpn_route_diagnostics_available: None,
