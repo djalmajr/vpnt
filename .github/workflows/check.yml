@@ -411,6 +411,8 @@ jobs:
         run: |
           python3 scripts/macos/tests/test_payload_signing.py
           python3 scripts/macos/tests/test_signed_package.py
+          python3 scripts/macos/tests/test_build_dmg.py
+          python3 scripts/macos/tests/test_notarization.py
       - name: Validate native code and demo API
         run: |
           cargo +1.99.0 fmt --check
