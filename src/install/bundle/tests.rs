@@ -403,21 +403,20 @@ fn signed_self_binding_rejects_the_running_test_process() {
 fn the_enforced_requirement_pins_the_compiled_team_and_no_other() {
     // Without a Developer ID identity no native positive can run here, so the
     // proof reads back the requirement Security compiled from the policy text
-    // and that both validity checks receive. Security prints simple values
-    // without quotes, so the comparison ignores them.
-    let pinned = |team: &str| format!("certificate leaf[subject.OU] = {team}");
-    let read = |team: &str| {
-        super::signed::compiled_requirement(team)
-            .expect("compiled requirement")
-            .replace('"', "")
+    // and that both validity checks receive, and compares all of it: every
+    // clause is a conjunction and the team is the exact last token.
+    let expected = |team: &str| {
+        format!(
+            "identifier \"{}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = {team}",
+            crate::identifiers::APP
+        )
     };
-    let compiled = read(TEST_TEAM);
-    assert!(compiled.contains(&pinned(TEST_TEAM)), "{compiled}");
-    assert!(compiled.contains("anchor apple generic"), "{compiled}");
-    assert!(compiled.contains(crate::identifiers::APP), "{compiled}");
-    let other = read("OTHERTEAM2");
-    assert!(other.contains(&pinned("OTHERTEAM2")), "{other}");
-    assert!(!other.contains(TEST_TEAM), "{other}");
+    for team in [TEST_TEAM, "OTHERTEAM2"] {
+        assert_eq!(
+            super::signed::compiled_requirement(team).as_deref(),
+            Some(expected(team).as_str())
+        );
+    }
 }
 
 #[test]
