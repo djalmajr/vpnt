@@ -957,6 +957,13 @@ impl NativeOvpnAttempt<'_> {
         if self.profile.kind != VpnKind::Ovpn || self.profile_use.is_some() || self.cycle.stopped {
             return Err(Failure::at(Step::Profile));
         }
+        if !self.profile.networks.is_empty() {
+            return Err(Failure {
+                state: ConnectionState::Dropped,
+                error: ErrorCode::Unavailable,
+                step: Step::Profile,
+            });
+        }
         self.profile_use = Some(
             self.profiles
                 .begin(&self.profile, self.cycle.network.owner.generation)

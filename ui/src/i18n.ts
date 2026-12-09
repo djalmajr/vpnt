@@ -140,6 +140,9 @@ const en = {
     "Configuration rejected by the network service",
   ovpnRouteConfigurationApplied: "Configuration applied",
   ovpnRouteConfigurationWithdrawn: "Configuration withdrawn",
+  ovpnAdditionalRoutes: "Additional IPv4 routes",
+  ovpnAdditionalRoutesHint:
+    "Separate CIDRs with commas. These routes are added to the routes sent by the server.",
   "state.awaiting_approval": "Waiting for approval",
   programsHint: "The VPN component includes the required clients.",
   name: "Name",
@@ -436,6 +439,9 @@ const pt: Record<MessageKey, string> = {
     "Configuração recusada pelo serviço de rede",
   ovpnRouteConfigurationApplied: "Configuração aplicada",
   ovpnRouteConfigurationWithdrawn: "Configuração retirada",
+  ovpnAdditionalRoutes: "Rotas IPv4 adicionais",
+  ovpnAdditionalRoutesHint:
+    "Separe os CIDRs por vírgulas. As rotas se somam às enviadas pelo servidor.",
   "state.awaiting_approval": "Aguardando aprovação",
   programsHint: "O componente de VPN inclui os clientes necessários.",
   name: "Nome",

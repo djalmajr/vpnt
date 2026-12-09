@@ -61,7 +61,16 @@ export function Profile({
     () => vpn?.profile ?? blankProfile(kind ?? "ipsec"),
   );
   const [value, setValue] = useState(initial);
-  const [networks, setNetworks] = useState(initial.networks.join(", "));
+  // Each kind keeps its own routes draft, so switching type never turns one
+  // kind's list into the other's: the SSL/IPsec draft starts from the profile
+  // unless it is an OVPN one, and the OVPN additional-routes draft only from
+  // an existing OVPN profile.
+  const networksInitial =
+    initial.kind === "ovpn" ? "" : initial.networks.join(", ");
+  const ovpnNetworksInitial =
+    initial.kind === "ovpn" ? initial.networks.join(", ") : "";
+  const [networks, setNetworks] = useState(networksInitial);
+  const [ovpnNetworks, setOvpnNetworks] = useState(ovpnNetworksInitial);
   const [dnsDomains, setDnsDomains] = useState(
     (initial.dnsDomains ?? []).join(", "),
   );
@@ -139,7 +148,8 @@ export function Profile({
   const dirty =
     (isOvpn && !!importedFile) ||
     JSON.stringify(value) !== JSON.stringify(initial) ||
-    networks !== initial.networks.join(", ") ||
+    networks !== networksInitial ||
+    ovpnNetworks !== ovpnNetworksInitial ||
     dnsDomains !== (initial.dnsDomains ?? []).join(", ");
   const set = <K extends keyof VpnProfile>(key: K, next: VpnProfile[K]) =>
     setValue((profile) => ({ ...profile, [key]: next }));
@@ -227,14 +237,18 @@ export function Profile({
           event.preventDefault();
           if (!canSave) return;
           setSaving(true);
+          // OpenVPN routes: on Linux the dedicated field edits them; off
+          // Linux there is no field, so an existing OVPN profile keeps its
+          // authoritative list and a profile just converted to OVPN does not
+          // inherit the previous kind's networks.
+          const ovpnRoutes = linux
+            ? splitNetworks(ovpnNetworks)
+            : initial.kind === "ovpn"
+              ? initial.networks
+              : [];
           const profile: VpnProfile = {
             ...value,
-            networks: isOvpn
-              ? []
-              : networks
-                  .split(",")
-                  .map((network) => network.trim())
-                  .filter(Boolean),
+            networks: isOvpn ? ovpnRoutes : splitNetworks(networks),
           };
           if (isOvpn) {
             profile.ovpn = ovpn;
@@ -326,6 +340,22 @@ export function Profile({
               )}
               {!!value.gateway && (
                 <Row label={t("port")} hint={String(value.port)} />
+              )}
+              {/* Only Linux edits the OpenVPN additional routes; other hosts
+                  keep whatever the profile already carries. */}
+              {linux && (
+                <>
+                  <label className="field">
+                    <span>{t("ovpnAdditionalRoutes")}</span>
+                    <input
+                      value={ovpnNetworks}
+                      disabled={saving}
+                      placeholder="192.0.2.10/32"
+                      onChange={(event) => setOvpnNetworks(event.target.value)}
+                    />
+                  </label>
+                  <p className="hint">{t("ovpnAdditionalRoutesHint")}</p>
+                </>
               )}
             </>
           ) : (
@@ -634,6 +664,13 @@ function importMessage(error: unknown): {
         ? { key: "ovpnForbidden", directive: error.detail }
         : { key: "ovpnImportError" };
   }
+}
+
+function splitNetworks(text: string): string[] {
+  return text
+    .split(",")
+    .map((network) => network.trim())
+    .filter(Boolean);
 }
 
 function validModule(module: string): boolean {

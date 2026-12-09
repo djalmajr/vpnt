@@ -57,6 +57,9 @@ struct Observed {
     /// The helper applies the configuration and the reply is lost.
     applied_error: Option<NetFailure>,
     before_configure: Option<Box<dyn FnOnce() + Send>>,
+    /// Restart-hold releases as `(epoch, configs applied so far)`, so a
+    /// test can prove the withdrawal landed before the hold went.
+    holds: Vec<(u64, usize)>,
 }
 struct FakeNetwork(Arc<Mutex<Observed>>);
 impl Network for FakeNetwork {
@@ -113,7 +116,11 @@ impl Tunnel for FakeTunnel {
     fn approval_pending(&self) -> Option<bool> {
         self.approval_pending
     }
-    fn release_restart_hold(&self, _: u64) {}
+    fn release_restart_hold(&self, epoch: u64) {
+        let mut s = self.state.lock().unwrap();
+        let applied = s.configs.len();
+        s.holds.push((epoch, applied));
+    }
     fn stop(&mut self) {
         self.state.lock().unwrap().stops += 1;
     }
@@ -241,6 +248,7 @@ fn connected_clears_approval_without_an_up_event() {
             phase: Phase::Connected,
             reason: None,
             tunnel_ipv4: Some(network().address),
+            remote_ipv4: None,
         }));
     a.healthy().unwrap();
     assert_eq!(a.phase(), None);
@@ -275,6 +283,7 @@ fn state_event(phase: Phase) -> Progress {
         tunnel_ipv4: (phase == Phase::Connected).then_some(network().address),
         phase,
         reason: None,
+        remote_ipv4: None,
     };
     if phase == Phase::Reconnecting {
         Progress::Restarting { state, epoch: 1 }
@@ -552,6 +561,379 @@ fn reconnect_expiry_and_unpaired_down_do_not_restore_routes() {
     let s = observed.lock().unwrap();
     assert_eq!(s.configs.len(), 3);
     assert_eq!(wire(s.applied.as_ref().unwrap()), wire(&s.configs[0]));
+}
+
+fn extras_profile() -> Profile {
+    let mut p = profile();
+    p.networks = vec!["198.51.100.128/25".into()];
+    p
+}
+
+fn server_network(server: &str) -> NetworkConfig {
+    NetworkConfig {
+        server: Some(server.parse().unwrap()),
+        ..pushed_network()
+    }
+}
+
+fn connected_with_remote(remote: Option<Ipv4Addr>) -> Progress {
+    Progress::State(State {
+        phase: Phase::Connected,
+        reason: None,
+        tunnel_ipv4: Some(network().address),
+        remote_ipv4: remote,
+    })
+}
+
+#[test]
+fn extras_follow_the_pushed_routes_and_dedup_identical_cidrs() {
+    let mut p = extras_profile();
+    // The second extra repeats the pushed route and must not duplicate it.
+    p.networks = vec!["198.51.100.128/25".into(), "192.0.2.0/24".into()];
+    let (mut a, observed) = attempt(p, vec![Progress::Up(server_network("203.0.113.7"))], None);
+    assert!(a.ready().unwrap());
+    let s = observed.lock().unwrap();
+    assert_eq!(s.configs.len(), 1);
+    assert_eq!(
+        s.configs[0].routes,
+        vec![
+            Route {
+                network: "192.0.2.0".parse().unwrap(),
+                prefix: 24,
+            },
+            Route {
+                network: "198.51.100.128".parse().unwrap(),
+                prefix: 25,
+            },
+        ]
+    );
+    assert_eq!(s.configs[0].transport, Some("203.0.113.7".parse().unwrap()));
+}
+
+#[test]
+fn extras_without_a_usable_peer_observation_refuse_before_configure() {
+    for observation in [
+        None,
+        Some("127.0.0.1"),
+        Some("0.1.2.3"),
+        Some("224.0.0.1"),
+        Some("255.255.255.255"),
+    ] {
+        let net = NetworkConfig {
+            server: observation.and_then(|s| s.parse().ok()),
+            ..pushed_network()
+        };
+        let (mut a, observed) = attempt(extras_profile(), vec![Progress::Up(net)], None);
+        let failure = a.ready().unwrap_err();
+        assert_eq!(failure.step, Step::Routes, "{observation:?}");
+        assert_eq!(
+            observed_route_evidence(&a).configuration,
+            Configuration::LocalRejected,
+            "{observation:?}"
+        );
+        let s = observed.lock().unwrap();
+        assert!(s.configs.is_empty(), "{observation:?}");
+        assert!(s.applied.is_none(), "{observation:?}");
+    }
+}
+
+#[test]
+fn an_extra_that_covers_the_peer_refuses_before_configure() {
+    for (extra, network, prefix, covers) in [
+        ("203.0.113.0/24", "203.0.113.0", 24u8, true),
+        ("203.0.113.6/31", "203.0.113.6", 31, true),
+        ("203.0.113.8/31", "203.0.113.8", 31, false),
+        ("192.0.2.0/24", "192.0.2.0", 24, false),
+    ] {
+        let mut p = extras_profile();
+        p.networks = vec![extra.into()];
+        let (mut a, observed) = attempt(p, vec![Progress::Up(server_network("203.0.113.7"))], None);
+        let result = a.ready();
+        if covers {
+            assert_eq!(result.unwrap_err().step, Step::Routes, "{extra}");
+            let evidence = observed_route_evidence(&a);
+            assert_eq!(
+                evidence.configuration,
+                Configuration::LocalRejected,
+                "{extra}"
+            );
+            assert_eq!(evidence.covers("203.0.113.7".parse().unwrap()), Some(false));
+            assert!(observed.lock().unwrap().configs.is_empty(), "{extra}");
+        } else {
+            assert!(result.is_ok(), "{extra}");
+            let s = observed.lock().unwrap();
+            assert_eq!(s.configs.len(), 1, "{extra}");
+            assert!(
+                s.configs[0].routes.contains(&Route {
+                    network: network.parse().unwrap(),
+                    prefix,
+                }),
+                "{extra}"
+            );
+        }
+    }
+}
+
+#[test]
+fn restart_restores_extras_only_on_a_new_up() {
+    let (mut a, observed) = attempt(
+        extras_profile(),
+        vec![Progress::Up(server_network("203.0.113.7"))],
+        None,
+    );
+    assert!(a.ready().unwrap());
+    // The restart withdrawal pulls the whole list, extras included, and
+    // keeps the observed endpoint.
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    {
+        let s = observed.lock().unwrap();
+        assert_eq!(s.configs.len(), 2);
+        assert!(s.configs[1].routes.is_empty());
+        assert_eq!(s.configs[1].transport, Some("203.0.113.7".parse().unwrap()));
+    }
+    // A new UP re-applies the pushed routes plus the extras, guarded
+    // against the newly observed peer.
+    let second = NetworkConfig {
+        server: Some("203.0.113.200".parse().unwrap()),
+        routes: vec![crate::connection::ovpn::network::Route {
+            network: "192.0.2.128".parse().unwrap(),
+            prefix: 25,
+        }],
+        ..pushed_network()
+    };
+    process_health(&mut a, [Progress::Up(second)]).unwrap();
+    {
+        let s = observed.lock().unwrap();
+        assert_eq!(s.configs.len(), 3);
+        assert_eq!(
+            s.configs[2].routes,
+            vec![
+                Route {
+                    network: "192.0.2.128".parse().unwrap(),
+                    prefix: 25,
+                },
+                Route {
+                    network: "198.51.100.128".parse().unwrap(),
+                    prefix: 25,
+                },
+            ]
+        );
+        assert_eq!(
+            s.configs[2].transport,
+            Some("203.0.113.200".parse().unwrap())
+        );
+    }
+    // Connected after the new UP is quiet: the configuration stands.
+    process_health(&mut a, [state_event(Phase::Connected)]).unwrap();
+    assert_eq!(observed.lock().unwrap().configs.len(), 3);
+}
+
+#[test]
+fn connected_without_a_new_up_refuses_stale_extras() {
+    let (mut a, observed) = attempt(
+        extras_profile(),
+        vec![Progress::Up(server_network("203.0.113.7"))],
+        None,
+    );
+    assert!(a.ready().unwrap());
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    assert_eq!(observed.lock().unwrap().configs.len(), 2);
+    // Connected without a new UP carries no current peer observation: the
+    // extras must not ride a stale last_config back in.
+    let failure = process_health(&mut a, [state_event(Phase::Connected)]).unwrap_err();
+    assert_eq!(failure.step, Step::Routes);
+    {
+        let s = observed.lock().unwrap();
+        assert_eq!(
+            s.configs.len(),
+            2,
+            "the stale config must not be re-applied"
+        );
+        assert!(s.configs[1].routes.is_empty(), "the withdrawal stands");
+    }
+    // Normal cleanup acts on the failed attempt.
+    assert!(a.cleanup());
+    assert_clean(&observed);
+}
+
+#[test]
+fn extras_configure_failure_ends_the_attempt_with_the_mapped_step() {
+    for (error, step) in [
+        (NetFailure::Backend, Step::Routes),
+        (NetFailure::RouteConflict, Step::Routes),
+        (NetFailure::Dns, Step::Dns),
+    ] {
+        let (mut a, observed) = attempt(
+            extras_profile(),
+            vec![Progress::Up(server_network("203.0.113.7"))],
+            None,
+        );
+        observed.lock().unwrap().configure_error = Some(error);
+        let failure = a.ready().unwrap_err();
+        assert_eq!(failure.step, step, "{error:?}");
+        assert!(a.cleanup());
+        assert_clean(&observed);
+    }
+}
+
+#[test]
+fn the_union_keeps_the_256_distinct_route_limit() {
+    let pushed = |count: usize| {
+        (0..count)
+            .map(|i| crate::connection::ovpn::network::Route {
+                network: format!("192.0.2.{i}").parse().unwrap(),
+                prefix: 32,
+            })
+            .collect::<Vec<_>>()
+    };
+    // 255 pushed routes plus one extra reach exactly the 256 limit.
+    let at_limit = NetworkConfig {
+        routes: pushed(255),
+        server: Some("203.0.113.7".parse().unwrap()),
+        ..pushed_network()
+    };
+    let (mut a, observed) = attempt(extras_profile(), vec![Progress::Up(at_limit)], None);
+    assert!(a.ready().unwrap());
+    assert_eq!(observed.lock().unwrap().configs[0].routes.len(), 256);
+
+    // The 257th distinct route is refused before the helper is called.
+    let over_limit = NetworkConfig {
+        routes: pushed(256),
+        server: Some("203.0.113.7".parse().unwrap()),
+        ..pushed_network()
+    };
+    let (mut a, observed) = attempt(extras_profile(), vec![Progress::Up(over_limit)], None);
+    assert_eq!(a.ready().unwrap_err().step, Step::Routes);
+    assert!(observed.lock().unwrap().configs.is_empty());
+
+    // A duplicate extra does not count against the limit.
+    let mut p = extras_profile();
+    p.networks = vec!["192.0.2.7/32".into()];
+    let duplicate = NetworkConfig {
+        routes: pushed(256),
+        server: Some("203.0.113.7".parse().unwrap()),
+        ..pushed_network()
+    };
+    let (mut a, observed) = attempt(p, vec![Progress::Up(duplicate)], None);
+    assert!(a.ready().unwrap());
+    assert_eq!(observed.lock().unwrap().configs[0].routes.len(), 256);
+}
+
+#[test]
+fn connected_restores_extras_when_the_peer_is_confirmed() {
+    let (mut a, observed) = attempt(
+        extras_profile(),
+        vec![Progress::Up(server_network("203.0.113.7"))],
+        None,
+    );
+    assert!(a.ready().unwrap());
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    assert_eq!(observed.lock().unwrap().configs.len(), 2);
+    // persist-tun can reconnect without a new UP. The withdrawn config
+    // returns only when this CONNECTED confirms the same usable peer the
+    // transport was validated against in the UP.
+    process_health(
+        &mut a,
+        [connected_with_remote(Some("203.0.113.7".parse().unwrap()))],
+    )
+    .unwrap();
+    let evidence = observed_route_evidence(&a);
+    assert_eq!(evidence.configuration, Configuration::Applied);
+    assert!(
+        evidence.routes.is_none(),
+        "fallback must not invent a new UP"
+    );
+    {
+        let s = observed.lock().unwrap();
+        let [original, _, restored] = s.configs.as_slice() else {
+            panic!(
+                "expected a restored configuration, saw {} configure calls",
+                s.configs.len()
+            );
+        };
+        assert_eq!(wire(restored), wire(original));
+        assert_eq!(wire(s.applied.as_ref().unwrap()), wire(original));
+        assert!(!restored.routes.is_empty());
+    }
+    assert_eq!(a.phase(), None);
+}
+
+#[test]
+fn connected_with_a_different_or_unusable_peer_refuses_stale_extras() {
+    // A different peer, an unusable peer and a missing peer are each not
+    // evidence of the peer the extras were guarded against: none of them
+    // may re-apply the withdrawn config.
+    for remote in [
+        Some("203.0.113.200".parse().unwrap()),
+        Some("224.0.0.1".parse().unwrap()),
+        None,
+    ] {
+        let (mut a, observed) = attempt(
+            extras_profile(),
+            vec![Progress::Up(server_network("203.0.113.7"))],
+            None,
+        );
+        assert!(a.ready().unwrap());
+        process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+        let failure = process_health(&mut a, [connected_with_remote(remote)]).unwrap_err();
+        assert_eq!(failure.step, Step::Routes, "{remote:?}");
+        let evidence = observed_route_evidence(&a);
+        assert_eq!(
+            evidence.configuration,
+            Configuration::LocalRejected,
+            "{remote:?}"
+        );
+        assert!(evidence.routes.is_none(), "{remote:?}");
+        {
+            let s = observed.lock().unwrap();
+            assert_eq!(s.configs.len(), 2, "{remote:?}");
+            assert!(s.applied.as_ref().unwrap().routes.is_empty(), "{remote:?}");
+        }
+        assert!(a.cleanup(), "{remote:?}");
+        assert_clean(&observed);
+    }
+}
+
+#[test]
+fn empty_profile_fallback_ignores_the_connected_remote() {
+    // Empty profiles keep the existing fallback: any CONNECTED restores the
+    // last config, whatever remote observation it carries.
+    for remote in [Some("203.0.113.200".parse().unwrap()), None] {
+        let (mut a, observed) = attempt(profile(), vec![Progress::Up(pushed_network())], None);
+        assert!(a.ready().unwrap());
+        process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+        process_health(&mut a, [connected_with_remote(remote)]).unwrap();
+        let s = observed.lock().unwrap();
+        let [original, _, restored] = s.configs.as_slice() else {
+            panic!(
+                "expected a restored configuration, saw {} configure calls",
+                s.configs.len()
+            );
+        };
+        assert_eq!(wire(restored), wire(original), "{remote:?}");
+    }
+}
+
+#[test]
+fn persist_tun_withdraws_before_releasing_the_hold() {
+    let (mut a, observed) = attempt(
+        extras_profile(),
+        vec![Progress::Up(server_network("203.0.113.7"))],
+        None,
+    );
+    assert!(a.ready().unwrap());
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    let s = observed.lock().unwrap();
+    assert_eq!(s.configs.len(), 2);
+    assert!(
+        s.configs[1].routes.is_empty(),
+        "the withdrawal pulls the whole list"
+    );
+    assert_eq!(
+        s.holds,
+        vec![(1, 2)],
+        "the withdrawal is applied before the hold is released"
+    );
 }
 
 fn assert_clean(observed: &Mutex<Observed>) {

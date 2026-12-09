@@ -24,7 +24,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Read,
-    net::{TcpStream, ToSocketAddrs},
+    net::{Ipv4Addr, TcpStream, ToSocketAddrs},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -464,28 +464,43 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
         } else {
             self.profile.dns_domains.clone()
         };
-        let config = Config {
-            name,
-            address: net.address,
-            prefix: net.prefix,
-            mtu: net.mtu.unwrap_or(1500),
-            routes: net
-                .routes
+        // The observed server endpoint from this UP. It describes the
+        // connection and carries no ownership; an observation that is
+        // not a usable unicast IPv4 is ignored and the single-tunnel
+        // configuration stands as before.
+        let transport = net.server.filter(|address| supported_transport(*address));
+        let routes = if self.profile.networks.is_empty() {
+            net.routes
                 .into_iter()
                 .map(|r| Route {
                     network: r.network,
                     prefix: r.prefix,
                 })
-                .collect(),
+                .collect()
+        } else {
+            // An extras refusal is local: the attempt itself would not
+            // prepare this configuration (no usable peer, an extra covering
+            // the peer, a malformed extra or the route limit), so it is
+            // recorded as a local rejection before the helper is called.
+            match self.extra_routes(net.routes, transport) {
+                Ok(routes) => routes,
+                Err(error) => {
+                    self.record_local_rejection();
+                    return Err(error);
+                }
+            }
+        };
+        let config = Config {
+            name,
+            address: net.address,
+            prefix: net.prefix,
+            mtu: net.mtu.unwrap_or(1500),
+            routes,
             dns: Dns {
                 servers: net.dns_servers,
                 domains,
             },
-            // The observed server endpoint from this UP. It describes the
-            // connection and carries no ownership; an observation that is
-            // not a usable unicast IPv4 is ignored and the single-tunnel
-            // configuration stands as before.
-            transport: net.server.filter(|address| supported_transport(*address)),
+            transport,
         };
         // The request is about to reach the helper: until it answers, the
         // configuration of this offer is neither applied nor rejected.
@@ -531,6 +546,54 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
     }
     fn record_helper_rejection(&self) {
         self.record(|observation| observation.configuration = Configuration::HelperRejected);
+    }
+    /// The routes an UP block pushed, followed by the profile's extra
+    /// networks. Extras ride only on a usable peer observation from this
+    /// same UP: an extra that would contain the peer, or a missing
+    /// observation, is refused before the helper is called. Identical CIDRs
+    /// are deduplicated and the union keeps the helper's 256-distinct-route
+    /// limit.
+    fn extra_routes(
+        &self,
+        routes: Vec<crate::connection::ovpn::network::Route>,
+        server: Option<Ipv4Addr>,
+    ) -> Result<Vec<Route>, Failure> {
+        let server = server.ok_or_else(|| Failure::at(Step::Routes))?;
+        let mut routes: Vec<Route> = routes
+            .into_iter()
+            .map(|r| Route {
+                network: r.network,
+                prefix: r.prefix,
+            })
+            .collect();
+        for network in &self.profile.networks {
+            let Some((address, prefix)) = network.split_once('/') else {
+                return Err(Failure::at(Step::Routes));
+            };
+            let route = Route {
+                network: address.parse().map_err(|_| Failure::at(Step::Routes))?,
+                prefix: prefix.parse().map_err(|_| Failure::at(Step::Routes))?,
+            };
+            // The profile validator already holds extras to /8–/32 with a
+            // canonical network address; the range is rechecked so this
+            // guard never trusts a profile that skipped validation.
+            if !(8..=32).contains(&route.prefix) {
+                return Err(Failure::at(Step::Routes));
+            }
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(route.prefix))
+                .unwrap_or(0);
+            if u32::from(server) & mask == u32::from(route.network) {
+                return Err(Failure::at(Step::Routes));
+            }
+            if !routes.contains(&route) {
+                if routes.len() == 256 {
+                    return Err(Failure::at(Step::Routes));
+                }
+                routes.push(route);
+            }
+        }
+        Ok(routes)
     }
     fn apply_config(network: &mut Option<N>, config: &Config) -> Result<(), NetFailure> {
         network
@@ -631,6 +694,31 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                     if self.config_withdrawn
                         && let Some(config) = &self.last_config
                     {
+                        // persist-tun can reconnect without a new UP.
+                        // Without extras the withdrawn configuration simply
+                        // returns. With extras it may only return on this
+                        // event's own observation of the same usable peer
+                        // the withdrawn config's transport was validated
+                        // against in the UP; a missing, unusable or
+                        // different peer keeps the refusal and lets normal
+                        // cleanup act. That refusal is local: the attempt
+                        // itself will not re-apply stale extras, and no
+                        // helper call is made for them.
+                        let eligible = if self.profile.networks.is_empty() {
+                            true
+                        } else {
+                            let remote = s
+                                .remote_ipv4
+                                .filter(|address| supported_transport(*address));
+                            matches!(
+                                (remote, config.transport),
+                                (Some(remote), Some(transport)) if remote == transport
+                            )
+                        };
+                        if !eligible {
+                            self.record_local_rejection();
+                            return Err(Failure::at(Step::Routes));
+                        }
                         // The withdrawn configuration is being re-applied:
                         // until the helper acknowledges it its state is
                         // unknown, never the previous `Withdrawn`.

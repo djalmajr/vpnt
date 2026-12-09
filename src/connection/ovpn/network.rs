@@ -166,11 +166,13 @@ pub fn from_env(pairs: &[(String, String)]) -> Result<NetworkConfig, NetworkErro
         if p < 8 {
             return Err(DefaultRoute);
         }
-        let bits = u32::from(ip);
-        let mask = u32::MAX.checked_shl(32 - u32::from(p)).unwrap_or(0);
-        if bits & !mask != 0 || ip.octets()[0] == 0 || ip.is_loopback() || ip.is_multicast() {
+        // The same network address rules hold the OpenVPN profile's extra
+        // networks; they live in the portable model, not in a platform module.
+        if !crate::model::valid_route_network(ip, p) {
             return Err(InvalidRoute);
         }
+        let bits = u32::from(ip);
+        let mask = u32::MAX.checked_shl(32 - u32::from(p)).unwrap_or(0);
         if server.is_some_and(|s| u32::from(s) & mask == bits) {
             return Err(RouteCoversServer);
         }
