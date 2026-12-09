@@ -1,13 +1,20 @@
 use super::*;
 use crate::install::protocol::{FORMAT, Reply, Request};
 use std::{
+    ffi::{OsStr, OsString},
     io::{Read, Write},
     time::{Duration, Instant},
 };
 
+pub(in crate::install::engine) enum Action {
+    Remove,
+    Enroll { sudo_uid: Option<OsString> },
+}
+
 pub(in crate::install::engine) fn serve(
     mut caller: Caller,
     executor: &mut Executor,
+    action: Action,
 ) -> Result<(), Error> {
     caller.stream.set_nonblocking(true).map_err(|_| Error::Io)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -45,7 +52,9 @@ pub(in crate::install::engine) fn serve(
                 Err(_) => return Err(Error::InvalidRequest),
             }
         }
-        if bytes.last() != Some(&b'\n') {
+        if bytes.last() != Some(&b'\n')
+            || (matches!(action, Action::Enroll { .. }) && !bytes.ends_with(b"}\n"))
+        {
             return Err(Error::InvalidRequest);
         }
         let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidRequest)?;
@@ -60,21 +69,36 @@ pub(in crate::install::engine) fn serve(
         }
         Ok(request)
     })();
-    let reply = match &request {
-        Ok(request) => match executor.remove(caller.uid) {
-            Ok(outcome) => Reply::Removed {
-                id: request.id.clone(),
-                component_present: outcome.files != 0,
-            },
-            Err(error) => Reply::Failed {
-                id: Some(request.id.clone()),
-                error,
-            },
-        },
-        Err(error) => Reply::Failed {
-            id: None,
-            error: *error,
-        },
+    let reply = match request {
+        Ok(Request { id }) => {
+            let uid = caller.uid;
+            let result = match &action {
+                Action::Remove => executor.remove(uid),
+                Action::Enroll { sudo_uid } => {
+                    // Comparing with the kernel UID's canonical spelling also
+                    // rejects missing, nondecimal, padded and overflowing values.
+                    if sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {
+                        executor.enroll(uid)
+                    } else {
+                        Err(Error::IdentityMismatch)
+                    }
+                }
+            };
+            match result {
+                Ok(outcome) => match action {
+                    Action::Remove => Reply::Removed {
+                        id,
+                        component_present: outcome.files != 0,
+                    },
+                    Action::Enroll { .. } => Reply::Enrolled { id, uid },
+                },
+                Err(error) => Reply::Failed {
+                    id: Some(id),
+                    error,
+                },
+            }
+        }
+        Err(error) => Reply::Failed { id: None, error },
     };
     write(
         &mut caller.stream,

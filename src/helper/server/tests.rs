@@ -223,6 +223,13 @@ fn only_closed_modes_and_connected_unix_stream_capabilities_are_admitted() {
     let tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     assert!(Caller::from_fd(tcp.into()).is_err());
 }
+
+#[test]
+fn enrollment_mode_requires_one_exact_argument() {
+    assert_eq!(Mode::parse(&["enroll".into()]), Some(Mode::Enroll));
+    assert_eq!(Mode::parse(&["enroll".into(), "501".into()]), None);
+    assert_eq!(Mode::parse(&["Enroll".into()]), None);
+}
 #[test]
 fn runtime_attaches_admitted_build_to_controller_snapshots() {
     let (a, b) = UnixStream::pair().unwrap();

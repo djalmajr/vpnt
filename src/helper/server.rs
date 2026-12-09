@@ -41,12 +41,14 @@ const OVPN_RECOVERY_WITHOUT_NOTICE: Duration = Duration::from_secs(3);
 pub enum Mode {
     Runtime,
     Admin,
+    Enroll,
 }
 impl Mode {
     pub fn parse(arguments: &[std::ffi::OsString]) -> Option<Self> {
         match arguments {
             [arg] if arg == "runtime" => Some(Self::Runtime),
             [arg] if arg == "admin" => Some(Self::Admin),
+            [arg] if arg == "enroll" => Some(Self::Enroll),
             _ => None,
         }
     }
@@ -339,6 +341,17 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
     }
     let mut caller = Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) })
         .map_err(|_| ErrorCode::PermissionDenied)?;
+    if mode == Mode::Enroll {
+        let sudo_uid = std::env::var_os("SUDO_UID");
+        return crate::install::engine::enroll_inherited(caller, sudo_uid).map_err(|error| {
+            match error {
+                crate::install::Error::PermissionDenied | crate::install::Error::UntrustedPath => {
+                    ErrorCode::PermissionDenied
+                }
+                _ => ErrorCode::Unavailable,
+            }
+        });
+    }
     let _signals = signals::Guard::install().map_err(|_| ErrorCode::Unavailable)?;
     let mut announced = None;
     let admitted = (|| {
@@ -406,6 +419,7 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
             )
         }),
         Mode::Admin => admin(caller, |_, request| apply_admin(&store, request)),
+        Mode::Enroll => unreachable!("enrollment uses the installation channel"),
     }
 }
 
@@ -416,6 +430,9 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
 /// duplex protocol channel and never uses stdout/stderr for protocol data.
 #[cfg(target_os = "linux")]
 pub unsafe fn linux_run(mode: Mode) -> Result<(), ErrorCode> {
+    if mode == Mode::Enroll {
+        return Err(ErrorCode::PermissionDenied);
+    }
     let uid = unsafe { libc::getuid() };
     let effective = unsafe { libc::geteuid() };
     check_process_uid(uid, effective)?;
@@ -455,6 +472,7 @@ pub unsafe fn linux_run(mode: Mode) -> Result<(), ErrorCode> {
             crate::connection::controller::run_linux,
         ),
         Mode::Admin => admin(caller, |_, request| apply_admin(&store, request)),
+        Mode::Enroll => Err(ErrorCode::PermissionDenied),
     }
 }
 

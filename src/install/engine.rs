@@ -35,6 +35,8 @@ struct Executor {
     checks: Checks,
     #[cfg(test)]
     fault: Option<tests::Fault>,
+    #[cfg(test)]
+    account: fn(u32) -> Result<(), Error>,
 }
 impl Executor {
     fn activate(&mut self, payload: &Payload) -> Result<Outcome, Error> {
@@ -115,6 +117,70 @@ impl Executor {
         }
         Ok(outcome)
     }
+    fn enroll(&mut self, uid: u32) -> Result<Outcome, Error> {
+        policy::account(uid)?;
+        #[cfg(not(test))]
+        access::account(uid)?;
+        #[cfg(test)]
+        (self.account)(uid)?;
+        match fs::symlink_metadata(&self.tree.state) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::Conflict),
+            Err(_) => return Err(Error::UntrustedPath),
+        }
+        payload::files::directory(&self.tree.state, self.tree.owner, true)?;
+        if !Journal::pending(&self.tree)?
+            && matches!(
+                fs::symlink_metadata(self.tree.resolve("receipt")?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            return Err(Error::Conflict);
+        }
+        let _guard = self.tree.bootstrap_wait(CONTROLLER_WAIT)?;
+        pending::clear(&self.tree, &_guard)?;
+        Journal::recover(&self.tree)?;
+        let old = Receipt::load(&self.tree)?.ok_or(Error::Conflict)?;
+        let helper = old.files.get("adapters/helper").ok_or(Error::Conflict)?;
+        let enrollment = image::snapshot(&self.tree, "policy/enroll")?;
+        let canonical = policy::sudoers_enroll(&helper.hash)?;
+        if !enrollment.as_ref().is_some_and(|image| {
+            image.bytes == canonical.as_bytes()
+                && old.files.get("policy/enroll") == Some(&image.stamp)
+        }) {
+            return Err(Error::PolicyRejected);
+        }
+        old.verify(&self.tree)?;
+        let plan = plan::Plan::enroll(&self.tree, &old, uid)?;
+        self.checks.installed(&old.policy_paths(&self.tree)?)?;
+
+        let users = self.tree.state.join("users");
+        let user = users.join(uid.to_string());
+        let mut created = Vec::new();
+        let result = (|| {
+            for path in [&users, &user] {
+                match fs::symlink_metadata(path) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        created.push(path);
+                    }
+                    Err(_) => return Err(Error::UntrustedPath),
+                }
+                self.tree.directory(path, 0o700)?;
+            }
+            self.apply(plan)
+        })();
+        if result.is_err() && !matches!(result, Err(Error::RecoveryRequired)) {
+            for path in created.into_iter().rev() {
+                match fs::remove_dir(path) {
+                    Ok(()) => self.tree.sync(path.parent().ok_or(Error::Io)?)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(Error::Io),
+                }
+            }
+        }
+        result
+    }
     fn apply(&mut self, plan: plan::Plan) -> Result<Outcome, Error> {
         let policy_paths = plan.result.policy_paths(&self.tree)?;
         if plan.wanted.is_empty() {
@@ -143,7 +209,12 @@ impl Executor {
                     self.step()?;
                 }
             }
-            for phase in [0, 1, 2] {
+            let phases = if plan.receipt_last {
+                [0, 2, 1]
+            } else {
+                [0, 1, 2]
+            };
+            for phase in phases {
                 for (key, next) in plan.wanted.iter().filter(|(key, _)| rank(key) == phase) {
                     let before = if key.starts_with("policy/") {
                         None
@@ -412,8 +483,8 @@ fn outcome(receipt: &Receipt, cleanup_pending: bool) -> Outcome {
 }
 
 mod access;
-pub(crate) use access::admit_uid;
 pub use access::{activate_staged, remove_inherited};
+pub(crate) use access::{admit_uid, enroll_inherited};
 
 fn system() -> Executor {
     Executor {
@@ -423,6 +494,8 @@ fn system() -> Executor {
         },
         #[cfg(test)]
         fault: None,
+        #[cfg(test)]
+        account: access::account,
     }
 }
 fn root() -> Result<(), Error> {
