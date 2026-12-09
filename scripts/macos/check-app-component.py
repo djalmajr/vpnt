@@ -40,14 +40,18 @@ def main():
     files = prefix + 'linked_special_writable_or_oversized_bundle_inputs_are_rejected_without_reading_forever'
     acl = prefix + 'bundle_admission_rejects_extended_write_grants_on_the_package_or_its_directory'
     layout = prefix + 'executable_layout_cannot_redirect_to_a_debug_binary_or_linked_bundle'
+    mode = prefix + 'compiled_policy_selects_the_mode_and_neither_mode_accepts_the_other_format'
     integration = 'native_packaged_host_admits_only_its_audited_component_and_preserves_the_app_on_failed_replacement'
     mutants = [
         ('recipient-ignored', source, lambda s: replace(s, '|| metadata.uid != uid', '|| false'), ['--lib', schema], schema),
-        ('version-ignored', source, lambda s: replace(s, '|| metadata.app_version != env!("CARGO_PKG_VERSION")', '|| false'), ['--lib', schema], schema),
+        ('version-ignored', source, lambda s: replace(s, 'metadata.app_version != env!("CARGO_PKG_VERSION")', 'false'), ['--lib', schema], schema),
         ('unknown-fields-accepted', source, lambda s: replace(s, ', deny_unknown_fields', ''), ['--lib', schema], schema),
         ('digest-schema-unchecked', source, lambda s: replace(s, '.any(|h| !valid_hash(h))', '.any(|_| false)'), ['--lib', schema], schema),
         ('metadata-seal-ignored', source, lambda s: replace(s, 'if hash(&read(\n            &self.package.with_file_name("component.json"),\n            uid,\n            8192,\n        )?) != self.seal', 'if false'), ['--lib', changed], changed),
-        ('host-checksum-ignored', source, lambda s: replace(s, '|| hash(&read(&self.executable, uid, 128 * 1024 * 1024)?) != self.metadata.host_sha256', '|| false'), ['--lib', changed], changed),
+        ('host-checksum-ignored', source, lambda s: replace(s, 'hash(&read(&self.executable, uid, 128 * 1024 * 1024)?) != *host_sha256', 'false'), ['--lib', changed], changed),
+        ('signed-mode-accepts-format-one', source, lambda s: replace(s, 'if metadata.format != 2 || metadata.host_sha256.is_some() {', 'if false {'), ['--lib', mode], mode),
+        ('local-mode-accepts-format-two', source, lambda s: replace(s, 'else if metadata.format != 1 || metadata.host_sha256.is_none() {', 'else if false {'), ['--lib', mode], mode),
+        ('signed-verify-skipped', source, lambda s: replace(s, 'signed::verify(&self.bundle, &self.executable, team)?;', 'let _ = team;'), ['--lib', mode], mode),
         ('package-checksum-ignored', source, lambda s: replace(s, '|| hash(&read(&self.package, uid, 300 * 1024 * 1024)?) != self.metadata.package_sha256', '|| false'), ['--lib', binding], binding),
         ('hardlinks-accepted', source, lambda s: replace(s, '        || m.nlink() != 1\n', ''), ['--lib', files], files),
         ('leaf-symlink-followed', source, lambda s: replace(s, 'libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK', 'libc::O_CLOEXEC | libc::O_NONBLOCK'), ['--lib', files], files),

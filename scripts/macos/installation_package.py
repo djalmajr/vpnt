@@ -3,6 +3,7 @@ from identifiers import identifier as channel_identifier, tool
 import hashlib
 from pathlib import Path
 import platform
+import re
 import shlex
 import stat
 import subprocess
@@ -10,6 +11,117 @@ import xml.etree.ElementTree as ET
 
 STAGING = tool('staging')
 COMPONENT = 'Component.pkg'
+# Direct distribution signs with Developer ID identities; the 3rd Party Mac
+# Developer Installer denomination belongs to App Store submission only.
+DISTRIBUTION_PREFIXES = {'installer': 'Developer ID Installer', 'application': 'Developer ID Application'}
+UNSIGNED_STATUS = b'Status: no signature'
+SIGNED_STATUS = b'Status: signed by a developer certificate issued by Apple for distribution'
+CHAIN_HEADER = b'Certificate Chain:'
+
+
+def canonical_fingerprint(value):
+    """Canonical SHA-256 selection: 64 hex digits or 32 pairs, never anything else."""
+    if not isinstance(value, str):
+        raise RuntimeError('Certificate fingerprint must be text')
+    text = value.strip()
+    if re.fullmatch(r'[0-9a-fA-F]{64}', text):
+        return text.lower()
+    if re.fullmatch(r'([0-9a-fA-F]{2}:){31}[0-9a-fA-F]{2}', text):
+        return text.replace(':', '').lower()
+    raise RuntimeError('Certificate fingerprint must be 64 hexadecimal digits')
+
+
+def require_distribution_identity(kind, value):
+    """A distribution identity names its kind, a holder and a ten-character Team."""
+    prefix = DISTRIBUTION_PREFIXES[kind]
+    if not isinstance(value, str) or re.fullmatch(re.escape(prefix) + r': .+ \([A-Z0-9]{10}\)', value) is None:
+        raise RuntimeError(f'{prefix} identity required')
+    return value
+
+
+def parse_leaf_fingerprint(stdout):
+    """SHA-256 of the leaf certificate only: reads the '1.' block of the pkgutil chain."""
+    lines = stdout.decode('utf-8', 'replace').splitlines()
+    start = stop = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if start is None:
+            if stripped.startswith('1. '):
+                start = index
+        elif re.match(r'\d+\. ', stripped):
+            stop = index
+            break
+    if start is None:
+        raise RuntimeError('Signed package output has no leaf chain item')
+    pairs, collecting = [], False
+    for line in lines[start:stop if stop is not None else len(lines)]:
+        if not collecting:
+            collecting = line.strip().lower() == 'sha256 fingerprint:'
+            continue
+        for token in line.replace(':', ' ').split():
+            if re.fullmatch(r'[0-9a-fA-F]{2}', token):
+                pairs.append(token.lower())
+            elif not pairs and re.fullmatch(r'[0-9a-fA-F]{64}', token):
+                pairs += [token.lower()[i:i + 2] for i in range(0, 64, 2)]
+            else:
+                break
+            if len(pairs) == 32:
+                break
+        if len(pairs) == 32:
+            break
+    if len(pairs) != 32:
+        raise RuntimeError('Signed package output carries no leaf SHA-256 fingerprint')
+    return ''.join(pairs)
+
+
+def signature_verdict(returncode, stdout, expected):
+    """Strict consumer of pkgutil --check-signature (LC_ALL=C). expected=None audits unsigned."""
+    lines = stdout.splitlines()
+    if expected is None:
+        if returncode != 1 or len(lines) != 2 or lines[1].strip() != UNSIGNED_STATUS:
+            raise RuntimeError('Expected an unsigned development package')
+        return False
+    expected = canonical_fingerprint(expected)
+    if returncode != 0 or all(line.strip() != SIGNED_STATUS for line in lines):
+        raise RuntimeError('Signed package lacks a valid Apple-issued chain')
+    if all(line.strip() != CHAIN_HEADER for line in lines):
+        raise RuntimeError('Signed package output has no certificate chain')
+    if not any(re.search(rb'Signed with a trusted timestamp on: \d{4}-\d{2}-\d{2}', line) for line in lines):
+        raise RuntimeError('Signed package lacks a trusted signing timestamp')
+    leaf = next((line.strip().decode('utf-8', 'replace') for line in lines
+                 if line.strip().startswith(b'1. ')), None)
+    if leaf is None or not leaf.startswith('1. Developer ID Installer:'):
+        raise RuntimeError('Package is not signed by a Developer ID Installer identity')
+    if parse_leaf_fingerprint(stdout) != expected:
+        raise RuntimeError('Package signing certificate does not match the audited fingerprint')
+    return True
+
+
+TEAM_SUFFIX = re.compile(r' \(([A-Z0-9]{10})\)$')
+
+
+def identity_team(value):
+    """The ten-character team of a Developer ID selector shaped by require_distribution_identity."""
+    match = TEAM_SUFFIX.search(value) if isinstance(value, str) else None
+    if match is None:
+        raise RuntimeError('Developer ID identity carries no ten-character team')
+    return match.group(1)
+
+
+def leaf_team(stdout):
+    """The team of the validated '1. Developer ID Installer:' chain line.
+
+    Callers must run signature_verdict first: this only reads the team out of
+    the leaf the signature audit already accepted, so the Mach-O checks of the
+    extracted payload bind to the team that actually signed the package."""
+    for line in stdout.splitlines():
+        text = line.strip().decode('utf-8', 'replace')
+        if text.startswith('1. Developer ID Installer:'):
+            match = TEAM_SUFFIX.search(text)
+            if match is None:
+                break
+            return match.group(1)
+    raise RuntimeError('Package signing leaf carries no Developer ID team')
 
 
 def identifier(summary):
@@ -87,13 +199,18 @@ def normalized(element):
     return (element.tag, dict(element.attrib), (element.text or '').strip(), [normalized(child) for child in element])
 
 
-def audit(package, extraction, summary, expected):
+def audit(package, extraction, summary, expected, cert_sha256=None, macho_check=None):
+    """Audit the closed contract; cert_sha256 switches to the signed leaf mode.
+
+    In signed mode macho_check(payload_directory, team) is mandatory: it must
+    reject any Mach-O of the extracted payload that is not Developer ID
+    Application of the team read from the validated signature leaf. Without
+    the callback a signed audit would silently admit an ad-hoc payload."""
     if package.is_symlink() or not package.is_file() or package.stat().st_nlink != 1 or package.stat().st_size > 300 * 1024 * 1024:
         raise RuntimeError('Untrusted package file')
     signature = subprocess.run(['/usr/sbin/pkgutil', '--check-signature', str(package)], capture_output=True, timeout=10, env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'})
-    lines = signature.stdout.splitlines()
-    if signature.returncode != 1 or len(lines) != 2 or lines[1].strip() != b'Status: no signature':
-        raise RuntimeError('Expected an unsigned development package')
+    signature_verdict(signature.returncode, signature.stdout,
+                      canonical_fingerprint(cert_sha256) if cert_sha256 is not None else None)
     subprocess.run(['/usr/sbin/pkgutil', '--expand-full', str(package), str(extraction)], check=True, capture_output=True, timeout=45)
     if {p.name for p in extraction.iterdir()} != {'Distribution', COMPONENT}:
         raise RuntimeError('Unexpected product entries')
@@ -150,6 +267,10 @@ def audit(package, extraction, summary, expected):
             raise RuntimeError('Package script changed')
     if inventory(component / 'Payload', exact=True) != expected:
         raise RuntimeError('Extracted payload differs from admitted input')
+    if cert_sha256 is not None:
+        if macho_check is None:
+            raise RuntimeError('Signed audit must carry the payload Mach-O check')
+        macho_check(component / 'Payload', leaf_team(signature.stdout))
     records = subprocess.check_output(['/usr/bin/lsbom', '-p', 'fmug', str(component / 'Bom')], text=True, timeout=10)
     seen = set()
     metadata = 0

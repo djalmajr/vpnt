@@ -53,6 +53,29 @@ fn identifiers() {
         "cargo:rustc-env=VPNT_POLICY_ALIAS={}",
         policy.to_uppercase()
     );
+    println!("cargo:rerun-if-env-changed=VPNT_MACOS_DEVELOPER_ID_TEAM");
+    let team = std::env::var("VPNT_MACOS_DEVELOPER_ID_TEAM").unwrap_or_default();
+    if !team.is_empty()
+        && !(team.len() == 10
+            && team
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+    {
+        // A malformed public Team ID must stop the build, never silently drop
+        // the signed policy: an empty constant keeps the local format-1 mode.
+        panic!("VPNT_MACOS_DEVELOPER_ID_TEAM must be exactly 10 ASCII uppercase letters or digits");
+    }
+    // Signed admission is a prd macOS build opt-in only; the selection is
+    // compiled in, never taken from runtime environment or CLI flags.
+    let signed = if !team.is_empty()
+        && channel == "prd"
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+    {
+        team.as_str()
+    } else {
+        ""
+    };
+    println!("cargo:rustc-env=VPNT_MACOS_DEVELOPER_ID_TEAM={signed}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         // A data section lets packagers check the build channel without running
         // the host/helper or extending their command protocols.
@@ -63,5 +86,17 @@ fn identifiers() {
             "cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__vpnt_channel,{}",
             marker.display()
         );
+        if !signed.is_empty() {
+            // The same mechanism carries the Team ID: the packager reads
+            // __TEXT,__vpnt_team without executing the binary. It reports the
+            // compiled policy; admission itself uses the embedded constant.
+            let marker =
+                std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("vpnt-team");
+            std::fs::write(&marker, format!("vpnt-team:{signed}\0")).unwrap();
+            println!(
+                "cargo:rustc-link-arg=-Wl,-sectcreate,__TEXT,__vpnt_team,{}",
+                marker.display()
+            );
+        }
     }
 }

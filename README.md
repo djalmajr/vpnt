@@ -225,7 +225,7 @@ arquitetura e macOS mínimo admitidos, sem relocação. O payload do pacote só
 aponta ao staging versionado; o postinstall preparado ativa o executável fixo.
 Repetir reutiliza apenas uma saída íntegra; corrupção é recusada. `--verify`
 audita um pacote existente contra o mesmo payload. O pacote é verificado como
-sem assinatura; distribuição assinada/notarizada continua pendente.
+sem assinatura no modo local.
 
 O Installer local já concluiu a gravação dos executáveis admitidos, com hashes
 e permissões conferidos. A chamada expirou durante a autenticação humana; após
@@ -261,6 +261,31 @@ abre o Installer. Um pacote ausente, alterado ou de outro usuário é recusado.
 O mínimo do `.app` passa a considerar o componente incluído, atualmente macOS
 26.0 no runtime local preparado. Sem essa opção, o pacote simples para demo
 continua disponível.
+
+Para preparar a distribuição direta no macOS, use o canal `prd` e compile o
+host com o identificador de equipe Apple que assina o app. Use o nome completo
+da identidade Developer ID Application para assinar o runtime, os adaptadores
+e o app. O `.pkg` usa a identidade Developer ID Installer e o SHA-256 do seu
+certificado folha. As opções abaixo recebem identificadores públicos.
+
+```bash
+export VPNT_CHANNEL=prd VPNT_MACOS_DEVELOPER_ID_TEAM="$APP_TEAM"
+cargo build --locked --bins
+python3 scripts/macos/build-askpass.py
+python3 scripts/macos/build-runtime.py --app-identity "$APP_IDENTITY"
+python3 scripts/macos/prepare-installation.py --app-identity "$APP_IDENTITY" --uid "$RECIPIENT_UID"
+python3 scripts/macos/package-app.py --component-payload "$PAYLOAD" \
+    --recipient-uid "$RECIPIENT_UID" --developer-team "$APP_TEAM" \
+    --app-identity "$APP_IDENTITY" --installer-identity "$INSTALLER_IDENTITY" \
+    --installer-cert-sha256 "$INSTALLER_CERT_SHA256"
+```
+
+`PAYLOAD` é o caminho retornado pelo preparador. O componente é preparado
+para o UID informado, que pode pertencer a uma conta diferente da usada no
+build. Execute `--inspect-component` na conta destinatária. A admissão confere
+o selo do app, a equipe compilada e o hash do pacote. Notarize o artefato de
+distribuição com `notarytool`, anexe e valide o ticket com `stapler` e verifique
+o Gatekeeper antes da entrega.
 
 Os botões de instalar/remover abrem uma confirmação bilíngue. A instalação
 preparada valida o pacote incluído, aguarda o controlador anterior encerrar e
