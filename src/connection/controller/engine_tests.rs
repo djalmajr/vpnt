@@ -573,8 +573,9 @@ struct Kernel {
     retirement_observed: bool,
     test_shutdown: bool,
     /// Profiles whose attempt its daemon refuses at `start` with the genuine
-    /// conflict of a marker that is still pending (VPT-56).
-    start_refusals: Vec<String>,
+    /// conflict of a marker that is still pending (VPT-56). The optional
+    /// receiver holds the first refusal until the test drops its sender.
+    start_refusals: BTreeMap<String, Option<Receiver<()>>>,
     /// Profiles whose attempt thread is lost inside `start` (VPT-56).
     start_panics: Vec<String>,
 }
@@ -712,13 +713,17 @@ impl Attempt for FixtureAttempt {
         }
         let credentials = self.credentials.take().unwrap();
         assert_eq!(credentials.password.expose(), "fixture-password");
-        if self
+        let refusal = self
             .kernel
             .lock()
             .unwrap()
             .start_refusals
-            .contains(&self.owner.profile)
-        {
+            .get_mut(&self.owner.profile)
+            .map(Option::take);
+        if let Some(release) = refusal {
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
             // What the privileged daemon answers a sibling admitted over a
             // pending marker: the refusal is the attempt's own, before any
             // effect, and nothing here retries it.
@@ -1666,12 +1671,17 @@ fn a_refused_preflight_releases_the_queue_and_keeps_the_daemon_error() {
         64,
         Duration::from_secs(5),
     );
+    // Declared after the harness so unwinding also releases the worker
+    // before Harness::drop joins it.
+    let (release_refusal, hold_refusal) = mpsc::channel();
     {
         let mut kernel = h.kernel.lock().unwrap();
         kernel.test_shutdown = true;
         // A legacy or malformed marker the engine cannot tell apart from an
         // in-flight one: the daemon keeps refusing it, unchanged here.
-        kernel.start_refusals.push("one".into());
+        kernel
+            .start_refusals
+            .insert("one".into(), Some(hold_refusal));
     }
     let refused = h.command(Command::Connect {
         id: "one".into(),
@@ -1688,6 +1698,7 @@ fn a_refused_preflight_releases_the_queue_and_keeps_the_daemon_error() {
         !h.created("two", 1),
         "the refused attempt holds the queue while it runs"
     );
+    drop(release_refusal);
     let conflicts = |h: &Harness| {
         h.seen.iter().filter(|message| matches!(message, Message::Failed { id, error: ErrorCode::TunnelLeasePresent } if *id == refused)).count()
     };
