@@ -79,6 +79,9 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
     route_evidence_capable: bool,
     diagnostics: &mut impl Sink,
 ) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = route_evidence_capable;
+
     let fail = |output: &mut VecDeque<_>, error| {
         output.push_back(Message::Failed {
             id: request.id.clone(),
