@@ -49,6 +49,9 @@ def main():
     tests = "helper::server::tests::"
     modes = tests + "only_closed_modes_and_connected_unix_stream_capabilities_are_admitted"
     admin = tests + "half_closed_administration_waits_for_eof_and_never_mutates_on_a_second_document"
+    # The enrollment reply and receipt are bound to the kernel peer in the
+    # installation channel; its socket fixture lives in the engine tests.
+    enrollment = "install::engine::tests::channel::enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer"
     mutations = [
         ("admin-readiness-omitted", server, lambda s: replace(s, "    send(\n        &mut stream,\n        &Message::AdminReady {\n            protocol_version: protocol::VERSION,\n            version: env!(\"CARGO_PKG_VERSION\").into(),\n        },\n    )?;\n", ""), tests + "admin_announces_readiness_before_receiving_an_operation"),
         ("extra-mode-arguments-accepted", server, lambda s: replace(replace(s, '[arg] if arg == "runtime"', '[arg, ..] if arg == "runtime"'), '[arg] if arg == "admin"', '[arg, ..] if arg == "admin"'), modes),
@@ -57,6 +60,7 @@ def main():
         # is equivalent in these consumers; do not count it as a killed mutation.
         ("named-service-capability-accepted", caller, lambda s: replace(s, "!address.sun_path.iter().any(|byte| *byte != 0)", "true"), modes),
         ("capability-leaks-through-exec", caller, lambda s: replace(s, "libc::F_SETFD, libc::FD_CLOEXEC", "libc::F_SETFD, 0"), modes),
+        ("enroll-caller-uid-substituted", "src/install/engine/access/channel.rs", lambda s: replace(s, "let uid = caller.uid;", "let uid = 0;"), enrollment),
         ("caller-uid-substituted", server, lambda s: replace(s, "run(caller.uid, receive, output.clone())", "run(caller.uid + 1, receive, output.clone())"), tests + "runtime_carries_fragmented_requests_and_replies_and_closes_on_injection"),
         ("admin-eof-not-required", "src/helper/protocol.rs", lambda s: replace(s, "if read_frame(reader, MAX_REQUEST_BYTES)?.is_some()", "if false"), admin),
         # macOS shares the administrative store path with Linux; mutate the branch
@@ -83,7 +87,7 @@ def main():
             for folder in ["src", "tests", "scripts/macos/patches", "ui/src/locales"]:
                 shutil.copytree(ROOT / folder, copy / folder)
             build_inputs.copy_into(ROOT, copy)
-            baselines = [("transport", ["--lib", "helper::server"]), ("controller", ["--lib", "inherited_helper_channel"]), ("entrypoint", ["--test", "helper_entrypoint"])]
+            baselines = [("transport", ["--lib", "helper::server"]), ("controller", ["--lib", "inherited_helper_channel"]), ("entrypoint", ["--test", "helper_entrypoint"]), ("enrollment", ["--lib", enrollment])]
             for label, selector in baselines:
                 receipt["baseline-" + label] = run(copy, "baseline-" + label, selector)
             for label, file, mutate, expected in mutations:
@@ -91,14 +95,15 @@ def main():
                 original = path.read_text()
                 try:
                     path.write_text(mutate(original))
-                    receipt[label] = run(copy, label, ["--lib", "helper::server"], expected)
+                    selector = ["--lib", "helper::server"] if expected.startswith("helper::server::") else ["--lib", expected]
+                    receipt[label] = run(copy, label, selector, expected)
                 finally:
                     path.write_text(original)
             for label, selector in baselines:
                 receipt["restored-" + label] = run(copy, "restored-" + label, selector)
     finally:
         (REPORTS / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(f"Killed {len(mutations)} helper-channel mutations; six baselines/restorations passed; source/build copy removed")
+    print(f"Killed {len(mutations)} helper-channel mutations; {2 * len(baselines)} baselines/restorations passed; source/build copy removed")
 
 
 if __name__ == "__main__":

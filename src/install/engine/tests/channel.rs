@@ -226,3 +226,20 @@ fn enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer() {
         }
     }
 }
+
+#[test]
+fn enrollment_entrypoint_refuses_an_ordinary_user_before_answering() {
+    assert_ne!(unsafe { libc::geteuid() }, 0);
+    let (client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let caller = Caller::from_fd(server.into()).unwrap();
+    assert!(matches!(
+        access::enroll_inherited(caller),
+        Err(Error::PermissionDenied)
+    ));
+    let mut bytes = Vec::new();
+    (&client).read_to_end(&mut bytes).unwrap();
+    assert!(bytes.is_empty());
+}

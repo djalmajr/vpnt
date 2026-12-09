@@ -197,3 +197,66 @@ fn enrollment_waits_for_the_controller_and_recovers_pending_images() {
     assert!(!fixture.policy(601).exists());
     assert!(!Journal::pending(&fixture.executor.tree).unwrap());
 }
+
+#[test]
+fn enrollment_refuses_without_a_receipt_before_waiting_for_the_controller() {
+    let mut fixture = Fixture::new();
+    let before = files(&fixture.root);
+    let guard = fixture.executor.tree.bootstrap().unwrap();
+    let result = fixture.executor.enroll(602);
+    assert!(
+        matches!(result, Err(Error::Conflict)),
+        "{:?}",
+        result.as_ref().err()
+    );
+    drop(guard);
+    assert_eq!(files(&fixture.root), before);
+}
+
+#[test]
+fn enrollment_checks_the_numeric_account_range_before_any_state() {
+    let mut fixture = Fixture::new();
+    fixture.activate().unwrap();
+    fixture.executor.account = |_| Ok(());
+    let before = files(&fixture.root);
+    let guard = fixture.executor.tree.bootstrap().unwrap();
+    for uid in [0, 500, i32::MAX as u32 + 1, u32::MAX] {
+        assert!(
+            matches!(fixture.executor.enroll(uid), Err(Error::InvalidManifest)),
+            "uid {uid}"
+        );
+    }
+    drop(guard);
+    assert_eq!(files(&fixture.root), before);
+}
+
+#[test]
+fn account_lookup_requires_a_passwd_entry_for_the_exact_uid() {
+    assert!(access::account(unsafe { libc::getuid() }).is_ok());
+    for uid in [2_100_000_000, i32::MAX as u32 - 1] {
+        assert!(
+            matches!(access::account(uid), Err(Error::InvalidManifest)),
+            "uid {uid}"
+        );
+    }
+}
+
+#[test]
+fn enrollment_refuses_before_writing_when_visudo_does_not_report_a_current_policy() {
+    let mut fixture = Fixture::new();
+    fixture.activate().unwrap();
+    fixture.seed_users(&[601]);
+    fs::write(
+        &fixture.executor.checks.global,
+        format!("@include {}\n", fixture.enrollment_policy().display()),
+    )
+    .unwrap();
+    let before = files(&fixture.root);
+    assert!(matches!(
+        fixture.executor.enroll(602),
+        Err(Error::PolicyRejected)
+    ));
+    assert_eq!(files(&fixture.root), before);
+    assert!(!fixture.executor.tree.state.join("users/602").exists());
+    assert!(!Journal::pending(&fixture.executor.tree).unwrap());
+}
