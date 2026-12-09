@@ -176,3 +176,25 @@ pub(super) fn verify(bundle: &Path, executable: &Path, team: &str) -> Result<(),
 pub(super) fn requirement_parses(team: &str) -> bool {
     Requirement::parse(team).is_ok()
 }
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn SecRequirementCopyString(
+        requirement: sys::SecRequirementRef,
+        flags: sys::SecCSFlags,
+        text: *mut CFStringRef,
+    ) -> OSStatus;
+}
+
+/// The text Security reads back from the compiled requirement that
+/// `verify_bundle` and `verify_self` pass to the validity checks, so a test can
+/// prove which Team ID the policy actually enforces.
+#[cfg(test)]
+pub(super) fn compiled_requirement(team: &str) -> Option<String> {
+    let requirement = Requirement::parse(team).ok()?;
+    let mut text: CFStringRef = std::ptr::null();
+    if unsafe { SecRequirementCopyString(requirement.0, 0, &mut text) } != 0 || text.is_null() {
+        return None;
+    }
+    Some(unsafe { CFString::wrap_under_create_rule(text) }.to_string())
+}

@@ -400,20 +400,34 @@ fn signed_self_binding_rejects_the_running_test_process() {
 }
 
 #[test]
+fn the_enforced_requirement_pins_the_compiled_team_and_no_other() {
+    // Without a Developer ID identity no native positive can run here, so the
+    // proof reads back the requirement Security compiled from the policy text
+    // and that both validity checks receive. Security prints simple values
+    // without quotes, so the comparison ignores them.
+    let pinned = |team: &str| format!("certificate leaf[subject.OU] = {team}");
+    let read = |team: &str| {
+        super::signed::compiled_requirement(team)
+            .expect("compiled requirement")
+            .replace('"', "")
+    };
+    let compiled = read(TEST_TEAM);
+    assert!(compiled.contains(&pinned(TEST_TEAM)), "{compiled}");
+    assert!(compiled.contains("anchor apple generic"), "{compiled}");
+    assert!(compiled.contains(crate::identifiers::APP), "{compiled}");
+    let other = read("OTHERTEAM2");
+    assert!(other.contains(&pinned("OTHERTEAM2")), "{other}");
+    assert!(!other.contains(TEST_TEAM), "{other}");
+}
+
+#[test]
+#[ignore = "needs a release-signed app in VPNT_TEST_SIGNED_APP and its team in VPNT_TEST_DEVELOPER_ID_TEAM"]
 fn an_externally_signed_developer_id_app_proves_the_bundle_positive_when_supplied() {
     // Positive Developer ID proof needs the project's official signing
-    // identity, which this sandbox has no access to. Supply a release-signed
-    // bundle via VPNT_TEST_SIGNED_APP plus VPNT_TEST_DEVELOPER_ID_TEAM.
-    let (Ok(app), Ok(team)) = (
-        std::env::var("VPNT_TEST_SIGNED_APP"),
-        std::env::var("VPNT_TEST_DEVELOPER_ID_TEAM"),
-    ) else {
-        eprintln!(
-            "skipped: no VPNT_TEST_SIGNED_APP/VPNT_TEST_DEVELOPER_ID_TEAM; \
-             the Developer ID positive needs an official identity"
-        );
-        return;
-    };
+    // identity. Run with --ignored and both variables set; a missing variable
+    // fails instead of passing without a check.
+    let app = std::env::var("VPNT_TEST_SIGNED_APP").expect("VPNT_TEST_SIGNED_APP");
+    let team = std::env::var("VPNT_TEST_DEVELOPER_ID_TEAM").expect("VPNT_TEST_DEVELOPER_ID_TEAM");
     assert!(
         super::signed::verify_bundle(Path::new(&app), &team).is_ok(),
         "an official Developer ID app must verify"
