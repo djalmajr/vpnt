@@ -15,6 +15,7 @@ fn removal_channel_uses_kernel_identity_and_refuses_an_extra_uid_or_second_docum
         let other = if uid == 601 { 602 } else { 601 };
         f.activate().unwrap();
         f.seed_users(&[other, uid]);
+        f.executor.tree.account = |_| Ok(true);
         let (mut client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(4)))
@@ -136,13 +137,7 @@ fn enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer() {
             "non-utf8-sudo-uid" => (Some(OsString::from_vec(vec![0xff])), true),
             _ => (Some(uid.to_string().into()), false),
         };
-        fixture.executor.account = |uid| {
-            if uid == unsafe { libc::geteuid() } {
-                Ok(())
-            } else {
-                Err(Error::InvalidManifest)
-            }
-        };
+        fixture.executor.tree.account = |uid| Ok(uid == unsafe { libc::geteuid() });
         let before = super::invariants::files(&fixture.root);
         let user_dir = fixture
             .executor

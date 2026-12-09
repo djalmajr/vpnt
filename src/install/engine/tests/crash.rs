@@ -20,10 +20,7 @@ fn abrupt_exit_child() {
         tree,
         checks: Checks {
             global: root.join("sudoers"),
-        },
-        account: |uid| {
-            assert_eq!(uid, 602);
-            Ok(())
+            fixture_parser: false,
         },
         fault: Some(Fault {
             remaining: std::env::var("VPNT_ENGINE_TEST_STEP")

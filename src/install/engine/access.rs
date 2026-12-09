@@ -68,7 +68,7 @@ fn admitted_root() -> Result<(), Error> {
     root()
 }
 
-pub(super) fn account(uid: u32) -> Result<(), Error> {
+pub(super) fn account(uid: u32) -> Result<bool, Error> {
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut storage = [0u8; 16_384];
     let mut result = std::ptr::null_mut();
@@ -82,10 +82,25 @@ pub(super) fn account(uid: u32) -> Result<(), Error> {
             &mut result,
         )
     };
-    if status != 0 || result.is_null() || unsafe { entry.assume_init() }.pw_uid != uid {
-        return Err(Error::InvalidManifest);
+    let returned_uid = (status == 0 && !result.is_null()).then(|| {
+        // SAFETY: a successful non-null result initialized the passwd record.
+        unsafe { entry.assume_init() }.pw_uid
+    });
+    account_result(uid, status, returned_uid)
+}
+
+// getpwuid_r returns success with a null result for a missing account.
+// Every nonzero status, including an undersized buffer, is inconclusive.
+pub(super) fn account_result(
+    uid: u32,
+    status: libc::c_int,
+    returned_uid: Option<u32>,
+) -> Result<bool, Error> {
+    match (status, returned_uid) {
+        (0, None) => Ok(false),
+        (0, Some(found)) if found == uid => Ok(true),
+        _ => Err(Error::AccountLookup),
     }
-    Ok(())
 }
 pub(crate) fn admit_uid(uid: u32) -> Result<(String, bool), Error> {
     root()?;
@@ -106,6 +121,9 @@ pub(super) fn admitted_details(tree: &Tree, uid: u32) -> Result<(String, bool), 
     }
     let receipt = Receipt::load(tree)?.ok_or(Error::Conflict)?;
     if receipt.app_version != env!("CARGO_PKG_VERSION") || !receipt.users.contains_key(&uid) {
+        return Err(Error::PermissionDenied);
+    }
+    if !tree.account_exists(uid)? {
         return Err(Error::PermissionDenied);
     }
     receipt.verify(tree)?;

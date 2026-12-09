@@ -20,6 +20,8 @@ pub(super) struct Tree {
     pub policies: PathBuf,
     pub owner: u32,
     pub group: u32,
+    #[cfg(test)]
+    pub account: fn(u32) -> Result<bool, Error>,
 }
 impl Tree {
     pub fn system() -> Self {
@@ -29,6 +31,8 @@ impl Tree {
             policies: "/private/etc/sudoers.d".into(),
             owner: 0,
             group: 0,
+            #[cfg(test)]
+            account: access::account,
         }
     }
     #[cfg(test)]
@@ -39,6 +43,7 @@ impl Tree {
             policies: root.join("sudoers.d"),
             owner: unsafe { libc::getuid() },
             group: unsafe { libc::getgid() },
+            account: |uid| Ok(matches!(uid, 601 | 602)),
         }
     }
     pub fn bootstrap(&self) -> Result<ControllerLock, Error> {
@@ -194,6 +199,31 @@ impl Tree {
             path.parent().ok_or(Error::UntrustedPath)?,
             if key == "receipt" { 0o700 } else { 0o755 },
         )
+    }
+    pub fn account_exists(&self, uid: u32) -> Result<bool, Error> {
+        #[cfg(test)]
+        return (self.account)(uid);
+        #[cfg(not(test))]
+        access::account(uid)
+    }
+    fn existing_private_directory(&self, path: &Path) -> Result<bool, Error> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => payload::files::directory(path, self.owner, true).map(|()| true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(Error::UntrustedPath),
+        }
+    }
+    pub fn users_directory(&self) -> Result<Option<PathBuf>, Error> {
+        let users = self.state.join("users");
+        Ok(self.existing_private_directory(&users)?.then_some(users))
+    }
+    pub fn pruned_user_path(&self, uid: u32) -> Result<Option<PathBuf>, Error> {
+        policy::account(uid)?;
+        let Some(users) = self.users_directory()? else {
+            return Ok(None);
+        };
+        let user = users.join(uid.to_string());
+        Ok(self.existing_private_directory(&user)?.then_some(user))
     }
     pub fn user(&self, uid: u32) -> Result<(), Error> {
         policy::account(uid)?;

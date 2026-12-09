@@ -170,9 +170,15 @@ fn enrollment_waits_for_the_controller_and_recovers_pending_images() {
     let tree = &fixture.executor.tree;
     let before = files(&fixture.root);
     let old = Receipt::load(tree).unwrap().unwrap();
-    let interrupted = plan::Plan::enroll(tree, &old, 601).unwrap();
+    let interrupted = plan::Plan::enroll(tree, &old, 601, BTreeSet::new()).unwrap();
     let guard = tree.bootstrap().unwrap();
-    Journal::prepare(tree, &interrupted.wanted, &interrupted.before).unwrap();
+    Journal::prepare(
+        tree,
+        &interrupted.wanted,
+        &interrupted.before,
+        BTreeSet::new(),
+    )
+    .unwrap();
     image::set(
         tree,
         "policy/601",
@@ -217,7 +223,7 @@ fn enrollment_refuses_without_a_receipt_before_waiting_for_the_controller() {
 fn enrollment_checks_the_numeric_account_range_before_any_state() {
     let mut fixture = Fixture::new();
     fixture.activate().unwrap();
-    fixture.executor.account = |_| Ok(());
+    fixture.executor.tree.account = |_| Ok(true);
     let before = files(&fixture.root);
     let guard = fixture.executor.tree.bootstrap().unwrap();
     for uid in [0, 500, i32::MAX as u32 + 1, u32::MAX] {
@@ -232,11 +238,17 @@ fn enrollment_checks_the_numeric_account_range_before_any_state() {
 
 #[test]
 fn account_lookup_requires_a_passwd_entry_for_the_exact_uid() {
-    assert!(access::account(unsafe { libc::getuid() }).is_ok());
-    for uid in [2_100_000_000, i32::MAX as u32 - 1] {
-        assert!(
-            matches!(access::account(uid), Err(Error::InvalidManifest)),
-            "uid {uid}"
+    let uid = 601;
+    assert_eq!(access::account_result(uid, 0, Some(uid)), Ok(true));
+    assert_eq!(access::account_result(uid, 0, None), Ok(false));
+    assert_eq!(
+        access::account_result(uid, 0, Some(602)),
+        Err(Error::AccountLookup)
+    );
+    for status in [libc::EIO, libc::ERANGE, libc::EAGAIN, libc::ENOENT] {
+        assert_eq!(
+            access::account_result(uid, status, None),
+            Err(Error::AccountLookup)
         );
     }
 }

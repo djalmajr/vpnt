@@ -17,6 +17,8 @@ thread_local! {
 }
 pub(super) struct Checks {
     pub global: PathBuf,
+    #[cfg(test)]
+    pub fixture_parser: bool,
 }
 impl Checks {
     pub fn syntax_image(&self, image: &Image) -> Result<(), Error> {
@@ -42,6 +44,14 @@ impl Checks {
         Ok(())
     }
     fn run(&self, path: &Path, input: Option<&[u8]>) -> Result<String, Error> {
+        #[cfg(test)]
+        if self.fixture_parser {
+            return fs::read_dir(self.global.with_file_name("sudoers.d"))
+                .map_err(|_| Error::Io)?
+                .map(|entry| entry.map(|entry| format!("{}: parsed OK\n", entry.path().display())))
+                .collect::<Result<String, _>>()
+                .map_err(|_| Error::Io);
+        }
         let mut command = Command::new("/usr/sbin/visudo");
         command.args(["-c", "-s", "-f"]).arg(path);
         let mut child = ManagedChild::spawn(&mut command).map_err(|_| Error::PolicyRejected)?;

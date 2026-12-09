@@ -35,8 +35,6 @@ struct Executor {
     checks: Checks,
     #[cfg(test)]
     fault: Option<tests::Fault>,
-    #[cfg(test)]
-    account: fn(u32) -> Result<(), Error>,
 }
 impl Executor {
     fn activate(&mut self, payload: &Payload) -> Result<Outcome, Error> {
@@ -47,17 +45,29 @@ impl Executor {
         }
         let _guard = self.tree.bootstrap_wait(CONTROLLER_WAIT)?;
         pending::clear(&self.tree, &_guard)?;
+        let pruned = self.pruned_accounts()?;
         Journal::recover(&self.tree)?;
         self.checks.installed(&[])?;
         let old = Receipt::load(&self.tree)?;
         if let Some(old) = &old {
             old.verify(&self.tree)?;
         }
-        let plan = plan::Plan::activate(&self.tree, old.as_ref(), payload)?;
+        let plan = plan::Plan::activate(&self.tree, old.as_ref(), payload, pruned)?;
         for &uid in plan.result.users.keys() {
             self.tree.user(uid)?;
         }
         let mut outcome = self.apply(plan)?;
+        if outcome.files == 0 {
+            let prior = old.as_ref().ok_or(Error::Integrity)?;
+            outcome.cleanup_pending |= cleanup_empty_runtime(&self.tree, &prior.app_version);
+            outcome.cleanup_pending |=
+                cleanup_obsolete_staging(&self.tree, None, Some(&prior.build));
+            if prior.build != payload.summary().id {
+                outcome.cleanup_pending |=
+                    cleanup_obsolete_staging(&self.tree, None, Some(&payload.summary().id));
+            }
+            return Ok(outcome);
+        }
         // Only a settled transaction retires staging copies. The sweep runs
         // under the same lock, keeps the directory named by the confirmed
         // receipt build (the payload this activation runs from), and retires
@@ -96,11 +106,12 @@ impl Executor {
         policy::account(uid)?;
         let _guard = self.tree.bootstrap_wait(CONTROLLER_WAIT)?;
         pending::clear(&self.tree, &_guard)?;
+        let pruned = self.pruned_accounts()?;
         Journal::recover(&self.tree)?;
         self.checks.installed(&[])?;
         let old = Receipt::load(&self.tree)?.ok_or(Error::Conflict)?;
         old.verify(&self.tree)?;
-        let plan = plan::Plan::remove(&self.tree, &old, uid)?;
+        let plan = plan::Plan::remove(&self.tree, &old, uid, pruned)?;
         let mut outcome = self.apply(plan)?;
         // The sweep runs once, under the same lock, and only after the
         // transaction is confirmed and no component files remain. The
@@ -119,10 +130,9 @@ impl Executor {
     }
     fn enroll(&mut self, uid: u32) -> Result<Outcome, Error> {
         policy::account(uid)?;
-        #[cfg(not(test))]
-        access::account(uid)?;
-        #[cfg(test)]
-        (self.account)(uid)?;
+        if !self.tree.account_exists(uid)? {
+            return Err(Error::InvalidManifest);
+        }
         match fs::symlink_metadata(&self.tree.state) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::Conflict),
@@ -139,6 +149,7 @@ impl Executor {
         }
         let _guard = self.tree.bootstrap_wait(CONTROLLER_WAIT)?;
         pending::clear(&self.tree, &_guard)?;
+        let pruned = self.pruned_accounts()?;
         Journal::recover(&self.tree)?;
         let old = Receipt::load(&self.tree)?.ok_or(Error::Conflict)?;
         let helper = old.files.get("adapters/helper").ok_or(Error::Conflict)?;
@@ -151,7 +162,7 @@ impl Executor {
             return Err(Error::PolicyRejected);
         }
         old.verify(&self.tree)?;
-        let plan = plan::Plan::enroll(&self.tree, &old, uid)?;
+        let plan = plan::Plan::enroll(&self.tree, &old, uid, pruned)?;
         self.checks.installed(&old.policy_paths(&self.tree)?)?;
 
         let users = self.tree.state.join("users");
@@ -181,6 +192,17 @@ impl Executor {
         }
         result
     }
+    fn pruned_accounts(&self) -> Result<BTreeSet<u32>, Error> {
+        let mut pruned = BTreeSet::new();
+        if let Some(receipt) = Journal::recovery_receipt(&self.tree)? {
+            for uid in receipt.users.into_keys() {
+                if !self.tree.account_exists(uid)? {
+                    pruned.insert(uid);
+                }
+            }
+        }
+        Ok(pruned)
+    }
     fn apply(&mut self, plan: plan::Plan) -> Result<Outcome, Error> {
         let policy_paths = plan.result.policy_paths(&self.tree)?;
         if plan.wanted.is_empty() {
@@ -194,7 +216,10 @@ impl Executor {
                 self.checks.syntax_image(next)?;
             }
         }
-        let journal = Journal::prepare(&self.tree, &plan.wanted, &plan.before)?;
+        for &uid in &plan.pruned_users {
+            self.tree.pruned_user_path(uid)?;
+        }
+        let journal = Journal::prepare(&self.tree, &plan.wanted, &plan.before, plan.pruned_users)?;
         let result = (|| {
             for entry in journal
                 .entries
@@ -491,11 +516,11 @@ fn system() -> Executor {
         tree: Tree::system(),
         checks: Checks {
             global: "/private/etc/sudoers".into(),
+            #[cfg(test)]
+            fixture_parser: false,
         },
         #[cfg(test)]
         fault: None,
-        #[cfg(test)]
-        account: access::account,
     }
 }
 fn root() -> Result<(), Error> {
