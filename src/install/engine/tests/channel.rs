@@ -236,9 +236,34 @@ fn enrollment_entrypoint_refuses_an_ordinary_user_before_answering() {
         .unwrap();
     let caller = Caller::from_fd(server.into()).unwrap();
     assert!(matches!(
-        access::enroll_inherited(caller),
+        access::enroll_inherited(caller, None),
         Err(Error::PermissionDenied)
     ));
+    let mut bytes = Vec::new();
+    (&client).read_to_end(&mut bytes).unwrap();
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn enrollment_entrypoint_refuses_an_executable_other_than_the_installed_helper() {
+    assert_ne!(
+        std::env::current_exe().unwrap(),
+        Path::new(crate::helper::paths::HELPER)
+    );
+    let (client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let caller = Caller::from_fd(server.into()).unwrap();
+    access::ROOT_ADMITTED.set(true);
+    let result = access::enroll_inherited(caller, None);
+    access::ROOT_ADMITTED.set(false);
+    assert!(
+        matches!(result, Err(Error::UntrustedPath)),
+        "{:?}",
+        result.err()
+    );
     let mut bytes = Vec::new();
     (&client).read_to_end(&mut bytes).unwrap();
     assert!(bytes.is_empty());

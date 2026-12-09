@@ -260,3 +260,27 @@ fn enrollment_refuses_before_writing_when_visudo_does_not_report_a_current_polic
     assert!(!fixture.executor.tree.state.join("users/602").exists());
     assert!(!Journal::pending(&fixture.executor.tree).unwrap());
 }
+
+#[test]
+fn enrollment_checks_the_syntax_of_new_policies_before_writing() {
+    let mut fixture = Fixture::new();
+    fixture.activate().unwrap();
+    fixture.seed_users(&[601]);
+    let before = files(&fixture.root);
+    let reject: fn(&[u8]) -> bool = |bytes| {
+        bytes
+            .windows(b"for numeric uid 602.".len())
+            .any(|window| window == b"for numeric uid 602.")
+    };
+    checks::REJECT_SYNTAX.set(Some(reject));
+    let result = fixture.executor.enroll(602);
+    checks::REJECT_SYNTAX.set(None);
+    assert!(
+        matches!(result, Err(Error::PolicyRejected)),
+        "{:?}",
+        result.as_ref().err()
+    );
+    assert_eq!(files(&fixture.root), before);
+    assert!(!fixture.executor.tree.state.join("users/602").exists());
+    assert!(!Journal::pending(&fixture.executor.tree).unwrap());
+}

@@ -45,11 +45,27 @@ pub unsafe fn remove_inherited() -> Result<(), Error> {
 
 /// Serve enrollment on the authenticated capability inherited by the helper.
 pub(crate) fn enroll_inherited(caller: Caller, sudo_uid: Option<OsString>) -> Result<(), Error> {
-    root()?;
+    admitted_root()?;
     if std::env::current_exe().map_err(|_| Error::UntrustedPath)? != Path::new(paths::HELPER) {
         return Err(Error::UntrustedPath);
     }
     channel::serve(caller, &mut system(), channel::Action::Enroll { sudo_uid })
+}
+
+// Test seam: lets a fixture pass the root check so the installed-executable
+// check after it is reachable. Only compiled into tests; other builds call
+// `root()` unchanged.
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROOT_ADMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn admitted_root() -> Result<(), Error> {
+    #[cfg(test)]
+    if ROOT_ADMITTED.get() {
+        return Ok(());
+    }
+    root()
 }
 
 pub(super) fn account(uid: u32) -> Result<(), Error> {

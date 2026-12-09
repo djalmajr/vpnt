@@ -66,7 +66,8 @@ def mutations():
     gate = '        pending::clear(&self.tree, &_guard)?;\n'
     enrollment = prefix + 'enrollment::'
     enroll_receipt_gate = '        if !Journal::pending(&self.tree)?\n            && matches!(\n                fs::symlink_metadata(self.tree.resolve("receipt")?),\n                Err(error) if error.kind() == std::io::ErrorKind::NotFound\n            )\n        {\n            return Err(Error::Conflict);\n        }\n'
-    enroll_root = '    root()?;\n    if std::env::current_exe().map_err(|_| Error::UntrustedPath)? != Path::new(paths::HELPER) {'
+    enroll_exe = '    if std::env::current_exe().map_err(|_| Error::UntrustedPath)? != Path::new(paths::HELPER) {'
+    enroll_root = '    admitted_root()?;\n' + enroll_exe
     recovery_order = gate + '        Journal::recover(&self.tree)?;\n'
     cases = [
         ('activation-lock-released-early', base + '.rs', lambda s: operation(s, 'activate', admission, admission + '\n        drop(_guard);'), crashes),
@@ -116,8 +117,10 @@ def mutations():
         ('enroll-uid-not-account-checked-passwd-lookup', base + '/access.rs', lambda s: replace(s, 'if status != 0 || result.is_null() || unsafe { entry.assume_init() }.pw_uid != uid {', 'if false {'), enrollment + 'account_lookup_requires_a_passwd_entry_for_the_exact_uid'),
         ('enroll-visudo-current-policies-skipped', base + '.rs', lambda s: operation(s, 'enroll', '        self.checks.installed(&old.policy_paths(&self.tree)?)?;\n', ''), enrollment + 'enrollment_refuses_before_writing_when_visudo_does_not_report_a_current_policy'),
         ('enroll-visudo-installed-skipped', base + '.rs', lambda s: replace(s, '            self.checks.installed(&policy_paths)\n        })();', '            if plan.receipt_last { Ok(()) } else { self.checks.installed(&policy_paths) }\n        })();'), enrollment + 'enrollment_rolls_back_when_visudo_does_not_report_the_new_policy'),
+        ('enroll-visudo-skipped', base + '.rs', lambda s: replace(s, '                self.checks.syntax_image(next)?;', '                if !plan.receipt_last { self.checks.syntax_image(next)?; }'), enrollment + 'enrollment_checks_the_syntax_of_new_policies_before_writing'),
+        ('enroll-installed-path-not-checked', base + '/access.rs', lambda s: replace(s, enroll_exe, '    if false {'), prefix + 'channel::enrollment_entrypoint_refuses_an_executable_other_than_the_installed_helper'),
         ('enroll-rule-not-compared', base + '.rs', lambda s: operation(s, 'enroll', 'image.bytes == canonical.as_bytes()', '!canonical.is_empty()'), enrollment + 'enrollment_refuses_noncanonical_and_missing_approval_rules'),
-        ('enroll-not-root', base + '/access.rs', lambda s: replace(s, enroll_root, enroll_root[len('    root()?;\n'):]), prefix + 'channel::enrollment_entrypoint_refuses_an_ordinary_user_before_answering'),
+        ('enroll-not-root', base + '/access.rs', lambda s: replace(s, enroll_root, enroll_exe), prefix + 'channel::enrollment_entrypoint_refuses_an_ordinary_user_before_answering'),
         ('rollback-skipped', base + '.rs', lambda s: replace(s, '.rollback(&self.tree)', '.verify(&self.tree, false)'), prefix + 'recovery::every_injected_install_update_and_remove_failure_restores_the_previous_file_images'),
         ('foreign-recovery-overwritten', base + '/journal.rs', lambda s: replace(s, '// Refuse all restoration if any target has an unrecognized image.\n        for entry in &self.entries {', '// Mutant: skip recognized-image admission.\n        for entry in self.entries.iter().take(0) {'), recovery),
         ('backup-digest-ignored', base + '/journal.rs', lambda s: replace(s, 'if hash(&bytes) != stamp.hash {', 'if false {'), damaged),
