@@ -11,6 +11,12 @@ modules included by their parent (`src/<path>/<mod>_tests.rs` and files under
 selects every integration test. Rust changes outside the map and the build
 manifests get `rust_check`, which runs the portable library suite instead of a
 bare cargo check.
+
+The same diff also feeds the light macOS job: `macos_lib_filters` lists the
+library filters whose modules compile on macOS (a filter under a Linux-only
+module is left out), `macos_full_lib` requests the whole library suite for
+manifest changes and for Rust changes outside the map that are not under a
+Linux-only module, and `macos` is true when either applies.
 """
 
 import json
@@ -50,6 +56,23 @@ RUST_SLICE_PREFIXES = {
     "cleanup": b"src/tunneld/cleanup",
     "connection": b"src/connection",
     "broker": b"src/broker",
+}
+
+# Slices whose modules also compile on macOS, so their filter joins the macOS
+# selection. The other slices live under `tunneld`, which is Linux-only.
+MACOS_LIB_SLICES = {"connection", "broker"}
+
+# Top-level modules of src/lib.rs that are declared only for Linux (see
+# `#[cfg(target_os = "linux")]` and `#[cfg(all(test, target_os = "linux"))]`).
+# The macOS light job cannot compile or run them; test_release_scope.py keeps
+# this set in sync with src/lib.rs.
+LINUX_ONLY_MODULES = {
+    "tunneld",
+    "netd",
+    "netlease",
+    "secret_service",
+    "tunnel_policy",
+    "test_support",
 }
 
 # Manifests, the lock and the build script change Rust typing: the same
@@ -124,6 +147,21 @@ def derive_lib_filter(path):
     return module.decode("utf-8")
 
 
+def is_linux_only(path):
+    """True when a Rust path belongs to a Linux-only top-level module.
+
+    Only `src/` paths can be Linux-only: their first component, minus a `.rs`
+    suffix (`src/netd/x.rs`, `src/netd.rs`), names the module. `examples/`
+    paths are portable.
+    """
+    if not path.startswith(b"src/"):
+        return False
+    first = path[len(b"src/"):].split(b"/", 1)[0]
+    if first.endswith(b".rs"):
+        first = first[: -len(b".rs")]
+    return first.decode("utf-8", "replace") in LINUX_ONLY_MODULES
+
+
 def integration_selection(path):
     """Integration pick for a path under tests/: ("test", name), "all" or
     "shared".
@@ -170,9 +208,14 @@ def select_checks(paths):
         "all_integration_tests": False,
         "lib_filter_check": False,
         "lib_filters": [],
+        "macos_lib_filters": [],
+        "macos_full_lib": False,
+        "macos": False,
     }
     integration_tests = set()
     lib_filters = set()
+    macos_filters = set()
+    macos_full = False
     all_integration = False
     for path in paths:
         if path in IPSEC_INSTANCE_PATHS:
@@ -185,14 +228,21 @@ def select_checks(paths):
             for slice_name, prefix in RUST_SLICE_PREFIXES.items():
                 if matches_prefix(path, prefix):
                     flags[slice_name] = True
+                    if slice_name in MACOS_LIB_SLICES:
+                        macos_filters.add(slice_name)
         elif path in MANIFEST_PATHS:
             flags["rust_check"] = True
+            macos_full = True
         elif path.startswith(b"src/"):
             derived = derive_lib_filter(path)
             if derived is None:
                 flags["rust_check"] = True
+                if not is_linux_only(path):
+                    macos_full = True
             else:
                 lib_filters.add(derived)
+                if derived.split("::", 1)[0] not in LINUX_ONLY_MODULES:
+                    macos_filters.add(derived)
         elif path.startswith(b"tests/"):
             kind, name = integration_selection(path)
             if kind == "test":
@@ -203,6 +253,8 @@ def select_checks(paths):
                 flags["shared_fallback"] = True
         elif path.startswith(RUST_PREFIXES):
             flags["rust_check"] = True
+            if not is_linux_only(path):
+                macos_full = True
         else:
             # Shared inputs and paths outside the map never silently pass.
             flags["shared_fallback"] = True
@@ -211,6 +263,9 @@ def select_checks(paths):
     flags["integration_check"] = all_integration or bool(integration_tests)
     flags["lib_filters"] = sorted(lib_filters)
     flags["lib_filter_check"] = bool(lib_filters)
+    flags["macos_lib_filters"] = sorted(macos_filters)
+    flags["macos_full_lib"] = macos_full
+    flags["macos"] = bool(macos_filters) or macos_full
     return flags
 
 
