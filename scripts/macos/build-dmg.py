@@ -35,7 +35,16 @@ def argument_parser():
 
 
 def run(arguments):
-    return subprocess.run(arguments, capture_output=True, timeout=TIMEOUT, env=ENVIRONMENT)
+    """Run one external tool; a timeout or OS error becomes a controlled refusal."""
+    label = Path(arguments[0]).name
+    try:
+        return subprocess.run(arguments, capture_output=True, timeout=TIMEOUT, env=ENVIRONMENT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f'{label} timed out after {TIMEOUT} seconds') from None
+    except OSError as failure:
+        raise RuntimeError(f'{label} could not run: {failure}') from None
+    except subprocess.SubprocessError as failure:
+        raise RuntimeError(f'{label} failed: {failure}') from None
 
 
 def preflight(app, output, team):

@@ -54,77 +54,122 @@ def redact(text, secrets):
     """Never echo the key path, the key id or the issuer."""
     text = str(text)
     for value in (str(secrets['key']), secrets['key_id'], secrets['issuer']):
-        text = text.replace(value, REDACTED)
+        if value:
+            text = text.replace(value, REDACTED)
     return text
+
+
+def output_text(result):
+    """Join stdout and stderr whether the tool returned text or bytes."""
+    parts = []
+    for stream in (result.stdout, result.stderr):
+        if stream is None:
+            continue
+        parts.append(stream.decode('utf-8', 'replace') if isinstance(stream, bytes) else str(stream))
+    return ''.join(parts)
+
+
+def command_label(command):
+    """Name the tool and its subcommands, never its arguments."""
+    parts = [Path(command[0]).name]
+    for argument in command[1:]:
+        if str(argument).startswith('-'):
+            break
+        parts.append(str(argument))
+    return ' '.join(parts)
+
+
+def run_tool(command, secrets, timeout, text=False):
+    """Run one external tool; every failure becomes a redacted RuntimeError."""
+    label = command_label(command)
+    try:
+        return subprocess.run(command, capture_output=True, text=text,
+                              timeout=timeout, env=ENVIRONMENT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(redact(f'{label} timed out after {timeout} seconds', secrets)) from None
+    except OSError as failure:
+        raise RuntimeError(redact(f'{label} could not run: {failure}', secrets)) from None
+    except subprocess.SubprocessError as failure:
+        raise RuntimeError(redact(f'{label} failed: {failure}', secrets)) from None
 
 
 def credential_arguments(secrets):
     return ['--key', str(secrets['key']), '--key-id', secrets['key_id'], '--issuer', secrets['issuer']]
 
 
-def require_signature(artifact, team):
+def require_signature(artifact, team, secrets):
     require_developer_team(team)
     if artifact.suffix not in ('.app', '.dmg'):
         raise RuntimeError(f'--artifact must be a .app or .dmg: {artifact}')
     if not artifact.exists():
         raise RuntimeError(f'--artifact does not exist: {artifact}')
-    verified = subprocess.run(app_component.verify_distribution_arguments(artifact, team),
-                               capture_output=True, timeout=TIMEOUT, env=ENVIRONMENT)
+    verified = run_tool(app_component.verify_distribution_arguments(artifact, team),
+                        secrets, TIMEOUT)
     if verified.returncode != 0:
         raise RuntimeError(f'The artifact is not signed by a Developer ID for team {team}')
 
 
-def archive(artifact, work_dir):
+def archive(artifact, work_dir, secrets):
     work_dir.mkdir(parents=True, exist_ok=True)
     destination = work_dir / artifact.with_suffix('.zip').name
-    created = subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent',
-                              str(artifact), str(destination)],
-                             capture_output=True, timeout=TIMEOUT, env=ENVIRONMENT)
+    created = run_tool(['/usr/bin/ditto', '-c', '-k', '--keepParent',
+                        str(artifact), str(destination)], secrets, TIMEOUT)
     if created.returncode != 0:
         raise RuntimeError('Creating the app zip failed')
     return destination
 
 
 def fetch_log(submission, secrets):
-    logged = subprocess.run(['/usr/bin/xcrun', 'notarytool', 'log', str(submission),
-                             *credential_arguments(secrets)],
-                            capture_output=True, text=True, timeout=TIMEOUT, env=ENVIRONMENT)
-    print(redact((logged.stdout or '') + (logged.stderr or ''), secrets))
+    logged = run_tool(['/usr/bin/xcrun', 'notarytool', 'log', str(submission),
+                       *credential_arguments(secrets)], secrets, TIMEOUT, text=True)
+    output = redact(output_text(logged), secrets)
+    if output:
+        print(output)
+    if logged.returncode != 0:
+        print(redact(f'Fetching the notary log for submission {submission} failed', secrets))
 
 
 def submit(file, secrets):
     command = ['/usr/bin/xcrun', 'notarytool', 'submit', str(file), *credential_arguments(secrets),
                '--wait', '--timeout', '30m', '--output-format', 'json']
-    result = subprocess.run(command, capture_output=True, text=True,
-                            timeout=NOTARY_TIMEOUT, env=ENVIRONMENT)
+    result = run_tool(command, secrets, NOTARY_TIMEOUT, text=True)
+    output = redact(output_text(result), secrets)
     try:
         report = json.loads(result.stdout)
     except ValueError:
-        raise RuntimeError('notarytool did not report JSON: ' +
-                           redact((result.stdout or '') + (result.stderr or ''), secrets))
+        raise RuntimeError(f'notarytool did not report JSON: {output}') from None
+    if not isinstance(report, dict):
+        raise RuntimeError(f'notarytool did not report a JSON object: {output}')
     submission = report.get('id')
     status = report.get('status')
-    if status != 'Accepted':
-        if submission:
+    known_id = isinstance(submission, str) and submission != ''
+    if result.returncode != 0:
+        if known_id:
             fetch_log(submission, secrets)
-        raise RuntimeError(f'Notarization was not accepted: {status}')
+        raise RuntimeError(f'notarytool submit failed with exit status {result.returncode}: {output}')
+    if not isinstance(status, str) or status != 'Accepted':
+        if known_id:
+            fetch_log(submission, secrets)
+        raise RuntimeError(redact(f'Notarization was not accepted: {status}', secrets))
+    if not known_id:
+        raise RuntimeError('notarytool did not report a submission id')
     return submission
 
 
-def staple(artifact):
+def staple(artifact, secrets):
     for verb in ('staple', 'validate'):
-        result = subprocess.run(['/usr/bin/xcrun', 'stapler', verb, '-v', str(artifact)],
-                                capture_output=True, timeout=TIMEOUT, env=ENVIRONMENT)
+        result = run_tool(['/usr/bin/xcrun', 'stapler', verb, '-v', str(artifact)],
+                          secrets, TIMEOUT, text=True)
         if result.returncode != 0:
-            raise RuntimeError(f'Stapler {verb} failed for the artifact')
+            output = output_text(result)
+            raise RuntimeError(redact(f'Stapler {verb} failed for the artifact: {output}', secrets))
 
 
 def assess(artifact, secrets):
     kind = 'execute' if artifact.suffix == '.app' else 'install'
-    result = subprocess.run(['/usr/sbin/spctl', '--assess', '--type', kind,
-                             '--verbose=4', str(artifact)],
-                            capture_output=True, text=True, timeout=TIMEOUT, env=ENVIRONMENT)
-    output = (result.stdout or '') + (result.stderr or '')
+    result = run_tool(['/usr/sbin/spctl', '--assess', '--type', kind,
+                       '--verbose=4', str(artifact)], secrets, TIMEOUT, text=True)
+    output = output_text(result)
     if result.returncode != 0 or 'accepted' not in output or 'source=Notarized Developer ID' not in output:
         raise RuntimeError('Gatekeeper did not accept the notarized artifact: ' +
                            redact(output.strip(), secrets))
@@ -149,14 +194,14 @@ def planned_commands(artifact, work_dir, secrets):
 
 def notarize(artifact, team, work_dir, dry_run=False, environment=None):
     secrets = credentials(environment)
-    require_signature(artifact, team)
+    require_signature(artifact, team, secrets)
     if dry_run:
         for command in planned_commands(artifact, work_dir, secrets):
             print(redact(shlex.join(command), secrets))
         return None
-    submitted = archive(artifact, work_dir) if artifact.suffix == '.app' else artifact
+    submitted = archive(artifact, work_dir, secrets) if artifact.suffix == '.app' else artifact
     submission = submit(submitted, secrets)
-    staple(artifact)
+    staple(artifact, secrets)
     assess(artifact, secrets)
     return submission
 

@@ -39,25 +39,34 @@ ISSUER = 'ISSUER-FIXTURE-456'
 class FakeTools:
     """Records every command; notarytool answers JSON and spctl its assessment."""
 
-    def __init__(self, status='Accepted', fail=None, gatekeeper=None):
+    def __init__(self, status='Accepted', fail=None, gatekeeper=None, raises=None,
+                 submit_code=0, submit_body=None, log_output='{"issues": []}', log_code=0):
         self.events = []
         self.status = status
         self.fail = fail
         self.gatekeeper = gatekeeper
+        self.raises = raises
+        self.submit_code = submit_code
+        self.submit_body = submit_body
+        self.log_output = log_output
+        self.log_code = log_code
         self.logged = None
 
     def run(self, arguments, **options):
         arguments = [str(argument) for argument in arguments]
         self.events.append(tuple(arguments))
+        if self.raises is not None and self.raises(arguments):
+            raise subprocess.TimeoutExpired(arguments, 1)
         tool = Path(arguments[0]).name
         if tool == 'ditto':
             Path(arguments[-1]).write_bytes(b'zip')
         elif tool == 'xcrun' and arguments[2] == 'submit':
-            return subprocess.CompletedProcess(
-                arguments, 0, json.dumps({'id': 'SUBMISSION-1', 'status': self.status}), '')
+            body = self.submit_body if self.submit_body is not None else json.dumps(
+                {'id': 'SUBMISSION-1', 'status': self.status})
+            return subprocess.CompletedProcess(arguments, self.submit_code, body, '')
         elif tool == 'xcrun' and arguments[2] == 'log':
             self.logged = tuple(arguments)
-            return subprocess.CompletedProcess(arguments, 0, '{"issues": []}', '')
+            return subprocess.CompletedProcess(arguments, self.log_code, self.log_output, '')
         elif tool == 'spctl':
             if self.gatekeeper is not None:
                 text, code = self.gatekeeper, 0
@@ -249,6 +258,90 @@ class Notarization(unittest.TestCase):
                 for secret in (str(self.key), KEY_ID, ISSUER):
                     self.assertNotIn(secret, output.getvalue())
                     self.assertNotIn(secret, error.getvalue())
+
+    def test_timeout_of_each_external_call_is_a_controlled_redacted_error(self):
+        cases = {
+            'submit': dict(raises=lambda arguments: tuple(arguments[1:3]) == ('notarytool', 'submit')),
+            'log': dict(status='Invalid',
+                       raises=lambda arguments: tuple(arguments[1:3]) == ('notarytool', 'log')),
+            'staple': dict(raises=lambda arguments: tuple(arguments[1:3]) == ('stapler', 'staple')),
+            'validate': dict(raises=lambda arguments: tuple(arguments[1:3]) == ('stapler', 'validate')),
+            'spctl': dict(raises=lambda arguments: Path(arguments[0]).name == 'spctl'),
+        }
+        for label, options in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(RuntimeError) as raised:
+                    self.notarize(tools=FakeTools(**options))
+                message = str(raised.exception)
+                self.assertIn('timed out', message)
+                for secret in (str(self.key), KEY_ID, ISSUER):
+                    self.assertNotIn(secret, message)
+
+    def test_main_prints_a_redacted_timeout_without_a_traceback(self):
+        def timeout(arguments, **options):
+            raise subprocess.TimeoutExpired(arguments, 1)
+        error = io.StringIO()
+        with patch.dict(os.environ, self.environment), \
+                patch.object(notarize.subprocess, 'run', timeout), \
+                contextlib.redirect_stderr(error):
+            with self.assertRaises(SystemExit) as exited:
+                notarize.main(['--artifact', str(self.app), '--team', TEAM,
+                               '--work-dir', str(self.work)])
+        self.assertNotEqual(exited.exception.code, 0)
+        text = error.getvalue()
+        self.assertIn('timed out', text)
+        self.assertNotIn('Traceback', text)
+        for secret in (str(self.key), KEY_ID, ISSUER):
+            self.assertNotIn(secret, text)
+
+    def test_failed_submit_with_an_accepted_body_does_not_staple(self):
+        tools = FakeTools(submit_code=1)
+        with self.assertRaisesRegex(RuntimeError, 'exit status 1'):
+            self.notarize(tools=tools)
+        self.assertEqual([event for event in tools.calls('xcrun') if event[1] == 'stapler'], [])
+
+    def test_non_object_json_from_notarytool_is_a_controlled_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'JSON object'):
+            self.notarize(tools=FakeTools(submit_body='[]'))
+
+    def test_accepted_without_a_string_id_is_a_controlled_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'submission id'):
+            self.notarize(tools=FakeTools(submit_body=json.dumps({'status': 'Accepted'})))
+
+    def test_a_status_containing_credentials_is_redacted(self):
+        with self.assertRaises(RuntimeError) as raised:
+            self.notarize(tools=FakeTools(status=f'{KEY_ID} {ISSUER}'))
+        message = str(raised.exception)
+        self.assertIn('[redacted]', message)
+        for secret in (KEY_ID, ISSUER):
+            self.assertNotIn(secret, message)
+
+    def test_a_log_containing_credentials_is_redacted(self):
+        tools = FakeTools(status='Invalid',
+                          log_output=f'issue {KEY_ID} {ISSUER} {self.key}')
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), self.assertRaises(RuntimeError):
+            self.notarize(tools=tools)
+        text = printed.getvalue()
+        self.assertIn('[redacted]', text)
+        for secret in (str(self.key), KEY_ID, ISSUER):
+            self.assertNotIn(secret, text)
+
+    def test_gatekeeper_output_containing_credentials_is_redacted(self):
+        tools = FakeTools(gatekeeper=f'rejected {KEY_ID} {ISSUER} {self.key}\n')
+        with self.assertRaises(RuntimeError) as raised:
+            self.notarize(tools=tools)
+        message = str(raised.exception)
+        for secret in (str(self.key), KEY_ID, ISSUER):
+            self.assertNotIn(secret, message)
+
+    def test_a_failed_log_fetch_is_reported_without_hiding_the_submission_failure(self):
+        tools = FakeTools(status='Invalid', log_code=1, log_output='denied')
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), \
+                self.assertRaisesRegex(RuntimeError, 'not accepted'):
+            self.notarize(tools=tools)
+        self.assertIn('Fetching the notary log', printed.getvalue())
 
 
 if __name__ == '__main__':

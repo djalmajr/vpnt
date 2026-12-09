@@ -36,15 +36,18 @@ IDENTITY = f'Developer ID Application: Fixture Publisher ({TEAM})'
 class FakeTools:
     """Records every command; hdiutil writes the image it was asked for."""
 
-    def __init__(self, fail=None):
+    def __init__(self, fail=None, raises=None):
         self.events = []
         self.fail = fail
+        self.raises = raises
         self.staged = None
         self.applications = None
 
     def run(self, arguments, **options):
         arguments = [str(argument) for argument in arguments]
         self.events.append(tuple(arguments))
+        if self.raises is not None and self.raises(arguments):
+            raise subprocess.TimeoutExpired(arguments, 1)
         tool = Path(arguments[0]).name
         if tool == 'hdiutil':
             source = Path(arguments[arguments.index('-srcfolder') + 1])
@@ -176,6 +179,19 @@ class Build(unittest.TestCase):
             self.build(tools)
         self.assertEqual(self.staging_leftovers(), [])
         self.assertFalse(self.output.exists())
+
+    def test_tool_timeout_is_a_controlled_error_and_cleans_the_staging_folder(self):
+        tools = FakeTools(raises=lambda arguments: Path(arguments[0]).name == 'hdiutil')
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.build(tools)
+        self.assertEqual(self.staging_leftovers(), [])
+        self.assertFalse(self.output.exists())
+
+    def test_preflight_timeout_is_a_controlled_error_without_staging(self):
+        tools = FakeTools(raises=lambda arguments: Path(arguments[0]).name == 'codesign')
+        with self.assertRaisesRegex(RuntimeError, 'timed out'):
+            self.build(tools)
+        self.assertEqual(self.staging_leftovers(), [])
 
 
 if __name__ == '__main__':
