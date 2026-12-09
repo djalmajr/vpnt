@@ -74,6 +74,11 @@ pub struct State {
     pub phase: Phase,
     pub reason: Option<Reason>,
     pub tunnel_ipv4: Option<Ipv4Addr>,
+    /// Remote server address observed on a CONNECTED notification: the
+    /// management documentation lists it as the optional fifth field,
+    /// present since OpenVPN 2.1. Absent, unparseable or non-IPv4 values
+    /// stay None; other phases never carry it.
+    pub remote_ipv4: Option<Ipv4Addr>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,10 +167,20 @@ fn state(payload: &str) -> Option<State> {
         _ => Reason::Other,
     });
     let tunnel_ipv4 = fields.next().and_then(|address| address.parse().ok());
+    // The fifth field of a CONNECTED notification is the optional remote
+    // server address (management documentation: shown for CONNECTED,
+    // present since OpenVPN 2.1). Other phases never carry it, so for
+    // them the parser stops where it always did.
+    let remote_ipv4 = if phase == Phase::Connected {
+        fields.next().and_then(|address| address.parse().ok())
+    } else {
+        None
+    };
     Some(State {
         phase,
         reason,
         tunnel_ipv4,
+        remote_ipv4,
     })
 }
 

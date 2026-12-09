@@ -46,6 +46,8 @@ fn exiting_after_a_refused_authorization_reports_auth_failure() {
     };
     assert_eq!(state.phase, Phase::Exiting);
     assert_eq!(state.reason, Some(Reason::AuthFailure));
+    // The remote address belongs to CONNECTED only; this real line carries none.
+    assert_eq!(state.remote_ipv4, None);
 }
 
 #[test]
@@ -60,6 +62,43 @@ fn connected_carries_the_tunnel_address_and_no_failure_reason() {
     assert_eq!(state.phase, Phase::Connected);
     assert_eq!(state.reason, None);
     assert_eq!(state.tunnel_ipv4, Some(Ipv4Addr::new(10, 8, 0, 6)));
+    // The real line's fifth field is the optional remote server address
+    // (management documentation: shown for CONNECTED, since OpenVPN 2.1).
+    assert_eq!(state.remote_ipv4, Some(Ipv4Addr::new(198, 51, 100, 7)));
+}
+
+#[test]
+fn remote_ipv4_is_captured_only_for_connected_and_only_as_ipv4() {
+    // Absent field: the state stands, the remote stays None.
+    let Event::State(state) = parse(b">STATE:1794850320,CONNECTED,SUCCESS,10.8.0.6\n") else {
+        panic!("expected a state");
+    };
+    assert_eq!(state.tunnel_ipv4, Some(Ipv4Addr::new(10, 8, 0, 6)));
+    assert_eq!(state.remote_ipv4, None);
+    // Hostile values: a hostname, IPv6, an out-of-range octet and an empty
+    // field all become None without disturbing the rest of the state.
+    for remote in ["vpn.example.test", "2001:db8::1", "198.51.100.256", ""] {
+        let line = format!(">STATE:1794850320,CONNECTED,SUCCESS,10.8.0.6,{remote},1195,,\n");
+        let Event::State(state) = parse(line.as_bytes()) else {
+            panic!("expected a state");
+        };
+        assert_eq!(state.remote_ipv4, None, "{remote}");
+        assert_eq!(
+            state.tunnel_ipv4,
+            Some(Ipv4Addr::new(10, 8, 0, 6)),
+            "{remote}"
+        );
+        assert_eq!(state.phase, Phase::Connected, "{remote}");
+    }
+    // Other phases never capture the field, even when the line carries one.
+    let Event::State(state) =
+        parse(b">STATE:1794850400,RECONNECTING,ping-restart,10.8.0.6,198.51.100.7,1195,,\n")
+    else {
+        panic!("expected a state");
+    };
+    assert_eq!(state.phase, Phase::Reconnecting);
+    assert_eq!(state.reason, Some(Reason::PingRestart));
+    assert_eq!(state.remote_ipv4, None);
 }
 
 #[test]

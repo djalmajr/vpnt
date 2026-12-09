@@ -279,6 +279,7 @@ fn a_second_signature_request_after_a_refusal_is_not_signed_again() {
                     phase: management::Phase::Exiting,
                     reason: Some(Reason::AuthFailure),
                     tunnel_ipv4: None,
+                    remote_ipv4: None,
                 }),
             ],
             "{refusal:?}: cleanup events were not read after the refusal"

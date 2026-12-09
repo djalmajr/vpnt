@@ -121,6 +121,9 @@ const en = {
   ovpnApprovalHint:
     "If your certificate app asks for approval, confirm it there.",
   ovpnRejected: "Certificate authentication was rejected.",
+  ovpnAdditionalRoutes: "Additional IPv4 routes",
+  ovpnAdditionalRoutesHint:
+    "Separate CIDRs with commas. These routes are added to the routes sent by the server.",
   "state.awaiting_approval": "Waiting for approval",
   programsHint: "The VPN component includes the required clients.",
   name: "Name",
@@ -398,6 +401,9 @@ const pt: Record<MessageKey, string> = {
   ovpnApprovalHint:
     "Se o app do seu certificado pedir aprovação, confirme por lá.",
   ovpnRejected: "A autenticação por certificado foi recusada.",
+  ovpnAdditionalRoutes: "Rotas IPv4 adicionais",
+  ovpnAdditionalRoutesHint:
+    "Separe os CIDRs por vírgulas. As rotas se somam às enviadas pelo servidor.",
   "state.awaiting_approval": "Aguardando aprovação",
   programsHint: "O componente de VPN inclui os clientes necessários.",
   name: "Nome",
