@@ -592,6 +592,14 @@ fn extras_follow_the_pushed_routes_and_dedup_identical_cidrs() {
     p.networks = vec!["198.51.100.128/25".into(), "192.0.2.0/24".into()];
     let (mut a, observed) = attempt(p, vec![Progress::Up(server_network("203.0.113.7"))], None);
     assert!(a.ready().unwrap());
+    let evidence = observed_route_evidence(&a);
+    assert_eq!(evidence.configuration, Configuration::Applied);
+    assert_eq!(evidence.covers("192.0.2.1".parse().unwrap()), Some(true));
+    assert_eq!(
+        evidence.covers("198.51.100.129".parse().unwrap()),
+        Some(false),
+        "a configured profile extra is not a received route"
+    );
     let s = observed.lock().unwrap();
     assert_eq!(s.configs.len(), 1);
     assert_eq!(
