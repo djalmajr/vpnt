@@ -34,16 +34,16 @@ def main():
     REPORTS.mkdir(parents=True, exist_ok=True)
     source = 'src/install/bundle.rs'
     prefix = 'install::bundle::tests::'
-    schema = prefix + 'recipient_version_schema_and_digest_fields_cannot_select_another_component'
+    schema = prefix + 'version_schema_and_digest_fields_cannot_select_another_component'
     changed = prefix + 'changing_host_or_rewriting_metadata_after_admission_invalidates_the_original_seal'
-    binding = prefix + 'packaged_component_is_bound_to_the_running_host_recipient_and_unchanged_bytes'
+    binding = prefix + 'packaged_component_is_bound_to_the_running_host_and_unchanged_bytes'
     files = prefix + 'linked_special_writable_or_oversized_bundle_inputs_are_rejected_without_reading_forever'
     acl = prefix + 'bundle_admission_rejects_extended_write_grants_on_the_package_or_its_directory'
     layout = prefix + 'executable_layout_cannot_redirect_to_a_debug_binary_or_linked_bundle'
     mode = prefix + 'compiled_policy_selects_the_mode_and_neither_mode_accepts_the_other_format'
     integration = 'native_packaged_host_admits_only_its_audited_component_and_preserves_the_app_on_failed_replacement'
     mutants = [
-        ('recipient-ignored', source, lambda s: replace(s, '|| metadata.uid != uid', '|| false'), ['--lib', schema], schema),
+        ('minimum-macos-unchecked', source, lambda s: replace(s, 'p.is_empty() || p.len() > 3 ||', 'p.len() > 3 ||'), ['--lib', schema], schema),
         ('version-ignored', source, lambda s: replace(s, 'metadata.app_version != env!("CARGO_PKG_VERSION")', 'false'), ['--lib', schema], schema),
         ('unknown-fields-accepted', source, lambda s: replace(s, ', deny_unknown_fields', ''), ['--lib', schema], schema),
         ('digest-schema-unchecked', source, lambda s: replace(s, '.any(|h| !valid_hash(h))', '.any(|_| false)'), ['--lib', schema], schema),

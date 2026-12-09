@@ -11,10 +11,8 @@ fn removal_channel_uses_kernel_identity_and_refuses_an_extra_uid_or_second_docum
         let mut f = Fixture::new();
         let uid = unsafe { libc::getuid() };
         let other = if uid == 601 { 602 } else { 601 };
-        f.recipient(other);
         f.activate().unwrap();
-        f.recipient(uid);
-        f.activate().unwrap();
+        f.seed_users(&[other, uid]);
         let (mut client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(4)))
@@ -63,8 +61,8 @@ fn removal_channel_uses_kernel_identity_and_refuses_an_extra_uid_or_second_docum
 fn removal_channel_reports_controller_lock_timeout_distinctly() {
     let mut f = Fixture::new();
     let uid = unsafe { libc::getuid() };
-    f.recipient(uid);
     f.activate().unwrap();
+    f.seed_users(&[uid]);
     let lock = f.executor.tree.bootstrap().unwrap();
     let (mut client, server) = UnixStream::pair().unwrap();
     client

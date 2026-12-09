@@ -101,7 +101,7 @@ def inspect(binary, directory):
     return json.loads(result.stdout)
 
 
-def prepare(uid, output, build_dir=None, app_identity=None):
+def prepare(output, build_dir=None, app_identity=None):
     if app_identity is not None:
         require_app_identity(app_identity)
     team = team_from_identity(app_identity) if app_identity else None
@@ -148,18 +148,17 @@ def prepare(uid, output, build_dir=None, app_identity=None):
                     # an ad-hoc runtime cannot pass an intact-manifest payload.
                     verify_developer_id(destination, team)
         helper = digest(payload / 'adapters/helper')
-        installer = digest(payload / 'adapters/installer')
-        policy = subprocess.check_output([str(binary), 'policy', str(uid), helper, installer])
+        policy = subprocess.check_output([str(binary), 'policy-enroll', helper])
         (payload / 'policy').mkdir()
-        (payload / 'policy/sudoers').write_bytes(policy)
-        os.chmod(payload / 'policy/sudoers', 0o444)
+        (payload / 'policy/enroll').write_bytes(policy)
+        os.chmod(payload / 'policy/enroll', 0o444)
         files = {p.relative_to(payload).as_posix(): digest(p) for p in sorted(payload.rglob('*')) if p.is_file()}
-        manifest = {'format': 1, 'appVersion': VERSION, 'uid': uid, 'files': files}
+        manifest = {'format': 1, 'appVersion': VERSION, 'files': files}
         (payload / 'payload.json').write_text(json.dumps(manifest, sort_keys=True, separators=(',', ':')) + '\n')
         os.chmod(payload / 'payload.json', 0o444)
         summary = inspect(binary, payload)
         # Parse only this fixture. Do not read or modify the machine's sudoers.
-        validation = subprocess.run(['/usr/sbin/visudo', '-c', '-s', '-f', str(payload / 'policy/sudoers')], capture_output=True, check=True)
+        validation = subprocess.run(['/usr/sbin/visudo', '-c', '-s', '-f', str(payload / 'policy/enroll')], capture_output=True, check=True)
         final = output / summary['id']
         if final.exists() or final.is_symlink():
             if final.is_symlink() or inspect(binary, final) != summary:
@@ -177,14 +176,13 @@ def main():
     if sys.platform != 'darwin' or os.getuid() == 0 or os.getuid() != os.geteuid():
         raise SystemExit('Prepare on macOS as an ordinary user; no elevation')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--uid', type=int, default=os.getuid())
     parser.add_argument('--output', type=Path, default=ROOT / 'target/vpnt-installation')
     parser.add_argument('--build-dir', type=Path, help='Directory of already-built debug adapters (for an isolated CARGO_TARGET_DIR)')
     parser.add_argument('--app-identity', help='Public Developer ID Application selector (never a secret) ending with a 10-character uppercase team; distribution mode requires VPNT_CHANNEL=prd. Each private adapter copy is signed hardened with a timestamp and then verified against the same-team Developer ID requirement; copied runtime Mach-O files are verified with that requirement (passed as -R=<literal>, a bare -R would be read as a path) but never re-signed. Without the flag the development pipeline behavior is unchanged.')
     args = parser.parse_args()
     if args.app_identity and CHANNEL != 'prd':
         parser.error('--app-identity is only valid with VPNT_CHANNEL=prd')
-    print(json.dumps(prepare(args.uid, args.output, args.build_dir, args.app_identity), indent=2))
+    print(json.dumps(prepare(args.output, args.build_dir, args.app_identity), indent=2))
 
 
 if __name__ == '__main__':

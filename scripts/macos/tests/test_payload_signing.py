@@ -100,7 +100,7 @@ class FakeProcess:
 
     def check_output(self, args, **kwargs):
         args = [str(arg) for arg in args]
-        assert len(args) >= 2 and args[1] == "policy", args
+        assert len(args) >= 2 and args[1] == "policy-enroll", args
         self.events.append(("policy", tuple(args)))
         return b"FixturePolicy"
 
@@ -326,7 +326,7 @@ class PrepareInstallationSigningTest(unittest.TestCase):
                 patch.object(installer, "require_binary_channel", lambda path: None), \
                 patch.object(installer, "subprocess", fake), \
                 patch.object(installer, "inspect", fake_inspect):
-            summary = installer.prepare(501, self.output, self.build, identity)
+            summary = installer.prepare(self.output, self.build, identity)
         return summary, events
 
     def _manifest(self):
@@ -372,8 +372,8 @@ class PrepareInstallationSigningTest(unittest.TestCase):
             signed = self.originals[executable] + SIGNATURE
             self.assertEqual(manifest["files"][f"adapters/{name}"], hashlib.sha256(signed).hexdigest())
         policy_command = next(command for kind, command in events if kind == "policy")
-        self.assertEqual(policy_command[3], hashlib.sha256(self.originals["vpnt-helper"] + SIGNATURE).hexdigest())
-        self.assertEqual(policy_command[4], hashlib.sha256(self.originals["vpnt-install"] + SIGNATURE).hexdigest())
+        self.assertEqual(policy_command[2], hashlib.sha256(self.originals["vpnt-helper"] + SIGNATURE).hexdigest())
+        self.assertEqual(len(policy_command), 3)
         # Runtime copies travel byte-identical: their signatures came from the
         # runtime builder, before that manifest.
         self.assertEqual(manifest["files"]["runtime/bin/charon.txt"], hashlib.sha256(b"runtime-file").hexdigest())

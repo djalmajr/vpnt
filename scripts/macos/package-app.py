@@ -31,11 +31,9 @@ parser.add_argument("--app-identity", help="Sign the finished bundle with this D
 parser.add_argument("--developer-team", help="Apple Team ID expected on the signed bundle and binary marker")
 parser.add_argument("--installer-identity", help="Sign the embedded component with this Developer ID Installer identity")
 parser.add_argument("--installer-cert-sha256", help="Require this leaf certificate SHA-256 fingerprint on the component")
-parser.add_argument("--recipient-uid", type=int, help="Explicit user served by the signed component")
 args = parser.parse_args()
 signed = {"appIdentity": args.app_identity, "developerTeam": args.developer_team,
-          "installerIdentity": args.installer_identity, "installerCertSha256": args.installer_cert_sha256,
-          "recipientUid": args.recipient_uid}
+          "installerIdentity": args.installer_identity, "installerCertSha256": args.installer_cert_sha256}
 if any(value is not None for value in signed.values()):
     if args.component_payload is None:
         parser.error("Signed app mode requires --component-payload.")

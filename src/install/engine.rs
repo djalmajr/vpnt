@@ -52,7 +52,9 @@ impl Executor {
             old.verify(&self.tree)?;
         }
         let plan = plan::Plan::activate(&self.tree, old.as_ref(), payload)?;
-        self.tree.user(payload.summary().uid)?;
+        for &uid in plan.result.users.keys() {
+            self.tree.user(uid)?;
+        }
         let mut outcome = self.apply(plan)?;
         // Only a settled transaction retires staging copies. The sweep runs
         // under the same lock, keeps the directory named by the confirmed
@@ -99,9 +101,9 @@ impl Executor {
         let plan = plan::Plan::remove(&self.tree, &old, uid)?;
         let mut outcome = self.apply(plan)?;
         // The sweep runs once, under the same lock, and only after the
-        // transaction is confirmed: the JSON Outcome reports zero users. The
+        // transaction is confirmed and no component files remain. The
         // version comes from `old`, which was loaded and verified above.
-        if outcome.users.is_empty() {
+        if outcome.files == 0 {
             outcome.cleanup_pending |= cleanup_empty_runtime(&self.tree, old.app_version.as_str());
             // Teardown retires the receipt's own build by the same causal
             // rule: the removal channel is only served by the installed
@@ -114,12 +116,7 @@ impl Executor {
         Ok(outcome)
     }
     fn apply(&mut self, plan: plan::Plan) -> Result<Outcome, Error> {
-        let policy_paths = plan
-            .result
-            .users
-            .keys()
-            .map(|uid| self.tree.resolve(&format!("policy/{uid}")))
-            .collect::<Result<Vec<_>, _>>()?;
+        let policy_paths = plan.result.policy_paths(&self.tree)?;
         if plan.wanted.is_empty() {
             self.checks.installed(&policy_paths)?;
             return Ok(outcome(&plan.result, false));
@@ -168,12 +165,7 @@ impl Executor {
             let previous = Receipt::load(&self.tree)?;
             let old_policies = previous
                 .as_ref()
-                .map(|r| {
-                    r.users
-                        .keys()
-                        .map(|uid| self.tree.resolve(&format!("policy/{uid}")))
-                        .collect::<Result<Vec<_>, _>>()
-                })
+                .map(|receipt| receipt.policy_paths(&self.tree))
                 .transpose()?
                 .unwrap_or_default();
             self.checks

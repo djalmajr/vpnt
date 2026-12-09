@@ -18,7 +18,7 @@ fn preparation_is_repeatable_parses_its_own_policy_and_refuses_to_replace_a_corr
     );
     let result: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(result["installationPerformed"], false);
-    assert_eq!(result["uid"], repository.uid());
+    assert!(result.get("uid").is_none());
     assert_eq!(result["activationAvailable"], true);
     assert_eq!(result["visudoParsed"], true);
     assert_eq!(result["files"], 11);
@@ -34,9 +34,16 @@ fn preparation_is_repeatable_parses_its_own_policy_and_refuses_to_replace_a_corr
     );
     let payload = PathBuf::from(result["payload"].as_str().unwrap());
     assert!(payload.starts_with(&repository.root));
-    let policy = fs::read_to_string(payload.join("policy/sudoers")).unwrap();
+    let policy = fs::read_to_string(payload.join("policy/enroll")).unwrap();
     assert!(policy.contains(vpnt::helper::paths::HELPER));
-    assert!(policy.contains(vpnt::helper::paths::INSTALLER));
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(payload.join("payload.json")).unwrap()).unwrap();
+    assert!(manifest.get("uid").is_none());
+    let helper = manifest["files"]["adapters/helper"].as_str().unwrap();
+    assert_eq!(
+        policy,
+        vpnt::install::policy::sudoers_enroll(helper).unwrap()
+    );
     assert!(policy.contains(vpnt::identifiers::POLICY_ALIAS));
     let runtime: serde_json::Value =
         serde_json::from_slice(&fs::read(payload.join("runtime/manifest.json")).unwrap()).unwrap();
@@ -80,6 +87,8 @@ fn read_only_preparation_has_no_environment_or_argument_switch_to_activation() {
         vec!["remove"],
         vec!["inspect", "missing", "--uid", "0"],
         vec!["policy", "0", "a", "b"],
+        vec!["policy-enroll", "invalid"],
+        vec!["policy-enroll", "invalid", "extra"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpnt-install"))
             .args(&args)

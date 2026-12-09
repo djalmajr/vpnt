@@ -40,6 +40,35 @@ impl Fixture {
     fn activate(&mut self) -> Result<Outcome, Error> {
         self.executor.activate(&self.source.inspect().unwrap())
     }
+    // Model users already registered on disk independently of package activation.
+    fn seed_users(&self, users: &[u32]) {
+        let tree = &self.executor.tree;
+        let mut receipt = Receipt::load(tree).unwrap().unwrap();
+        for &uid in users {
+            let key = format!("policy/{uid}");
+            let bytes = policy::sudoers(
+                uid,
+                &receipt.files["adapters/helper"].hash,
+                &receipt.files["adapters/installer"].hash,
+            )
+            .unwrap()
+            .into_bytes();
+            let image = Image::new(bytes, 0o440);
+            receipt.users.insert(uid, image.stamp.hash.clone());
+            image::set(tree, &key, None, Some(&image)).unwrap();
+        }
+        let before = image::snapshot(tree, "receipt").unwrap().unwrap().stamp;
+        image::set(
+            tree,
+            "receipt",
+            Some(&before),
+            Some(&receipt.image().unwrap()),
+        )
+        .unwrap();
+    }
+    fn enrollment_policy(&self) -> PathBuf {
+        self.executor.tree.resolve("policy/enroll").unwrap()
+    }
     fn policy(&self, uid: u32) -> PathBuf {
         self.executor
             .tree
@@ -85,6 +114,35 @@ mod pending;
 mod recovery;
 
 #[test]
+fn fresh_activation_installs_enrollment_policy_and_no_users() {
+    let mut f = Fixture::new();
+    let result = f.activate().unwrap();
+    assert!(result.users.is_empty());
+    assert_eq!(result.files, 11);
+    let receipt = Receipt::load(&f.executor.tree).unwrap().unwrap();
+    assert!(receipt.users.is_empty());
+    receipt.verify(&f.executor.tree).unwrap();
+    assert!(!f.policy(601).exists());
+    assert_eq!(
+        fs::read(f.enrollment_policy()).unwrap(),
+        fs::read(f.source.root.join("policy/enroll")).unwrap()
+    );
+    assert_eq!(
+        fs::metadata(f.enrollment_policy()).unwrap().mode() & 0o777,
+        0o440
+    );
+    assert_eq!(
+        access::admit(&f.executor.tree, 601),
+        Err(Error::PermissionDenied)
+    );
+
+    let result = f.executor.remove(601).unwrap();
+    assert!(result.users.is_empty());
+    assert_eq!(result.files, 11);
+    assert!(f.enrollment_policy().is_file());
+}
+
+#[test]
 fn install_repeat_and_remove_preserve_profiles_and_the_controller_lock_inode() {
     let mut f = Fixture::new();
     let lock = f.executor.tree.state.join(".controller.lock");
@@ -101,13 +159,14 @@ fn install_repeat_and_remove_preserve_profiles_and_the_controller_lock_inode() {
     let result = f
         .activate()
         .expect("a verified payload must be applied by the executor");
-    assert_eq!(result.users, vec![601]);
-    assert_eq!(result.files, 10);
+    assert!(result.users.is_empty());
+    assert_eq!(result.files, 11);
     assert!(!result.cleanup_pending);
     let helper = f.executor.tree.resolve("adapters/helper").unwrap();
     let helper_inode = fs::metadata(&helper).unwrap().ino();
+    f.seed_users(&[601]);
     let policy_inode = fs::metadata(f.policy(601)).unwrap().ino();
-    assert_eq!(f.activate().unwrap().files, 10);
+    assert_eq!(f.activate().unwrap().files, 11);
     assert_eq!(fs::metadata(&helper).unwrap().ino(), helper_inode);
     assert_eq!(fs::metadata(f.policy(601)).unwrap().ino(), policy_inode);
     let removed = f.executor.remove(601).unwrap();
@@ -115,6 +174,7 @@ fn install_repeat_and_remove_preserve_profiles_and_the_controller_lock_inode() {
     assert_eq!(removed.files, 0);
     assert!(!helper.exists());
     assert!(!f.policy(601).exists());
+    assert!(!f.enrollment_policy().exists());
     assert_eq!(fs::read(&profile).unwrap(), before);
     assert_eq!(store.load().unwrap(), vec![record]);
     assert_eq!(fs::metadata(&profile).unwrap().ino(), profile_inode);
@@ -139,12 +199,13 @@ fn removing_the_last_user_removes_empty_runtime_directories_and_keeps_state() {
     let reservation_inode = fs::metadata(&reservation).unwrap().ino();
 
     let result = f.activate().unwrap();
-    assert_eq!(result.files, 10);
+    assert_eq!(result.files, 11);
     let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
     let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
     assert!(version_dir.join("bin/charon").exists());
     assert!(version_dir.join("certs/ca-bundle.pem").exists());
 
+    f.seed_users(&[601]);
     let removed = f.executor.remove(601).unwrap();
     assert!(removed.users.is_empty());
     assert_eq!(removed.files, 0);
@@ -178,13 +239,13 @@ fn removing_one_user_with_another_active_leaves_the_runtime_tree_untouched() {
     f.activate().unwrap();
     let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
     let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
-    f.recipient(602);
+    f.seed_users(&[601, 602]);
     assert_eq!(f.activate().unwrap().users, vec![601, 602]);
     assert!(version_dir.join("bin/charon").exists());
 
     let removed = f.executor.remove(601).unwrap();
     assert_eq!(removed.users, vec![602]);
-    assert_eq!(removed.files, 10);
+    assert_eq!(removed.files, 11);
     assert!(!removed.cleanup_pending);
     assert!(version_dir.join("bin/charon").exists());
     assert!(version_dir.join("bin/openfortivpn").exists());
@@ -205,6 +266,7 @@ fn removing_the_last_user_preserves_foreign_content_and_non_empty_branches() {
     let stray = bin.join("stray.txt");
     fs::write(&stray, b"foreign fixture content").unwrap();
 
+    f.seed_users(&[601]);
     let removed = f.executor.remove(601).unwrap();
     assert!(removed.users.is_empty());
     assert_eq!(removed.files, 0);
@@ -245,6 +307,7 @@ fn removing_again_after_a_clean_last_removal_is_idempotent_and_keeps_state() {
     store.save(record.clone()).unwrap();
 
     f.activate().unwrap();
+    f.seed_users(&[601]);
     let first = f.executor.remove(601).unwrap();
     assert!(first.users.is_empty());
     assert!(!first.cleanup_pending);
@@ -287,7 +350,7 @@ const STAGED_ADAPTER: &[u8] = b"staged installer fixture";
 /// causal surface can decide its fate.
 fn staged_manifest(version: &str) -> Vec<u8> {
     format!(
-        "{{\"format\":1,\"appVersion\":\"{version}\",\"uid\":601,\"files\":{{\"adapters/installer\":\"{}\"}}}}",
+        "{{\"format\":1,\"appVersion\":\"{version}\",\"files\":{{\"adapters/installer\":\"{}\"}}}}",
         image::hash(STAGED_ADAPTER)
     )
     .into_bytes()
@@ -428,7 +491,7 @@ fn activating_an_update_sweeps_retired_staging_and_keeps_the_active_payload() {
     fs::write(foreign_channel.join("marker"), b"other channel").unwrap();
 
     let result = f.executor.activate(&first).unwrap();
-    assert_eq!(result.users, vec![601]);
+    assert!(result.users.is_empty());
     assert!(
         !result.cleanup_pending,
         "a clean staging sweep reports no pendência"
@@ -523,6 +586,7 @@ fn removing_the_last_user_sweeps_staging_and_preserves_unknown_and_runtime_conte
         .join("bin");
     fs::write(runtime_bin.join("stray.txt"), b"foreign fixture content").unwrap();
 
+    f.seed_users(&[601]);
     let removed = f.executor.remove(601).unwrap();
     assert!(removed.users.is_empty());
     assert!(
@@ -841,6 +905,7 @@ fn empty_lib_ossl_modules_and_run_branches_are_removed_after_the_last_removal() 
     fs::create_dir(version_dir.join("run")).unwrap();
     assert!(version_dir.join("lib/ossl-modules").exists());
 
+    f.seed_users(&[601]);
     let removed = f.executor.remove(601).unwrap();
     assert!(removed.users.is_empty());
     assert!(
@@ -879,6 +944,7 @@ fn upgrade_and_removal_clear_the_receipt_owned_old_runtime_directories() {
         "the fixture needs a version older than the running crate"
     );
     f.activate().unwrap();
+    f.seed_users(&[601]);
 
     let tree = &f.executor.tree;
     let runtime = |version: &str| {

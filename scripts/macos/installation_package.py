@@ -124,8 +124,8 @@ def leaf_team(stdout):
     raise RuntimeError('Package signing leaf carries no Developer ID team')
 
 
-def identifier(summary):
-    return channel_identifier(f"component.{summary['uid']}")
+def identifier():
+    return channel_identifier("component")
 
 
 def inventory(payload, exact=False):
@@ -187,10 +187,10 @@ def distribution(summary):
     ET.SubElement(root, 'domains', enable_anywhere='false', enable_currentUserHome='false', enable_localSystem='true')
     versions = ET.SubElement(ET.SubElement(root, 'volume-check'), 'allowed-os-versions')
     ET.SubElement(versions, 'os-version', min=summary['minimumMacOS'])
-    ET.SubElement(ET.SubElement(root, 'choices-outline'), 'line', choice=identifier(summary))
-    choice = ET.SubElement(root, 'choice', id=identifier(summary), visible='false', enabled='true', selected='true')
-    ET.SubElement(choice, 'pkg-ref', id=identifier(summary))
-    ET.SubElement(root, 'pkg-ref', id=identifier(summary), version=summary['appVersion'], onConclusion='none').text = COMPONENT
+    ET.SubElement(ET.SubElement(root, 'choices-outline'), 'line', choice=identifier())
+    choice = ET.SubElement(root, 'choice', id=identifier(), visible='false', enabled='true', selected='true')
+    ET.SubElement(choice, 'pkg-ref', id=identifier())
+    ET.SubElement(root, 'pkg-ref', id=identifier(), version=summary['appVersion'], onConclusion='none').text = COMPONENT
     ET.indent(root)
     return ET.tostring(root, encoding='utf-8', xml_declaration=True)
 
@@ -221,7 +221,7 @@ def audit(package, extraction, summary, expected, cert_sha256=None, macho_check=
     root = ET.parse(extraction / 'Distribution').getroot()
     # Native productbuild embeds a local reference and an empty bundle-version
     # record, plus calculated sizes. Normalize only those exact additions.
-    generated = [ref for ref in root.findall('pkg-ref') if normalized(ref) == ('pkg-ref', {'id': identifier(summary)}, '', [('bundle-version', {}, '', [])])]
+    generated = [ref for ref in root.findall('pkg-ref') if normalized(ref) == ('pkg-ref', {'id': identifier()}, '', [('bundle-version', {}, '', [])])]
     if len(generated) != 1:
         raise RuntimeError('Unexpected generated bundle reference')
     root.remove(generated[0])
@@ -238,7 +238,7 @@ def audit(package, extraction, summary, expected, cert_sha256=None, macho_check=
     if {p.name for p in component.iterdir()} != {'Bom', 'Payload', 'Scripts', 'PackageInfo'}:
         raise RuntimeError('Unexpected component entries')
     info = ET.parse(component / 'PackageInfo').getroot()
-    attributes = {'identifier': identifier(summary), 'version': summary['appVersion'], 'install-location': STAGING + '/' + summary['id'], 'auth': 'root', 'relocatable': 'false', 'overwrite-permissions': 'true', 'format-version': '2', 'postinstall-action': 'none'}
+    attributes = {'identifier': identifier(), 'version': summary['appVersion'], 'install-location': STAGING + '/' + summary['id'], 'auth': 'root', 'relocatable': 'false', 'overwrite-permissions': 'true', 'format-version': '2', 'postinstall-action': 'none'}
     if info.tag != 'pkg-info' or set(info.attrib) != set(attributes) | {'generator-version'}:
         raise RuntimeError('Unknown component metadata')
     for key, wanted in attributes.items():

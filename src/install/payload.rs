@@ -16,7 +16,6 @@ pub const ADAPTERS: [&str; 5] = ["helper", "installer", "pinentry", "pppd", "ask
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     pub id: String,
-    pub uid: u32,
     pub app_version: String,
     #[serde(rename = "minimumMacOS")]
     pub minimum_macos: String,
@@ -33,7 +32,6 @@ impl Payload {
         let bytes = files::read(&root.join("payload.json"), owner, 65_536)?;
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidManifest)?;
-        policy::account(manifest.uid)?;
         if manifest.format != 1
             || manifest.app_version != env!("CARGO_PKG_VERSION")
             || manifest.files.len() > 72
@@ -49,7 +47,7 @@ impl Payload {
             .map(|n| format!("runtime/{n}"))
             .collect();
         expected.insert("runtime/manifest.json".into());
-        expected.insert("policy/sudoers".into());
+        expected.insert("policy/enroll".into());
         expected.extend(ADAPTERS.map(|name| format!("adapters/{name}")));
         if expected != manifest.files.keys().cloned().collect() {
             return Err(Error::InvalidManifest);
@@ -59,17 +57,12 @@ impl Payload {
             Runtime::inspect_adapter(&root.join("adapters").join(name), owner)
                 .map_err(|_| Error::Incompatible)?;
         }
-        let expected_policy = policy::sudoers(
-            manifest.uid,
-            &manifest.files["adapters/helper"],
-            &manifest.files["adapters/installer"],
-        )?;
-        if files::read(&root.join("policy/sudoers"), owner, 16_384)? != expected_policy.as_bytes() {
+        let expected_policy = policy::sudoers_enroll(&manifest.files["adapters/helper"])?;
+        if files::read(&root.join("policy/enroll"), owner, 16_384)? != expected_policy.as_bytes() {
             return Err(Error::Integrity);
         }
         let summary = Summary {
             id: hash(&bytes),
-            uid: manifest.uid,
             app_version: manifest.app_version,
             minimum_macos: runtime.minimum_macos().into(),
             files: manifest.files.len(),
