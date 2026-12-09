@@ -40,7 +40,36 @@ pub unsafe fn remove_inherited() -> Result<(), Error> {
     }
     let caller =
         Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) }).map_err(|_| Error::PermissionDenied)?;
-    channel::serve(caller, &mut system())
+    channel::serve(caller, &mut system(), channel::Action::Remove)
+}
+
+/// Serve enrollment on the authenticated capability inherited by the helper.
+pub(crate) fn enroll_inherited(caller: Caller) -> Result<(), Error> {
+    root()?;
+    if std::env::current_exe().map_err(|_| Error::UntrustedPath)? != Path::new(paths::HELPER) {
+        return Err(Error::UntrustedPath);
+    }
+    channel::serve(caller, &mut system(), channel::Action::Enroll)
+}
+
+pub(super) fn account(uid: u32) -> Result<(), Error> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut storage = [0u8; 16_384];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: getpwuid_r receives a writable passwd, output pointer and buffer.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            storage.as_mut_ptr().cast(),
+            storage.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() || unsafe { entry.assume_init() }.pw_uid != uid {
+        return Err(Error::InvalidManifest);
+    }
+    Ok(())
 }
 pub(crate) fn admit_uid(uid: u32) -> Result<(String, bool), Error> {
     root()?;

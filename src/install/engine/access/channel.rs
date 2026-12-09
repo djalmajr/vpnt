@@ -5,9 +5,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(in crate::install::engine) enum Action {
+    Remove,
+    Enroll,
+}
+
 pub(in crate::install::engine) fn serve(
     mut caller: Caller,
     executor: &mut Executor,
+    action: Action,
 ) -> Result<(), Error> {
     caller.stream.set_nonblocking(true).map_err(|_| Error::Io)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -45,7 +51,9 @@ pub(in crate::install::engine) fn serve(
                 Err(_) => return Err(Error::InvalidRequest),
             }
         }
-        if bytes.last() != Some(&b'\n') {
+        if bytes.last() != Some(&b'\n')
+            || (matches!(action, Action::Enroll) && !bytes.ends_with(b"}\n"))
+        {
             return Err(Error::InvalidRequest);
         }
         let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidRequest)?;
@@ -60,21 +68,28 @@ pub(in crate::install::engine) fn serve(
         }
         Ok(request)
     })();
-    let reply = match &request {
-        Ok(request) => match executor.remove(caller.uid) {
-            Ok(outcome) => Reply::Removed {
-                id: request.id.clone(),
-                component_present: outcome.files != 0,
-            },
-            Err(error) => Reply::Failed {
-                id: Some(request.id.clone()),
-                error,
-            },
-        },
-        Err(error) => Reply::Failed {
-            id: None,
-            error: *error,
-        },
+    let reply = match request {
+        Ok(Request { id }) => {
+            let uid = caller.uid;
+            let result = match action {
+                Action::Remove => executor.remove(uid),
+                Action::Enroll => executor.enroll(uid),
+            };
+            match result {
+                Ok(outcome) => match action {
+                    Action::Remove => Reply::Removed {
+                        id,
+                        component_present: outcome.files != 0,
+                    },
+                    Action::Enroll => Reply::Enrolled { id, uid },
+                },
+                Err(error) => Reply::Failed {
+                    id: Some(id),
+                    error,
+                },
+            }
+        }
+        Err(error) => Reply::Failed { id: None, error },
     };
     write(
         &mut caller.stream,

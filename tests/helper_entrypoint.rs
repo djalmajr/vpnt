@@ -7,7 +7,7 @@ fn helper_executable_rejects_unprivileged_modes_and_environment_identity_overrid
         0,
         "run these fixtures as an ordinary user"
     );
-    for mode in ["runtime", "admin"] {
+    for mode in ["runtime", "admin", "enroll"] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpnt-helper"))
             .arg(mode)
             .env("SUDO_UID", "0")
@@ -23,6 +23,7 @@ fn helper_executable_rejects_unprivileged_modes_and_environment_identity_overrid
         vec![],
         vec!["runtime", "501"],
         vec!["admin", "/tmp/arbitrary"],
+        vec!["enroll", "501"],
         vec!["--fixture"],
         vec!["shell"],
     ] {

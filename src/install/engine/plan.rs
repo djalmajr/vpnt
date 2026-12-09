@@ -3,6 +3,7 @@ pub(super) struct Plan {
     pub wanted: BTreeMap<String, Option<Image>>,
     pub before: BTreeMap<String, Option<Stamp>>,
     pub result: Receipt,
+    pub receipt_last: bool,
 }
 impl Plan {
     pub fn activate(tree: &Tree, old: Option<&Receipt>, payload: &Payload) -> Result<Self, Error> {
@@ -29,27 +30,57 @@ impl Plan {
         if users.len() > 64 {
             return Err(Error::Integrity);
         }
-        let mut policies = BTreeMap::new();
-        for uid in users {
-            let key = format!("policy/{uid}");
-            let bytes = policy::sudoers(
-                uid,
-                &files["adapters/helper"].hash,
-                &files["adapters/installer"].hash,
-            )?
-            .into_bytes();
-            let image = Image::new(bytes, 0o440);
-            policies.insert(uid, image.stamp.hash.clone());
-            wanted.insert(key, Some(image));
-        }
-        let result = Receipt {
+        let mut result = Receipt {
             format: 1,
             app_version: payload.summary().app_version.clone(),
             build: payload.summary().id.clone(),
             files,
-            users: policies,
+            users: BTreeMap::new(),
         };
+        Self::policies(&mut result, users, &mut wanted)?;
         Self::finish(tree, old, wanted, result)
+    }
+    pub fn enroll(tree: &Tree, old: &Receipt, uid: u32) -> Result<Self, Error> {
+        if old.users.contains_key(&uid) {
+            return Err(Error::AlreadyEnrolled);
+        }
+        if old.users.len() >= 64 {
+            return Err(Error::Integrity);
+        }
+        let mut result = old.clone();
+        let mut wanted = BTreeMap::new();
+        for key in old.files.keys() {
+            wanted.insert(key.clone(), image::snapshot(tree, key)?);
+        }
+        Self::policies(
+            &mut result,
+            old.users.keys().copied().chain(std::iter::once(uid)),
+            &mut wanted,
+        )?;
+        let mut plan = Self::finish(tree, Some(old), wanted, result)?;
+        // The enrollment rule has its own canonical check and is unchanged.
+        plan.wanted.remove("policy/enroll");
+        plan.receipt_last = true;
+        Ok(plan)
+    }
+    fn policies(
+        result: &mut Receipt,
+        users: impl IntoIterator<Item = u32>,
+        wanted: &mut BTreeMap<String, Option<Image>>,
+    ) -> Result<(), Error> {
+        for uid in users {
+            let key = format!("policy/{uid}");
+            let bytes = policy::sudoers(
+                uid,
+                &result.files["adapters/helper"].hash,
+                &result.files["adapters/installer"].hash,
+            )?
+            .into_bytes();
+            let image = Image::new(bytes, 0o440);
+            result.users.insert(uid, image.stamp.hash.clone());
+            wanted.insert(key, Some(image));
+        }
+        Ok(())
     }
     pub fn remove(tree: &Tree, old: &Receipt, uid: u32) -> Result<Self, Error> {
         policy::account(uid)?;
@@ -109,6 +140,7 @@ impl Plan {
             wanted,
             before,
             result,
+            receipt_last: false,
         })
     }
 }

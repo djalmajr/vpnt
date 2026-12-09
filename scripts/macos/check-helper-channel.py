@@ -51,7 +51,8 @@ def main():
     admin = tests + "half_closed_administration_waits_for_eof_and_never_mutates_on_a_second_document"
     mutations = [
         ("admin-readiness-omitted", server, lambda s: replace(s, "    send(\n        &mut stream,\n        &Message::AdminReady {\n            protocol_version: protocol::VERSION,\n            version: env!(\"CARGO_PKG_VERSION\").into(),\n        },\n    )?;\n", ""), tests + "admin_announces_readiness_before_receiving_an_operation"),
-        ("extra-mode-arguments-accepted", server, lambda s: replace(s, "[arg] if arg ==", "[arg, ..] if arg ==", 2), modes),
+        ("extra-mode-arguments-accepted", server, lambda s: replace(replace(s, '[arg] if arg == "runtime"', '[arg, ..] if arg == "runtime"'), '[arg] if arg == "admin"', '[arg, ..] if arg == "admin"'), modes),
+        ("extra-enroll-mode-arguments-accepted", server, lambda s: replace(s, '[arg] if arg == "enroll"', '[arg, ..] if arg == "enroll"'), tests + "enrollment_mode_requires_one_exact_argument"),
         # On Darwin, getpeereid also rejects datagrams. Omitting SO_TYPE alone
         # is equivalent in these consumers; do not count it as a killed mutation.
         ("named-service-capability-accepted", caller, lambda s: replace(s, "!address.sun_path.iter().any(|byte| *byte != 0)", "true"), modes),

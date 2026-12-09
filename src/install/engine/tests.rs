@@ -30,6 +30,10 @@ impl Fixture {
             tree,
             checks: Checks { global },
             fault: None,
+            account: |uid| match uid {
+                601 | 602 => Ok(()),
+                _ => Err(Error::InvalidManifest),
+            },
         };
         Self {
             source,
@@ -108,6 +112,7 @@ impl Fault {
 
 mod channel;
 mod crash;
+mod enrollment;
 mod invariants;
 mod journal;
 mod pending;
