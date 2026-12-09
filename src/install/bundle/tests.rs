@@ -37,7 +37,6 @@ impl Fixture {
         let metadata = Metadata {
             format: 1,
             app_version: env!("CARGO_PKG_VERSION").into(),
-            uid: unsafe { libc::getuid() },
             build: "a".repeat(64),
             minimum_macos: "26.0".into(),
             host_sha256: Some(digest(b"fictional host bytes")),
@@ -73,7 +72,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn packaged_component_is_bound_to_the_running_host_recipient_and_unchanged_bytes() {
+fn packaged_component_is_bound_to_the_running_host_and_unchanged_bytes() {
     let f = Fixture::new();
     let component = f
         .admit()
@@ -91,7 +90,7 @@ fn packaged_component_is_bound_to_the_running_host_recipient_and_unchanged_bytes
 }
 
 #[test]
-fn recipient_version_schema_and_digest_fields_cannot_select_another_component() {
+fn version_schema_and_digest_fields_cannot_select_another_component() {
     for case in [
         "uid",
         "version",
@@ -103,7 +102,6 @@ fn recipient_version_schema_and_digest_fields_cannot_select_another_component() 
     ] {
         let mut f = Fixture::new();
         match case {
-            "uid" => f.metadata.uid += 1,
             "version" => f.metadata.app_version = "0.0.0".into(),
             "format" => f.metadata.format = 2,
             "digest" => f.metadata.installer_sha256 = "f".repeat(63),
@@ -113,13 +111,19 @@ fn recipient_version_schema_and_digest_fields_cannot_select_another_component() 
         f.write();
         let path = f.component.join("component.json");
         let mut bytes = fs::read(&path).unwrap();
-        if case == "unknown" {
+        if case == "uid" {
+            bytes.splice(1..1, b"\"uid\":601,".iter().copied());
+        } else if case == "unknown" {
             bytes.splice(1..1, b"\"package\":\"/tmp/other.pkg\",".iter().copied());
         } else if case == "duplicate" {
             bytes.splice(1..1, b"\"format\":1,".iter().copied());
         }
         fs::write(&path, &bytes).unwrap();
-        assert!(f.admit().is_err(), "{case}");
+        if case == "uid" {
+            assert!(matches!(f.admit(), Err(Error::InvalidManifest)));
+        } else {
+            assert!(f.admit().is_err(), "{case}");
+        }
         assert_eq!(
             fs::read(path).unwrap(),
             bytes,
@@ -205,7 +209,7 @@ fn executable_layout_cannot_redirect_to_a_debug_binary_or_linked_bundle() {
         f.root.join("vpnt.app/Contents/MacOS/../MacOS/vpnt"),
     ] {
         assert!(
-            Component::at_executable(&path, f.metadata.uid).is_err(),
+            Component::at_executable(&path, unsafe { libc::getuid() }).is_err(),
             "{}",
             path.display()
         );
@@ -213,7 +217,9 @@ fn executable_layout_cannot_redirect_to_a_debug_binary_or_linked_bundle() {
     let linked = f.root.join("linked.app");
     std::os::unix::fs::symlink(f.root.join("vpnt.app"), &linked).unwrap();
     assert!(matches!(
-        Component::at_executable(&linked.join("Contents/MacOS/vpnt"), f.metadata.uid),
+        Component::at_executable(&linked.join("Contents/MacOS/vpnt"), unsafe {
+            libc::getuid()
+        }),
         Err(Error::UntrustedPath)
     ));
 }
@@ -247,7 +253,7 @@ fn native_applications_parent_is_admitted_without_weakening_bundle_directory_per
     let f = Fixture::new();
     fs::set_permissions(&f.component, fs::Permissions::from_mode(0o775)).unwrap();
     assert_eq!(
-        directory(&f.component, f.metadata.uid),
+        directory(&f.component, unsafe { libc::getuid() }),
         Err(Error::UntrustedPath)
     );
 }
@@ -328,17 +334,22 @@ fn compiled_policy_selects_the_mode_and_neither_mode_accepts_the_other_format() 
         admit_under(&f, Some(TEST_TEAM)),
         Err(Error::InvalidManifest)
     );
-    // An unknown field in the signed shape keeps the closed schema.
-    let mut f = Fixture::new();
-    as_v2(&mut f);
-    let path = f.component.join("component.json");
-    let mut bytes = fs::read(&path).unwrap();
-    bytes.splice(1..1, b"\"package\":\"/tmp/other.pkg\",".iter().copied());
-    fs::write(&path, &bytes).unwrap();
-    assert_eq!(
-        admit_under(&f, Some(TEST_TEAM)),
-        Err(Error::InvalidManifest)
-    );
+    // A legacy uid and any unknown field are rejected in the signed shape.
+    for field in [
+        b"\"uid\":601,".as_slice(),
+        b"\"package\":\"/tmp/other.pkg\",",
+    ] {
+        let mut f = Fixture::new();
+        as_v2(&mut f);
+        let path = f.component.join("component.json");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.splice(1..1, field.iter().copied());
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            admit_under(&f, Some(TEST_TEAM)),
+            Err(Error::InvalidManifest)
+        );
+    }
     // Signed mode on an unsigned bundle: integrity, never a fallback to the
     // local mode (which would demand a host digest this manifest lacks).
     let mut f = Fixture::new();

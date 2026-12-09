@@ -275,7 +275,7 @@ python3 scripts/macos/build-askpass.py
 python3 scripts/macos/build-runtime.py --app-identity "$APP_IDENTITY"
 python3 scripts/macos/prepare-installation.py --app-identity "$APP_IDENTITY" --uid "$RECIPIENT_UID"
 python3 scripts/macos/package-app.py --component-payload "$PAYLOAD" \
-    --recipient-uid "$RECIPIENT_UID" --developer-team "$APP_TEAM" \
+    --developer-team "$APP_TEAM" \
     --app-identity "$APP_IDENTITY" --installer-identity "$INSTALLER_IDENTITY" \
     --installer-cert-sha256 "$INSTALLER_CERT_SHA256"
 ```

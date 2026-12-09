@@ -18,10 +18,10 @@ import installation_package as contract
 
 TEAM = 'ABCDE12345'
 LEAF = 'ab' * 32
-UNSIGNED = b'Package "vpnt-component-0.0.0-501.pkg":\n   Status: no signature\n'
+UNSIGNED = b'Package "vpnt-component-0.0.0.pkg":\n   Status: no signature\n'
 def signed(leaf=LEAF, first='Developer ID Installer', team=TEAM):
     octets = [leaf[i:i + 2] for i in range(0, 64, 2)]
-    return ('Package "vpnt-component-0.0.0-501.pkg":\n'
+    return ('Package "vpnt-component-0.0.0.pkg":\n'
             '   Status: signed by a developer certificate issued by Apple for distribution\n'
             '   Signed with a trusted timestamp on: 2026-12-02 12:00:00 +0000\n'
             '   Certificate Chain:\n'
@@ -99,62 +99,61 @@ class SignedConfig(unittest.TestCase):
         config = {'appIdentity': f'Developer ID Application: Example Org ({TEAM})',
                   'developerTeam': TEAM,
                   'installerIdentity': f'Developer ID Installer: Example Org ({TEAM})',
-                  'installerCertSha256': LEAF, 'recipientUid': 502}
+                  'installerCertSha256': LEAF}
         config.update(over)
         return config
 
     def test_complete_configuration_is_canonicalized(self):
         planned = app_component.require_signed_config(self.config(installerCertSha256=LEAF.upper()))
         self.assertEqual(planned['installerCertSha256'], LEAF)
-        self.assertEqual(planned['recipientUid'], 502)
+        self.assertNotIn('recipientUid', planned)
 
     def test_partial_signed_configuration_fails_closed(self):
         for name in app_component.SIGNED_KEYS:
-            missing = {name: ('' if name == 'recipientUid' else None)}
+            missing = {name: None}
             with self.assertRaisesRegex(RuntimeError, 'incomplete'):
                 app_component.require_signed_config(self.config(**missing))
         with self.assertRaisesRegex(RuntimeError, 'unknown'):
             app_component.require_signed_config(self.config(extraKey=1))
 
-    def test_ambiguous_team_uid_and_identity_fail_closed(self):
+    def test_ambiguous_team_and_identity_fail_closed(self):
         for team in ['', 'abcde12345', 'A' * 9, 'A' * 11, None]:
             with self.assertRaises(RuntimeError):
                 app_component.require_signed_config(self.config(developerTeam=team))
-        for uid in [0, -5, '502', True]:
-            with self.assertRaises(RuntimeError):
-                app_component.require_signed_config(self.config(recipientUid=uid))
 
     def test_signed_metadata_is_closed_format_two(self):
-        result = {'appVersion': '0.3.0', 'uid': 502, 'id': 'b' * 64, 'minimumMacOS': '13.0',
+        result = {'appVersion': '0.3.0', 'id': 'b' * 64, 'minimumMacOS': '13.0',
                   'packageSha256': 'c' * 64, 'installationPerformed': False, 'signed': True}
-        manifest = {'uid': 502, 'files': {'adapters/helper': 'd' * 64,
+        manifest = {'files': {'adapters/helper': 'd' * 64,
                                          'adapters/installer': 'e' * 64, 'adapters/askpass': 'f' * 64}}
         metadata = app_component.signed_metadata(result, manifest, '14.0')
         # Format 2 is format 1 without hostSha256; the Apple seal is the signature
         # and the compiled Team marker, so the closed schema grows no new field.
-        self.assertEqual(set(metadata), {'format', 'appVersion', 'uid', 'build', 'minimumMacOS',
+        self.assertEqual(set(metadata), {'format', 'appVersion', 'build', 'minimumMacOS',
                                          'packageSha256', 'helperSha256', 'installerSha256', 'askpassSha256'})
         self.assertEqual(metadata['format'], 2)
         self.assertNotIn('hostSha256', metadata)
         self.assertEqual(metadata['packageSha256'], 'c' * 64)
-        self.assertEqual(metadata['uid'], 502)
+        self.assertNotIn('uid', metadata)
 
-    def test_recipient_must_match_the_audited_manifest_in_any_case(self):
-        result = {'uid': 502, 'installationPerformed': False, 'signed': True}
-        manifest = {'uid': 502}
-        # A recipient other than the builder is exactly what the signed bundle allows.
-        app_component.require_recipient(result, manifest, 502)
-        with self.assertRaisesRegex(RuntimeError, 'manifest'):
-            app_component.require_recipient(result, {'uid': 501}, 502)
-        with self.assertRaisesRegex(RuntimeError, 'manifest'):
-            app_component.require_recipient({'uid': 501, 'installationPerformed': False, 'signed': True},
-                                           {'uid': 501}, 502)
-        with self.assertRaisesRegex(RuntimeError, 'signed'):
-            app_component.require_recipient({'uid': 502, 'installationPerformed': False, 'signed': False},
-                                            manifest, 502)
-        with self.assertRaisesRegex(RuntimeError, 'signed'):
-            app_component.require_recipient({'uid': 502, 'installationPerformed': True, 'signed': True},
-                                            manifest, 502)
+    def test_signed_embedding_rejects_unsigned_or_installation_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / 'payload'
+            payload.mkdir()
+            (payload / 'payload.json').write_text('{"files": {}}')
+            resources = root / 'Resources'
+            resources.mkdir()
+            with patch.object(app_component, 'builder_module') as build:
+                build.return_value.ROOT = root
+                for signed_build, installed in [(False, False), (True, True)]:
+                    with self.subTest(signed=signed_build, installed=installed):
+                        build.return_value.build.return_value = {
+                            'signed': signed_build, 'installationPerformed': installed,
+                        }
+                        with self.assertRaisesRegex(RuntimeError, 'signed audited build'):
+                            app_component.include_signed(payload, resources, self.config())
+                        self.assertFalse((resources / 'Component').exists())
 
     def test_bundle_seal_requires_expected_team_identifier_and_timestamp(self):
         seal = ('Identifier=dev.djalmajr.vpnt-dev.app\n'
@@ -304,7 +303,7 @@ class PackagerLimits(unittest.TestCase):
                                  '--app-identity', f'Developer ID Application: Example Org ({TEAM})',
                                  '--developer-team', 'abc',
                                  '--installer-identity', f'Developer ID Installer: Example Org ({TEAM})',
-                                 '--installer-cert-sha256', LEAF, '--recipient-uid', '502'],
+                                 '--installer-cert-sha256', LEAF],
                                 capture_output=True, cwd=ROOT)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b'ten uppercase', result.stderr)
@@ -355,7 +354,7 @@ class PackagerPayloadAdmission(unittest.TestCase):
         self.events = []
         self.signature = UNSIGNED
         self.signature_rc = 1
-        self.summary = {'id': 'b' * 64, 'appVersion': '0.0.0', 'uid': 501, 'minimumMacOS': '13.0'}
+        self.summary = {'id': 'b' * 64, 'appVersion': '0.0.0', 'minimumMacOS': '13.0'}
         self.package = self.root / 'component.pkg'
         self.package.write_bytes(b'synthetic-package')
 
@@ -373,7 +372,7 @@ class PackagerPayloadAdmission(unittest.TestCase):
             owner = team.encode() if team else b''
             self.add(f'adapters/{name}', MACHO + owner, 0o555, team=True)
         self.add('adapters/askpass', b'askpass', 0o444)
-        self.add('policy/sudoers', b'visudo', 0o444)
+        self.add('policy/enroll', b'visudo', 0o444)
         self.add('payload.json', b'{}\n', 0o444)
 
     def make_extraction(self):
@@ -398,10 +397,10 @@ class PackagerPayloadAdmission(unittest.TestCase):
             ref.text = '#' + contract.COMPONENT
             ref.set('installKBytes', '1')
             ref.set('updateKBytes', '0')
-        generated = ET.SubElement(root, 'pkg-ref', id=contract.identifier(self.summary))
+        generated = ET.SubElement(root, 'pkg-ref', id=contract.identifier())
         ET.SubElement(generated, 'bundle-version')
         (self.expanded / 'Distribution').write_bytes(ET.tostring(root))
-        info = ET.Element('pkg-info', identifier=contract.identifier(self.summary),
+        info = ET.Element('pkg-info', identifier=contract.identifier(),
                           version=self.summary['appVersion'], **{
                               'install-location': contract.STAGING + '/' + self.summary['id'],
                               'auth': 'root', 'relocatable': 'false', 'overwrite-permissions': 'true',
@@ -542,7 +541,7 @@ class PackagerPayloadAdmission(unittest.TestCase):
     def test_signed_build_checks_the_frozen_payload_for_the_identity_team(self):
         result, output = self.build()
         self.assertTrue(result['stubbed'])
-        self.assertTrue(result['package'].endswith('vpnt-component-0.0.0-501.pkg'))
+        self.assertTrue(result['package'].endswith('vpnt-component-0.0.0.pkg'))
         checks = self.codesign_checks()
         self.assertEqual(sorted(Path(event[-1]).name for event in checks), ['helper', 'installer'])
         for event in checks:
@@ -564,7 +563,7 @@ class PackagerPayloadAdmission(unittest.TestCase):
         output.mkdir(mode=0o700)
         final = output / self.summary['id']
         final.mkdir()
-        (final / 'vpnt-component-0.0.0-501.pkg').write_bytes(b'synthetic-package')
+        (final / 'vpnt-component-0.0.0.pkg').write_bytes(b'synthetic-package')
         seen = {}
 
         def fake_verify(package, payload, directory, cert, expected_team):
@@ -590,7 +589,7 @@ class PackagerPayloadAdmission(unittest.TestCase):
         output.mkdir(mode=0o700)
         final = output / self.summary['id']
         final.mkdir()
-        package = final / 'vpnt-component-0.0.0-501.pkg'
+        package = final / 'vpnt-component-0.0.0.pkg'
         package.write_bytes(b'previous-cache')
 
         def audit_extraction(package, directory, summary, expected, cert, check):
@@ -625,7 +624,7 @@ class SignedConfigTeam(unittest.TestCase):
         config = {'appIdentity': f'Developer ID Application: Example Org ({TEAM})',
                   'developerTeam': TEAM,
                   'installerIdentity': f'Developer ID Installer: Example Org ({TEAM})',
-                  'installerCertSha256': LEAF, 'recipientUid': 502}
+                  'installerCertSha256': LEAF}
         config.update(over)
         return config
 

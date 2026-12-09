@@ -64,7 +64,7 @@ pub(in crate::install::engine) fn serve(
         Ok(request) => match executor.remove(caller.uid) {
             Ok(outcome) => Reply::Removed {
                 id: request.id.clone(),
-                component_present: !outcome.users.is_empty(),
+                component_present: outcome.files != 0,
             },
             Err(error) => Reply::Failed {
                 id: Some(request.id.clone()),

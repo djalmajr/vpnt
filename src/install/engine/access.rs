@@ -22,7 +22,6 @@ pub fn activate_staged() -> Result<Outcome, Error> {
     if directory.file_name().and_then(|n| n.to_str()) != Some(&payload.summary().id) {
         return Err(Error::Integrity);
     }
-    account(payload.summary().uid)?;
     minimum(&payload.summary().minimum_macos)?;
     system().activate(&payload)
 }
@@ -67,27 +66,6 @@ pub(super) fn admitted_details(tree: &Tree, uid: u32) -> Result<(String, bool), 
     receipt.verify(tree)?;
     let sole_owner = receipt.users.len() == 1 && receipt.users.contains_key(&uid);
     Ok((receipt.build, sole_owner))
-}
-fn account(uid: u32) -> Result<(), Error> {
-    policy::account(uid)?;
-    let mut record: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut pointer = std::ptr::null_mut();
-    let mut buffer = [0; 16384];
-    if unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut record,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut pointer,
-        )
-    } != 0
-        || pointer.is_null()
-        || record.pw_uid != uid
-    {
-        return Err(Error::InvalidManifest);
-    }
-    Ok(())
 }
 fn minimum(required: &str) -> Result<(), Error> {
     let mut bytes = [0u8; 64];

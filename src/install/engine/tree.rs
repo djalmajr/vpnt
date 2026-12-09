@@ -169,6 +169,11 @@ impl Tree {
                 .join(name));
         }
         if let Some(value) = key.strip_prefix("policy/") {
+            if value == "enroll" {
+                return Ok(self
+                    .policies
+                    .join(format!("{}_enroll", crate::identifiers::POLICY_PREFIX)));
+            }
             let uid = value.parse::<u32>().map_err(|_| Error::InvalidManifest)?;
             if uid.to_string() != value {
                 return Err(Error::InvalidManifest);

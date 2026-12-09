@@ -12,7 +12,7 @@ impl Plan {
         let data = payload.materialize()?;
         let mut wanted = BTreeMap::new();
         let mut files = BTreeMap::new();
-        for (name, bytes) in data.iter().filter(|(n, _)| n.as_str() != "policy/sudoers") {
+        for (name, bytes) in &data {
             let key = if let Some(name) = name.strip_prefix("runtime/") {
                 format!("runtime/{}/{name}", payload.summary().app_version)
             } else {
@@ -23,10 +23,9 @@ impl Plan {
             files.insert(key.clone(), image.stamp.clone());
             wanted.insert(key, Some(image));
         }
-        let mut users = old
+        let users = old
             .map(|r| r.users.keys().copied().collect::<BTreeSet<_>>())
             .unwrap_or_default();
-        users.insert(payload.summary().uid);
         if users.len() > 64 {
             return Err(Error::Integrity);
         }
@@ -55,8 +54,7 @@ impl Plan {
     pub fn remove(tree: &Tree, old: &Receipt, uid: u32) -> Result<Self, Error> {
         policy::account(uid)?;
         let mut result = old.clone();
-        result.users.remove(&uid);
-        if result.users.is_empty() {
+        if result.users.remove(&uid).is_some() && result.users.is_empty() {
             result.files.clear();
         }
         let mut wanted = BTreeMap::new();

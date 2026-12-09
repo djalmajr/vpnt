@@ -8,7 +8,7 @@ import sys
 from identifiers import identifier, require_developer_team
 from installation_package import canonical_fingerprint, identity_team, require_distribution_identity
 
-SIGNED_KEYS = ('appIdentity', 'developerTeam', 'installerIdentity', 'installerCertSha256', 'recipientUid')
+SIGNED_KEYS = ('appIdentity', 'developerTeam', 'installerIdentity', 'installerCertSha256')
 
 
 def builder_module():
@@ -40,20 +40,8 @@ def require_signed_config(config):
         if identity_team_value != team:
             raise RuntimeError('Signed app identities must share the compiled team')
     cert = canonical_fingerprint(config['installerCertSha256'])
-    uid = config['recipientUid']
-    if not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
-        raise RuntimeError('Signed app mode requires a positive recipient UID')
     return {'appIdentity': app_identity, 'developerTeam': team, 'installerIdentity': installer_identity,
-            'installerCertSha256': cert, 'recipientUid': uid}
-
-
-def require_recipient(result, manifest, recipient_uid):
-    """The audited manifest must name the explicit recipient; only the signed
-    bundle may serve a different user than the builder."""
-    if result['installationPerformed'] or not result['signed']:
-        raise RuntimeError('Component is not a signed audited build')
-    if result['uid'] != recipient_uid or manifest['uid'] != recipient_uid:
-        raise RuntimeError('Explicit recipient UID differs from the audited manifest')
+            'installerCertSha256': cert}
 
 
 def signed_metadata(result, manifest, floor):
@@ -62,7 +50,6 @@ def signed_metadata(result, manifest, floor):
     return {
         'format': 2,
         'appVersion': result['appVersion'],
-        'uid': result['uid'],
         'build': result['id'],
         'minimumMacOS': floor,
         'packageSha256': result['packageSha256'],
@@ -134,7 +121,7 @@ def include(payload, resources, executable, signed=None):
         raise RuntimeError('Prepare the app component as an ordinary user')
     builder = builder_module()
     result = builder.build(payload, builder.ROOT / 'target/vpnt-packages')
-    if result['uid'] != os.getuid() or result['installationPerformed'] or result['signed']:
+    if result['installationPerformed'] or result['signed']:
         raise RuntimeError('Component is not the admitted local development build')
     manifest = json.loads((payload / 'payload.json').read_text())
     minimum = max(['13.0', result['minimumMacOS']], key=lambda value: tuple(map(int, value.split('.'))))
@@ -146,7 +133,6 @@ def include(payload, resources, executable, signed=None):
     metadata = {
         'format': 1,
         'appVersion': result['appVersion'],
-        'uid': result['uid'],
         'build': result['id'],
         'minimumMacOS': minimum,
         'hostSha256': builder.preparer.digest(executable),
@@ -164,7 +150,7 @@ def include(payload, resources, executable, signed=None):
 
 
 def include_signed(payload, resources, config):
-    """Embed the signed, audited component for an explicit recipient; the caller
+    """Embed the signed, audited component; the caller
     finalizes and signs the bundle after the plist, never before this returns."""
     if os.getuid() == 0 or os.getuid() != os.geteuid():
         raise RuntimeError('Prepare the app component as an ordinary user')
@@ -173,7 +159,8 @@ def include_signed(payload, resources, config):
     result = builder.build(payload, builder.ROOT / 'target/vpnt-packages-signed' / config['installerCertSha256'],
                            sign=(config['installerIdentity'], config['installerCertSha256']))
     manifest = json.loads((payload / 'payload.json').read_text())
-    require_recipient(result, manifest, config['recipientUid'])
+    if result['installationPerformed'] or not result['signed']:
+        raise RuntimeError('Component is not a signed audited build')
     minimum = max(['13.0', result['minimumMacOS']], key=lambda value: tuple(map(int, value.split('.'))))
     component = resources / 'Component'
     component.mkdir(mode=0o755)

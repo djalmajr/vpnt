@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory(prefix='forged-pkg-', dir=repository) as tempor
     else:
         raise RuntimeError('Unknown fixture variant')
     component = work / COMPONENT
-    subprocess.run(['/usr/bin/pkgbuild', '--root', str(payload), '--scripts', str(scripts), '--ownership', 'recommended', '--install-location', STAGING + '/' + summary['id'], '--identifier', identifier(summary), '--version', summary['appVersion'], str(component)], check=True, capture_output=True)
+    subprocess.run(['/usr/bin/pkgbuild', '--root', str(payload), '--scripts', str(scripts), '--ownership', 'recommended', '--install-location', STAGING + '/' + summary['id'], '--identifier', identifier(), '--version', summary['appVersion'], str(component)], check=True, capture_output=True)
     dist = work / 'Distribution'
     dist.write_bytes(distribution(summary))
     subprocess.run(['/usr/bin/productbuild', '--distribution', str(dist), '--package-path', str(work), destination], check=True, capture_output=True)

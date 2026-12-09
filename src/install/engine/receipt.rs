@@ -31,7 +31,7 @@ impl Receipt {
         for (key, stamp) in &receipt.files {
             tree.resolve(key)?;
             if key == "receipt"
-                || key.starts_with("policy/")
+                || (key.starts_with("policy/") && key != "policy/enroll")
                 || !valid_hash(&stamp.hash)
                 || stamp.mode != tree::mode(key)
             {
@@ -44,10 +44,10 @@ impl Receipt {
                 return Err(Error::InvalidManifest);
             }
         }
-        if receipt.users.is_empty() != receipt.files.is_empty() {
+        if !receipt.users.is_empty() && receipt.files.is_empty() {
             return Err(Error::InvalidManifest);
         }
-        if !receipt.users.is_empty() {
+        if !receipt.files.is_empty() {
             for key in payload::ADAPTERS
                 .map(|n| format!("adapters/{n}"))
                 .into_iter()
@@ -92,6 +92,18 @@ impl Receipt {
             )
         }));
         expected
+    }
+    pub fn policy_paths(&self, tree: &Tree) -> Result<Vec<std::path::PathBuf>, Error> {
+        self.users
+            .keys()
+            .map(|uid| tree.resolve(&format!("policy/{uid}")))
+            .chain(
+                self.files
+                    .keys()
+                    .filter(|key| key.starts_with("policy/"))
+                    .map(|key| tree.resolve(key)),
+            )
+            .collect()
     }
     pub fn verify(&self, tree: &Tree) -> Result<(), Error> {
         for (key, stamp) in self.expected() {

@@ -26,7 +26,7 @@ fn damaged_or_missing_backups_never_allow_partial_restoration() {
         journal.suspend(&f.executor.tree).unwrap();
         change_helper(&f, &plan);
         assert_eq!(journal.entries[0].key, "adapters/helper");
-        assert_eq!(journal.entries[1].key, "policy/601");
+        assert_eq!(journal.entries[1].key, "policy/enroll");
         let backup = journal.root.join(if corruption {
             "backup-000"
         } else {

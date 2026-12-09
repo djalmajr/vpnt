@@ -74,7 +74,7 @@ def build(payload, output, sign=None):
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise RuntimeError('Package output must be private and owned by this user')
     final = output / summary['id']
-    package_name = f"vpnt-component-{summary['appVersion']}-{summary['uid']}.pkg"
+    package_name = f"vpnt-component-{summary['appVersion']}.pkg"
     if final.exists() or final.is_symlink():
         if final.is_symlink() or not final.is_dir() or {p.name for p in final.iterdir()} != {package_name}:
             raise RuntimeError('Unexpected existing package output')
@@ -105,7 +105,7 @@ def build(payload, output, sign=None):
             path.write_bytes(content)
             path.chmod(0o755)
         component = work / COMPONENT
-        subprocess.run(['/usr/bin/pkgbuild', '--root', str(frozen), '--scripts', str(script_dir), '--ownership', 'recommended', '--install-location', STAGING + '/' + summary['id'], '--identifier', identifier(summary), '--version', summary['appVersion'], str(component)], check=True, capture_output=True, timeout=45)
+        subprocess.run(['/usr/bin/pkgbuild', '--root', str(frozen), '--scripts', str(script_dir), '--ownership', 'recommended', '--install-location', STAGING + '/' + summary['id'], '--identifier', identifier(), '--version', summary['appVersion'], str(component)], check=True, capture_output=True, timeout=45)
         dist = work / 'Distribution'
         dist.write_bytes(distribution(summary))
         result_dir = work / 'result'

@@ -43,6 +43,8 @@ def main():
         ('root-guard-omitted', contract, lambda s: omit_guard(s, '/usr/bin/id -ru'), normal),
         ('wrong-postinstall-operation', contract, lambda s: replace(s, '} activate\\n', '} remove\\n'), normal),
         ('distribution-contract-unchecked', contract, lambda s: replace(s, 'if normalized(root) != normalized(ET.fromstring(distribution(summary))):', 'if False:'), metadata),
+        ('component-identifier-changed', contract, lambda s: replace(s, 'channel_identifier("component")', 'channel_identifier("other")'), normal),
+        ('package-filename-changed', builder, lambda s: replace(s, 'vpnt-component-', 'vpnt-other-'), normal),
         ('component-authority-unchecked', contract, lambda s: replace(s, 'if info.get(key) != wanted:', 'if False:'), metadata),
         ('component-root-tag-unchecked', contract, lambda s: replace(s, "info.tag != 'pkg-info' or ", ''), metadata),
         ('unexpected-bundle-actions-accepted', contract, lambda s: replace(s, "elif child.attrib or len(child) or (child.text or '').strip():", 'elif False:'), metadata),

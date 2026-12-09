@@ -1,4 +1,4 @@
-//! Read-only binding between a packaged host, its component and recipient.
+//! Read-only binding between a packaged host, and its component.
 //!
 //! The local mode binds the embedded component to the exact host bytes through
 //! `hostSha256` (manifest format 1). Distribution bundles are rewritten by
@@ -21,7 +21,6 @@ mod signed;
 pub struct Metadata {
     pub format: u32,
     pub app_version: String,
-    pub uid: u32,
     pub build: String,
     #[serde(rename = "minimumMacOS")]
     pub minimum_macos: String,
@@ -98,7 +97,7 @@ impl Component {
         } else if metadata.format != 1 || metadata.host_sha256.is_none() {
             return Err(Error::Incompatible);
         }
-        if metadata.app_version != env!("CARGO_PKG_VERSION") || metadata.uid != uid {
+        if metadata.app_version != env!("CARGO_PKG_VERSION") {
             return Err(Error::Incompatible);
         }
         let parts = metadata.minimum_macos.split('.').collect::<Vec<_>>();

@@ -3,11 +3,12 @@ use super::*;
 
 #[test]
 fn every_injected_install_update_and_remove_failure_restores_the_previous_file_images() {
-    for (operation, steps) in [("install", 11), ("update", 4), ("remove", 12)] {
+    for (operation, steps) in [("install", 12), ("update", 6), ("remove", 14)] {
         for step in 0..steps {
             let mut f = Fixture::new();
             if operation != "install" {
                 f.activate().unwrap();
+                f.seed_users(&[601]);
             }
             if operation == "update" {
                 f.revise();

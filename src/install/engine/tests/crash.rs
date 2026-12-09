@@ -36,9 +36,10 @@ fn abrupt_exit_child() {
 
 #[test]
 fn abrupt_process_exit_is_recovered_under_the_persistent_lock() {
-    for step in 0..4 {
+    for step in 0..6 {
         let mut f = Fixture::new();
         f.activate().unwrap();
+        f.seed_users(&[601]);
         let before = files(&f.root);
         f.revise();
         let path = f.executor.tree.state.join(".controller.lock");
@@ -74,11 +75,12 @@ fn abrupt_process_exit_is_recovered_under_the_persistent_lock() {
             Some(81),
             "child must exit after the intended write, step {step}"
         );
-        assert_eq!(f.policy(601).exists(), step == 3, "policy ordering/{step}");
+        assert_eq!(f.policy(601).exists(), step >= 4, "policy ordering/{step}");
         let helper = f.executor.tree.resolve("adapters/helper").unwrap();
         let revised = fs::read(f.source.root.join("adapters/helper")).unwrap();
-        assert_eq!(fs::read(helper).unwrap() == revised, step >= 1);
-        if step == 3 {
+        assert_eq!(fs::read(helper).unwrap() == revised, step >= 2);
+        assert_eq!(f.enrollment_policy().exists(), step == 0 || step == 5);
+        if step == 5 {
             Receipt::load(&f.executor.tree)
                 .unwrap()
                 .unwrap()
