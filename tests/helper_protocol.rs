@@ -490,3 +490,158 @@ fn a_failure_note_outside_a_failed_state_or_off_contract_is_rejected() {
         Err(ProtocolError::InvalidRequest)
     ));
 }
+
+#[cfg(target_os = "linux")]
+mod ovpn_route_evidence {
+    use super::*;
+
+    #[test]
+    fn the_capability_probe_and_ack_ids_are_the_negotiated_pair() {
+        assert_eq!(
+            protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID,
+            "snapshot-ovpn-route-evidence-v1"
+        );
+        assert_eq!(
+            protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID,
+            "snapshot-ovpn-route-evidence-ack-v1"
+        );
+    }
+
+    #[test]
+    fn the_command_is_a_literal_unicast_query_with_a_valid_generation() {
+        let request = protocol::parse_request(
+            br#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"198.51.100.7"}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.id, "req-1");
+        let Command::OvpnRouteEvidence {
+            profile,
+            generation,
+            destination,
+        } = request.command
+        else {
+            panic!("wrong operation");
+        };
+        assert_eq!(profile, "one");
+        assert_eq!(generation, 3);
+        assert_eq!(destination.to_string(), "198.51.100.7");
+        // Hostile or malformed shapes are refused before any dispatch: no
+        // raw CIDR list, no arbitrary profile, no name as destination.
+        for body in [
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"198.51.100.7","routes":[]}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","generation":3,"destination":"198.51.100.7"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","destination":"198.51.100.7"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":1}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":0,"destination":"198.51.100.7"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":"3","destination":"198.51.100.7"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":{},"generation":3,"destination":"198.51.100.7"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"../one","generation":3,"destination":"198.51.100.7"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"example.com"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"0.0.0.0"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"127.0.0.1"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"224.0.0.1"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"255.255.255.255"}}"#,
+            r#"{"id":"req-1","command":{"type":"ovpn_route_evidence","profile":"one","generation":3,"destination":"198.51.100.7 ","port":443}}"#,
+        ] {
+            assert!(
+                protocol::parse_request(body.as_bytes()).is_err(),
+                "must refuse: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_round_trips_with_the_closed_wire_enums() {
+        let message = Message::OvpnRouteEvidence {
+            id: "req-1".into(),
+            profile: "one".into(),
+            generation: 3,
+            destination: "198.51.100.7".parse().unwrap(),
+            interface: Some("vpnt9".into()),
+            coverage: protocol::RouteCoverage::NotCovered,
+            configuration: protocol::RouteConfiguration::HelperRejected,
+        };
+        let mut wire = Vec::new();
+        protocol::write_message(&mut wire, &message).unwrap();
+        let decoded = protocol::read_message(&mut BufReader::new(Cursor::new(&wire)))
+            .unwrap()
+            .unwrap();
+        let Message::OvpnRouteEvidence {
+            id,
+            profile,
+            generation,
+            destination,
+            interface,
+            coverage,
+            configuration,
+        } = decoded
+        else {
+            panic!("wrong message");
+        };
+        // The answer stays correlated with the request id and carries no raw
+        // detail beyond the two closed classifications.
+        assert_eq!(id, "req-1");
+        assert_eq!(profile, "one");
+        assert_eq!(generation, 3);
+        assert_eq!(destination.to_string(), "198.51.100.7");
+        assert_eq!(interface.as_deref(), Some("vpnt9"));
+        assert_eq!(coverage, protocol::RouteCoverage::NotCovered);
+        assert_eq!(configuration, protocol::RouteConfiguration::HelperRejected);
+        let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "ovpn_route_evidence",
+                "id": "req-1",
+                "profile": "one",
+                "generation": 3,
+                "destination": "198.51.100.7",
+                "interface": "vpnt9",
+                "coverage": "not_covered",
+                "configuration": "helper_rejected",
+            })
+        );
+        // A null interface and the unknown pair stay decodable.
+        let message = Message::OvpnRouteEvidence {
+            id: "req-1".into(),
+            profile: "one".into(),
+            generation: 3,
+            destination: "198.51.100.7".parse().unwrap(),
+            interface: None,
+            coverage: protocol::RouteCoverage::Unknown,
+            configuration: protocol::RouteConfiguration::Unknown,
+        };
+        let mut wire = Vec::new();
+        protocol::write_message(&mut wire, &message).unwrap();
+        let decoded = protocol::read_message(&mut BufReader::new(Cursor::new(&wire)))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decoded,
+            Message::OvpnRouteEvidence {
+                interface: None,
+                coverage: protocol::RouteCoverage::Unknown,
+                configuration: protocol::RouteConfiguration::Unknown,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_answer_rejects_unknown_classifications_and_unscoped_ids() {
+        for frame in [
+            r#"{"type":"ovpn_route_evidence","id":"req-1","profile":"one","generation":3,"destination":"198.51.100.7","interface":null,"coverage":"covered_somewhat","configuration":"unknown"}"#,
+            r#"{"type":"ovpn_route_evidence","id":"req-1","profile":"one","generation":3,"destination":"198.51.100.7","interface":null,"coverage":"unknown","configuration":"refused"}"#,
+            r#"{"type":"ovpn_route_evidence","id":"../req","profile":"one","generation":3,"destination":"198.51.100.7","interface":null,"coverage":"unknown","configuration":"unknown"}"#,
+            r#"{"type":"ovpn_route_evidence","id":"req-1","profile":"../one","generation":3,"destination":"198.51.100.7","interface":null,"coverage":"unknown","configuration":"unknown"}"#,
+            r#"{"type":"ovpn_route_evidence","id":"req-1","profile":"one","generation":3,"destination":"198.51.100.7","interface":null,"coverage":"unknown","configuration":"unknown","routes":["10.0.0.0/8"]}"#,
+        ] {
+            // Message framing requires the trailing newline.
+            let frame = frame.to_string() + "\n";
+            assert!(
+                matches!(read_wire(&frame), Err(ProtocolError::InvalidRequest)),
+                "must refuse: {frame}"
+            );
+        }
+    }
+}

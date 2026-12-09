@@ -18,3 +18,102 @@ fn invalid_arguments_are_rejected_without_starting_the_app() {
         assert_eq!(output.status.code(), Some(2));
     }
 }
+
+#[cfg(target_os = "linux")]
+mod ovpn_route_check {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use vpnt::netd::iproute::{Backend, IpRoute};
+
+    /// A helper-shaped vpnt TUN name the kernel inventory proves absent on
+    /// this host: the probe must keep it unproven, never attest a tunnel.
+    /// The absence is proved through the same inventory the probe reads, so
+    /// the fixture never assumes a name is missing.
+    fn absent_vpnt_interface() -> String {
+        let backend = IpRoute::system();
+        let links = Backend::existing(&backend)
+            .expect("the kernel link inventory must be readable to prove absence");
+        (0..100)
+            .rev()
+            .map(|index| format!("vpnt{index}"))
+            .find(|name| !links.iter().any(|link| link.name.as_str() == name))
+            .expect("the fixture needs an unused vpnt interface name")
+    }
+
+    #[test]
+    fn ovpn_route_check_prints_the_whole_report_with_a_newline() {
+        let interface = absent_vpnt_interface();
+        let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+            .args(["ovpn-route-check", &interface, "198.51.100.7", "443"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        // The whole stdout contract: one JSON report, terminated by a newline.
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "{{\"interface\":\"{interface}\",\"destination\":\"198.51.100.7\",\"port\":443,\"egress\":null,\"tcp\":\"not_attempted\",\"openvpn_up\":\"unknown\"}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn ovpn_route_check_rejects_bad_arguments_without_probing() {
+        for args in [
+            // Missing or extra positional values.
+            vec!["ovpn-route-check"],
+            vec!["ovpn-route-check", "vpnt7"],
+            vec!["ovpn-route-check", "vpnt7", "198.51.100.7"],
+            vec!["ovpn-route-check", "vpnt7", "198.51.100.7", "443", "extra"],
+            // The interface must be a helper-shaped vpnt TUN name.
+            vec!["ovpn-route-check", "tun0", "198.51.100.7", "443"],
+            // The destination must be a literal usable unicast IPv4.
+            vec!["ovpn-route-check", "vpnt7", "example.com", "443"],
+            vec!["ovpn-route-check", "vpnt7", "127.0.0.1", "443"],
+            // The port must be decimal, 1 through 65535.
+            vec!["ovpn-route-check", "vpnt7", "198.51.100.7", "0"],
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+                .args(args.clone())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{args:?}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("ovpn-route-check"), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn ovpn_route_check_reports_a_failed_stdout_write() {
+        // /dev/full fails every write without consuming disk or privilege.
+        let dev_full = Path::new("/dev/full");
+        if !dev_full.exists() {
+            eprintln!("/dev/full is unavailable; the write-failure contract is not exercised here");
+            return;
+        }
+        let interface = absent_vpnt_interface();
+        let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+            .args(["ovpn-route-check", &interface, "198.51.100.7", "443"])
+            .stdout(Stdio::from(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(dev_full)
+                    .unwrap(),
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Could not write the route check report."),
+            "{stderr}"
+        );
+    }
+}

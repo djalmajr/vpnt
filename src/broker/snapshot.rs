@@ -59,6 +59,11 @@ impl<S: SecretStore> Broker<S> {
             id == protocol::CLEANUP_PROBE_SNAPSHOT_ID || id == protocol::CLEANUP_ACK_SNAPSHOT_ID;
         let note_probe = id == protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID
             || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID;
+        #[cfg(target_os = "linux")]
+        let route_probe = id == protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID
+            || id == protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID;
+        #[cfg(not(target_os = "linux"))]
+        let route_probe = false;
         let verify = self
             .cleanup_verify
             .as_ref()
@@ -74,6 +79,14 @@ impl<S: SecretStore> Broker<S> {
         } else if note_probe {
             self.failure_capable = id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID;
             Some(self.failure_probe.take().ok_or(())?)
+        } else if route_probe {
+            match self.take_route_probe(&id) {
+                Some(observed) => Some(observed),
+                // A probe answer with nothing outstanding is well formed but
+                // carries no new capability: it changes nothing and never
+                // takes the tunnel down.
+                None => return Ok(()),
+            }
         } else if verify {
             Some(self.cleanup_verify.take().ok_or(())?.observed)
         } else {
@@ -194,6 +207,7 @@ impl<S: SecretStore> Broker<S> {
                         pending: None,
                         failures: status.failures,
                         policy: behavior::Policy::default(),
+                        transitions: 0,
                     },
                 );
             }
@@ -223,7 +237,9 @@ impl<S: SecretStore> Broker<S> {
             }
             self.request_cleanup_snapshot();
             self.request_failure_snapshot();
-        } else if !probe && !note_probe && !verify {
+            #[cfg(target_os = "linux")]
+            self.request_route_evidence_snapshot();
+        } else if !probe && !note_probe && !route_probe && !verify {
             self.confirm_admin_snapshot();
         }
         Ok(())

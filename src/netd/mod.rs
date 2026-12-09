@@ -2,4 +2,5 @@
 pub mod client;
 pub mod iproute;
 pub mod protocol;
+pub mod route_check;
 pub mod server;

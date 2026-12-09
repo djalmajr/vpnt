@@ -335,46 +335,39 @@ mod tests {
         assert_eq!(cleanup_probe.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let notes_probe = requests.recv().unwrap();
         assert_eq!(notes_probe.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        // The optional route-evidence probe follows the two existing probes;
+        // this fixture consumes it explicitly and echoes it (no capability).
+        #[cfg(target_os = "linux")]
+        let route_probe = requests.recv().unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            route_probe.id,
+            protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID
+        );
+        let snapshot = |id: String| Message::Snapshot {
+            id,
+            protocol_version: protocol::VERSION,
+            version: env!("CARGO_PKG_VERSION").into(),
+            build: None,
+            profiles: profiles.clone(),
+            connections: profiles
+                .iter()
+                .map(|p| protocol::TunnelStatus {
+                    id: p.id.clone(),
+                    generation: 0,
+                    state: State::Off,
+                    failures: 0,
+                    cleaning: false,
+                    failure: None,
+                })
+                .collect(),
+        };
         send_reply
-            .send(Message::Snapshot {
-                id: protocol::CLEANUP_ACK_SNAPSHOT_ID.into(),
-                protocol_version: protocol::VERSION,
-                version: env!("CARGO_PKG_VERSION").into(),
-                build: None,
-                profiles: profiles.clone(),
-                connections: profiles
-                    .iter()
-                    .map(|p| protocol::TunnelStatus {
-                        id: p.id.clone(),
-                        generation: 0,
-                        state: State::Off,
-                        failures: 0,
-                        cleaning: false,
-                        failure: None,
-                    })
-                    .collect(),
-            })
+            .send(snapshot(protocol::CLEANUP_ACK_SNAPSHOT_ID.into()))
             .unwrap();
-        send_reply
-            .send(Message::Snapshot {
-                id: notes_probe.id,
-                protocol_version: protocol::VERSION,
-                version: env!("CARGO_PKG_VERSION").into(),
-                build: None,
-                profiles: profiles.clone(),
-                connections: profiles
-                    .iter()
-                    .map(|p| protocol::TunnelStatus {
-                        id: p.id.clone(),
-                        generation: 0,
-                        state: State::Off,
-                        failures: 0,
-                        cleaning: false,
-                        failure: None,
-                    })
-                    .collect(),
-            })
-            .unwrap();
+        send_reply.send(snapshot(notes_probe.id)).unwrap();
+        #[cfg(target_os = "linux")]
+        send_reply.send(snapshot(route_probe.id)).unwrap();
         broker.poll();
         Fixture {
             broker,
@@ -1239,6 +1232,10 @@ mod tests {
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = requests.recv().unwrap();
         assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        #[cfg(target_os = "linux")]
+        let request = requests.recv().unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(request.id, protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID);
         assert!(!broker.quit_needs_snapshot);
         assert_eq!(
             broker.begin_quit(None, expires).unwrap(),
@@ -1298,6 +1295,10 @@ mod tests {
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = fresh_requests.recv().unwrap();
         assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        #[cfg(target_os = "linux")]
+        let request = fresh_requests.recv().unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(request.id, protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID);
         assert!(!broker.quit_needs_snapshot);
         assert_eq!(
             broker.begin_quit(None, expires).unwrap(),
@@ -1352,6 +1353,10 @@ mod tests {
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = fresh_requests.recv().unwrap();
         assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        #[cfg(target_os = "linux")]
+        let request = fresh_requests.recv().unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(request.id, protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID);
         assert!(!broker.quit_needs_snapshot);
         assert_eq!(
             broker.begin_quit(None, expires).unwrap(),
@@ -1419,6 +1424,10 @@ mod tests {
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = requests.recv().unwrap();
         assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        #[cfg(target_os = "linux")]
+        let request = requests.recv().unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(request.id, protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID);
         assert_eq!(
             f.broker.begin_quit(None, expires).unwrap(),
             QuitProgress::Ready

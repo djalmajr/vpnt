@@ -8,6 +8,12 @@ pub enum Options {
         dns_servers: Vec<std::net::Ipv4Addr>,
         fortinet_local_cidr: Option<crate::tunneld::protocol::CidrV4>,
     },
+    #[cfg(target_os = "linux")]
+    OvpnRouteCheck {
+        interface: crate::netd::protocol::TunName,
+        destination: std::net::Ipv4Addr,
+        port: u16,
+    },
     Help,
     Version,
     InspectComponent,
@@ -24,6 +30,8 @@ pub const USAGE: &str = "vpnt [--demo] [--show]\nvpnt --demo-server <port>\nvpnt
 #[cfg(target_os = "linux")]
 pub const TUNNEL_POLICY_USAGE: &str =
     "vpnt tunnel-policy <profile-id> [--dns-server <ipv4>]... [--fortinet-local-cidr <ipv4-cidr>]";
+#[cfg(target_os = "linux")]
+pub const OVPN_ROUTE_CHECK_USAGE: &str = "vpnt ovpn-route-check <vpnt-interface> <ipv4> <tcp-port>";
 
 pub fn parse(args: &[String]) -> Result<Options, &'static str> {
     #[cfg(target_os = "linux")]
@@ -79,6 +87,32 @@ pub fn parse(args: &[String]) -> Result<Options, &'static str> {
             profile_id: profile_id.clone(),
             dns_servers,
             fortinet_local_cidr,
+        });
+    }
+    #[cfg(target_os = "linux")]
+    if let [command, rest @ ..] = args
+        && command == "ovpn-route-check"
+    {
+        let [interface, destination, port] = rest else {
+            return Err("Provide the vpnt interface, destination IPv4 and TCP port.");
+        };
+        let name = crate::netd::protocol::TunName::parse(interface)
+            .map_err(|_| "Invalid vpnt interface name.")?;
+        // A literal unicast IPv4 only, under the same rule the transport
+        // metadata obeys; a name is never resolved here.
+        let destination = destination
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .filter(|address| crate::netd::protocol::supported_transport(*address))
+            .ok_or("Invalid destination IPv4 address.")?;
+        let port: u16 = port.parse().map_err(|_| "Invalid TCP port.")?;
+        if port == 0 {
+            return Err("Invalid TCP port.");
+        }
+        return Ok(Options::OvpnRouteCheck {
+            interface: name,
+            destination,
+            port,
         });
     }
     if args == ["--help"] || args == ["-h"] {
@@ -281,6 +315,68 @@ mod tests {
             &["--demo-server", "1.5"][..],
             &["--demo-server"][..],
             &["--demo-server", "4180", "extra"][..],
+        ] {
+            assert!(parse_fixture(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_ovpn_route_check_targets_at_the_accepted_boundaries() {
+        for (interface, destination, port) in [
+            ("vpnt1", "192.0.2.7", "1"),
+            ("vpnt9", "198.51.100.7", "443"),
+            ("vpnt99", "203.0.113.9", "65535"),
+        ] {
+            let Options::OvpnRouteCheck {
+                interface: name,
+                destination: address,
+                port: number,
+            } = parse_fixture(&["ovpn-route-check", interface, destination, port]).unwrap()
+            else {
+                panic!("{interface} {destination} {port}");
+            };
+            assert_eq!(name.as_str(), interface);
+            assert_eq!(address.to_string(), destination);
+            assert_eq!(number.to_string(), port);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_ovpn_route_check_arguments() {
+        for args in [
+            // Missing or extra positional values.
+            &["ovpn-route-check"][..],
+            &["ovpn-route-check", "vpnt7"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", "443", "extra"][..],
+            // The interface must be a helper-shaped vpnt TUN name.
+            &["ovpn-route-check", "tun0", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "eth0", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "vpnt", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "vpnt01", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "vpnt123", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "vpnt1x", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "vpnt1 ", "198.51.100.7", "443"][..],
+            &["ovpn-route-check", "vpnt1;rm", "198.51.100.7", "443"][..],
+            // The destination must be a literal unicast IPv4, never a name.
+            &["ovpn-route-check", "vpnt7", "example.com", "443"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100", "443"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7 ", "443"][..],
+            &["ovpn-route-check", "vpnt7", "10.0.0.0/8", "443"][..],
+            &["ovpn-route-check", "vpnt7", "2001:db8::1", "443"][..],
+            &["ovpn-route-check", "vpnt7", "0.0.0.0", "443"][..],
+            &["ovpn-route-check", "vpnt7", "127.0.0.1", "443"][..],
+            &["ovpn-route-check", "vpnt7", "224.0.0.1", "443"][..],
+            &["ovpn-route-check", "vpnt7", "255.255.255.255", "443"][..],
+            // The port must be decimal, 1 through 65535.
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", ""][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", "0"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", "-1"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", "65536"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", "443x"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", " 443"][..],
+            &["ovpn-route-check", "vpnt7", "198.51.100.7", "1.5"][..],
         ] {
             assert!(parse_fixture(args).is_err(), "{args:?}");
         }

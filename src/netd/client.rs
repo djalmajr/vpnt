@@ -19,6 +19,9 @@ const CONFIGURE: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 pub enum ClientError {
     Io(io::Error),
+    /// The request was refused locally, before anything reached the wire.
+    Validation(ErrorCode),
+    /// The helper answered with an error response.
     Refused(ErrorCode),
     Protocol,
 }
@@ -26,6 +29,7 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(f, "netd I/O: {error}"),
+            Self::Validation(code) => write!(f, "invalid netd request ({code:?})"),
             Self::Refused(code) => write!(f, "netd refused request ({code:?})"),
             Self::Protocol => f.write_str("invalid netd reply"),
         }
@@ -90,7 +94,9 @@ impl Client {
         })
     }
     pub fn configure(&mut self, config: &Config) -> Result<(), ClientError> {
-        config.validate().map_err(ClientError::Refused)?;
+        // A local validation failure keeps its own origin: it is not an
+        // answer from the helper, which never saw the request.
+        config.validate().map_err(ClientError::Validation)?;
         // Optional scope metadata exists only in version two: a session
         // that negotiated the legacy version always carries the old shape,
         // so an older helper still configures the single tunnel (the

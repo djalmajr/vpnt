@@ -873,6 +873,8 @@ fn tray_snapshot(vpns: Vec<crate::model::VpnView>) -> crate::model::Snapshot {
         component_operation: None,
         preferences: crate::preferences::Preferences::default(),
         vpns,
+        ovpn_route_diagnostics_available: None,
+        ovpn_route_diagnostic: None,
     }
 }
 

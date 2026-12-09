@@ -121,6 +121,25 @@ const en = {
   ovpnApprovalHint:
     "If your certificate app asks for approval, confirm it there.",
   ovpnRejected: "Certificate authentication was rejected.",
+  ovpnRouteDiagnostics: "OpenVPN route diagnostics",
+  ovpnRouteDestination: "IPv4 destination",
+  ovpnRouteInspect: "Check route",
+  ovpnRouteInterface: "VPN interface",
+  ovpnRouteCoverage: "Received route",
+  ovpnRouteConfiguration: "Configuration",
+  ovpnRouteUnknown: "Unknown",
+  ovpnRouteUnavailable: "Diagnostics unavailable",
+  ovpnRouteCoverageNotObserved: "Received routes have not been observed",
+  ovpnRouteCoverageCovered: "A received route covers this destination",
+  ovpnRouteCoverageNotCovered: "No received route covers this destination",
+  ovpnRouteConfigurationNotAttempted: "Configuration has not been attempted",
+  ovpnRouteConfigurationParserRejected:
+    "vpnt rejected the OpenVPN network data",
+  ovpnRouteConfigurationLocalRejected: "Configuration rejected by vpnt",
+  ovpnRouteConfigurationHelperRejected:
+    "Configuration rejected by the network service",
+  ovpnRouteConfigurationApplied: "Configuration applied",
+  ovpnRouteConfigurationWithdrawn: "Configuration withdrawn",
   ovpnAdditionalRoutes: "Additional IPv4 routes",
   ovpnAdditionalRoutesHint:
     "Separate CIDRs with commas. These routes are added to the routes sent by the server.",
@@ -401,6 +420,25 @@ const pt: Record<MessageKey, string> = {
   ovpnApprovalHint:
     "Se o app do seu certificado pedir aprovação, confirme por lá.",
   ovpnRejected: "A autenticação por certificado foi recusada.",
+  ovpnRouteDiagnostics: "Diagnóstico de rota OpenVPN",
+  ovpnRouteDestination: "Destino IPv4",
+  ovpnRouteInspect: "Verificar rota",
+  ovpnRouteInterface: "Interface da VPN",
+  ovpnRouteCoverage: "Rota recebida",
+  ovpnRouteConfiguration: "Configuração",
+  ovpnRouteUnknown: "Desconhecida",
+  ovpnRouteUnavailable: "Diagnóstico indisponível",
+  ovpnRouteCoverageNotObserved: "Rotas recebidas ainda não observadas",
+  ovpnRouteCoverageCovered: "Uma rota recebida cobre o destino",
+  ovpnRouteCoverageNotCovered: "Nenhuma rota recebida cobre o destino",
+  ovpnRouteConfigurationNotAttempted: "Configuração ainda não tentada",
+  ovpnRouteConfigurationParserRejected:
+    "Dados de rede do OpenVPN recusados pelo vpnt",
+  ovpnRouteConfigurationLocalRejected: "Configuração recusada pelo vpnt",
+  ovpnRouteConfigurationHelperRejected:
+    "Configuração recusada pelo serviço de rede",
+  ovpnRouteConfigurationApplied: "Configuração aplicada",
+  ovpnRouteConfigurationWithdrawn: "Configuração retirada",
   ovpnAdditionalRoutes: "Rotas IPv4 adicionais",
   ovpnAdditionalRoutesHint:
     "Separe os CIDRs por vírgulas. As rotas se somam às enviadas pelo servidor.",

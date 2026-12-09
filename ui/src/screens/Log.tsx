@@ -1,7 +1,49 @@
-import { useId, useState } from "react";
-import { Header, Icon, type T } from "../components/common";
-import type { Snapshot } from "../model";
+import { useId, useRef, useState } from "react";
+import { Group, Header, Icon, Row, type T } from "../components/common";
+import type { OvpnRouteDiagnostic, Snapshot } from "../model";
 import type { Navigate, Run } from "../navigation";
+
+/** One explicit route check the user asked for. `seq` retires the answer of a
+ * superseded or failed submit even when its promise settles late. */
+type RouteRequest = { seq: number; id: string; destination: string };
+
+function routeCoverageText(
+  coverage: OvpnRouteDiagnostic["coverage"],
+  t: T,
+): string {
+  switch (coverage) {
+    case "not_observed":
+      return t("ovpnRouteCoverageNotObserved");
+    case "covered":
+      return t("ovpnRouteCoverageCovered");
+    case "not_covered":
+      return t("ovpnRouteCoverageNotCovered");
+    default:
+      return t("ovpnRouteUnknown");
+  }
+}
+
+function routeConfigurationText(
+  configuration: OvpnRouteDiagnostic["configuration"],
+  t: T,
+): string {
+  switch (configuration) {
+    case "not_attempted":
+      return t("ovpnRouteConfigurationNotAttempted");
+    case "parser_rejected":
+      return t("ovpnRouteConfigurationParserRejected");
+    case "local_rejected":
+      return t("ovpnRouteConfigurationLocalRejected");
+    case "helper_rejected":
+      return t("ovpnRouteConfigurationHelperRejected");
+    case "applied":
+      return t("ovpnRouteConfigurationApplied");
+    case "withdrawn":
+      return t("ovpnRouteConfigurationWithdrawn");
+    default:
+      return t("ovpnRouteUnknown");
+  }
+}
 
 export function Log({
   snapshot,
@@ -20,6 +62,10 @@ export function Log({
 }) {
   const [selected, setSelected] = useState(id ?? snapshot.vpns[0]?.profile.id);
   const [copied, setCopied] = useState(false);
+  const [destination, setDestination] = useState("");
+  const [request, setRequest] = useState<RouteRequest | null>(null);
+  const [inFlight, setInFlight] = useState(false);
+  const requestSeq = useRef(0);
   const panelId = useId();
   const vpn =
     snapshot.vpns.find((vpn) => vpn.profile.id === selected) ??
@@ -31,6 +77,54 @@ export function Log({
       (line) =>
         `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(`state.${line.state}`)}${line.failure ? ` · ${t(`step.${line.failure.step}`)}` : ""}`,
     ) ?? [];
+  // The diagnostics belong to the OpenVPN profile being viewed, and only the
+  // broker's snapshot capability decides: never the interface name, the
+  // profile or the browser.
+  const routeDiagnostics =
+    vpn?.profile.kind === "ovpn" &&
+    snapshot.ovpnRouteDiagnosticsAvailable === true &&
+    snapshot.demo === false;
+  const diagnostic = snapshot.ovpnRouteDiagnostic;
+  // Only the answer of the request being made is shown: it must answer to the
+  // selected profile and to the destination asked for, and the current text
+  // must still be that destination. A tab switch, a new request, a text
+  // change or a failure retires any older evidence for good.
+  const current =
+    !inFlight &&
+    request !== null &&
+    diagnostic !== undefined &&
+    diagnostic.profileId === request.id &&
+    diagnostic.profileId === selectedId &&
+    diagnostic.destination === request.destination &&
+    destination.trim() === request.destination
+      ? diagnostic
+      : null;
+  const readyDiagnostic =
+    current !== null && current.status === "ready" ? current : null;
+  const pendingDiagnostic = current !== null && current.status === "pending";
+  const unavailable = current !== null && current.status === "unavailable";
+  const waiting = inFlight || pendingDiagnostic;
+  const submitRouteCheck = () => {
+    // An empty field sends nothing; the broker validates IPv4 unicast.
+    const trimmed = destination.trim();
+    if (!selectedId || !trimmed || waiting) return;
+    const seq = ++requestSeq.current;
+    setRequest({ seq, id: selectedId, destination: trimmed });
+    setInFlight(true);
+    const settle = (failed: boolean) => {
+      setInFlight(false);
+      if (failed)
+        setRequest((current) => (current?.seq === seq ? null : current));
+    };
+    void run({
+      type: "inspect_ovpn_route",
+      id: selectedId,
+      destination: trimmed,
+    }).then(
+      (ok) => settle(!ok),
+      () => settle(true),
+    );
+  };
   return (
     <>
       <Header
@@ -86,6 +180,8 @@ export function Log({
                 onClick={() => {
                   setSelected(vpn.profile.id);
                   setCopied(false);
+                  // A tab switch retires the previous profile's evidence.
+                  setRequest(null);
                 }}
               >
                 {vpn.profile.name}
@@ -126,6 +222,72 @@ export function Log({
             <strong>{t("noLog")}</strong>
             <p>{t("noLogHint")}</p>
           </div>
+        )}
+        {routeDiagnostics && (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              submitRouteCheck();
+            }}
+          >
+            <Group>
+              <h2 className="section-title">{t("ovpnRouteDiagnostics")}</h2>
+              <label className="field">
+                <span>{t("ovpnRouteDestination")}</span>
+                <input
+                  type="text"
+                  value={destination}
+                  placeholder="192.0.2.1"
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setDestination(next);
+                    // A text change retires the current evidence for good:
+                    // only a fresh submit may present an answer again.
+                    if (request !== null && next.trim() !== request.destination)
+                      setRequest(null);
+                  }}
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={waiting}
+                aria-busy={waiting || undefined}
+              >
+                {t("ovpnRouteInspect")}
+              </button>
+              {waiting && (
+                <p className="hint" role="status">
+                  {t("loading")}
+                </p>
+              )}
+              {unavailable && (
+                <p className="hint" role="status">
+                  {t("ovpnRouteUnavailable")}
+                </p>
+              )}
+              {readyDiagnostic && (
+                <>
+                  <Row
+                    label={t("ovpnRouteInterface")}
+                    hint={
+                      readyDiagnostic.interface || t("ovpnRouteUnavailable")
+                    }
+                  />
+                  <Row
+                    label={t("ovpnRouteCoverage")}
+                    hint={routeCoverageText(readyDiagnostic.coverage, t)}
+                  />
+                  <Row
+                    label={t("ovpnRouteConfiguration")}
+                    hint={routeConfigurationText(
+                      readyDiagnostic.configuration,
+                      t,
+                    )}
+                  />
+                </>
+              )}
+            </Group>
+          </form>
         )}
       </div>
       {!!lines.length && (

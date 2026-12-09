@@ -174,6 +174,10 @@ impl<S: SecretStore> Broker<S> {
             // bridge must never route it here. The arm keeps the enum's
             // exhaustiveness honest.
             Command::RequestQuit { .. } => return Err("invalid_request"),
+            #[cfg(target_os = "linux")]
+            Command::InspectOvpnRoute { id, destination } => {
+                self.inspect_ovpn_route(&id, &destination, expires)?;
+            }
             Command::InspectOvpn { .. } | Command::ListCertificates { .. } => {
                 return Err("unsupported");
             }

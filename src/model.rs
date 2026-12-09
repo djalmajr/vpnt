@@ -287,6 +287,64 @@ pub struct Snapshot {
     pub component_operation: Option<&'static str>,
     pub preferences: Preferences,
     pub vpns: Vec<VpnView>,
+    /// Linux-only OpenVPN route diagnostics, decided by the broker: the UI
+    /// never infers support from the interface name, the profile or the
+    /// browser. Absent means unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ovpn_route_diagnostics_available: Option<bool>,
+    /// Boxed so one optional diagnostic does not widen every `Reply` the UI
+    /// event carries; serde serializes the inner value unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ovpn_route_diagnostic: Option<Box<OvpnRouteDiagnostic>>,
+}
+
+/// `OvpnRouteDiagnostic` in `ui/src/model.ts`: the broker's answer to one
+/// explicit Linux OpenVPN route inspection. It carries only the requested
+/// IPv4, a protocol-validated interface name and the helper's closed
+/// classifications; never a route list, a path or raw output.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OvpnRouteDiagnostic {
+    pub profile_id: String,
+    pub destination: String,
+    pub status: OvpnRouteStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<OvpnRouteCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<OvpnRouteConfiguration>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OvpnRouteStatus {
+    Pending,
+    Ready,
+    Unavailable,
+}
+
+/// `RouteCoverage` of `src/helper/protocol.rs`, as the UI names it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OvpnRouteCoverage {
+    Unknown,
+    NotObserved,
+    Covered,
+    NotCovered,
+}
+
+/// `RouteConfiguration` of `src/helper/protocol.rs`, as the UI names it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OvpnRouteConfiguration {
+    Unknown,
+    NotAttempted,
+    ParserRejected,
+    LocalRejected,
+    HelperRejected,
+    Applied,
+    Withdrawn,
 }
 
 #[cfg(test)]
@@ -575,6 +633,74 @@ mod failure_tests {
                 "health"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod route_evidence_tests {
+    use super::*;
+
+    // `ui/src/model.ts`: `OvpnRouteDiagnostic` with camelCase fields, the
+    // snake_case status and the closed helper classifications; optional
+    // fields are absent, never null.
+    #[test]
+    fn the_route_diagnostic_matches_the_ui_contract() {
+        let ready = OvpnRouteDiagnostic {
+            profile_id: "one".into(),
+            destination: "192.0.2.50".into(),
+            status: OvpnRouteStatus::Ready,
+            interface: Some("vpnt3".into()),
+            coverage: Some(OvpnRouteCoverage::NotCovered),
+            configuration: Some(OvpnRouteConfiguration::HelperRejected),
+        };
+        assert_eq!(
+            serde_json::to_value(&ready).unwrap(),
+            serde_json::json!({
+                "profileId": "one",
+                "destination": "192.0.2.50",
+                "status": "ready",
+                "interface": "vpnt3",
+                "coverage": "not_covered",
+                "configuration": "helper_rejected",
+            })
+        );
+        let pending = OvpnRouteDiagnostic {
+            profile_id: "one".into(),
+            destination: "192.0.2.50".into(),
+            status: OvpnRouteStatus::Pending,
+            interface: None,
+            coverage: None,
+            configuration: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&pending).unwrap(),
+            serde_json::json!({
+                "profileId": "one",
+                "destination": "192.0.2.50",
+                "status": "pending",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(OvpnRouteStatus::Unavailable).unwrap(),
+            "unavailable"
+        );
+        for (value, name) in [
+            (OvpnRouteCoverage::Unknown, "unknown"),
+            (OvpnRouteCoverage::NotObserved, "not_observed"),
+            (OvpnRouteCoverage::Covered, "covered"),
+        ] {
+            assert_eq!(serde_json::to_value(value).unwrap(), name);
+        }
+        for (value, name) in [
+            (OvpnRouteConfiguration::Unknown, "unknown"),
+            (OvpnRouteConfiguration::NotAttempted, "not_attempted"),
+            (OvpnRouteConfiguration::ParserRejected, "parser_rejected"),
+            (OvpnRouteConfiguration::LocalRejected, "local_rejected"),
+            (OvpnRouteConfiguration::Applied, "applied"),
+            (OvpnRouteConfiguration::Withdrawn, "withdrawn"),
+        ] {
+            assert_eq!(serde_json::to_value(value).unwrap(), name);
+        }
     }
 }
 
