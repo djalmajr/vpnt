@@ -95,18 +95,32 @@ def require_bundle_seal(output, team):
         raise RuntimeError('Signed app lacks a secure timestamp')
 
 
-def bundle_requirement(team):
-    """Literal codesign requirement for the Apple Developer ID app and team."""
-    return ('=identifier "' + identifier('app') + '" and anchor apple generic and '
+def distribution_requirement(team):
+    """Literal codesign requirement for any Developer ID artifact of the team."""
+    return ('anchor apple generic and '
             'certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and '
             'certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and '
             'certificate leaf[subject.OU] = "' + team + '"')
+
+
+def bundle_requirement(team):
+    """Literal codesign requirement for the Apple Developer ID app and team."""
+    return '=identifier "' + identifier('app') + '" and ' + distribution_requirement(team)
 
 
 def verify_arguments(bundle, team):
     """bundle_requirement already carries the literal '='; -R must not receive a path."""
     return ['/usr/bin/codesign', '--verify', '--strict', '--all-architectures',
             '-R' + bundle_requirement(team), str(bundle)]
+
+
+def verify_distribution_arguments(artifact, team):
+    """Verify a signed .app seal or a signed .dmg against the same team requirement."""
+    artifact = Path(artifact)
+    if artifact.suffix == '.app':
+        return verify_arguments(artifact, team)
+    return ['/usr/bin/codesign', '--verify', '--strict',
+            '-R' + distribution_requirement(team), str(artifact)]
 
 
 def finalize_signed(bundle, config):
