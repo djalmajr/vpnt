@@ -5,6 +5,120 @@ use std::{
     time::{Duration, Instant},
 };
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn denied_runtime_probe() -> Client {
+    let mut probe = Command::new("/bin/sh");
+    probe.args(["-c", "exit 1"]);
+    Client::startup_with_probe(
+        probe,
+        Command::new("/fixture/denied-runtime-must-not-start"),
+        Duration::from_secs(2),
+    )
+    .unwrap()
+}
+
+#[test]
+fn enrollment_probe_uses_fixed_args_and_gates_runtime_on_exit_status() {
+    struct Marker(PathBuf);
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let command = runtime_probe_command();
+    assert_eq!(command.get_program(), "/usr/bin/sudo");
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        ["-n", "-l", "--", paths::HELPER, "runtime"]
+    );
+    let output = std::env::current_dir().unwrap().join("output/fixtures");
+    std::fs::create_dir_all(&output).unwrap();
+    let marker = Marker(output.join(format!(
+        "helper-probe-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    let runtime = || {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"printf started > "$1"; exec /bin/cat"#, "fixture"])
+            .arg(&marker.0);
+        command
+    };
+    let shell = |source: &str| {
+        let mut probe = Command::new("/bin/sh");
+        probe
+            .args(["-c", source])
+            .env("VPNT_MUST_NOT_REACH_PROBE", "fictional");
+        probe
+    };
+    let mut hanging = Command::new("/bin/sleep");
+    hanging.arg("30");
+    for (probe, budget, expected) in [
+        (
+            shell("printf 'authorized'; exit 2"),
+            Duration::from_secs(2),
+            Error::EnrollmentRequired,
+        ),
+        (
+            shell("kill -TERM $$"),
+            Duration::from_secs(2),
+            Error::Unavailable,
+        ),
+        (
+            Command::new("/fixture/probe-not-present"),
+            Duration::from_secs(2),
+            Error::Unavailable,
+        ),
+        (hanging, Duration::from_millis(50), Error::Unavailable),
+    ] {
+        let mut client = Client::startup_with_probe(probe, runtime(), budget).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Err(error) = client.poll() {
+                assert_eq!(error, expected);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "probe did not report {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while !client.finished() {
+            assert!(Instant::now() < deadline, "probe child did not reap");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!marker.0.exists(), "runtime launched after {expected:?}");
+    }
+
+    let mut client = Client::startup_with_probe(
+        shell(
+            r#"test -z "${VPNT_MUST_NOT_REACH_PROBE+x}" || exit 4
+                 if read -r line; then exit 5; fi
+                 printf 'denied' >&2; exit 0"#,
+        ),
+        runtime(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !marker.0.exists() {
+        client.poll().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "authorized runtime did not launch"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    client.close();
+    while !client.finished() {
+        assert!(Instant::now() < deadline, "runtime child did not reap");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 pub(crate) struct Peer {
     client: Option<Client>,
     state: Arc<State>,

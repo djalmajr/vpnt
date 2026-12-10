@@ -57,6 +57,8 @@ def main():
     wire = 'src/install/client/removal.rs'
     coordinator = 'src/broker/component.rs'
     mutants = [
+        ('enroll-command-arguments', 'src/install/client/plan.rs', lambda s: replace(s, '["-A", "-k", "--", paths::HELPER, "enroll"]', '["-A", "-k", "--", paths::HELPER, "enroll", "1001"]'), client + 'component_launches_have_fixed_programs_arguments_and_no_shell_or_saved_state_reset', False),
+        ('enroll-already-enrolled-failed', wire, lambda s: replace(s, '}) if got == id && kind == Kind::Enroll => Ok(Some(Receipt::Enrolled)),', '}) if got == id && kind == Kind::Enroll => Err(Error::Rejected(crate::install::Error::AlreadyEnrolled)),'), actor, True),
         ('relative-component-program-accepted', worker, lambda s: replace(s, 'if !std::path::Path::new(plan.command.get_program()).is_absolute()', 'if false'), lifecycle + 'artifact_admission_failure_does_not_disconnect_the_existing_runtime', False),
         ('cached-removal-authorization', 'src/install/client/plan.rs', lambda s: replace(s, '["-A", "-k", "--", paths::INSTALLER, "remove"]', '["-A", "--", paths::INSTALLER, "remove"]'), client + 'component_launches_have_fixed_programs_arguments_and_no_shell_or_saved_state_reset', False),
         ('handoff-gate-ignored', worker, lambda s: replace(s, 'while !state.proceed.load(Ordering::Acquire)', 'while false'), gate, False),

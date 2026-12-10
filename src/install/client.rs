@@ -15,11 +15,13 @@ use std::{
 pub enum Kind {
     Install,
     Remove,
+    Enroll,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Receipt {
     Installed { helper_sha256: String },
     Removed { component_present: bool },
+    Enrolled,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -105,7 +107,7 @@ impl Operation {
         expires: Instant,
     ) -> Result<Self, Error> {
         Self::spawn(kind, id, locale, expires, move || {
-            Ok(plan::Plan::fixture(command))
+            Ok(plan::Plan::fixture(kind, command))
         })
     }
 }

@@ -34,7 +34,7 @@ impl<S: SecretStore> Broker<S> {
         #[cfg(target_os = "linux")]
         if matches!(
             &command,
-            Command::InstallHelper {} | Command::RemoveHelper {}
+            Command::InstallHelper {} | Command::RemoveHelper {} | Command::EnrollHelper {}
         ) {
             return Err("unsupported");
         }
@@ -62,6 +62,18 @@ impl<S: SecretStore> Broker<S> {
             )
         {
             return Err("component_busy");
+        }
+        #[cfg(target_os = "macos")]
+        if self.component.enrollment().is_some()
+            && matches!(
+                command,
+                Command::Connect { .. }
+                    | Command::Toggle { .. }
+                    | Command::Reconnect { .. }
+                    | Command::SaveSecrets { .. }
+            )
+        {
+            return Err("backend_unavailable");
         }
         match command {
             Command::GetSnapshot {}
@@ -184,6 +196,7 @@ impl<S: SecretStore> Broker<S> {
             Command::SaveProfile { .. }
             | Command::RemoveProfile { .. }
             | Command::InstallHelper {}
+            | Command::EnrollHelper {}
             | Command::RemoveHelper {} => return Err("not_implemented"),
         }
         self.refresh_actions();

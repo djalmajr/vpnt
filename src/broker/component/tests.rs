@@ -1,5 +1,7 @@
 use super::*;
-use crate::{helper::client::tests::Peer, secrets::SecretError};
+use crate::{
+    helper::client::tests::Peer, install::client::tests::enrollment_peer, secrets::SecretError,
+};
 use std::{
     fs,
     panic::Location,
@@ -156,6 +158,15 @@ fn component_install_rechecks_activity_after_admission_before_runtime_handoff() 
     .unwrap();
     let directory = root.clone();
     broker.component.connect = Box::new(move |kind, id, locale, expires| {
+        if kind == Kind::Enroll {
+            return Operation::fixture(
+                kind,
+                enrollment_peer(&directory, "enrolled", false),
+                id,
+                locale,
+                expires,
+            );
+        }
         let mut command = Process::new("/usr/bin/python3");
         command.arg(&script).arg(&directory);
         Operation::fixture(kind, command, id, locale, expires)
@@ -213,6 +224,15 @@ fn installation_waits_for_runtime_cleanup_then_for_its_child_and_a_fresh_authent
     fs::write(&script,"import pathlib,sys,time\np=pathlib.Path(sys.argv[1])\nassert (p/'peer.cleaned').exists()\n(p/'component_started').touch()\ndeadline=time.monotonic()+5\nwhile not (p/'component_release').exists() and time.monotonic()<deadline:time.sleep(0.005)\nassert (p/'component_release').exists()\n(p/'component_finished').touch()\n").unwrap();
     let directory = root.clone();
     broker.component.connect = Box::new(move |kind, id, locale, expires| {
+        if kind == Kind::Enroll {
+            return Operation::fixture(
+                kind,
+                enrollment_peer(&directory, "enrolled", false),
+                id,
+                locale,
+                expires,
+            );
+        }
         let mut command = Process::new("/usr/bin/python3");
         command.arg(&script).arg(&directory);
         Operation::fixture(kind, command, id, locale, expires)
@@ -294,6 +314,15 @@ fn installation_requires_a_fresh_installed_snapshot_even_if_old_session_was_inst
     let release = Release(root.join("release"));
     let directory = root.clone();
     broker.component.connect = Box::new(move |kind, id, locale, expires| {
+        if kind == Kind::Enroll {
+            return Operation::fixture(
+                kind,
+                enrollment_peer(&directory, "enrolled", false),
+                id,
+                locale,
+                expires,
+            );
+        }
         let mut command = Process::new("/usr/bin/python3");
         command.arg(&script).arg(&directory);
         Operation::fixture(kind, command, id, locale, expires)
@@ -311,10 +340,6 @@ fn installation_requires_a_fresh_installed_snapshot_even_if_old_session_was_inst
     });
     assert!(old.cleaned());
     assert_eq!(broker.epoch, old_epoch);
-    // Reproduce a retained installed snapshot from the old epoch, without
-    // delivering a new helper message while the installer finishes.
-    broker.helper = "installed";
-    broker.ready = true;
     fs::write(&release.0, b"").unwrap();
     wait_stage("installer verifying fresh snapshot", || {
         broker.poll_component();
@@ -330,6 +355,15 @@ fn installation_requires_a_fresh_installed_snapshot_even_if_old_session_was_inst
     });
     assert_eq!(broker.epoch, old_epoch);
     assert_eq!(broker.component.current.as_ref().unwrap().epoch, old_epoch);
+    // Inject the retained snapshot after enrollment's own controller handoff
+    // has finished. No new runtime has been admitted at this point.
+    broker.helper = "installed";
+    broker.ready = true;
+    broker.poll_component();
+    assert!(
+        broker.take_component_result().is_none(),
+        "old installed snapshot must not confirm enrollment"
+    );
     let mut completion = None;
     wait_stage("fresh installer completion", || {
         broker.poll();
@@ -368,4 +402,164 @@ fn previous_session_finishing_installer_error_round_trips_and_maps_distinctly() 
         map_error(ComponentError::Rejected(crate::install::Error::Busy)),
         "component_busy"
     );
+}
+
+#[test]
+fn enrollment_probe_refusal_requires_authorization_while_other_failures_do_not() {
+    let secrets = || Secrets(Arc::new(AtomicUsize::new(0)));
+    let retry = retry::Retry::fixture(|| Err(Error::Unavailable));
+    let mut unavailable = Broker::reconnecting(retry, secrets());
+    assert_eq!(unavailable.snapshot().enrollment, None);
+
+    let mut denied = Some(crate::helper::client::tests::denied_runtime_probe());
+    let retry = retry::Retry::fixture(move || denied.take().ok_or(Error::Unavailable));
+    let mut broker = Broker::reconnecting(retry, secrets());
+    wait_stage("probe is retired", || {
+        broker.poll();
+        broker.dead
+    });
+    let view = serde_json::to_value(broker.snapshot()).unwrap();
+    assert_eq!(view["enrollment"], "required");
+    assert_eq!(view["helper"], "missing");
+    assert!(!broker.ready);
+    assert_eq!(
+        broker
+            .dispatch(
+                Command::Connect { id: "one".into() },
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err(),
+        "backend_unavailable"
+    );
+    assert_eq!(
+        broker
+            .begin_admin(
+                Command::RemoveProfile { id: "one".into() },
+                Locale::EnUs,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err(),
+        "backend_unavailable"
+    );
+    assert!(
+        broker
+            .dispatch(
+                Command::SetPreferences {
+                    preferences: broker.preferences,
+                },
+                Instant::now() + Duration::from_secs(2),
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn enrollment_refusal_keeps_required_then_retry_waits_for_fresh_runtime() {
+    let mut next = flow_peer();
+    let root = next.root().to_owned();
+    let mut clients = [
+        crate::helper::client::tests::denied_runtime_probe(),
+        next.take(),
+    ]
+    .into_iter();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = attempts.clone();
+    let retry = retry::Retry::fixture(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        clients.next().ok_or(Error::Unavailable)
+    });
+    let mut broker = Broker::reconnecting(retry, Secrets(Arc::new(AtomicUsize::new(0))));
+    wait_stage("cold authorization probe refused", || {
+        broker.snapshot().enrollment == Some(Enrollment::Required)
+    });
+    let mut outcomes = ["identity_mismatch", "already_enrolled"].into_iter();
+    broker.component.connect = Box::new(move |kind, id, locale, expires| {
+        assert_eq!(kind, Kind::Enroll);
+        let outcome = outcomes.next().expect("at most two explicit attempts");
+        Operation::fixture(
+            kind,
+            enrollment_peer(&root, outcome, false),
+            id,
+            locale,
+            expires,
+        )
+    });
+    let start = |broker: &mut Broker<Secrets>| {
+        broker
+            .begin_component(
+                Command::EnrollHelper {},
+                Locale::PtBr,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+    };
+    let first = start(&mut broker);
+    assert_eq!(broker.snapshot().enrollment, Some(Enrollment::Pending));
+    let completion = |broker: &mut Broker<Secrets>| {
+        let mut result = None;
+        wait_stage("native authorization reply", || {
+            broker.poll();
+            result = broker.take_component_result();
+            result.is_some()
+        });
+        result.unwrap()
+    };
+    let (token, error) = completion(&mut broker);
+    assert_eq!(token, first);
+    assert_eq!(error.unwrap_err(), "enroll_unconfirmed");
+    assert_eq!(broker.snapshot().enrollment, Some(Enrollment::Required));
+    assert_ne!(broker.snapshot().helper, "installed");
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+    let second = start(&mut broker);
+    let (token, result) = completion(&mut broker);
+    assert_eq!(token, second);
+    let snapshot = result.unwrap();
+    assert_eq!(snapshot.helper, "installed");
+    assert_eq!(snapshot.enrollment, None);
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn enrolled_reply_is_unconfirmed_if_the_runtime_probe_still_refuses_access() {
+    let peer = flow_peer();
+    let root = peer.root().to_owned();
+    let mut clients = [
+        crate::helper::client::tests::denied_runtime_probe(),
+        crate::helper::client::tests::denied_runtime_probe(),
+    ]
+    .into_iter();
+    let retry = retry::Retry::fixture(move || clients.next().ok_or(Error::Unavailable));
+    let mut broker = Broker::reconnecting(retry, Secrets(Arc::new(AtomicUsize::new(0))));
+    wait_stage("first refusal", || {
+        broker.snapshot().enrollment == Some(Enrollment::Required)
+    });
+    broker.component.connect = Box::new(move |kind, id, locale, expires| {
+        Operation::fixture(
+            kind,
+            enrollment_peer(&root, "enrolled", false),
+            id,
+            locale,
+            expires,
+        )
+    });
+    let expected_id = broker
+        .begin_component(
+            Command::EnrollHelper {},
+            Locale::EnUs,
+            Instant::now() + Duration::from_secs(20),
+        )
+        .unwrap();
+    let mut result = None;
+    wait_stage("denied probe must return promptly after enrollment", || {
+        broker.poll();
+        result = broker.take_component_result();
+        result.is_some()
+    });
+    let (actual_id, result) = result.unwrap();
+    assert_eq!(actual_id, expected_id);
+    assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
+    let snapshot = broker.snapshot();
+    assert_ne!(snapshot.helper, "installed");
+    assert_eq!(snapshot.enrollment, Some(Enrollment::Required));
 }

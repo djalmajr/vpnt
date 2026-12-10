@@ -51,6 +51,7 @@ function harness() {
     send: (preferences) =>
       flow.dispatch({ type: "set_preferences", preferences }),
     refresh: () => flow.poll(() => true),
+    canSend: () => !flow.componentBusy() && !current?.componentOperation,
     onPendingChange: (value) => {
       lastPending = value;
       published.push(value);
@@ -215,6 +216,40 @@ describe("preferências nativas da UI", () => {
       s.snapshot({ ...defaultPreferences, interval: 30, notify: false }),
     );
     await first;
+    expect(s.prefs.pending()).toBe(false);
+  });
+
+  test("preferência já enfileirada espera pelo fim da operação do componente", async () => {
+    const s = harness();
+    await s.loaded();
+    const first = s.prefs.update({ interval: 30 });
+    void s.prefs.update({ notify: false });
+    const enrollment = s.flow.run({ type: "enroll_helper" });
+    s.calls[1].resolve(s.snapshot({ ...defaultPreferences, interval: 30 }));
+    await first;
+    expect(s.sent()).toHaveLength(1);
+
+    const progress = s.flow.pollComponent(() => true);
+    const updated = { ...defaultPreferences, interval: 30 as const };
+    s.calls[3].resolve({
+      ...s.snapshot(updated),
+      componentOperation: "enrolling",
+    });
+    await progress;
+    expect(s.sent()).toHaveLength(1);
+    expect(s.prefs.pending()).toBe(true);
+
+    s.calls[2].resolve(s.snapshot(updated));
+    expect(await enrollment).toBe(true);
+    expect(s.sent()).toHaveLength(1);
+    const poll = s.flow.poll(() => true);
+    s.calls[4].resolve(s.snapshot(updated));
+    await poll;
+    const expected = { ...updated, notify: false };
+    expect(s.documents()).toEqual([updated, expected]);
+    s.sent()[1].resolve(s.snapshot(expected));
+    await flush();
+    expect(s.current()?.preferences).toEqual(expected);
     expect(s.prefs.pending()).toBe(false);
   });
 
@@ -466,6 +501,7 @@ describe("preferências nativas da UI", () => {
           settings: { ...settingsWith(defaultPreferences), preferencesPending },
           update: () => {},
           navigate: () => {},
+          nativePreferencesBusy: false,
           removeComponent: () => {},
           install: () => {},
           installPending: false,

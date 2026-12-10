@@ -61,6 +61,7 @@ export type VpnCardProps = {
   run: Run;
   navigate: Navigate;
   secrets: () => void;
+  enrollmentBlocked?: boolean;
   dismissed?: boolean;
   dismiss?: () => void;
 };
@@ -78,6 +79,7 @@ export function VpnCardBody({
   run,
   navigate,
   secrets,
+  enrollmentBlocked = false,
   dismissed = false,
   dismiss,
 }: VpnCardProps) {
@@ -114,6 +116,7 @@ export function VpnCardBody({
     "verifying",
   ].includes(state);
   const disabled =
+    enrollmentBlocked ||
     cleaning ||
     [
       "offline",
@@ -216,7 +219,8 @@ export function VpnCardBody({
               type="button"
               onClick={toggle}
               disabled={
-                (!!disabled || cancelable) && !(dismissed && dismissible)
+                enrollmentBlocked ||
+                ((!!disabled || cancelable) && !(dismissed && dismissible))
               }
               aria-disabled={
                 dismissed && dismissible && disabled ? true : undefined
@@ -232,6 +236,7 @@ export function VpnCardBody({
               className="icon-button"
               aria-label={t("profileDetails", { name: profile.name })}
               title={t("profileDetails", { name: profile.name })}
+              disabled={enrollmentBlocked}
               onClick={() =>
                 navigate({ page: "profile", id: profile.id, origin: "home" })
               }
@@ -318,9 +323,10 @@ export function VpnCardBody({
                 <button
                   type="button"
                   className="primary"
+                  disabled={enrollmentBlocked}
                   {...pending}
                   onClick={() => {
-                    if (!cleaning)
+                    if (!cleaning && !enrollmentBlocked)
                       void run({ type: "reconnect", id: profile.id });
                   }}
                 >
@@ -341,7 +347,11 @@ export function VpnCardBody({
                     {t("disconnect")}
                   </button>
                 ) : state === "credentials_rejected" && !isOvpn ? (
-                  <button type="button" onClick={secrets}>
+                  <button
+                    type="button"
+                    disabled={enrollmentBlocked}
+                    onClick={secrets}
+                  >
                     {t("changePassword")}
                   </button>
                 ) : (

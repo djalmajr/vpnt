@@ -4,6 +4,7 @@ import {
   Header,
   Help,
   Icon,
+  Notice,
   Row,
   Select,
   type T,
@@ -16,6 +17,7 @@ import type { Settings } from "../settings";
 export function Preferences({
   snapshot,
   settings,
+  nativePreferencesBusy,
   update,
   navigate,
   removeComponent,
@@ -29,6 +31,7 @@ export function Preferences({
 }: {
   snapshot: Snapshot;
   settings: Settings & { preferencesPending: boolean };
+  nativePreferencesBusy: boolean;
   update: (settings: Settings) => void;
   navigate: Navigate;
   removeComponent: () => void;
@@ -40,8 +43,10 @@ export function Preferences({
   installFailed: boolean;
   t: T;
 }) {
-  const pending = settings.preferencesPending;
-  const installed = snapshot.helper === "installed" && !installPending;
+  const pending = settings.preferencesPending || nativePreferencesBusy;
+  const enrollment = snapshot.demo ? undefined : snapshot.enrollment;
+  const installed =
+    snapshot.helper === "installed" && !installPending && !enrollment;
   const finishing = snapshot.helper === "previous_session_finishing";
   const set = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     update({ ...settings, [key]: value });
@@ -137,6 +142,7 @@ export function Preferences({
           <button
             type="button"
             className="profile-row"
+            disabled={!!enrollment}
             key={vpn.profile.id}
             onClick={() =>
               navigate({
@@ -156,6 +162,7 @@ export function Preferences({
         <button
           type="button"
           className="link add-profile"
+          disabled={!!enrollment}
           onClick={() => navigate({ page: "new", origin: "preferences" })}
         >
           <Icon name="plus" />
@@ -163,60 +170,76 @@ export function Preferences({
         </button>
       </Group>
       <h2 className="section-title">{t("administrator")}</h2>
-      <Group>
-        <div className="setting-row component-row">
-          <span className="setting-label component-title">
-            {t(
-              finishing
-                ? "administrator"
-                : installed
-                  ? "helperInstalled"
-                  : updating
-                    ? "helperOutdated"
-                    : "helperMissing",
-            )}
-            <Help text={t("componentHelp")} />
-          </span>
-          {finishing ? null : installed ? (
-            <>
-              <small className="component-version">{snapshot.version}</small>
-              <button
-                type="button"
-                className="icon-button component-remove"
-                aria-label={t("remove")}
-                title={t("remove")}
-                disabled={!!snapshot.componentOperation}
-                onClick={removeComponent}
-              >
-                <Icon name="trash" />
-              </button>
-            </>
-          ) : (
-            <InstallButton
-              className="primary component-install"
-              install={install}
-              pending={installPending}
-              disabled={installBusy || installBlocked}
-              updating={updating}
-              failed={installFailed}
-              t={t}
-            />
-          )}
-          <small className="component-hint">
-            {t(
-              finishing
-                ? "helperPreviousSession"
-                : installBlocked && !installed
-                  ? updating
-                    ? "componentUpdateBlocked"
-                    : "componentInstallBlocked"
+      {enrollment ? (
+        <Notice>
+          <p>{t("enrollBanner")}</p>
+          <InstallButton
+            className="primary"
+            install={install}
+            pending={installPending || enrollment === "pending"}
+            disabled={installBusy || installBlocked}
+            updating={false}
+            enrolling
+            failed={installFailed}
+            t={t}
+          />
+        </Notice>
+      ) : (
+        <Group>
+          <div className="setting-row component-row">
+            <span className="setting-label component-title">
+              {t(
+                finishing
+                  ? "administrator"
                   : installed
-                    ? "installedHint"
-                    : "helperHint",
+                    ? "helperInstalled"
+                    : updating
+                      ? "helperOutdated"
+                      : "helperMissing",
+              )}
+              <Help text={t("componentHelp")} />
+            </span>
+            {finishing ? null : installed ? (
+              <>
+                <small className="component-version">{snapshot.version}</small>
+                <button
+                  type="button"
+                  className="icon-button component-remove"
+                  aria-label={t("remove")}
+                  title={t("remove")}
+                  disabled={!!snapshot.componentOperation}
+                  onClick={removeComponent}
+                >
+                  <Icon name="trash" />
+                </button>
+              </>
+            ) : (
+              <InstallButton
+                className="primary component-install"
+                install={install}
+                pending={installPending}
+                disabled={installBusy || installBlocked}
+                updating={updating}
+                failed={installFailed}
+                t={t}
+              />
             )}
-          </small>
-        </div>
-      </Group>
+            <small className="component-hint">
+              {t(
+                finishing
+                  ? "helperPreviousSession"
+                  : installBlocked && !installed
+                    ? updating
+                      ? "componentUpdateBlocked"
+                      : "componentInstallBlocked"
+                    : installed
+                      ? "installedHint"
+                      : "helperHint",
+              )}
+            </small>
+          </div>
+        </Group>
+      )}
     </>
   );
 }
