@@ -28,12 +28,11 @@ impl Fixture {
         .unwrap();
         let executor = Executor {
             tree,
-            checks: Checks { global },
-            fault: None,
-            account: |uid| match uid {
-                601 | 602 => Ok(()),
-                _ => Err(Error::InvalidManifest),
+            checks: Checks {
+                global,
+                fixture_parser: false,
             },
+            fault: None,
         };
         Self {
             source,
@@ -115,6 +114,7 @@ mod crash;
 mod enrollment;
 mod invariants;
 mod journal;
+mod lifecycle;
 mod pending;
 mod recovery;
 

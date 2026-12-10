@@ -4,11 +4,26 @@ pub(super) struct Plan {
     pub before: BTreeMap<String, Option<Stamp>>,
     pub result: Receipt,
     pub receipt_last: bool,
+    pub pruned_users: BTreeSet<u32>,
 }
 impl Plan {
-    pub fn activate(tree: &Tree, old: Option<&Receipt>, payload: &Payload) -> Result<Self, Error> {
+    pub fn activate(
+        tree: &Tree,
+        old: Option<&Receipt>,
+        payload: &Payload,
+        pruned: BTreeSet<u32>,
+    ) -> Result<Self, Error> {
         if payload.owner() != tree.owner {
             return Err(Error::PermissionDenied);
+        }
+        if let Some(old) = old
+            && !pruned.is_empty()
+            && old.users.len() == pruned.len()
+        {
+            let mut result = old.clone();
+            result.users.clear();
+            result.files.clear();
+            return Self::finish(tree, Some(old), BTreeMap::new(), result, pruned);
         }
         let data = payload.materialize()?;
         let mut wanted = BTreeMap::new();
@@ -24,9 +39,10 @@ impl Plan {
             files.insert(key.clone(), image.stamp.clone());
             wanted.insert(key, Some(image));
         }
-        let users = old
+        let mut users = old
             .map(|r| r.users.keys().copied().collect::<BTreeSet<_>>())
             .unwrap_or_default();
+        users.retain(|uid| !pruned.contains(uid));
         if users.len() > 64 {
             return Err(Error::Integrity);
         }
@@ -38,26 +54,39 @@ impl Plan {
             users: BTreeMap::new(),
         };
         Self::policies(&mut result, users, &mut wanted)?;
-        Self::finish(tree, old, wanted, result)
+        Self::finish(tree, old, wanted, result, pruned)
     }
-    pub fn enroll(tree: &Tree, old: &Receipt, uid: u32) -> Result<Self, Error> {
+    pub fn enroll(
+        tree: &Tree,
+        old: &Receipt,
+        uid: u32,
+        pruned: BTreeSet<u32>,
+    ) -> Result<Self, Error> {
         if old.users.contains_key(&uid) {
             return Err(Error::AlreadyEnrolled);
         }
-        if old.users.len() >= 64 {
+        if pruned.contains(&uid) {
+            return Err(Error::InvalidManifest);
+        }
+        if old.users.len() - pruned.len() >= 64 {
             return Err(Error::Integrity);
         }
         let mut result = old.clone();
+        result.users.retain(|uid, _| !pruned.contains(uid));
         let mut wanted = BTreeMap::new();
         for key in old.files.keys() {
             wanted.insert(key.clone(), image::snapshot(tree, key)?);
         }
         Self::policies(
             &mut result,
-            old.users.keys().copied().chain(std::iter::once(uid)),
+            old.users
+                .keys()
+                .copied()
+                .filter(|uid| !pruned.contains(uid))
+                .chain(std::iter::once(uid)),
             &mut wanted,
         )?;
-        let mut plan = Self::finish(tree, Some(old), wanted, result)?;
+        let mut plan = Self::finish(tree, Some(old), wanted, result, pruned)?;
         // The enrollment rule has its own canonical check and is unchanged.
         plan.wanted.remove("policy/enroll");
         plan.receipt_last = true;
@@ -82,23 +111,37 @@ impl Plan {
         }
         Ok(())
     }
-    pub fn remove(tree: &Tree, old: &Receipt, uid: u32) -> Result<Self, Error> {
+    pub fn remove(
+        tree: &Tree,
+        old: &Receipt,
+        uid: u32,
+        pruned: BTreeSet<u32>,
+    ) -> Result<Self, Error> {
         policy::account(uid)?;
         let mut result = old.clone();
-        if result.users.remove(&uid).is_some() && result.users.is_empty() {
+        result.users.remove(&uid);
+        result.users.retain(|uid, _| !pruned.contains(uid));
+        if !old.users.is_empty() && result.users.is_empty() {
             result.files.clear();
         }
         let mut wanted = BTreeMap::new();
         for key in result.expected().keys() {
             wanted.insert(key.clone(), image::snapshot(tree, key)?);
         }
-        Self::finish(tree, Some(old), wanted, result)
+        let mut plan = Self::finish(tree, Some(old), wanted, result, pruned)?;
+        // Removing policy entries leaves the remaining accounts' unchanged
+        // policies available throughout the transaction.
+        plan.wanted.retain(|key, next| {
+            plan.before[key].as_ref() != next.as_ref().map(|image| &image.stamp)
+        });
+        Ok(plan)
     }
     fn finish(
         tree: &Tree,
         old: Option<&Receipt>,
         mut wanted: BTreeMap<String, Option<Image>>,
         result: Receipt,
+        pruned_users: BTreeSet<u32>,
     ) -> Result<Self, Error> {
         let expected = old.map(Receipt::expected).unwrap_or_default();
         for key in expected.keys() {
@@ -141,6 +184,7 @@ impl Plan {
             before,
             result,
             receipt_last: false,
+            pruned_users,
         })
     }
 }

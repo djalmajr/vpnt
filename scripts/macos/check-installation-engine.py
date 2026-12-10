@@ -68,14 +68,39 @@ def mutations():
     enroll_receipt_gate = '        if !Journal::pending(&self.tree)?\n            && matches!(\n                fs::symlink_metadata(self.tree.resolve("receipt")?),\n                Err(error) if error.kind() == std::io::ErrorKind::NotFound\n            )\n        {\n            return Err(Error::Conflict);\n        }\n'
     enroll_exe = '    if std::env::current_exe().map_err(|_| Error::UntrustedPath)? != Path::new(paths::HELPER) {'
     enroll_root = '    admitted_root()?;\n' + enroll_exe
-    recovery_order = gate + '        Journal::recover(&self.tree)?;\n'
+    lookup = '        let pruned = self.pruned_accounts()?;\n'
+    recover = '        Journal::recover(&self.tree)?;\n'
+    recovery_order = gate + lookup + recover
+    lifecycle = prefix + 'lifecycle::'
+    prune_recovery = lifecycle + 'recover_rejects_pruning_uid_'
+    invalid_pruning_tests = [prune_recovery + suffix for suffix in (
+        'without_policy_entry', 'with_policy_after_image', 'without_policy_before_image',
+    )]
+    prune_guard = '''        for uid in &doc.pruned_users {
+            if !doc.entries.iter().any(|entry| {
+                entry.key == format!("policy/{uid}")
+                    && entry.before.is_some()
+                    && entry.after.is_none()
+            }) {
+                return Err(Error::RecoveryRequired);
+            }
+        }
+'''
+    prune_conditions = '                    && entry.before.is_some()\n                    && entry.after.is_none()'
+    all_policy_removals = '''            for uid in journal.entries.iter().filter_map(|entry| {
+                if entry.before.is_some() && entry.after.is_none() {
+                    entry.key.strip_prefix("policy/")?.parse::<u32>().ok()
+                } else {
+                    None
+                }
+            }) {'''
     cases = [
         ('activation-lock-released-early', base + '.rs', lambda s: operation(s, 'activate', admission, admission + '\n        drop(_guard);'), crashes),
         ('activation-lock-skipped', base + '.rs', lambda s: operation(s, 'activate', admission, 'let _guard = ();'), active),
         ('activation-ignores-pending-ipsec', base + '.rs', lambda s: operation(s, 'activate', gate, ''), pending),
         ('removal-ignores-pending-ipsec', base + '.rs', lambda s: operation(s, 'remove', gate, ''), pending),
-        ('activation-recovers-before-ipsec-admission', base + '.rs', lambda s: operation(s, 'activate', recovery_order, '        Journal::recover(&self.tree)?;\n' + gate), pending),
-        ('removal-recovers-before-ipsec-admission', base + '.rs', lambda s: operation(s, 'remove', recovery_order, '        Journal::recover(&self.tree)?;\n' + gate), pending),
+        ('activation-recovers-before-ipsec-admission', base + '.rs', lambda s: operation(s, 'activate', recovery_order, recover + gate + lookup), pending),
+        ('removal-recovers-before-ipsec-admission', base + '.rs', lambda s: operation(s, 'remove', recovery_order, recover + gate + lookup), pending),
         ('ipsec-state-exposed', base + '/pending.rs', exposed_ipsec_directory, untrusted),
         ('nonregular-ipsec-entry-ignored', base + '/pending.rs', lambda s: replace(s, '        entry.map_err(|_| Error::Io)?;\n        return Err(Error::Busy);', '        let entry = entry.map_err(|_| Error::Io)?;\n        if entry.file_type().map_err(|_| Error::Io)?.is_file() { return Err(Error::Busy); }\n        return Ok(());'), untrusted),
         ('missing-ipsec-tree-blocks-installation', base + '/pending.rs', lambda s: replace(s, '=> return validate(),', '=> return Err(Error::Busy),'), pending),
@@ -97,7 +122,7 @@ def mutations():
         ('installed-digest-not-checked', base + '/receipt.rs', lambda s: replace(s, 'if !image::same(image::snapshot(tree, &key)?.as_ref(), Some(&stamp)) {', 'if false {'), foreign),
         ('zero-user-receipt-skips-inventory', base + '/receipt.rs', lambda s: replace(s, 'if !receipt.files.is_empty() {', 'if !receipt.users.is_empty() {'), inventory),
         ('enroll-policy-not-installed', base + '/plan.rs', lambda s: replace(s, 'for (name, bytes) in &data {', 'for (name, bytes) in data.iter().filter(|(name, _)| name.as_str() != "policy/enroll") {'), prefix + 'fresh_activation_installs_enrollment_policy_and_no_users'),
-        ('activation-adds-user', base + '/plan.rs', lambda s: replace(s, 'if users.len() > 64 {', 'let mut users = users; users.insert(601); if users.len() > 64 {'), prefix + 'fresh_activation_installs_enrollment_policy_and_no_users'),
+        ('activation-adds-user', base + '/plan.rs', lambda s: replace(s, 'if users.len() > 64 {', 'users.insert(601); if users.len() > 64 {'), prefix + 'fresh_activation_installs_enrollment_policy_and_no_users'),
         ('activation-drops-carried-user', base + '/plan.rs', lambda s: replace(s, 'r.users.keys().copied().collect::<BTreeSet<_>>()', 'r.users.keys().copied().take(1).collect::<BTreeSet<_>>()'), invariant + 'update_refreshes_digests_for_registered_users_and_removing_one_preserves_the_other'),
         ('missing-adapter-in-receipt', base + '/receipt.rs', lambda s: replace(s, 'if !receipt.files.contains_key(&key) {', 'if false {'), inventory),
         ('receipt-modes-unchecked', base + '/receipt.rs', lambda s: replace(s, '|| stamp.mode != tree::mode(key)', '|| false'), inventory),
@@ -108,13 +133,13 @@ def mutations():
         ('sticky-tools-directory-rejected', base + '/tree.rs', lambda s: replace(s, '(existing != mode && !(mode == 0o755 && existing == 0o1755))', 'existing != mode'), invariant + 'a_sticky_public_tools_directory_traverses_install_update_rollback_and_remove_unchanged'),
         ('runtime-path-escape', base + '/tree.rs', lambda s: replace(s, 'if !version_ok(version) || (name != "manifest.json" && !runtime::valid_name(name)) {', 'if false {'), namespace),
         ('policy-preservation-ignored', base + '.rs', lambda s: replace(s, '                [0, 1, 2]\n', '                [2, 0, 1]\n'), crashes),
-        ('enroll-policy-not-generated', base + '/plan.rs', lambda s: replace(s, 'old.users.keys().copied().chain(std::iter::once(uid))', 'old.users.keys().copied()'), prefix + 'enrollment::enrollment_commits_policy_receipt_and_directory_once'),
+        ('enroll-policy-not-generated', base + '/plan.rs', lambda s: replace(s, '\n                .chain(std::iter::once(uid))', ''), prefix + 'enrollment::enrollment_commits_policy_receipt_and_directory_once'),
         ('enroll-receipt-written-before-policy', base + '.rs', lambda s: replace(s, '                [0, 2, 1]\n', '                [0, 1, 2]\n'), prefix + 'crash::enrollment_writes_receipt_after_policies_and_recovers_each_crash_prefix'),
         ('enroll-already-enrolled-overwritten', base + '/plan.rs', lambda s: replace(s, 'if old.users.contains_key(&uid) {', 'if false {'), enrollment + 'enrollment_commits_policy_receipt_and_directory_once'),
         ('enroll-without-receipt', base + '.rs', lambda s: operation(s, 'enroll', enroll_receipt_gate, ''), enrollment + 'enrollment_refuses_without_a_receipt_before_waiting_for_the_controller'),
         ('enroll-uid-not-account-checked-range', base + '.rs', lambda s: operation(s, 'enroll', '        policy::account(uid)?;\n', ''), enrollment + 'enrollment_checks_the_numeric_account_range_before_any_state'),
-        ('enroll-uid-not-account-checked-passwd', base + '.rs', lambda s: operation(s, 'enroll', '        #[cfg(test)]\n        (self.account)(uid)?;\n', ''), enrollment + 'enrollment_refuses_missing_receipt_inactive_component_and_invalid_accounts'),
-        ('enroll-uid-not-account-checked-passwd-lookup', base + '/access.rs', lambda s: replace(s, 'if status != 0 || result.is_null() || unsafe { entry.assume_init() }.pw_uid != uid {', 'if false {'), enrollment + 'account_lookup_requires_a_passwd_entry_for_the_exact_uid'),
+        ('enroll-uid-not-account-checked-passwd', base + '.rs', lambda s: operation(s, 'enroll', '        if !self.tree.account_exists(uid)? {\n            return Err(Error::InvalidManifest);\n        }\n', ''), enrollment + 'enrollment_refuses_missing_receipt_inactive_component_and_invalid_accounts'),
+        ('enroll-uid-not-account-checked-passwd-lookup', base + '/access.rs', lambda s: replace(s, '(0, Some(found)) if found == uid => Ok(true),', '(0, Some(_)) => { let _ = uid; Ok(true) },'), enrollment + 'account_lookup_requires_a_passwd_entry_for_the_exact_uid'),
         ('enroll-visudo-current-policies-skipped', base + '.rs', lambda s: operation(s, 'enroll', '        self.checks.installed(&old.policy_paths(&self.tree)?)?;\n', ''), enrollment + 'enrollment_refuses_before_writing_when_visudo_does_not_report_a_current_policy'),
         ('enroll-visudo-installed-skipped', base + '.rs', lambda s: replace(s, '            self.checks.installed(&policy_paths)\n        })();', '            if plan.receipt_last { Ok(()) } else { self.checks.installed(&policy_paths) }\n        })();'), enrollment + 'enrollment_rolls_back_when_visudo_does_not_report_the_new_policy'),
         ('enroll-visudo-skipped', base + '.rs', lambda s: replace(s, '                self.checks.syntax_image(next)?;', '                if !plan.receipt_last { self.checks.syntax_image(next)?; }'), enrollment + 'enrollment_checks_the_syntax_of_new_policies_before_writing'),
@@ -129,13 +154,37 @@ def mutations():
         ('committed-state-rolled-back', base + '/journal/settlement.rs', lambda s: replace(s, 'b"after\\n" => Ok(Some(true)),', 'b"after\\n" => Ok(None),'), journal + 'durable_commit_is_finalized_and_an_inconsistent_commit_marker_is_preserved'),
         ('committed-state-unverified', base + '/journal/settlement.rs', lambda s: replace(replace(s, 'journal.verify(tree, after)?;', 'let _ = after;'), 'self.verify(tree, after)?;', 'let _ = after;'), journal + 'durable_commit_is_finalized_and_an_inconsistent_commit_marker_is_preserved'),
         ('unknown-garbage-collected', base + '/journal/settlement.rs', lambda s: replace(s, 'return Err(Error::RecoveryRequired);\n            }\n            fs::remove_dir(&root)', 'fs::remove_dir_all(&root).map_err(|_| Error::RecoveryRequired)?;\n                return Ok(());\n            }\n            fs::remove_dir(&root)'), journal + 'interrupted_collection_accepts_only_recorded_terminal_contents'),
+        ('prune-list-collects-unrelated', base + '/journal/settlement.rs', lambda s: replace(s, '            for &uid in &journal.pruned_users {', all_policy_removals), lifecycle + 'recover_finishes_data_cleanup_after_the_prune_commit_marker'),
+        ('prune-list-key-unchecked', base + '/journal.rs', lambda s: replace(s, 'entry.key == format!("policy/{uid}")', 'entry.key.starts_with("policy/")'), invalid_pruning_tests[0]),
+        ('prune-list-after-image-accepted', base + '/journal.rs', lambda s: replace(s, prune_conditions, '                    && entry.before.is_some()'), invalid_pruning_tests[1]),
+        ('prune-list-before-image-unchecked', base + '/journal.rs', lambda s: replace(s, prune_conditions, '                    && entry.after.is_none()'), invalid_pruning_tests[2]),
+        ('pruned-uid-in-receipt-collected', base + '/journal/settlement.rs', lambda s: replace(s, '.any(|uid| receipt.users.contains_key(uid))', '.any(|_| false)'), lifecycle + 'committed_collection_keeps_data_while_the_receipt_still_lists_the_uid'),
+        ('pruned-collection-unverified', base + '/journal/settlement.rs', lambda s: replace(s, '            journal.verify(tree, true)?;\n', ''), lifecycle + 'committed_collection_rechecks_live_images_before_deleting_data'),
+        ('journal-directory-not-private', base + '/journal.rs', lambda s: replace(s, 'payload::files::directory(&root, tree.owner, true)', 'payload::files::directory(&root, tree.owner, false)'), lifecycle + 'recovery_refuses_a_pruning_journal_directory_that_is_not_private'),
+        ('retired-directory-not-private', base + '/journal/settlement.rs', lambda s: replace(s, 'payload::files::directory(&root, tree.owner, true)', 'payload::files::directory(&root, tree.owner, false)'), lifecycle + 'collection_refuses_a_retired_marker_directory_that_is_not_private'),
         ('ipc-unknown-fields-accepted', 'src/install/protocol.rs', lambda s: replace(s, '#[serde(deny_unknown_fields)]\n', ''), channel),
+        ('deleted-account-admitted', base + '/access.rs', lambda s: replace(s, '    if !tree.account_exists(uid)? {\n        return Err(Error::PermissionDenied);\n    }', '    let _ = tree.account_exists(uid)?;'), lifecycle + 'deleted_account_is_refused_by_admission'),
+        ('deleted-account-not-pruned', base + '.rs', lambda s: replace(s, 'pruned.insert(uid);', 'pruned.remove(&uid);'), lifecycle + 'lifecycle_operations_prune_deleted_accounts'),
+        ('unavailable-directory-pruned', base + '.rs', lambda s: operation(s, 'pruned_accounts', 'self.tree.account_exists(uid)?', 'self.tree.account_exists(uid).unwrap_or(false)'), lifecycle + 'lifecycle_operations_refuse_unavailable_directory_without_writing'),
+        ('remove-one-drops-other-user', base + '/plan.rs', lambda s: replace(s, 'result.users.remove(&uid);', 'result.users.clear();'), lifecycle + 'remove_one_keeps_the_other_users_policy_and_data'),
         ('unregistered-user-admitted', base + '/access.rs', lambda s: replace(s, '|| !receipt.users.contains_key(&uid)', '|| false'), inventory),
         ('enroll-sudo-identity-not-compared', base + '/access/channel.rs', lambda s: replace(s, 'if sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {', 'if cfg!(test) || sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {'), prefix + 'channel::enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer'),
     ]
-    return [(label, file, mutate, ['--lib', test], test) for label, file, mutate, test in cases] + [
-        ('root-admission-skipped', base + '.rs', lambda s: replace(s, 'libc::getuid() != 0 || libc::geteuid() != 0', 'false'), ['--test', 'install_preparation', 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'], 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'),
+    return [(label, file, mutate, ['--lib', test], [test]) for label, file, mutate, test in cases] + [
+        ('prune-list-unvalidated', base + '/journal.rs', lambda s: replace(s, prune_guard, ''), ['--lib', prune_recovery], invalid_pruning_tests),
+        ('root-admission-skipped', base + '.rs', lambda s: replace(s, 'libc::getuid() != 0 || libc::geteuid() != 0', 'false'), ['--test', 'install_preparation', 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'], ['read_only_preparation_has_no_environment_or_argument_switch_to_activation']),
     ]
+
+
+def run_mutation(copy, label, selector, expected):
+    result = run(copy, label, selector, expected[0])
+    if len(expected) > 1:
+        log = (REPORTS / (label + '.log')).read_bytes()
+        for test in expected[1:]:
+            if f'test {test} ... FAILED'.encode() not in log:
+                raise RuntimeError(f'{label}: expected failed test {test}')
+        result['assertions'] = expected
+    return result
 
 
 def main():
@@ -173,7 +222,7 @@ def main():
                 original = source.read_text()
                 try:
                     source.write_text(mutate(original))
-                    receipt[label] = run(copy, label, selector, expected)
+                    receipt[label] = run_mutation(copy, label, selector, expected)
                 finally: source.write_text(original)
             for label, selector in baselines: receipt['restored-' + label] = run(copy, 'restored-' + label, selector)
     finally:

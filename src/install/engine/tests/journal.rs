@@ -4,7 +4,13 @@ use super::*;
 fn update(f: &Fixture) -> plan::Plan {
     f.revise();
     let old = Receipt::load(&f.executor.tree).unwrap();
-    plan::Plan::activate(&f.executor.tree, old.as_ref(), &f.source.inspect().unwrap()).unwrap()
+    plan::Plan::activate(
+        &f.executor.tree,
+        old.as_ref(),
+        &f.source.inspect().unwrap(),
+        BTreeSet::new(),
+    )
+    .unwrap()
 }
 fn change_helper(f: &Fixture, plan: &plan::Plan) {
     image::set(
@@ -22,7 +28,13 @@ fn damaged_or_missing_backups_never_allow_partial_restoration() {
         let mut f = Fixture::new();
         f.activate().unwrap();
         let plan = update(&f);
-        let journal = Journal::prepare(&f.executor.tree, &plan.wanted, &plan.before).unwrap();
+        let journal = Journal::prepare(
+            &f.executor.tree,
+            &plan.wanted,
+            &plan.before,
+            BTreeSet::new(),
+        )
+        .unwrap();
         journal.suspend(&f.executor.tree).unwrap();
         change_helper(&f, &plan);
         assert_eq!(journal.entries[0].key, "adapters/helper");
@@ -52,7 +64,13 @@ fn incomplete_backup_preparation_is_discarded_only_when_live_images_are_unchange
     f.activate().unwrap();
     let before = files(&f.root);
     let plan = update(&f);
-    let journal = Journal::prepare(&f.executor.tree, &plan.wanted, &plan.before).unwrap();
+    let journal = Journal::prepare(
+        &f.executor.tree,
+        &plan.wanted,
+        &plan.before,
+        BTreeSet::new(),
+    )
+    .unwrap();
     fs::remove_file(journal.root.join("backup-001")).unwrap();
     Journal::recover(&f.executor.tree).unwrap();
     assert_eq!(files(&f.root), before);
@@ -64,7 +82,13 @@ fn durable_commit_is_finalized_and_an_inconsistent_commit_marker_is_preserved() 
         let mut f = Fixture::new();
         f.activate().unwrap();
         let plan = update(&f);
-        let journal = Journal::prepare(&f.executor.tree, &plan.wanted, &plan.before).unwrap();
+        let journal = Journal::prepare(
+            &f.executor.tree,
+            &plan.wanted,
+            &plan.before,
+            BTreeSet::new(),
+        )
+        .unwrap();
         journal.suspend(&f.executor.tree).unwrap();
         if valid {
             for phase in [0, 1, 2] {
@@ -108,7 +132,13 @@ fn interrupted_collection_accepts_only_recorded_terminal_contents() {
         f.activate().unwrap();
         let before = files(&f.root);
         let plan = update(&f);
-        let journal = Journal::prepare(&f.executor.tree, &plan.wanted, &plan.before).unwrap();
+        let journal = Journal::prepare(
+            &f.executor.tree,
+            &plan.wanted,
+            &plan.before,
+            BTreeSet::new(),
+        )
+        .unwrap();
         image::atomic(
             &f.executor.tree,
             &journal.root.join("settled"),

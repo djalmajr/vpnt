@@ -11,7 +11,10 @@ pub(super) struct Receipt {
 }
 impl Receipt {
     pub fn load(tree: &Tree) -> Result<Option<Self>, Error> {
-        let Some(image) = image::snapshot(tree, "receipt")? else {
+        Self::from_image(tree, image::snapshot(tree, "receipt")?)
+    }
+    pub fn from_image(tree: &Tree, image: Option<Image>) -> Result<Option<Self>, Error> {
+        let Some(image) = image else {
             return Ok(None);
         };
         if image.stamp.mode != 0o600 || image.bytes.len() > 131_072 {
