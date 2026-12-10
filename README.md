@@ -185,11 +185,12 @@ python3 scripts/macos/prepare-installation.py
 
 O preparador gera `target/vpnt-installation/<sha256>`, com helper, pinentry,
 supervisor PPP, askpass, inspetor, runtime e política sudoers. O manifesto vincula
-versão, destinatário numérico e hashes. O inspetor Rust confere o conjunto inteiro,
+versão e hashes. O inspetor Rust confere o conjunto inteiro,
 os binários Mach-O, as dependências e a política antes de admitir o payload.
-O destinatário padrão é o usuário atual; `--uid` prepara outro UID local no
-intervalo aceito de 501 a 2147483647, sem conceder acesso. Repetir a preparação
-reutiliza somente um build idêntico e íntegro; uma cópia corrompida é recusada.
+O payload não pertence a um UID: o componente instalado serve à máquina, e
+cada conta se autoriza depois (veja “Contas autorizadas”).
+Repetir a preparação reutiliza somente um build idêntico e íntegro; uma cópia
+corrompida é recusada.
 
 A política preparada usa digest dos executáveis e argumentos exatos: runtime
 sem senha, administração/remoção com senha, sem PTY nem registro de IO. Sua
@@ -218,7 +219,7 @@ partir do payload admitido, ainda sem instalar:
 python3 scripts/macos/package-installation.py --payload "target/vpnt-installation/ID_DO_PAYLOAD"
 ```
 
-Ele fica em `target/vpnt-packages/<id>/vpnt-component-<versão>-<uid>.pkg`.
+Ele fica em `target/vpnt-packages/<id>/vpnt-component-<versão>.pkg`.
 O script extrai o produto e confere scripts, payload, hashes, destino, modos e
 ownership `root:wheel` gravados no BOM. Exige domínio do sistema, volume de boot,
 arquitetura e macOS mínimo admitidos, sem relocação. O payload do pacote só
@@ -262,10 +263,12 @@ O mínimo do `.app` passa a considerar o componente incluído, atualmente macOS
 26.0 no runtime local preparado. Sem essa opção, o pacote simples para demo
 continua disponível.
 
-Para preparar a distribuição direta no macOS, use o canal `prd` e compile o
-host com o identificador de equipe Apple que assina o app. Use o nome completo
-da identidade Developer ID Application para assinar o runtime, os adaptadores
-e o app. O `.pkg` usa a identidade Developer ID Installer e o SHA-256 do seu
+### Componente e distribuição assinada
+
+Para preparar a distribuição no macOS, use o canal `prd` e compile o host com
+o identificador de equipe Apple que assina o app. Use o nome completo da
+identidade Developer ID Application para assinar o runtime, os adaptadores e
+o app. O `.pkg` usa a identidade Developer ID Installer e o SHA-256 do seu
 certificado folha. As opções abaixo recebem identificadores públicos.
 
 ```bash
@@ -273,19 +276,66 @@ export VPNT_CHANNEL=prd VPNT_MACOS_DEVELOPER_ID_TEAM="$APP_TEAM"
 cargo build --locked --bins
 python3 scripts/macos/build-askpass.py
 python3 scripts/macos/build-runtime.py --app-identity "$APP_IDENTITY"
-python3 scripts/macos/prepare-installation.py --app-identity "$APP_IDENTITY" --uid "$RECIPIENT_UID"
+python3 scripts/macos/prepare-installation.py --app-identity "$APP_IDENTITY"
 python3 scripts/macos/package-app.py --component-payload "$PAYLOAD" \
     --developer-team "$APP_TEAM" \
     --app-identity "$APP_IDENTITY" --installer-identity "$INSTALLER_IDENTITY" \
     --installer-cert-sha256 "$INSTALLER_CERT_SHA256"
 ```
 
-`PAYLOAD` é o caminho retornado pelo preparador. O componente é preparado
-para o UID informado, que pode pertencer a uma conta diferente da usada no
-build. Execute `--inspect-component` na conta destinatária. A admissão confere
-o selo do app, a equipe compilada e o hash do pacote. Notarize o artefato de
-distribuição com `notarytool`, anexe e valide o ticket com `stapler` e verifique
-o Gatekeeper antes da entrega.
+`PAYLOAD` é o caminho retornado pelo preparador. O componente não é preparado
+para uma conta: o pacote é admitido para a máquina e cada conta se autoriza
+separadamente. A admissão confere o selo do app, a equipe compilada e o hash
+do pacote.
+
+### Contas autorizadas
+
+A política de autorização tem dois níveis. `policy/enroll` permite a `%admin`
+executar somente `<helper> enroll`, com senha. `policy/<uid>` permite `runtime`
+sem senha e `admin`/`remove` com senha, somente para aquela conta.
+
+A instalação encadeia a autorização da conta que a iniciou. Para outra conta
+administradora, abra o VPN Tray nela e use “Autorizar esta conta”: o app
+executa `/usr/bin/sudo -A -k -- <helper> enroll`, e o diálogo do macOS pede a
+senha. O app detecta o acesso com `/usr/bin/sudo -n -l -- <helper> runtime`;
+enquanto a conta não estiver autorizada, o aviso de autorização bloqueia
+túneis e a edição de perfis. Contas que deixaram de existir são retiradas na
+operação seguinte. Remover uma conta mantém o acesso das demais; remover a
+última desinstala o componente.
+
+### Release do macOS
+
+O workflow [`release-macos.yml`](.github/workflows/release-macos.yml) roda com
+uma tag `v*` empurrada, desde que ela aponte para um commit alcançável da
+`main`, ou por `workflow_dispatch` com a tag informada. Ele confere a
+proveniência da tag e os insumos, constrói a UI e os binários, importa os
+certificados, assina o runtime, prepara o payload, assina e embute o
+componente, notariza e grampeia o app, gera e assina o
+`VPN-Tray-<tag>.dmg`, notariza e grampeia o disco, avalia com `spctl` e
+`stapler` e anexa o `.dmg` a um release draft.
+
+Não publique o draft enquanto o job estiver enviando o artefato: publique
+somente depois que o job terminar verde.
+
+Os insumos ficam no repositório, sem valores neste arquivo: secrets
+`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_API_KEY_P8_BASE64`, `APPLE_API_KEY`, `APPLE_API_ISSUER`,
+`APPLE_INSTALLER_CERTIFICATE`, `APPLE_INSTALLER_CERTIFICATE_PASSWORD`; e
+variables `APPLE_TEAM_ID`, `APPLE_INSTALLER_CERT_SHA256`. Configure com
+`gh secret set NOME < arquivo` e `gh variable set NOME --body "…"`. O `.p12`
+é exportado com `openssl pkcs12 -export -legacy`, incluindo certificado,
+chave e o intermediário Developer ID G2.
+
+Recomendação para o dono do repositório (o workflow não usa environment
+hoje): proteger as tags `v*` com uma ruleset e guardar os secrets da Apple em
+um environment do GitHub com reviewer obrigatório restrito a tags.
+
+Sem os certificados, qualquer Mac confere o disco entregue:
+
+```bash
+xcrun stapler validate "VPN-Tray-<tag>.dmg"
+spctl --assess --type install --verbose=4 "VPN-Tray-<tag>.dmg"
+```
 
 Os botões de instalar/remover abrem uma confirmação bilíngue. A instalação
 preparada valida o pacote incluído, aguarda o controlador anterior encerrar e
@@ -419,10 +469,13 @@ após spawn mantêm o driver e seus recibos. Se houve permissão antes de descob
 a interface, o cleanup compara interfaces/rotas com a observação anterior:
 recursos novos sem atribuição segura mantêm pendência, sem remoção por palpite.
 
-O executável `vpnt-helper` aceita somente `runtime` ou `admin`, exige UID real e
-efetivo root e um socketpair anônimo herdado em FD 0. O UID do peer vem do kernel;
-SUDO_UID e campos de UID do IPC não selecionam o storage. Somente usuários com
-storage root já preparado podem entrar. O modo runtime chama o controlador SSL
+O executável `vpnt-helper` aceita somente `runtime`, `admin` ou `enroll`,
+exige UID real e efetivo root e um socketpair anônimo herdado em FD 0. O UID do
+peer vem do kernel; SUDO_UID e campos de UID do IPC não selecionam o storage.
+Em `runtime` e `admin`, somente uma conta já autorizada no recibo entra; em
+`enroll`, a regra `%admin` do sudo exige senha, e a conta autorizada é a do
+UID autenticado pelo sudo, que precisa coincidir com a do peer. O modo runtime
+chama o controlador SSL
 e, quando o domínio nativo é admitido, IPsec, sob o lock global; admin lê um documento e EOF antes de salvar/remover perfil.
 A administração disputa uma reserva persistente por perfil, sem tomar o lock
 de rede: um perfil em uso é recusado e os demais podem ser editados. O controlador
@@ -432,10 +485,9 @@ inativos sem interromper os ativos; a Factory anuncia IPsec somente quando
 o domínio nativo verificado está disponível. Leitura e escrita rodam fora do controlador, com filas e
 prazos limitados; EOF/sinais encerram admissões e aguardam cleanup. Há testes de
 socket, arquivos/flock reais de fixture e controlador com rede simulada.
-O binário faz parte do payload que pode ser incluído no .app; não está instalado.
-Installer/sudoers e
-comportamento após elevação continuam pendentes; o modo runtime deve ser a
-única autorização sem senha da futura regra restrita.
+O binário faz parte do payload que pode ser incluído no .app. A regra por
+conta autoriza `runtime` sem senha e `admin`/`remove` com senha; a instalação
+real e a prova privilegiada desses caminhos continuam pendentes.
 
 O broker exige snapshot inicial compatível antes de consultar os indicadores
 de segredos; lê credenciais somente ao conectar/reconectar por ação explícita.

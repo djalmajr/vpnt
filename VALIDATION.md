@@ -94,6 +94,44 @@ estrutural passou. O CI9 concluiu os três grupos com sucesso no head `f7f5314`;
 o CI8 histórico parou na pré-checagem do namespace IPsec, conforme registrado abaixo.
 O CI7 usava a distribuição serial anterior e foi supersedido pelo envio do CI8.
 
+## Distribuição macOS: componente sem UID, notarização e release
+
+```bash
+python3 scripts/macos/tests/test_release_workflow.py
+python3 scripts/macos/tests/test_notarization.py
+python3 scripts/macos/tests/test_build_dmg.py
+python3 scripts/macos/check-*.py
+```
+
+[PASS, gates estáticos] Nesta fatia, as três suítes Python passaram: 12 testes
+do workflow, 23 da notarização e 11 do disco. A do workflow confere o gatilho e
+checkout da tag `v*`, a origem da tag contra `origin/main`, os pins de ação e as
+permissões, o escopo dos secrets, a pré-checagem de todos os insumos, a ordem
+assinar → notarizar → validar → enviar, os caminhos do material de assinatura, a
+limpeza incondicional, o release somente draft e a reconferência do draft após
+o upload; também valida a sintaxe bash de cada passo. A da notarização exige as
+credenciais somente do ambiente, um `.p8` regular e um artefato assinado pela
+equipe, e cobre app zipado com `ditto` e disco enviado direto, submissão,
+`stapler`, avaliação do Gatekeeper, prazos, modo dry-run e
+redação de segredos em todo erro. A do disco cobre o staging, a assinatura e
+verificação, a recusa antes do staging (inclusive de app sem grampo), a limpeza
+em cada falha e o nome do volume.
+
+[NOT RUN, campanhas de mutação] As campanhas continuam sob
+`python3 scripts/macos/check-*.py`, uma por campanha, como no job
+`macos-oracles`; esta fatia de documentação não as reexecutou.
+
+[NOT RUN, identidade real] A prova com identidade Developer ID real, hardened
+runtime, serviço de notarização e grampo do ticket não existe neste ambiente
+(sem certificados, rede ou `sudo`).
+
+[NOT RUN, execução com tag] Nenhuma execução do workflow com tag produziu um
+`.dmg` grampeado; só os gates estáticos do workflow rodaram.
+
+[NOT RUN, E2E em Mac limpo] A prova de duas contas (autorizar A, B recusada,
+autorizar B, atualizar, remover A mantendo B, remover B limpando o componente),
+com VPN real e Gatekeeper offline, continua pendente.
+
 ## Linux: helper de rede, OVPN e pacote do Arch
 
 ### Gates
