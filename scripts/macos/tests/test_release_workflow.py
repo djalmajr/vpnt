@@ -214,7 +214,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             r"""  printf 'Checked-out commit does not match the release tag.\n' >&2""",
             "  exit 1",
             "fi",
-            'if ! git merge-base --is-ancestor "$tag_commit" origin/main; then',
+            'if ! git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main; then',
             r"""  printf 'Release tag must point to a commit reachable from origin/main.\n' >&2""",
             "  exit 1",
             "fi",
