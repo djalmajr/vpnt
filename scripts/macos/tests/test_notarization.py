@@ -194,6 +194,29 @@ class Notarization(unittest.TestCase):
         self.assertEqual(tools.calls('xcrun')[0][3], str(self.dmg))
         self.assertEqual(tools.calls('spctl')[0][1:4], ('--assess', '--type', 'install'))
 
+    def test_dmg_signature_check_passes_the_requirement_as_a_literal(self):
+        # codesign reads a bare -R<text> as a file path; the literal must arrive as -R=<spec>.
+        tools, _ = self.notarize(artifact=self.dmg)
+        verify = tools.calls('codesign')[0]
+        expected = '-R=' + notarize.app_component.distribution_requirement(TEAM)
+        self.assertEqual([token for token in verify if token.startswith('-R')], [expected])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'needs the real codesign')
+    def test_real_codesign_reads_the_dmg_requirement_as_a_literal(self):
+        # An ad-hoc signature never satisfies the Developer ID requirement, but the
+        # requirement must be parsed as text, not opened as a missing file.
+        artifact = self.root / 'ad-hoc.dmg'
+        artifact.write_bytes(b'fixture image')
+        signed = subprocess.run(['/usr/bin/codesign', '--sign', '-', str(artifact)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        checked = subprocess.run(notarize.app_component.verify_distribution_arguments(artifact, TEAM),
+                                 capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(checked.returncode, 0)
+        self.assertNotIn('No such file or directory', checked.stderr)
+        self.assertNotIn('invalid requirement specification', checked.stderr)
+        self.assertIn('failed to satisfy specified code requirement', checked.stderr)
+
     def test_rejected_submission_fetches_and_prints_the_log_then_fails(self):
         tools = FakeTools(status='Invalid')
         printed = io.StringIO()

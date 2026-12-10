@@ -89,8 +89,7 @@ def sign(output, identity, team):
     signed = run(['/usr/bin/codesign', '--sign', identity, '--timestamp', str(output)])
     if signed.returncode != 0:
         raise RuntimeError('Signing the disk image failed')
-    verified = run(['/usr/bin/codesign', '--verify', '--strict',
-                    '-R' + app_component.distribution_requirement(team), str(output)])
+    verified = run(app_component.verify_distribution_arguments(output, team))
     if verified.returncode != 0:
         raise RuntimeError('The signed disk image failed strict verification')
 

@@ -102,12 +102,15 @@ def verify_arguments(bundle, team):
 
 
 def verify_distribution_arguments(artifact, team):
-    """Verify a signed .app seal or a signed .dmg against the same team requirement."""
+    """Verify a signed .app seal or a signed .dmg against the same team requirement.
+
+    codesign reads a bare -R<text> as a file path, so the literal goes as -R=<spec>.
+    """
     artifact = Path(artifact)
     if artifact.suffix == '.app':
         return verify_arguments(artifact, team)
     return ['/usr/bin/codesign', '--verify', '--strict',
-            '-R' + distribution_requirement(team), str(artifact)]
+            '-R=' + distribution_requirement(team), str(artifact)]
 
 
 def finalize_signed(bundle, config):

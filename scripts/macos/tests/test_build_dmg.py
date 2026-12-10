@@ -106,7 +106,10 @@ class Build(unittest.TestCase):
         verify = tools.calls('codesign')[2]
         self.assertIn('--verify', verify)
         self.assertIn('--strict', verify)
-        self.assertIn('-R' + build_dmg.app_component.distribution_requirement(TEAM), verify)
+        # codesign reads a bare -R<text> as a path; the literal must arrive as -R=<spec>.
+        self.assertIn('-R=' + build_dmg.app_component.distribution_requirement(TEAM), verify)
+        self.assertEqual([token for token in verify if token.startswith('-R')],
+                         ['-R=' + build_dmg.app_component.distribution_requirement(TEAM)])
 
     def test_volume_name_is_used_and_defaults_to_vpn_tray(self):
         tools, _ = self.build(volume_name='Fixture Volume')
