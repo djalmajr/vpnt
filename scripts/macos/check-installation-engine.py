@@ -72,6 +72,28 @@ def mutations():
     recover = '        Journal::recover(&self.tree)?;\n'
     recovery_order = gate + lookup + recover
     lifecycle = prefix + 'lifecycle::'
+    prune_recovery = lifecycle + 'recover_rejects_pruning_uid_'
+    invalid_pruning_tests = [prune_recovery + suffix for suffix in (
+        'without_policy_entry', 'with_policy_after_image', 'without_policy_before_image',
+    )]
+    prune_guard = '''        for uid in &doc.pruned_users {
+            if !doc.entries.iter().any(|entry| {
+                entry.key == format!("policy/{uid}")
+                    && entry.before.is_some()
+                    && entry.after.is_none()
+            }) {
+                return Err(Error::RecoveryRequired);
+            }
+        }
+'''
+    prune_conditions = '                    && entry.before.is_some()\n                    && entry.after.is_none()'
+    all_policy_removals = '''            for uid in journal.entries.iter().filter_map(|entry| {
+                if entry.before.is_some() && entry.after.is_none() {
+                    entry.key.strip_prefix("policy/")?.parse::<u32>().ok()
+                } else {
+                    None
+                }
+            }) {'''
     cases = [
         ('activation-lock-released-early', base + '.rs', lambda s: operation(s, 'activate', admission, admission + '\n        drop(_guard);'), crashes),
         ('activation-lock-skipped', base + '.rs', lambda s: operation(s, 'activate', admission, 'let _guard = ();'), active),
@@ -132,6 +154,14 @@ def mutations():
         ('committed-state-rolled-back', base + '/journal/settlement.rs', lambda s: replace(s, 'b"after\\n" => Ok(Some(true)),', 'b"after\\n" => Ok(None),'), journal + 'durable_commit_is_finalized_and_an_inconsistent_commit_marker_is_preserved'),
         ('committed-state-unverified', base + '/journal/settlement.rs', lambda s: replace(replace(s, 'journal.verify(tree, after)?;', 'let _ = after;'), 'self.verify(tree, after)?;', 'let _ = after;'), journal + 'durable_commit_is_finalized_and_an_inconsistent_commit_marker_is_preserved'),
         ('unknown-garbage-collected', base + '/journal/settlement.rs', lambda s: replace(s, 'return Err(Error::RecoveryRequired);\n            }\n            fs::remove_dir(&root)', 'fs::remove_dir_all(&root).map_err(|_| Error::RecoveryRequired)?;\n                return Ok(());\n            }\n            fs::remove_dir(&root)'), journal + 'interrupted_collection_accepts_only_recorded_terminal_contents'),
+        ('prune-list-collects-unrelated', base + '/journal/settlement.rs', lambda s: replace(s, '            for &uid in &journal.pruned_users {', all_policy_removals), lifecycle + 'recover_finishes_data_cleanup_after_the_prune_commit_marker'),
+        ('prune-list-key-unchecked', base + '/journal.rs', lambda s: replace(s, 'entry.key == format!("policy/{uid}")', 'entry.key.starts_with("policy/")'), invalid_pruning_tests[0]),
+        ('prune-list-after-image-accepted', base + '/journal.rs', lambda s: replace(s, prune_conditions, '                    && entry.before.is_some()'), invalid_pruning_tests[1]),
+        ('prune-list-before-image-unchecked', base + '/journal.rs', lambda s: replace(s, prune_conditions, '                    && entry.after.is_none()'), invalid_pruning_tests[2]),
+        ('pruned-uid-in-receipt-collected', base + '/journal/settlement.rs', lambda s: replace(s, '.any(|uid| receipt.users.contains_key(uid))', '.any(|_| false)'), lifecycle + 'committed_collection_keeps_data_while_the_receipt_still_lists_the_uid'),
+        ('pruned-collection-unverified', base + '/journal/settlement.rs', lambda s: replace(s, '            journal.verify(tree, true)?;\n', ''), lifecycle + 'committed_collection_rechecks_live_images_before_deleting_data'),
+        ('journal-directory-not-private', base + '/journal.rs', lambda s: replace(s, 'payload::files::directory(&root, tree.owner, true)', 'payload::files::directory(&root, tree.owner, false)'), lifecycle + 'recovery_refuses_a_pruning_journal_directory_that_is_not_private'),
+        ('retired-directory-not-private', base + '/journal/settlement.rs', lambda s: replace(s, 'payload::files::directory(&root, tree.owner, true)', 'payload::files::directory(&root, tree.owner, false)'), lifecycle + 'collection_refuses_a_retired_marker_directory_that_is_not_private'),
         ('ipc-unknown-fields-accepted', 'src/install/protocol.rs', lambda s: replace(s, '#[serde(deny_unknown_fields)]\n', ''), channel),
         ('deleted-account-admitted', base + '/access.rs', lambda s: replace(s, '    if !tree.account_exists(uid)? {\n        return Err(Error::PermissionDenied);\n    }', '    let _ = tree.account_exists(uid)?;'), lifecycle + 'deleted_account_is_refused_by_admission'),
         ('deleted-account-not-pruned', base + '.rs', lambda s: replace(s, 'pruned.insert(uid);', 'pruned.remove(&uid);'), lifecycle + 'lifecycle_operations_prune_deleted_accounts'),
@@ -140,9 +170,21 @@ def mutations():
         ('unregistered-user-admitted', base + '/access.rs', lambda s: replace(s, '|| !receipt.users.contains_key(&uid)', '|| false'), inventory),
         ('enroll-sudo-identity-not-compared', base + '/access/channel.rs', lambda s: replace(s, 'if sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {', 'if cfg!(test) || sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {'), prefix + 'channel::enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer'),
     ]
-    return [(label, file, mutate, ['--lib', test], test) for label, file, mutate, test in cases] + [
-        ('root-admission-skipped', base + '.rs', lambda s: replace(s, 'libc::getuid() != 0 || libc::geteuid() != 0', 'false'), ['--test', 'install_preparation', 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'], 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'),
+    return [(label, file, mutate, ['--lib', test], [test]) for label, file, mutate, test in cases] + [
+        ('prune-list-unvalidated', base + '/journal.rs', lambda s: replace(s, prune_guard, ''), ['--lib', prune_recovery], invalid_pruning_tests),
+        ('root-admission-skipped', base + '.rs', lambda s: replace(s, 'libc::getuid() != 0 || libc::geteuid() != 0', 'false'), ['--test', 'install_preparation', 'read_only_preparation_has_no_environment_or_argument_switch_to_activation'], ['read_only_preparation_has_no_environment_or_argument_switch_to_activation']),
     ]
+
+
+def run_mutation(copy, label, selector, expected):
+    result = run(copy, label, selector, expected[0])
+    if len(expected) > 1:
+        log = (REPORTS / (label + '.log')).read_bytes()
+        for test in expected[1:]:
+            if f'test {test} ... FAILED'.encode() not in log:
+                raise RuntimeError(f'{label}: expected failed test {test}')
+        result['assertions'] = expected
+    return result
 
 
 def main():
@@ -180,7 +222,7 @@ def main():
                 original = source.read_text()
                 try:
                     source.write_text(mutate(original))
-                    receipt[label] = run(copy, label, selector, expected)
+                    receipt[label] = run_mutation(copy, label, selector, expected)
                 finally: source.write_text(original)
             for label, selector in baselines: receipt['restored-' + label] = run(copy, 'restored-' + label, selector)
     finally:

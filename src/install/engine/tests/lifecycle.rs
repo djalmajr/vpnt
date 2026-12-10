@@ -291,9 +291,232 @@ fn interrupted_prune_preparation_preserves_the_previous_images_and_data() {
 }
 
 #[test]
+fn recover_rejects_pruning_uid_without_policy_entry() {
+    assert_recovery_rejects_pruning_list(InvalidPruning::NoPolicyEntry);
+}
+
+#[test]
+fn recover_rejects_pruning_uid_with_policy_after_image() {
+    assert_recovery_rejects_pruning_list(InvalidPruning::PolicyAfterImage);
+}
+
+#[test]
+fn recover_rejects_pruning_uid_without_policy_before_image() {
+    assert_recovery_rejects_pruning_list(InvalidPruning::NoPolicyBeforeImage);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InvalidPruning {
+    /// The journal removes another user's policy, never `policy/601`.
+    NoPolicyEntry,
+    /// `policy/601` is recorded but keeps an after image.
+    PolicyAfterImage,
+    /// `policy/601` is recorded as removed but had no before image.
+    NoPolicyBeforeImage,
+}
+
+/// A journal that lists uid 601 for pruning without a matching removal of
+/// `policy/601` is refused on recovery, both before and after its commit
+/// marker, and leaves every file (user data and journal) untouched.
+fn assert_recovery_rejects_pruning_list(case: InvalidPruning) {
+    for committed in [true, false] {
+        let f = fixture();
+        let tree = &f.executor.tree;
+        let _guard = tree.bootstrap().unwrap();
+        let old = Receipt::load(tree).unwrap().unwrap();
+        let receipt = plan::Plan::remove(tree, &old, 601, BTreeSet::new())
+            .unwrap()
+            .wanted
+            .remove("receipt")
+            .unwrap();
+        let mut wanted = BTreeMap::from([("receipt".to_string(), receipt)]);
+        match case {
+            InvalidPruning::NoPolicyEntry => {
+                wanted.insert("policy/602".into(), None);
+            }
+            InvalidPruning::PolicyAfterImage => {
+                let current = image::snapshot(tree, "policy/601").unwrap();
+                assert!(current.is_some());
+                wanted.insert("policy/601".into(), current);
+            }
+            InvalidPruning::NoPolicyBeforeImage => {
+                fs::remove_file(f.policy(601)).unwrap();
+                wanted.insert("policy/601".into(), None);
+            }
+        }
+        let before: BTreeMap<_, _> = wanted
+            .keys()
+            .map(|key| {
+                let stamp = image::snapshot(tree, key).unwrap().map(|image| image.stamp);
+                (key.clone(), stamp)
+            })
+            .collect();
+        let journal = Journal::prepare(tree, &wanted, &before, BTreeSet::from([601])).unwrap();
+        if committed {
+            for (key, image) in &wanted {
+                if !image::same(image.as_ref(), before[key].as_ref()) {
+                    image::set(tree, key, before[key].as_ref(), image.as_ref()).unwrap();
+                }
+            }
+            image::atomic(
+                tree,
+                &journal.root.join("settled"),
+                &Image::new(b"after\n".to_vec(), 0o600),
+            )
+            .unwrap();
+        }
+        let pending = files(&f.root);
+        let result = Journal::recover(tree);
+        assert_eq!(
+            fs::read(user_dir(&f, 601).join("profiles.json")).ok(),
+            Some(b"601".to_vec()),
+            "{case:?} committed={committed}: recovery deleted the user's data"
+        );
+        assert_eq!(
+            result,
+            Err(Error::RecoveryRequired),
+            "{case:?} committed={committed}"
+        );
+        assert_eq!(
+            files(&f.root),
+            pending,
+            "{case:?} committed={committed}: recovery changed data or journal"
+        );
+        assert!(Journal::pending(tree).unwrap());
+        assert!(journal.root.join("manifest.json").is_file());
+    }
+}
+
+/// Prepare the valid pruning of uid 601 and apply its after images.
+fn committed_pruning(f: &Fixture) -> Journal {
+    let tree = &f.executor.tree;
+    let old = Receipt::load(tree).unwrap().unwrap();
+    let plan = plan::Plan::remove(tree, &old, 603, BTreeSet::from([601])).unwrap();
+    let journal = Journal::prepare(tree, &plan.wanted, &plan.before, plan.pruned_users).unwrap();
+    journal.suspend(tree).unwrap();
+    for (key, image) in &plan.wanted {
+        let expected = if key.starts_with("policy/") {
+            None
+        } else {
+            plan.before[key].as_ref()
+        };
+        image::set(tree, key, expected, image.as_ref()).unwrap();
+    }
+    image::atomic(
+        tree,
+        &journal.root.join("settled"),
+        &Image::new(b"after\n".to_vec(), 0o600),
+    )
+    .unwrap();
+    journal
+}
+
+fn assert_data_kept(f: &Fixture) {
+    for uid in [601, 602] {
+        assert_eq!(
+            fs::read(user_dir(f, uid).join("profiles.json")).ok(),
+            Some(uid.to_string().into_bytes()),
+            "recovery deleted the data of user {uid}"
+        );
+    }
+}
+
+#[test]
+fn committed_collection_keeps_data_while_the_receipt_still_lists_the_uid() {
+    let f = fixture();
+    let tree = &f.executor.tree;
+    let _guard = tree.bootstrap().unwrap();
+    let wanted = BTreeMap::from([("policy/601".to_string(), None)]);
+    let before = BTreeMap::from([(
+        "policy/601".to_string(),
+        image::snapshot(tree, "policy/601")
+            .unwrap()
+            .map(|image| image.stamp),
+    )]);
+    let journal = Journal::prepare(tree, &wanted, &before, BTreeSet::from([601])).unwrap();
+    image::set(tree, "policy/601", before["policy/601"].as_ref(), None).unwrap();
+    image::atomic(
+        tree,
+        &journal.root.join("settled"),
+        &Image::new(b"after\n".to_vec(), 0o600),
+    )
+    .unwrap();
+    // The commit is settled, but collection refuses: the receipt keeps 601.
+    assert_eq!(Journal::recover(tree), Ok(()));
+    assert_data_kept(&f);
+    let retired = tree.state.join(".installation-completed");
+    assert!(retired.join("manifest.json").is_file());
+    let pending = files(&f.root);
+    assert_eq!(Journal::recover(tree), Err(Error::RecoveryRequired));
+    assert_eq!(files(&f.root), pending);
+    assert_data_kept(&f);
+}
+
+#[test]
+fn committed_collection_rechecks_live_images_before_deleting_data() {
+    let f = fixture();
+    let tree = &f.executor.tree;
+    let _guard = tree.bootstrap().unwrap();
+    let policy = image::snapshot(tree, "policy/601").unwrap().unwrap();
+    let journal = committed_pruning(&f);
+    let retired = tree.state.join(".installation-completed");
+    fs::rename(&journal.root, &retired).unwrap();
+    // A policy for 601 reappears after the commit was retired.
+    image::set(tree, "policy/601", None, Some(&policy)).unwrap();
+    let pending = files(&f.root);
+    let result = Journal::recover(tree);
+    assert_data_kept(&f);
+    assert_eq!(result, Err(Error::RecoveryRequired));
+    assert_eq!(files(&f.root), pending);
+    assert!(retired.join("manifest.json").is_file());
+}
+
+#[test]
+fn recovery_refuses_a_pruning_journal_directory_that_is_not_private() {
+    let f = fixture();
+    let tree = &f.executor.tree;
+    let _guard = tree.bootstrap().unwrap();
+    let journal = committed_pruning(&f);
+    fs::set_permissions(&journal.root, fs::Permissions::from_mode(0o750)).unwrap();
+    let pending = files(&f.root);
+    let result = Journal::recover(tree);
+    assert_data_kept(&f);
+    assert_eq!(result, Err(Error::RecoveryRequired));
+    assert_eq!(files(&f.root), pending);
+    assert_eq!(
+        fs::metadata(&journal.root).unwrap().permissions().mode() & 0o7777,
+        0o750
+    );
+}
+
+#[test]
+fn collection_refuses_a_retired_marker_directory_that_is_not_private() {
+    let f = fixture();
+    let tree = &f.executor.tree;
+    let _guard = tree.bootstrap().unwrap();
+    let retired = tree.state.join(".installation-completed");
+    tree.directory(&retired, 0o700).unwrap();
+    image::atomic(
+        tree,
+        &retired.join("settled"),
+        &Image::new(b"after\n".to_vec(), 0o600),
+    )
+    .unwrap();
+    fs::set_permissions(&retired, fs::Permissions::from_mode(0o750)).unwrap();
+    let pending = files(&f.root);
+    assert_eq!(Journal::recover(tree), Err(Error::RecoveryRequired));
+    assert_eq!(files(&f.root), pending);
+    assert!(retired.join("settled").is_file());
+}
+
+#[test]
 fn recover_finishes_data_cleanup_after_the_prune_commit_marker() {
     let f = fixture();
     let tree = &f.executor.tree;
+    f.seed_users(&[603]);
+    tree.user(603).unwrap();
+    let unlisted_profiles = user_dir(&f, 603).join("profiles.json");
+    fs::write(&unlisted_profiles, b"603").unwrap();
     let _guard = tree.bootstrap().unwrap();
     let old = Receipt::load(tree).unwrap().unwrap();
     let plan = plan::Plan::remove(tree, &old, 603, BTreeSet::from([601])).unwrap();
@@ -316,8 +539,12 @@ fn recover_finishes_data_cleanup_after_the_prune_commit_marker() {
     assert!(user_dir(&f, 601).exists());
     Journal::recover(tree).unwrap();
     assert_pruned(&f, &[602]);
+    assert!(!f.policy(603).exists());
+    assert_eq!(fs::read(&unlisted_profiles).unwrap(), b"603");
+    assert!(!tree.state.join(".installation-completed").exists());
     Journal::recover(tree).unwrap();
     assert_pruned(&f, &[602]);
+    assert_eq!(fs::read(unlisted_profiles).unwrap(), b"603");
 }
 
 #[test]
