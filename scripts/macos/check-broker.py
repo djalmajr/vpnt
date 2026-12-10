@@ -114,6 +114,8 @@ def main():
     pacing="broker::tests::recovery::runtime_recovery_revalidates_every_snapshot_and_backs_off_on_unavailable_launchers"
     enrollment="broker::component::tests"
     tunnel_gate="enrollment blocks tunnel start and profile editing on the real panel fixture"
+    component_preferences="native preferences wait for enroll_helper (success=true)"
+    enrollment_ui=r"enrollment blocks tunnel start and profile editing on the real panel fixture|native preferences wait for"
     dom_tests="src/profileOrigin.test.tsx"
     mutations=[
         ("enroll-probe-ignored",worker,lambda s:replace(s,"Some(_) => Err(Error::EnrollmentRequired),","Some(_) => Ok(()),"),"helper::client::tests::enrollment_probe_uses_fixed_args_and_gates_runtime_on_exit_status",False),
@@ -145,11 +147,16 @@ def main():
     ui_mutations=[
         ("old-poll-restores-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision) return false;","if (!live()) return false;"),poll),
         ("old-poll-restores-error",ui,lambda s:replace(s,'if (live() && started === revision) fail("backend_unavailable");','if (live()) fail("backend_unavailable");'),poll),
-        ("old-action-overwrites-or-navigates",ui,lambda s:replace(s,"      if (started !== revision) return { ok: false, superseded: true };\n",""),action),
+        ("old-action-overwrites-or-navigates",ui,lambda s:replace(s,"      const snapshot = await invoke(command);\n      if (!current()) return { ok: false, superseded: true };\n","      const snapshot = await invoke(command);\n"),action),
         ("old-action-restores-error",ui,lambda s:replace(s,"if (!superseded) fail(code);","fail(code);"),action),
         ("polling-overlaps-actions",ui,lambda s:replace(s,"      if (running) return false;\n",""),"polling pauses for all pending actions and resumes after both success and failure"),
         ("disposed-poll-publishes-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision) return false;","if (started !== revision) return false;"),"disposed polling cannot affect the active page"),
         ("disposed-poll-publishes-error",ui,lambda s:replace(s,'if (live() && started === revision) fail("backend_unavailable");','if (started === revision) fail("backend_unavailable");'),"disposed polling cannot affect the active page"),
+        ("component-result-superseded",ui,lambda s:replace(s,"? started === componentRevision","? started === revision"),"component results survive unrelated preference commands"),
+    ]
+    enrollment_ui_mutations=[
+        ("enroll-tunnel-start-allowed","ui/src/App.tsx",lambda s:replace(s,"enrollmentBlocked={!!enrollment}","enrollmentBlocked={false}"),tunnel_gate,tunnel_gate),
+        ("component-busy-preference-allowed","ui/src/screens/Preferences.tsx",lambda s:replace(s,"settings.preferencesPending || nativePreferencesBusy","settings.preferencesPending"),component_preferences,r"native preferences wait for enroll_helper \(success=true\)"),
     ]
     source = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for base in ["src", "tests", "ui/src"] for p in sorted((ROOT / base).rglob("*")) if p.is_file()}
     for name in ["ui/package.json", "ui/bun.lock", "scripts/macos/check-broker.py"]:
@@ -183,16 +190,14 @@ def main():
                     path.write_text(mutate(original));receipt[label]=run_ui(copy,label,expected)
                 finally:path.write_text(original)
             receipt["restored-ui"]=run_ui(copy,"restored-ui")
-            receipt["baseline-enrollment-ui"]=run_ui(copy,"baseline-enrollment-ui",test_file=dom_tests,test_name=tunnel_gate)
-            panel=copy/"ui/src/App.tsx"
-            original=panel.read_text()
-            label="enroll-tunnel-start-allowed"
-            try:
-                panel.write_text(replace(original,"enrollmentBlocked={!!enrollment}","enrollmentBlocked={false}"))
-                receipt[label]=run_ui(copy,label,tunnel_gate,dom_tests,tunnel_gate)
-            finally: panel.write_text(original)
-            receipt["restored-enrollment-ui"]=run_ui(copy,"restored-enrollment-ui",test_file=dom_tests,test_name=tunnel_gate)
+            receipt["baseline-enrollment-ui"]=run_ui(copy,"baseline-enrollment-ui",test_file=dom_tests,test_name=enrollment_ui)
+            for label,file,mutate,expected,test_name in enrollment_ui_mutations:
+                path=copy/file;original=path.read_text()
+                try:
+                    path.write_text(mutate(original));receipt[label]=run_ui(copy,label,expected,dom_tests,test_name)
+                finally:path.write_text(original)
+            receipt["restored-enrollment-ui"]=run_ui(copy,"restored-enrollment-ui",test_file=dom_tests,test_name=enrollment_ui)
     finally:(REPORTS/"receipt.json").write_text(json.dumps(receipt,indent=2)+"\n")
-    print(f"Killed {len(mutations)} broker and {len(ui_mutations) + 1} UI mutations; {len(baselines) * 2 + 4} baselines/restorations passed; copy removed")
+    print(f"Killed {len(mutations)} broker and {len(ui_mutations) + len(enrollment_ui_mutations)} UI mutations; {len(baselines) * 2 + 4} baselines/restorations passed; copy removed")
 
 if __name__=="__main__":main()

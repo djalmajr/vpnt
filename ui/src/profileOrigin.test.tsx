@@ -244,11 +244,21 @@ async function mountComponentScenario(
       command: Command;
     };
     commands.push(request.command);
+    if (request.command.type === "set_preferences") {
+      if (pendingInstall)
+        return new Response(
+          JSON.stringify({ id: request.id, error: "component_busy" }),
+          { status: 200 },
+        );
+      snapshot = { ...snapshot, preferences: request.command.preferences };
+    }
     if (
       request.command.type === "install_helper" ||
-      request.command.type === "enroll_helper"
+      request.command.type === "enroll_helper" ||
+      request.command.type === "remove_helper"
     ) {
       const enrollmentRequest = request.command.type === "enroll_helper";
+      const removing = request.command.type === "remove_helper";
       if (componentError)
         return new Response(
           JSON.stringify({ id: request.id, error: componentError }),
@@ -263,7 +273,7 @@ async function mountComponentScenario(
           if (success) {
             snapshot = {
               ...snapshot,
-              helper: "installed",
+              helper: removing ? "missing" : "installed",
               componentOperation: undefined,
               enrollment: undefined,
             };
@@ -1558,3 +1568,109 @@ test("one install request publishes the enrollment phase before fresh confirmati
   expect(heading()).toBe(t("en-US", "vpns"));
   expect(document.body.textContent).not.toContain(t("en-US", "enrollBanner"));
 });
+
+for (const [operation, success] of [
+  ["enroll_helper", true],
+  ["enroll_helper", false],
+  ["install_helper", true],
+  ["remove_helper", true],
+] as const) {
+  test(`native preferences wait for ${operation} (success=${success})`, async () => {
+    const locale = "en-US";
+    const enrolling = operation === "enroll_helper";
+    const removing = operation === "remove_helper";
+    await mountComponentScenario({
+      ...componentSnapshot(removing ? "installed" : "missing"),
+      enrollment: enrolling ? "required" : undefined,
+    });
+    await click(byLabel(t(locale, "preferences")));
+    if (removing) {
+      await click(byLabel(t(locale, "remove")));
+      const confirmation = dialog(locale, "componentRemoveTitle");
+      if (!confirmation) throw new Error("Removal dialog missing");
+      await click(byText(t(locale, "remove"), confirmation));
+    } else {
+      await click(byText(t(locale, enrolling ? "enroll" : "install")));
+    }
+    expect(actions()).toEqual([{ type: operation }]);
+
+    const select = (key: MessageKey) => {
+      const control = document.querySelector<HTMLSelectElement>(
+        `select[aria-label="${t(locale, key)}"]`,
+      );
+      if (!control) throw new Error(`Missing select: ${key}`);
+      return control;
+    };
+    const native = [
+      byLabel(t(locale, "startAtLogin")),
+      select("testEvery"),
+      byLabel(t(locale, "notifyStale")),
+      byLabel(t(locale, "autoReconnect")),
+    ];
+    for (const control of native) {
+      expect(control.disabled).toBe(true);
+      expect(control.getAttribute("aria-busy")).toBe("true");
+      await click(control);
+    }
+    expect(actions()).toEqual([{ type: operation }]);
+    expect(select("language").disabled).toBe(false);
+    expect(select("theme").disabled).toBe(false);
+    if (!removing) {
+      await act(async () => {
+        select("theme").value = "dark";
+        select("theme").dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(document.documentElement.classList.contains("dark")).toBe(true);
+    }
+
+    const pollsBefore = commands.filter(
+      ({ type }) => type === "get_snapshot",
+    ).length;
+    snapshot = {
+      ...snapshot,
+      componentOperation: removing
+        ? "removing"
+        : enrolling
+          ? "enrolling"
+          : "installing",
+      enrollment: enrolling ? "pending" : undefined,
+    };
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 550)));
+    expect(
+      commands.filter(({ type }) => type === "get_snapshot").length,
+    ).toBeGreaterThan(pollsBefore);
+    expect(actions()).toEqual([{ type: operation }]);
+
+    await act(async () => pendingInstall?.(success));
+    if (success && !removing) {
+      expect(heading()).toBe(t(locale, "vpns"));
+      await click(byLabel(t(locale, "preferences")));
+    } else if (removing) {
+      expect(dialog(locale, "componentRemoveTitle")).toBeNull();
+      expect(byText(t(locale, "install")).disabled).toBe(false);
+    } else {
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+        t(locale, "enrollFailed"),
+      );
+      // A refusal returns no snapshot; let the next poll reconcile the retry.
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 550)));
+      expect(byText(t(locale, "tryAgain")).disabled).toBe(false);
+    }
+    const startup = byLabel(t(locale, "startAtLogin"));
+    expect(startup.disabled).toBe(false);
+    await click(startup);
+    expect(actions()).toEqual([
+      { type: operation },
+      {
+        type: "set_preferences",
+        preferences: {
+          ...defaultPreferences,
+          startup: !defaultPreferences.startup,
+        },
+      },
+    ]);
+    expect(startup.getAttribute("aria-checked")).toBe(
+      String(!defaultPreferences.startup),
+    );
+  });
+}

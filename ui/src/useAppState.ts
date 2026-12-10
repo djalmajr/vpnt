@@ -89,6 +89,7 @@ export function useAppState() {
   const [route, navigate] = useState<Route>({ page: "panel" });
   const [error, setError] = useState<MessageKey>();
   const [componentAction, setComponentAction] = useState<"remove">();
+  const [componentPending, setComponentPending] = useState(false);
   const [installAttempt, setInstallAttempt] = useState<InstallAttempt>();
   const [installFailure, setInstallFailure] = useState<InstallSource>();
   const installLock = useRef(false);
@@ -139,38 +140,43 @@ export function useAppState() {
   }, []);
   const flow = useMemo(
     () =>
-      commandFlow(invoke, receive, (code) => {
-        const keys: Record<string, MessageKey> = {
-          not_implemented: "notImplemented",
-          invalid_name: "invalidName",
-          invalid_gateway: "invalidGateway",
-          invalid_network: "invalidNetwork",
-          invalid_probe: "invalidProbe",
-          ovpnTooLarge: "ovpnTooLarge",
-          backend_unavailable: "backendUnavailable",
-          admin_busy: "adminBusy",
-          profile_busy: "profileBusy",
-          preferences_unavailable: "preferencesUnavailable",
-          startup_requires_approval: "startupRequiresApproval",
-          startup_unavailable: "startupUnavailable",
-          admin_expired: "adminExpired",
-          admin_canceled: "adminUnconfirmed",
-          admin_unconfirmed: "adminUnconfirmed",
-          admin_incompatible: "adminIncompatible",
-          secret_cleanup_failed: "secretCleanupFailed",
-          component_busy: "componentBusy",
-          previous_session_finishing: "previousSessionFinishing",
-          component_expired: "componentExpired",
-          component_canceled: "componentUnconfirmed",
-          component_unconfirmed: "componentUnconfirmed",
-          component_incompatible: "componentIncompatible",
-          enroll_expired: "enrollFailed",
-          enroll_canceled: "enrollFailed",
-          enroll_unconfirmed: "enrollFailed",
-          enroll_incompatible: "enrollFailed",
-        };
-        setError(code ? (keys[code] ?? "error") : undefined);
-      }),
+      commandFlow(
+        invoke,
+        receive,
+        (code) => {
+          const keys: Record<string, MessageKey> = {
+            not_implemented: "notImplemented",
+            invalid_name: "invalidName",
+            invalid_gateway: "invalidGateway",
+            invalid_network: "invalidNetwork",
+            invalid_probe: "invalidProbe",
+            ovpnTooLarge: "ovpnTooLarge",
+            backend_unavailable: "backendUnavailable",
+            admin_busy: "adminBusy",
+            profile_busy: "profileBusy",
+            preferences_unavailable: "preferencesUnavailable",
+            startup_requires_approval: "startupRequiresApproval",
+            startup_unavailable: "startupUnavailable",
+            admin_expired: "adminExpired",
+            admin_canceled: "adminUnconfirmed",
+            admin_unconfirmed: "adminUnconfirmed",
+            admin_incompatible: "adminIncompatible",
+            secret_cleanup_failed: "secretCleanupFailed",
+            component_busy: "componentBusy",
+            previous_session_finishing: "previousSessionFinishing",
+            component_expired: "componentExpired",
+            component_canceled: "componentUnconfirmed",
+            component_unconfirmed: "componentUnconfirmed",
+            component_incompatible: "componentIncompatible",
+            enroll_expired: "enrollFailed",
+            enroll_canceled: "enrollFailed",
+            enroll_unconfirmed: "enrollFailed",
+            enroll_incompatible: "enrollFailed",
+          };
+          setError(code ? (keys[code] ?? "error") : undefined);
+        },
+        setComponentPending,
+      ),
     [receive],
   );
   const installComponent = useCallback(
@@ -219,6 +225,13 @@ export function useAppState() {
     },
     [flow],
   );
+  const canWritePreferences = useCallback(
+    () =>
+      !flow.componentBusy() && !receivedSnapshot.current?.componentOperation,
+    [flow],
+  );
+  const nativePreferencesBusy =
+    componentPending || !!snapshot?.componentOperation;
   const preferences = useMemo(
     () =>
       createPreferencesFlow({
@@ -243,8 +256,9 @@ export function useAppState() {
             ? flow.poll(() => liveRef.current)
             : Promise.resolve(false),
         onPendingChange: setPreferencesPending,
+        canSend: canWritePreferences,
       }),
-    [flow],
+    [flow, canWritePreferences],
   );
   preferencesRef.current = preferences;
   // Live only while the screen is mounted: the cleanup discards queued changes
@@ -277,15 +291,16 @@ export function useAppState() {
           theme: next.theme,
         }));
       const change = preferencesDiff(current, next);
-      if (Object.keys(change).length) void preferences.update(change);
+      if (Object.keys(change).length && canWritePreferences())
+        void preferences.update(change);
     },
-    [preferences],
+    [preferences, canWritePreferences],
   );
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
-      if (installLock.current) await flow.pollComponent(() => !disposed);
+      if (flow.componentBusy()) await flow.pollComponent(() => !disposed);
       else await flow.poll(() => !disposed);
       if (!disposed) timer = setTimeout(() => void poll(), 500);
     };
@@ -406,6 +421,7 @@ export function useAppState() {
   return {
     settings,
     updateSettings,
+    nativePreferencesBusy,
     locale,
     t,
     snapshot,

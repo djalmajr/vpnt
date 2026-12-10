@@ -17,6 +17,7 @@ import type { Settings } from "../settings";
 export function Preferences({
   snapshot,
   settings,
+  nativePreferencesBusy,
   update,
   navigate,
   removeComponent,
@@ -30,6 +31,7 @@ export function Preferences({
 }: {
   snapshot: Snapshot;
   settings: Settings & { preferencesPending: boolean };
+  nativePreferencesBusy: boolean;
   update: (settings: Settings) => void;
   navigate: Navigate;
   removeComponent: () => void;
@@ -41,7 +43,7 @@ export function Preferences({
   installFailed: boolean;
   t: T;
 }) {
-  const pending = settings.preferencesPending;
+  const pending = settings.preferencesPending || nativePreferencesBusy;
   const enrollment = snapshot.demo ? undefined : snapshot.enrollment;
   const installed =
     snapshot.helper === "installed" && !installPending && !enrollment;

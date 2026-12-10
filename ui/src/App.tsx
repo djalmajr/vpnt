@@ -53,6 +53,7 @@ export function App() {
     installAttempt,
     installFailure,
     installComponent,
+    nativePreferencesBusy,
   } = useAppState();
   const panelRef = useRef<HTMLElement>(null);
   const quitCancelRef = useRef<HTMLButtonElement>(null);
@@ -272,6 +273,7 @@ export function App() {
               <Preferences
                 snapshot={snapshot}
                 settings={settings}
+                nativePreferencesBusy={nativePreferencesBusy}
                 update={updateSettings}
                 navigate={navigate}
                 removeComponent={() => setComponentAction("remove")}

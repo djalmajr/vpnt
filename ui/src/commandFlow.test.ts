@@ -156,3 +156,65 @@ test("the install progress read cannot restore enrolling after confirmation", as
   expect(s.current()?.version).toBe("confirmed");
   expect(s.current()?.enrollment).toBeUndefined();
 });
+
+test("component results survive unrelated preference commands", async () => {
+  for (const type of [
+    "enroll_helper",
+    "install_helper",
+    "remove_helper",
+  ] as const) {
+    for (const refused of [false, true]) {
+      const s = scenario();
+      const operation = s.flow.dispatch({ type });
+      const preference = s.flow.dispatch({
+        type: "set_preferences",
+        preferences: { ...s.snapshot("before").preferences, interval: 30 },
+      });
+      s.pending[1].reject(new Error("component_busy"));
+      await preference;
+
+      const complete = s.snapshot("complete");
+      if (refused) s.pending[0].reject(new Error("enroll_unconfirmed"));
+      else s.pending[0].resolve(complete);
+      expect(await operation).toEqual(
+        refused
+          ? { ok: false, code: "enroll_unconfirmed", superseded: false }
+          : { ok: true, snapshot: complete },
+      );
+      expect(s.current()).toEqual(refused ? undefined : complete);
+      expect(s.error()).toBe(refused ? "enroll_unconfirmed" : undefined);
+    }
+  }
+});
+
+test("component progress survives another action and keeps its final result", async () => {
+  const s = scenario();
+  const ordinaryPoll = s.flow.poll(() => true);
+  const enrollment = s.flow.run({ type: "enroll_helper" });
+  const preference = s.flow.dispatch({
+    type: "set_preferences",
+    preferences: { ...s.snapshot("before").preferences, interval: 30 },
+  });
+  const progress = s.flow.pollComponent(() => true);
+  expect(s.pending[3]?.command).toEqual({ type: "get_snapshot" });
+  const manualRefresh = s.flow.run({ type: "get_snapshot" });
+  s.pending[4].resolve({
+    ...s.snapshot("newer progress"),
+    enrollment: "pending",
+  });
+  expect(await manualRefresh).toBe(true);
+  s.pending[3].resolve({
+    ...s.snapshot("older progress"),
+    enrollment: "required",
+  });
+  await progress;
+  expect(s.current()?.enrollment).toBe("pending");
+  s.pending[1].resolve(s.snapshot("confirmed"));
+  expect(await enrollment).toBe(true);
+  s.pending[2].reject(new Error("component_busy"));
+  expect((await preference).ok).toBe(false);
+  s.pending[0].resolve(s.snapshot("old poll"));
+  expect(await ordinaryPoll).toBe(false);
+  expect(s.current()?.version).toBe("confirmed");
+  expect(s.error()).toBeUndefined();
+});
