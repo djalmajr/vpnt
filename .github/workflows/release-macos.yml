@@ -32,6 +32,30 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release tag provenance
+        run: |
+          set -euo pipefail
+          # The tag is also used as a single file name component.
+          if [[ ! "$RELEASE_TAG" =~ ^[a-zA-Z0-9._+][a-zA-Z0-9._+-]*$ ]]; then
+            printf 'Release tag must be a safe file name component.\n' >&2
+            exit 1
+          fi
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "$tag_commit" != "$(git rev-parse --verify HEAD)" ]]; then
+            printf 'Checked-out commit does not match the release tag.\n' >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$tag_commit" origin/main; then
+            printf 'Release tag must point to a commit reachable from origin/main.\n' >&2
+            exit 1
+          fi
       - name: Check release inputs
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -55,16 +79,6 @@ jobs:
             fi
           done
           (( missing == 0 ))
-          # The tag is also used as a single file name component.
-          if [[ ! "$RELEASE_TAG" =~ ^[a-zA-Z0-9._+][a-zA-Z0-9._+-]*$ ]]; then
-            printf 'Release tag must be a safe file name component.\n' >&2
-            exit 1
-          fi
-      - name: Check out release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
-          persist-credentials: false
       - name: Test the release workflow
         run: python3 scripts/macos/tests/test_release_workflow.py
       - name: Install Bun
@@ -189,4 +203,11 @@ jobs:
             printf 'Refusing to upload to a release that is not a draft.\n' >&2
             exit 1
           fi
+          # Publication can race the draft check and upload. The API has no
+          # atomic draft precondition, so detect publication after attaching.
           gh release upload "$RELEASE_TAG" "target/VPN-Tray-${RELEASE_TAG}.dmg"
+          draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"
+          if [[ "$draft" != true ]]; then
+            printf 'The asset was attached during publication.\n' >&2
+            exit 1
+          fi

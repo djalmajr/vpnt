@@ -25,8 +25,12 @@ TAG = "${{ inputs.tag || github.ref_name }}"
 DMG = '"target/VPN-Tray-${RELEASE_TAG}.dmg"'
 APP = '"target/VPN Tray.app"'
 PREFLIGHT = "Check release inputs"
+CHECKOUT = "Check out release tag"
+PROVENANCE = "Verify release tag provenance"
+WORKFLOW_TEST = "Test the release workflow"
 CLEANUP = "Clean up signing material"
 UPLOAD = "Attach the disk image to a draft release"
+DRAFT_READ = 'draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"'
 
 
 def scalar(value):
@@ -118,8 +122,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "description": "Release tag", "required": True, "type": "string",
             }}},
         })
-        self.assertEqual(self.steps_by_name["Check out release tag"]["with"], {
-            "ref": "refs/tags/" + TAG, "persist-credentials": False,
+        self.assertEqual(self.steps_by_name[CHECKOUT]["with"], {
+            "ref": "refs/tags/" + TAG, "fetch-depth": 0, "persist-credentials": False,
         })
         self.assertEqual(self.workflow["concurrency"], {
             "group": "release-macos-" + TAG, "cancel-in-progress": False,
@@ -136,7 +140,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(self.job["runs-on"], "macos-15")
         self.assertEqual(self.job["defaults"], {"run": {"shell": "bash"}})
         self.assertEqual({step["name"]: step["uses"] for step in self.steps if "uses" in step}, {
-            "Check out release tag": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            CHECKOUT: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
             "Install Bun": "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6",
         })
         self.assertEqual(self.steps_by_name["Install Bun"]["with"], {"bun-version": "1.4.4"})
@@ -166,16 +170,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(self.source.count("secrets."), sum(map(len, expected.values())))
         self.assertNotRegex(self.source, r"(?m)\bset\s+(?:-[a-zA-Z]*x|-[a-zA-Z]*o\s+xtrace)\b")
 
-    def test_preflight_is_first_and_checks_all_required_inputs(self):
-        self.assertEqual(self.steps[0]["name"], PREFLIGHT)
-        self.assertNotIn("if", self.steps[0])
+    def test_preflight_checks_all_required_inputs(self):
+        self.assertIn(PREFLIGHT, self.steps_by_name)
+        self.assertNotIn("if", self.steps_by_name[PREFLIGHT])
         lines = self.run_lines(PREFLIGHT)
         self.assertEqual(lines[:2], ["set -euo pipefail", "missing=0"])
         loop = re.fullmatch(r"for name in (.+); do", lines[2])
         self.assertIsNotNone(loop)
         words = loop.group(1).split()
         self.assertCountEqual(words, APPLE_SECRETS | VARIABLES)
-        self.assertEqual(lines[3:9], [
+        self.assertEqual(lines[3:], [
             '  if [[ -z "${!name}" ]]; then',
             r"""    printf 'Missing release input: %s\n' "$name" >&2""",
             "    missing=1",
@@ -183,17 +187,42 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "done",
             "(( missing == 0 ))",
         ])
-        tag_check = [line for line in lines[9:] if not line.startswith("#")]
-        self.assertEqual(tag_check, [
+
+    def test_provenance_precedes_credentials_and_checked_out_code(self):
+        names = [step["name"] for step in self.steps]
+        self.assertEqual(names[:2], [CHECKOUT, PROVENANCE])
+        provenance = names.index(PROVENANCE)
+        self.assertLess(provenance, names.index(WORKFLOW_TEST))
+        for index, step in enumerate(self.steps):
+            if any("secrets." in value for value in step.get("env", {}).values()):
+                self.assertLess(provenance, index, step["name"])
+
+    def test_provenance_checks_tag_commit_against_origin_main(self):
+        step = self.steps_by_name[PROVENANCE]
+        self.assertEqual(set(step), {"name", "run"})
+        self.assertNotIn("${{", step["run"])
+        lines = [line for line in self.run_lines(PROVENANCE) if not line.startswith("#")]
+        self.assertEqual(lines, [
+            "set -euo pipefail",
             r'if [[ ! "$RELEASE_TAG" =~ ^[a-zA-Z0-9._+][a-zA-Z0-9._+-]*$ ]]; then',
             r"""  printf 'Release tag must be a safe file name component.\n' >&2""",
+            "  exit 1",
+            "fi",
+            "git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main",
+            'tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"',
+            'if [[ "$tag_commit" != "$(git rev-parse --verify HEAD)" ]]; then',
+            r"""  printf 'Checked-out commit does not match the release tag.\n' >&2""",
+            "  exit 1",
+            "fi",
+            'if ! git merge-base --is-ancestor "$tag_commit" origin/main; then',
+            r"""  printf 'Release tag must point to a commit reachable from origin/main.\n' >&2""",
             "  exit 1",
             "fi",
         ])
 
     def test_build_sign_notarize_validate_and_upload_order(self):
         self.assertEqual([step["name"] for step in self.steps], [
-            PREFLIGHT, "Check out release tag", "Test the release workflow", "Install Bun",
+            CHECKOUT, PROVENANCE, PREFLIGHT, WORKFLOW_TEST, "Install Bun",
             "Install Rust and runtime prerequisites", "Build UI and binaries",
             "Import signing identities", "Build and sign the runtime",
             "Prepare the installation payload", "Build and sign the app",
@@ -209,6 +238,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     allowed.add("if")
                 self.assertLessEqual(set(step), allowed)
 
+        self.assertEqual(self.run_lines(WORKFLOW_TEST), [
+            "python3 scripts/macos/tests/test_release_workflow.py",
+        ])
         self.assertEqual(self.run_lines("Install Rust and runtime prerequisites"), [
             "rustup toolchain install 1.99.0 --profile minimal",
             "brew install openssl@4 m4",
@@ -290,12 +322,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(cleanup.endswith('exit "$cleanup_failed"'))
 
     def test_draft_only_release(self):
-        view = 'draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"'
-        self.assertEqual(self.run_lines(UPLOAD), [
+        lines = [line for line in self.run_lines(UPLOAD) if not line.startswith("#")]
+        self.assertEqual(lines[:10], [
             "set -euo pipefail",
-            f"if ! {view}; then",
+            f"if ! {DRAFT_READ}; then",
             '  gh release create "$RELEASE_TAG" --draft --verify-tag',
-            f"  {view}",
+            f"  {DRAFT_READ}",
             "fi",
             'if [[ "$draft" != true ]]; then',
             r"""  printf 'Refusing to upload to a release that is not a draft.\n' >&2""",
@@ -303,7 +335,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "fi",
             f'gh release upload "$RELEASE_TAG" {DMG}',
         ])
-        self.assertEqual(self.source.count("gh release "), 4)
+
+    def test_upload_is_followed_by_draft_check(self):
+        lines = [line for line in self.run_lines(UPLOAD) if not line.startswith("#")]
+        upload = lines.index(f'gh release upload "$RELEASE_TAG" {DMG}')
+        self.assertEqual(lines[upload + 1:], [
+            DRAFT_READ,
+            'if [[ "$draft" != true ]]; then',
+            r"""  printf 'The asset was attached during publication.\n' >&2""",
+            "  exit 1",
+            "fi",
+        ])
+        self.assertEqual(self.source.count("gh release "), 5)
 
     def test_all_shell_steps_are_valid_bash(self):
         for step in self.steps:
