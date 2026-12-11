@@ -256,7 +256,10 @@ impl NativeAttempt<'_> {
             match self.journal(Reason::Journal) {
                 Ok(()) => {}
                 Err(AbandonError::Busy) => return Ok(false),
-                Err(_) => return Err(Failure::at(Step::Routes)),
+                Err(error) => {
+                    log_routes_failure_kind("journal", abandon_error_kind(error));
+                    return Err(Failure::at(Step::Routes));
+                }
             }
         }
         Ok(true)
@@ -327,7 +330,16 @@ fn apply_dns(
 }
 /// `step`: the step the guarded operation belongs to.
 fn check(expires: Instant, canceled: &AtomicBool, step: Step) -> Result<(), Failure> {
-    if canceled.load(Ordering::Acquire) || Instant::now() >= expires {
+    if canceled.load(Ordering::Acquire) {
+        if step == Step::Routes {
+            log_routes_failure_kind("check", "canceled");
+        }
+        return Err(Failure::at(step));
+    }
+    if Instant::now() >= expires {
+        if step == Step::Routes {
+            log_routes_failure_kind("check", "expired");
+        }
         return Err(Failure::at(step));
     }
     Ok(())
@@ -425,14 +437,20 @@ impl Attempt for NativeAttempt<'_> {
             return Ok(false);
         }
         let link = self.link.as_ref().unwrap();
-        let at = || Failure::at(Step::Routes);
-        let mut routes = self.routes.lock().map_err(|_| at())?;
+        let mut routes = self.routes.lock().map_err(|_| {
+            log_routes_failure_kind("routes_lock", "poisoned");
+            Failure::at(Step::Routes)
+        })?;
         if self.token.is_none() {
-            let client = self.client.as_ref().ok_or_else(at)?;
+            let client = self.client.as_ref().ok_or_else(|| {
+                log_routes_failure_kind("client_missing", "missing");
+                Failure::at(Step::Routes)
+            })?;
             let networks = ssl_networks(&self.profile.networks, &client.split_observation())
                 .ok_or_else(|| {
                     client.note_invalid_split();
-                    at()
+                    log_routes_failure_kind("split_networks", "invalid");
+                    Failure::at(Step::Routes)
                 })?;
             macro_rules! setup_routes {
                 () => {{
@@ -448,7 +466,10 @@ impl Attempt for NativeAttempt<'_> {
                             &self.canceled,
                             self.egress.as_deref(),
                         )
-                        .map_err(|_| at())?;
+                        .map_err(|error| {
+                            log_routes_failure_kind("register_ppp", route_error_kind(error));
+                            Failure::at(Step::Routes)
+                        })?;
                     self.token = Some(token); // retain before any fallible validation or ADD
                     // This is a dependency of the plan even if acquire borrows it.
                     self.requires_transport_default = plan_requires_transport_default(&plan);
@@ -513,8 +534,14 @@ impl Attempt for NativeAttempt<'_> {
             Ok(())
         } else {
             routes
-                .validate(self.lease.as_ref().ok_or_else(at)?)
-                .map_err(|_| at())
+                .validate(self.lease.as_ref().ok_or_else(|| {
+                    log_routes_failure_kind("lease_missing", "missing");
+                    Failure::at(Step::Routes)
+                })?)
+                .map_err(|error| {
+                    log_routes_failure_kind("validate_routes", route_error_kind(error));
+                    Failure::at(Step::Routes)
+                })
         };
         // The journal takes the coordinator again with try_lock.
         drop(routes);
@@ -575,8 +602,45 @@ fn validate_ssl_egress(
     Ok(())
 }
 
+fn route_error_kind(error: crate::connection::routes::Error) -> &'static str {
+    match error {
+        crate::connection::routes::Error::Invalid => "Invalid",
+        crate::connection::routes::Error::Conflict => "Conflict",
+        crate::connection::routes::Error::Busy => "Busy",
+        crate::connection::routes::Error::Unavailable => "Unavailable",
+        crate::connection::routes::Error::Changed => "Changed",
+        crate::connection::routes::Error::Limit => "Limit",
+        crate::connection::routes::Error::Canceled => "Canceled",
+        crate::connection::routes::Error::TimedOut => "TimedOut",
+    }
+}
+fn ipsec_error_kind(error: crate::connection::ipsec::Error) -> &'static str {
+    match error {
+        crate::connection::ipsec::Error::Invalid => "Invalid",
+        crate::connection::ipsec::Error::Busy => "Busy",
+        crate::connection::ipsec::Error::Exhausted => "Exhausted",
+        crate::connection::ipsec::Error::Changed => "Changed",
+        crate::connection::ipsec::Error::Unavailable => "Unavailable",
+        crate::connection::ipsec::Error::Canceled => "Canceled",
+        crate::connection::ipsec::Error::Timeout => "Timeout",
+        crate::connection::ipsec::Error::Incompatible => "Incompatible",
+        crate::connection::ipsec::Error::Rejected => "Rejected",
+        crate::connection::ipsec::Error::PermissionDenied => "PermissionDenied",
+    }
+}
+fn abandon_error_kind(error: AbandonError) -> &'static str {
+    match error {
+        AbandonError::Unsupported => "Unsupported",
+        AbandonError::Persist => "Persist",
+        AbandonError::Busy => "Busy",
+    }
+}
 /// SSL and IPsec both acquire the plan at the routes step.
 fn route_acquire_failure(error: crate::connection::routes::AcquireError) -> Failure {
+    route_acquire_failure_op("route_acquire", error)
+}
+fn route_acquire_failure_op(op: &str, error: crate::connection::routes::AcquireError) -> Failure {
+    log_routes_failure_kind(op, route_error_kind(error.reason));
     if error.reason == crate::connection::routes::Error::Conflict {
         // SAFETY: the format string is fixed and has no conversion specifiers.
         unsafe {
