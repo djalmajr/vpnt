@@ -37,11 +37,26 @@ impl Fixture {
         ));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        // macOS resolves the socket under $HOME/Library/Application Support.
+        #[cfg(target_os = "macos")]
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(root.join("Library").join("Application Support"))
+            .unwrap();
         Self { root }
     }
 
+    /// The directory `vpnt ctl` resolves its socket under on this host.
+    fn base(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        return self.root.join("Library").join("Application Support");
+        #[cfg(not(target_os = "macos"))]
+        return self.root.clone();
+    }
+
     fn socket(&self) -> PathBuf {
-        self.root.join(vpnt::identifiers::APP).join("ctl.sock")
+        self.base().join(vpnt::identifiers::APP).join("ctl.sock")
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -49,6 +64,7 @@ impl Fixture {
             .arg("ctl")
             .args(args)
             .env("XDG_RUNTIME_DIR", &self.root)
+            .env("HOME", &self.root)
             .output()
             .unwrap()
     }

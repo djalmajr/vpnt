@@ -125,7 +125,9 @@ pub fn socket_path() -> Result<PathBuf, &'static str> {
 }
 
 /// Everything the resolver needs to trust a directory, injected so tests never
-/// read the real runtime directory.
+/// read the real runtime directory. Only the Linux runtime directory is
+/// checked; macOS resolves under `$HOME` and never reads the fields.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct DirectoryInfo {
     is_directory: bool,
     uid: u32,
@@ -1049,6 +1051,7 @@ mod tests {
         assert!(matches!(&failure, Failure::Io(message) if message == "invalid_response"));
     }
 
+    #[cfg(target_os = "linux")]
     fn dir_info(uid: u32, mode: u32) -> DirectoryInfo {
         DirectoryInfo {
             is_directory: true,
@@ -1057,6 +1060,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn resolve_with(
         xdg: Option<&str>,
         euid: u32,

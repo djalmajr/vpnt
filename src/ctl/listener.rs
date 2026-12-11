@@ -841,9 +841,8 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(500));
         }
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        // The 20 s read timeout set above still bounds this read: macOS
+        // refuses a new timeout (EINVAL) once the peer has closed.
         assert_eq!(receive(&stream), r#"{"protocol":1,"error":"timeout"}"#);
         assert!(
             started.elapsed() < Duration::from_secs(7),
