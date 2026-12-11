@@ -630,6 +630,93 @@ mod tests {
     }
 
     #[test]
+    fn stop_waits_for_a_reply_still_being_answered_and_gives_up_after_its_bound() {
+        // A connection still waiting on its host answer keeps the stop open
+        // until the answer is written (the exit reply on its way), and an
+        // answer that never comes holds the stop for the bound, not longer.
+        let root = TempRoot::new("stop-wait");
+        let slot: Arc<Mutex<Option<Pending>>> = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&slot);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            *captured.lock().unwrap() = Some(pending);
+        })
+        .unwrap();
+        let held = |id: &str| {
+            let stream = connect(listener.path());
+            send(&stream, &request(id, r#"{"type":"get_snapshot"}"#));
+            for _ in 0..500 {
+                if slot.lock().unwrap().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let pending = slot
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the request must reach the host");
+            (stream, pending)
+        };
+        let (late_stream, late) = held("ctl-test-late");
+        let answer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let reply = format!(r#"{{"id":"{}"}}"#, late.id);
+            let _ = late.reply.send(reply);
+        });
+        let started = Instant::now();
+        drop(listener);
+        let waited = started.elapsed();
+        answer.join().unwrap();
+        assert!(
+            waited >= Duration::from_millis(250),
+            "stop returned after {waited:?}, before the late answer was written"
+        );
+        assert!(
+            waited < STOP_WAIT + Duration::from_millis(500),
+            "{waited:?}"
+        );
+        late_stream.set_nonblocking(true).unwrap();
+        let mut reader = &late_stream;
+        assert_eq!(
+            crate::ctl::read_line_limited(&mut reader, crate::ctl::MAX_REPLY_FRAME).unwrap(),
+            r#"{"protocol":1,"reply":{"id":"ctl-test-late"}}"#
+        );
+
+        let root = TempRoot::new("stop-bound");
+        let slot: Arc<Mutex<Option<Pending>>> = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&slot);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            *captured.lock().unwrap() = Some(pending);
+        })
+        .unwrap();
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            &request("ctl-test-never", r#"{"type":"get_snapshot"}"#),
+        );
+        for _ in 0..500 {
+            if slot.lock().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _never = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the request must reach the host");
+        let started = Instant::now();
+        drop(listener);
+        let waited = started.elapsed();
+        assert!(waited >= STOP_WAIT, "{waited:?}");
+        assert!(
+            waited < STOP_WAIT + Duration::from_millis(500),
+            "{waited:?}"
+        );
+        drop(stream);
+    }
+
+    #[test]
     fn a_reply_handed_off_before_stop_is_fully_readable_after_the_listener_drops() {
         // The delivery-before-exit contract at the listener level: the host
         // has sent its reply and immediately stops the listener (the way
