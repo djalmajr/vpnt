@@ -216,33 +216,38 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         let journaled = self.network.journal_cleanup();
         self.network.close_dns()?;
 
-        let at = || Failure::at(Step::Routes);
         loop {
             if !self.can_continue()? {
                 return Ok(false);
             }
             if self.network.now() >= expires {
-                return Err(at());
+                log_routes_failure_kind("withdraw_timeout", "expired");
+                return Err(Failure::at(Step::Routes));
             }
             let link_gone = if let Some((link, _)) = &self.last_up {
                 match self.network.interfaces() {
                     Ok(interfaces) => link.absent(&interfaces),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(_) => return Err(at()),
+                    Err(error) => {
+                        log_routes_failure("withdraw_interfaces", &error);
+                        return Err(Failure::at(Step::Routes));
+                    }
                 }
             } else {
                 true
             };
             if link_gone && self.network.withdraw_routes()? {
                 if self.network.now() >= expires {
-                    return Err(at());
+                    log_routes_failure_kind("withdraw_timeout", "expired");
+                    return Err(Failure::at(Step::Routes));
                 }
                 // Finish withdrawing the old network even if the write
                 // failed. Keep HOLD closed and stop through normal cleanup.
                 journaled?;
                 self.network.journal_withdrawn()?;
                 if self.network.now() >= expires {
-                    return Err(at());
+                    log_routes_failure_kind("withdraw_timeout", "expired");
+                    return Err(Failure::at(Step::Routes));
                 }
                 self.last_up = None;
                 return Ok(true);
@@ -573,8 +578,8 @@ impl Journal {
     }
 }
 
-fn route_result(error: RouteError) -> Failure {
-    route_acquire_failure(error.into())
+fn route_result(op: &str, error: RouteError) -> Failure {
+    route_acquire_failure_op(op, error.into())
 }
 
 fn route_guard(expires: Instant, canceled: &AtomicBool) -> Result<(), RouteError> {
@@ -610,21 +615,28 @@ impl Network for NativeNetwork<'_> {
         config: &NetworkConfig,
         expires: Instant,
     ) -> Result<(), Failure> {
-        let error = || Failure::at(Step::Routes);
         check(expires, &self.canceled, Step::Routes)?;
         if let Some((previous, address, prefix)) = &self.address {
             if previous == link {
                 if *address != config.address || *prefix != config.prefix {
-                    return Err(error());
+                    log_routes_failure_kind("address_mismatch", "Changed");
+                    return Err(Failure::at(Step::Routes));
                 }
                 if link.address_current(*address) {
                     return Ok(());
                 }
-            } else if !previous.index_absent().map_err(|_| error())? {
-                return Err(error());
+            } else if !previous.index_absent().map_err(|error| {
+                log_routes_failure("previous_index_absent", &error);
+                Failure::at(Step::Routes)
+            })? {
+                log_routes_failure_kind("previous_still_present", "present");
+                return Err(Failure::at(Step::Routes));
             }
         }
-        let name = config.device.as_ref().ok_or_else(error)?;
+        let name = config.device.as_ref().ok_or_else(|| {
+            log_routes_failure_kind("device_missing", "missing");
+            Failure::at(Step::Routes)
+        })?;
         self.journal
             .update(|record| {
                 record.incomplete = true;
@@ -633,15 +645,24 @@ impl Network for NativeNetwork<'_> {
                     index: link.index(),
                 });
             })
-            .map_err(|_| error())?;
+            .map_err(|error| {
+                log_routes_failure("journal", &error);
+                Failure::at(Step::Routes)
+            })?;
         self.address = Some((link.clone(), config.address, config.prefix));
         link.assign_address(config.address, config.prefix, expires, &self.canceled)
-            .map_err(|_| error())
+            .map_err(|error| {
+                log_routes_failure_kind("assign_address", ipsec_error_kind(error));
+                Failure::at(Step::Routes)
+            })
     }
 
     fn mtu(&mut self, link: &OvpnUtun, mtu: u16, expires: Instant) -> Result<(), Failure> {
         check(expires, &self.canceled, Step::Routes)?;
-        link.set_mtu(mtu).map_err(|_| Failure::at(Step::Routes))
+        link.set_mtu(mtu).map_err(|error| {
+            log_routes_failure("set_mtu", &error);
+            Failure::at(Step::Routes)
+        })
     }
 
     fn routes(
@@ -654,10 +675,14 @@ impl Network for NativeNetwork<'_> {
             // An empty push means no routes. TunnelPlan uses empty for full tunnel.
             return Ok(());
         }
-        let mut routes = self.routes.lock().map_err(|_| Failure::at(Step::Routes))?;
+        let mut routes = self.routes.lock().map_err(|_| {
+            log_routes_failure_kind("routes_lock", "poisoned");
+            Failure::at(Step::Routes)
+        })?;
         let guard = || route_guard(expires, &self.canceled);
-        guard().map_err(route_result)?;
-        let (fence, work) = ResourceFence::begin(&self.owner).map_err(route_result)?;
+        guard().map_err(|error| route_result("route_guard", error))?;
+        let (fence, work) = ResourceFence::begin(&self.owner)
+            .map_err(|error| route_result("resource_fence", error))?;
         let networks: Vec<_> = config
             .routes
             .iter()
@@ -673,7 +698,7 @@ impl Network for NativeNetwork<'_> {
                 &self.canceled,
                 work,
             )
-            .map_err(route_result)?;
+            .map_err(|error| route_result("register_ovpn_utun", error))?;
         self.token = Some(token);
         self.fence = Some(fence);
         // The registered backend plan bounds even a partially applied acquire.
@@ -687,15 +712,21 @@ impl Network for NativeNetwork<'_> {
                     })
                     .collect();
             })
-            .map_err(|_| Failure::at(Step::Routes))?;
+            .map_err(|error| {
+                log_routes_failure("journal", &error);
+                Failure::at(Step::Routes)
+            })?;
         let result = routes.acquire_guarded(self.owner.clone(), &plan, guard);
         // Keep the live lease before any subsequent I/O can fail.
         let result = result.map(|lease| self.lease = Some(lease));
         let written = self
             .journal
             .update(|record| record.routes = routes.inventory(&self.owner));
-        result.map_err(route_acquire_failure)?;
-        written.map_err(|_| Failure::at(Step::Routes))?;
+        result.map_err(|error| route_acquire_failure_op("route_acquire", error))?;
+        written.map_err(|error| {
+            log_routes_failure("journal", &error);
+            Failure::at(Step::Routes)
+        })?;
         Ok(())
     }
 
@@ -737,7 +768,7 @@ impl Network for NativeNetwork<'_> {
     fn withdraw_routes(&mut self) -> Result<bool, Failure> {
         if let Some((link, _, _)) = &self.address
             && Snapshot::read()
-                .map_err(route_result)?
+                .map_err(|error| route_result("snapshot_read", error))?
                 .records
                 .iter()
                 .any(|record| u32::from(record.interface) == link.index())
@@ -748,17 +779,22 @@ impl Network for NativeNetwork<'_> {
             let mut routes = match self.routes.try_lock() {
                 Ok(routes) => routes,
                 Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(Failure::at(Step::Routes)),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    log_routes_failure_kind("routes_lock", "poisoned");
+                    return Err(Failure::at(Step::Routes));
+                }
             };
             if !routes
                 .backend_mut()
                 .begin_cleanup(token)
-                .map_err(route_result)?
+                .map_err(|error| route_result("begin_cleanup", error))?
             {
                 return Ok(false);
             }
             if let Some(lease) = self.lease.take() {
-                routes.release(lease).map_err(route_result)?;
+                routes
+                    .release(lease)
+                    .map_err(|error| route_result("route_release", error))?;
             }
             if routes.has_owner(&self.owner) {
                 NativeBackend::retry_observed_cleanup(&mut routes);
@@ -769,10 +805,11 @@ impl Network for NativeNetwork<'_> {
             match routes.backend_mut().finish_cleanup(token) {
                 Ok(()) => {}
                 Err(RouteError::Busy) => return Ok(false),
-                Err(error) => return Err(route_result(error)),
+                Err(error) => return Err(route_result("finish_cleanup", error)),
             }
             self.token = None;
             if !self.fence.take().is_some_and(|fence| fence.is_complete()) {
+                log_routes_failure_kind("fence_incomplete", "incomplete");
                 return Err(Failure::at(Step::Routes));
             }
         }
@@ -781,14 +818,18 @@ impl Network for NativeNetwork<'_> {
     }
 
     fn finish(&mut self) -> Result<(), Failure> {
-        let at = || Failure::at(Step::Routes);
         if let Some((link, _, _)) = &self.address
-            && link.matches(&Interfaces::read().map_err(|_| at())?)
+            && link.matches(&Interfaces::read().map_err(|error| {
+                log_routes_failure("interfaces_read", &error);
+                Failure::at(Step::Routes)
+            })?)
         {
-            return Err(at());
+            log_routes_failure_kind("link_still_present", "present");
+            return Err(Failure::at(Step::Routes));
         }
         if !self.withdraw_routes()? {
-            return Err(at());
+            log_routes_failure_kind("withdraw_incomplete", "incomplete");
+            return Err(Failure::at(Step::Routes));
         }
         Ok(())
     }
@@ -796,8 +837,10 @@ impl Network for NativeNetwork<'_> {
     fn journal_cleanup(&mut self) -> Result<(), Failure> {
         self.journal
             .update(|record| record.incomplete = false)
-            .inspect_err(|error| eprintln!("ovpn_cleanup_journal_failed: {:?}", error.kind()))
-            .map_err(|_| Failure::at(Step::Routes))
+            .map_err(|error| {
+                log_routes_failure("journal_cleanup", &error);
+                Failure::at(Step::Routes)
+            })
     }
 
     fn journal_withdrawn(&mut self) -> Result<(), Failure> {
@@ -809,8 +852,10 @@ impl Network for NativeNetwork<'_> {
                 record.service_id = None;
                 record.dns_key = None;
             })
-            .inspect_err(|error| eprintln!("ovpn_withdrawn_journal_failed: {:?}", error.kind()))
-            .map_err(|_| Failure::at(Step::Routes))
+            .map_err(|error| {
+                log_routes_failure("journal_withdrawn", &error);
+                Failure::at(Step::Routes)
+            })
     }
 
     fn validate_routes(&mut self) -> Result<(), Failure> {
