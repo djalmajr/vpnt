@@ -344,10 +344,12 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // A ctl answer belongs to the socket that asked: `deliver`
-                // consumes it there, so it never reaches the webview, the
-                // tray or the exit path. Everything below is the WebView
-                // reply's own handling, unchanged and in the same order.
-                ctl_router.deliver(reply, |reply| {
+                // consumes it there, so it never reaches the webview or the
+                // tray. Everything in the closure is the WebView reply's own
+                // handling, unchanged and in the same order; an
+                // exit-authorized ctl reply reports `true` after delivery
+                // and runs the same exit steps below.
+                let ctl_exit = ctl_router.deliver(reply, |reply| {
                     // The reply is dispatched first; only the typed exit mark,
                     // with no error, authorizes the close. The pending placement
                     // generation is invalidated before the loop exits.
@@ -362,6 +364,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         *control_flow = ControlFlow::Exit;
                     }
                 });
+                if ctl_exit {
+                    placement::advance(&generation);
+                    ctl::stop(&mut ctl_listener);
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::UserEvent(UserEvent::Theme(theme)) => {
                 let _ = webview.evaluate_script(&omarchy::script(&theme));

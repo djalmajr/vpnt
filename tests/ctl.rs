@@ -210,6 +210,126 @@ fn status_json_reads_a_reply_well_over_the_request_limit() {
     drop(listener);
 }
 
+/// A listener that answers each `request_quit` from a fixed script of quit
+/// fragments, recording every request body it receives.
+fn spawn_quit_fixture(
+    path: &Path,
+    recorded: Arc<Mutex<Vec<String>>>,
+    script: Vec<&'static str>,
+) -> Listener {
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+    Listener::spawn(path, move |pending: Pending| {
+        recorded.lock().unwrap().push(pending.body.clone());
+        let quit = queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the fake server was asked for more replies than scripted");
+        let reply = format!(r#"{{"id":"{}","quit":{quit}}}"#, pending.id);
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap()
+}
+
+const CONFIRM_ALPHA: &str = r#"{"type":"confirm","targets":[{"id":"fixture-a","name":"Alpha"}]}"#;
+
+#[test]
+fn quit_against_an_exit_reply_exits_zero_and_prints_nothing() {
+    let fixture = Fixture::new("quit-exit");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_quit_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        vec![r#"{"type":"exit"}"#],
+    );
+    let output = fixture.run(&["quit"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.stdout.is_empty(), "{}", stderr(&output));
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&recorded[0]).unwrap();
+    assert_eq!(
+        body["command"],
+        serde_json::json!({"type": "request_quit"}),
+        "the unconfirmed quit must carry no confirmed_ids"
+    );
+    drop(listener);
+}
+
+#[test]
+fn quit_against_a_confirm_reply_exits_one_and_lists_the_targets_on_stderr() {
+    let fixture = Fixture::new("quit-confirm");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_quit_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        vec![CONFIRM_ALPHA],
+    );
+    let output = fixture.run(&["quit"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: confirmation_required\nfixture-a\tAlpha\n"
+    );
+    // No second request: nothing was confirmed or disconnected.
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+    drop(listener);
+}
+
+#[test]
+fn quit_disconnect_sends_exactly_the_returned_ids_and_exits_zero() {
+    let fixture = Fixture::new("quit-disconnect");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let confirm_two = r#"{"type":"confirm","targets":[{"id":"fixture-a","name":"Alpha"},{"id":"fixture-b","name":"Beta"}]}"#;
+    let listener = spawn_quit_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        vec![confirm_two, r#"{"type":"exit"}"#],
+    );
+    let output = fixture.run(&["quit", "--disconnect"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(output.stdout.is_empty(), "{}", stderr(&output));
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    let first: serde_json::Value = serde_json::from_str(&recorded[0]).unwrap();
+    assert_eq!(
+        first["command"],
+        serde_json::json!({"type": "request_quit"})
+    );
+    let second: serde_json::Value = serde_json::from_str(&recorded[1]).unwrap();
+    assert_eq!(
+        second["command"],
+        serde_json::json!({
+            "type": "request_quit",
+            "confirmed_ids": ["fixture-a", "fixture-b"],
+        })
+    );
+    drop(listener);
+}
+
+#[test]
+fn quit_disconnect_against_a_changed_selection_exits_one_with_the_new_targets() {
+    let fixture = Fixture::new("quit-changed");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_quit_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        vec![CONFIRM_ALPHA, CONFIRM_ALPHA],
+    );
+    let output = fixture.run(&["quit", "--disconnect"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: confirmation_changed\nfixture-a\tAlpha\n"
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 2);
+    drop(listener);
+}
+
 #[test]
 fn an_answered_error_code_exits_one_with_the_code_on_stderr() {
     let fixture = Fixture::new("error-code");

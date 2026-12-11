@@ -45,8 +45,14 @@ pub struct Listener {
     path: PathBuf,
     identity: (u64, u64),
     stop: Arc<AtomicBool>,
+    state: Arc<ListenerState>,
     accept: Option<JoinHandle<()>>,
 }
+
+/// How long dropping the listener waits for connection threads to finish
+/// writing their replies before unlinking the socket. Bounded so a peer
+/// still waiting on a host answer cannot hold the app's exit open.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
 impl Listener {
     /// Binds `path` and starts one accept thread.
@@ -68,6 +74,15 @@ impl Drop for Listener {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
+        }
+        // A reply already handed to a connection thread (the host's exit
+        // path: deliver, then stop, then the loop ends the process) must
+        // reach its client before the process can end it: wait, bounded,
+        // for the in-flight connections to write and flush. A connection
+        // thread drops its slot only when it returns, after its write.
+        let deadline = Instant::now() + STOP_WAIT;
+        while self.state.connections.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
         }
         // Unlink only the socket this listener bound: a replacement path at
         // the same name belongs to whoever created it.
@@ -98,6 +113,7 @@ where
         connections: AtomicUsize::new(0),
     });
     let state_dir = state.clone();
+    let listener_state = state.clone();
     let accept_listener = listener.clone();
     let accept_stop = stop.clone();
     let peer_uid = Arc::new(peer_uid);
@@ -126,9 +142,10 @@ where
         }
     };
     Ok(Listener {
-        path,
+        path: path.clone(),
         identity,
         stop,
+        state: listener_state,
         accept: Some(accept),
     })
 }
@@ -403,6 +420,7 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::Connect { .. }
             | crate::bridge::Command::Disconnect { .. }
             | crate::bridge::Command::SaveProfile { .. }
+            | crate::bridge::Command::RequestQuit { .. }
     )
 }
 
@@ -586,6 +604,78 @@ mod tests {
             r#"{"protocol":1,"error":"command_not_allowed"}"#
         );
         assert_eq!(submitted.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn request_quit_is_allowed_and_its_reply_reaches_the_client() {
+        let root = TempRoot::new("request-quit");
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&submitted);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = format!(r#"{{"id":"{}","quit":{{"type":"exit"}}}}"#, pending.id);
+            let _ = pending.reply.send(reply);
+        })
+        .unwrap();
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            &request("ctl-test-quit", r#"{"type":"request_quit"}"#),
+        );
+        assert_eq!(
+            receive(&stream),
+            r#"{"protocol":1,"reply":{"id":"ctl-test-quit","quit":{"type":"exit"}}}"#
+        );
+        assert_eq!(submitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_reply_handed_off_before_stop_is_fully_readable_after_the_listener_drops() {
+        // The delivery-before-exit contract at the listener level: the host
+        // has sent its reply and immediately stops the listener (the way
+        // `ctl::stop` precedes the loop exit). The stop must not return
+        // until the connection thread has written the frame, so the client
+        // reads the whole line at once, not a later partial write.
+        let root = TempRoot::new("deliver-before-stop");
+        let slot: Arc<Mutex<Option<Pending>>> = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&slot);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            *captured.lock().unwrap() = Some(pending);
+        })
+        .unwrap();
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            &request(
+                "ctl-test-quit-stop",
+                r#"{"type":"request_quit","confirmed_ids":["fixture-a"]}"#,
+            ),
+        );
+        // Wait until the listener handed the request to the host.
+        for _ in 0..500 {
+            if slot.lock().unwrap().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pending = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the request must reach the host");
+        let reply = format!(r#"{{"id":"{}","quit":{{"type":"exit"}}}}"#, pending.id);
+        pending.reply.send(reply).unwrap();
+        // Stop at once, before reading anything.
+        drop(listener);
+        // Reading without blocking proves the frame was already written when
+        // the stop returned: a stop that returns early leaves the client
+        // waiting on a write that may never come once the process exits.
+        stream.set_nonblocking(true).unwrap();
+        let mut reader = &stream;
+        assert_eq!(
+            crate::ctl::read_line_limited(&mut reader, crate::ctl::MAX_REPLY_FRAME).unwrap(),
+            r#"{"protocol":1,"reply":{"id":"ctl-test-quit-stop","quit":{"type":"exit"}}}"#
+        );
     }
 
     #[test]

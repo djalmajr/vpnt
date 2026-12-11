@@ -351,10 +351,12 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // A ctl answer belongs to the socket that asked: `deliver`
-                // consumes it there, so it never reaches the webview, the
-                // tray or the exit path. Everything below is the WebView
-                // reply's own handling, unchanged and in the same order.
-                ctl_router.deliver(reply, |reply| {
+                // consumes it there, so it never reaches the webview or the
+                // tray. Everything in the closure is the WebView reply's own
+                // handling, unchanged and in the same order; an
+                // exit-authorized ctl reply reports `true` after delivery
+                // and runs the same exit steps below.
+                let ctl_exit = ctl_router.deliver(reply, |reply| {
                     // The tray follows the same reply the webview receives, before
                     // it is serialized. The snapshot is kept so a dismiss can
                     // re-apply the icon before the next reply, and the closed
@@ -391,17 +393,25 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         *control_flow = ControlFlow::Exit;
                     }
                 });
+                if ctl_exit {
+                    ctl::stop(&mut ctl_listener);
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::UserEvent(UserEvent::Metadata(reply)) => {
                 // A ctl answer can never be a metadata answer (its allowlist
                 // excludes them), and a WebView one is never consumed here:
                 // `deliver` routes each to its own path.
-                ctl_router.deliver(reply, |reply| {
+                let ctl_exit = ctl_router.deliver(reply, |reply| {
                     // A metadata answer never updates the authoritative tray snapshot.
                     if let Ok(json) = serde_json::to_string(&reply) {
                         let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
                     }
                 });
+                if ctl_exit {
+                    ctl::stop(&mut ctl_listener);
+                    *control_flow = ControlFlow::Exit;
+                }
             }
 
             Event::WindowEvent {

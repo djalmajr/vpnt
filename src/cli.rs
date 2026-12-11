@@ -29,7 +29,7 @@ pub enum Options {
 }
 
 pub const USAGE: &str = "vpnt [--demo] [--show]\nvpnt --demo-server <port>\nvpnt --inspect-component\nvpnt --help\nvpnt --version";
-pub const CTL_USAGE: &str = "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...]";
+pub const CTL_USAGE: &str = "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | quit [--disconnect]";
 #[cfg(target_os = "linux")]
 pub const TUNNEL_POLICY_USAGE: &str =
     "vpnt tunnel-policy <profile-id> [--dns-server <ipv4>]... [--fortinet-local-cidr <ipv4-cidr>]";

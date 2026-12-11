@@ -98,19 +98,27 @@ impl Router {
     }
 
     /// Delivers one actor reply: a registered `ctl-` id is consumed here and
-    /// sent to its waiting socket, so it never reaches the WebView, the tray
-    /// or the exit path. Any other reply goes to `otherwise` unchanged, with
-    /// whatever handling the host puts there.
-    pub(crate) fn deliver(&mut self, reply: Reply, otherwise: impl FnOnce(Reply)) {
+    /// sent to its waiting socket, so it never reaches the WebView or the
+    /// tray. Any other reply goes to `otherwise` unchanged, with whatever
+    /// handling the host puts there.
+    ///
+    /// Returns whether the consumed ctl reply authorizes exit
+    /// (`crate::bridge::exit_authorized`): the host then runs the same exit
+    /// steps it runs for a WebView exit, after the reply above has been
+    /// handed to the waiting socket. A reply routed to `otherwise` reports
+    /// `false` here; that closure keeps its own exit handling.
+    pub(crate) fn deliver(&mut self, reply: Reply, otherwise: impl FnOnce(Reply)) -> bool {
         let Some(sender) = self.pending.remove(&reply.id) else {
             otherwise(reply);
-            return;
+            return false;
         };
+        let authorized = crate::bridge::exit_authorized(&reply);
         if let Ok(json) = serde_json::to_string(&reply) {
             // A closed channel only ends that one answer; the listener's own
             // deadline closes the connection.
             let _ = sender.try_send(json);
         }
+        authorized
     }
 }
 
@@ -123,6 +131,7 @@ fn allowed(command: &Command) -> bool {
             | Command::Connect { .. }
             | Command::Disconnect { .. }
             | Command::SaveProfile { .. }
+            | Command::RequestQuit { .. }
     )
 }
 
@@ -324,7 +333,6 @@ mod tests {
         let mut router = Router::new();
         for command in [
             serde_json::json!({"type": "quit"}),
-            serde_json::json!({"type": "request_quit"}),
             serde_json::json!({"type": "install_helper"}),
             serde_json::json!({"type": "hide"}),
             serde_json::json!({"type": "set_demo_state", "id": "fixture-a", "state": "off"}),
@@ -352,6 +360,93 @@ mod tests {
             Reply::error("ctl-test-7".to_owned(), "not_found"),
             move |reply| record.lock().unwrap().push(reply),
         );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deliver_reports_exit_only_for_an_exit_authorized_ctl_reply() {
+        use crate::bridge::{QuitResult, QuitTargetView};
+        let mut router = Router::new();
+        // A confirmation from a ctl request_quit does not authorize exit,
+        // and is not routed to `otherwise`.
+        let (pending, replies) = request(
+            "ctl-test-quit-1",
+            serde_json::json!({"type": "request_quit"}),
+        );
+        let requests = recorded();
+        let handle = Arc::clone(&requests);
+        router.submit(pending, move |request| {
+            handle.lock().unwrap().push(request);
+            Ok(())
+        });
+        assert_eq!(forwarded(&requests), 1);
+        assert!(matches!(
+            requests.lock().unwrap()[0].command,
+            Command::RequestQuit {
+                confirmed_ids: None
+            }
+        ));
+        let confirm = Reply::confirm_quit(
+            "ctl-test-quit-1".to_owned(),
+            crate::app::App::demo().snapshot(),
+            vec![QuitTargetView {
+                id: "fixture-a".to_owned(),
+                name: "Alpha".to_owned(),
+            }],
+        );
+        assert!(
+            !router.deliver(confirm, |_reply| panic!(
+                "a ctl reply must not reach `otherwise`"
+            )),
+            "a confirmation must not report exit"
+        );
+        assert_eq!(reply_line(&replies)["quit"]["type"], "confirm");
+        // An errored exit mark does not authorize exit either.
+        let (pending, replies) = request(
+            "ctl-test-quit-2",
+            serde_json::json!({"type": "request_quit", "confirmed_ids": ["fixture-a"]}),
+        );
+        router.submit(pending, |_request| Ok(()));
+        let exit_with_error = Reply {
+            id: "ctl-test-quit-2".to_owned(),
+            error: Some("backend_unavailable".to_owned()),
+            quit: Some(QuitResult::Exit {}),
+            ..Reply::default()
+        };
+        assert!(
+            !router.deliver(exit_with_error, |_reply| panic!(
+                "a ctl reply must not reach `otherwise`"
+            )),
+            "an exit mark carrying an error must not report exit"
+        );
+        assert_eq!(reply_line(&replies)["error"], "backend_unavailable");
+        // The typed exit from a confirmed ctl request_quit reports exit, and
+        // the reply still reached its socket.
+        let (pending, replies) = request(
+            "ctl-test-quit-3",
+            serde_json::json!({"type": "request_quit", "confirmed_ids": ["fixture-a"]}),
+        );
+        router.submit(pending, |_request| Ok(()));
+        let exit = Reply::exit_quit(
+            "ctl-test-quit-3".to_owned(),
+            crate::app::App::demo().snapshot(),
+        );
+        assert!(
+            router.deliver(exit, |_reply| panic!(
+                "a ctl reply must not reach `otherwise`"
+            )),
+            "an exit-authorized ctl reply must report exit"
+        );
+        assert_eq!(reply_line(&replies)["quit"]["type"], "exit");
+        // An exit-authorized reply that no ctl request owns is not consumed:
+        // it goes to `otherwise` (whose own exit handling closes the host)
+        // and reports `false` here, so the host never exits twice.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        assert!(!router.deliver(
+            Reply::exit_quit("ui-9".to_owned(), crate::app::App::demo().snapshot()),
+            move |reply| record.lock().unwrap().push(reply)
+        ));
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 

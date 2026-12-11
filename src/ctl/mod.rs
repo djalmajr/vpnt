@@ -56,6 +56,9 @@ pub enum Action {
         profile: String,
         networks: Vec<String>,
     },
+    Quit {
+        disconnect: bool,
+    },
 }
 
 impl Invocation {
@@ -97,6 +100,11 @@ impl Invocation {
                     _ => return Err("Expected vpnt ctl profile get|set-networks <profile>."),
                 }
             }
+            "quit" => match rest {
+                [] => Action::Quit { disconnect: false },
+                [flag] if flag == "--disconnect" => Action::Quit { disconnect: true },
+                _ => return Err("Expected vpnt ctl quit [--disconnect]."),
+            },
             _ => return Err("Unknown vpnt ctl subcommand."),
         };
         Ok(Self { action })
@@ -336,6 +344,17 @@ fn disconnect_line(id: &str) -> String {
     request_line(serde_json::json!({"type": "disconnect", "id": id}))
 }
 
+fn request_quit_line(confirmed_ids: Option<&[String]>) -> String {
+    // The absence of `confirmed_ids` is the selection query; only a confirmed
+    // second step carries the field, with exactly the returned ids.
+    match confirmed_ids {
+        None => request_line(serde_json::json!({"type": "request_quit"})),
+        Some(ids) => {
+            request_line(serde_json::json!({"type": "request_quit", "confirmed_ids": ids}))
+        }
+    }
+}
+
 fn save_profile_line(profile: &serde_json::Value) -> String {
     request_line(serde_json::json!({"type": "save_profile", "profile": profile}))
 }
@@ -368,7 +387,7 @@ fn report(failure: Failure) -> i32 {
 
 fn exit_code(failure: &Failure) -> i32 {
     match failure {
-        Failure::Code(_) => 1,
+        Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
         Failure::NotRunning => 3,
         Failure::Io(_) => 4,
     }
@@ -384,12 +403,26 @@ enum Failure {
     NotRunning,
     /// Local I/O, framing or a malformed answer.
     Io(String),
+    /// A quit the app will not finish without confirmation (or with a
+    /// changed selection): the code plus the offered targets, printed one
+    /// per line after it.
+    QuitConfirmation {
+        code: &'static str,
+        targets: Vec<QuitTarget>,
+    },
 }
 
 impl Failure {
     fn message(&self) -> String {
         match self {
             Self::Code(code) => code.clone(),
+            Self::QuitConfirmation { code, targets } => {
+                let mut message = (*code).to_owned();
+                for target in targets {
+                    message.push_str(&format!("\n{}\t{}", target.id, target.name));
+                }
+                message
+            }
             Self::NotRunning => "VPN Tray is not running".to_owned(),
             Self::Io(message) => message.clone(),
         }
@@ -493,7 +526,53 @@ fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
                 .map_err(|_| Failure::invalid_response())?;
             Ok(format!("{id}\tnetworks={}\n", read_back.networks.join(",")))
         }
+        Action::Quit { disconnect } => {
+            // Quitting the demo app is allowed, so no snapshot/demo check.
+            let first = call(exchange, &request_quit_line(None), LONG_TIMEOUT)?;
+            match quit_outcome(&first)? {
+                QuitOutcome::Exit => Ok(String::new()),
+                QuitOutcome::Confirm(targets) if !disconnect => Err(Failure::QuitConfirmation {
+                    code: "confirmation_required",
+                    targets,
+                }),
+                QuitOutcome::Confirm(targets) => {
+                    let ids: Vec<String> = targets.iter().map(|target| target.id.clone()).collect();
+                    let second = call(exchange, &request_quit_line(Some(&ids)), LONG_TIMEOUT)?;
+                    match quit_outcome(&second)? {
+                        QuitOutcome::Exit => Ok(String::new()),
+                        QuitOutcome::Confirm(targets) => Err(Failure::QuitConfirmation {
+                            code: "confirmation_changed",
+                            targets,
+                        }),
+                    }
+                }
+            }
+        }
     }
+}
+
+/// The typed quit outcome of one reply, or a local failure when the reply
+/// carries no quit mark at all.
+fn quit_outcome(reply: &ReplyBody) -> Result<QuitOutcome, Failure> {
+    let Some(quit) = &reply.quit else {
+        return Err(Failure::invalid_response());
+    };
+    match quit.kind.as_str() {
+        "exit" => Ok(QuitOutcome::Exit),
+        "confirm" => Ok(QuitOutcome::Confirm(quit.targets.clone())),
+        _ => Err(Failure::invalid_response()),
+    }
+}
+
+enum QuitOutcome {
+    Exit,
+    Confirm(Vec<QuitTarget>),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct QuitTarget {
+    id: String,
+    name: String,
 }
 
 fn snapshot_value(
@@ -515,6 +594,16 @@ struct ReplyBody {
     error: Option<String>,
     #[serde(default)]
     snapshot: Option<serde_json::Value>,
+    #[serde(default)]
+    quit: Option<QuitReply>,
+}
+
+#[derive(Deserialize)]
+struct QuitReply {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    targets: Vec<QuitTarget>,
 }
 
 #[derive(Deserialize)]
@@ -745,6 +834,14 @@ mod tests {
             panic!("expected profile set-networks");
         };
         assert!(networks.is_empty());
+        assert!(matches!(
+            parse(&["quit"]).unwrap().action,
+            Action::Quit { disconnect: false }
+        ));
+        assert!(matches!(
+            parse(&["quit", "--disconnect"]).unwrap().action,
+            Action::Quit { disconnect: true }
+        ));
         for args in [
             &[][..],
             &["bogus"][..],
@@ -759,6 +856,10 @@ mod tests {
             &["profile", "get"][..],
             &["profile", "get", "Alpha", "Beta"][..],
             &["profile", "set-networks"][..],
+            &["quit", "extra"][..],
+            &["quit", "--bogus"][..],
+            &["quit", "--disconnect", "extra"][..],
+            &["quit", "--disconnect", "--disconnect"][..],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
@@ -782,6 +883,19 @@ mod tests {
         assert_eq!(
             request_command(&save_profile_line(&profile)),
             serde_json::json!({"type": "save_profile", "profile": profile})
+        );
+        // The unconfirmed quit carries no `confirmed_ids` field at all; the
+        // confirmed step carries exactly the ids it was given.
+        assert_eq!(
+            request_command(&request_quit_line(None)),
+            serde_json::json!({"type": "request_quit"})
+        );
+        assert_eq!(
+            request_command(&request_quit_line(Some(&[
+                "one".to_owned(),
+                "two".to_owned()
+            ]))),
+            serde_json::json!({"type": "request_quit", "confirmed_ids": ["one", "two"]})
         );
         // Each request gets its own id.
         let first = request_command(&get_snapshot_line());
@@ -965,6 +1079,94 @@ mod tests {
         let command = request_command(&lines[1]);
         assert_eq!(command["type"], "save_profile");
         assert_eq!(command["profile"]["networks"], serde_json::json!([]));
+    }
+
+    fn quit_reply(quit: &str) -> String {
+        format!(r#"{{"protocol":1,"reply":{{"id":"ctl-test","quit":{quit}}}}}"#)
+    }
+
+    const CONFIRM_TWO: &str = r#"{"type":"confirm","targets":[{"id":"fixture-a","name":"Alpha"},{"id":"fixture-b","name":"Beta"}]}"#;
+
+    #[test]
+    fn quit_without_connections_exits_zero_and_sends_no_confirmed_ids() {
+        let script = Scripted::new(vec![Ok(quit_reply(r#"{"type":"exit"}"#))]);
+        let output = script.run(Action::Quit { disconnect: false }).unwrap();
+        assert_eq!(output, "");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "request_quit"})
+        );
+    }
+
+    #[test]
+    fn quit_with_connections_refuses_and_lists_the_targets() {
+        let script = Scripted::new(vec![Ok(quit_reply(CONFIRM_TWO))]);
+        let failure = script.run(Action::Quit { disconnect: false }).unwrap_err();
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(
+            failure.message(),
+            "confirmation_required\nfixture-a\tAlpha\nfixture-b\tBeta"
+        );
+        // Nothing else was sent: no disconnect, no confirmation.
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn quit_disconnect_confirms_with_exactly_the_returned_ids() {
+        let script = Scripted::new(vec![
+            Ok(quit_reply(CONFIRM_TWO)),
+            Ok(quit_reply(r#"{"type":"exit"}"#)),
+        ]);
+        let output = script.run(Action::Quit { disconnect: true }).unwrap();
+        assert_eq!(output, "");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "request_quit"})
+        );
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({
+                "type": "request_quit",
+                "confirmed_ids": ["fixture-a", "fixture-b"],
+            })
+        );
+    }
+
+    #[test]
+    fn quit_disconnect_on_an_immediate_exit_sends_no_second_request() {
+        let script = Scripted::new(vec![Ok(quit_reply(r#"{"type":"exit"}"#))]);
+        let output = script.run(Action::Quit { disconnect: true }).unwrap();
+        assert_eq!(output, "");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn quit_disconnect_reports_a_changed_selection_with_the_new_targets() {
+        let changed = r#"{"type":"confirm","targets":[{"id":"fixture-c","name":"Gamma"}]}"#;
+        let script = Scripted::new(vec![Ok(quit_reply(CONFIRM_TWO)), Ok(quit_reply(changed))]);
+        let failure = script.run(Action::Quit { disconnect: true }).unwrap_err();
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(failure.message(), "confirmation_changed\nfixture-c\tGamma");
+        assert_eq!(script.lines().len(), 2);
+    }
+
+    #[test]
+    fn a_quit_reply_without_a_quit_mark_is_a_local_failure() {
+        for reply in [
+            r#"{"protocol":1,"reply":{"id":"ctl-test","snapshot":{"demo":true,"vpns":[]}}}"#,
+            r#"{"protocol":1,"reply":{"id":"ctl-test","quit":{"type":"bogus"}}}"#,
+        ] {
+            let script = Scripted::new(vec![Ok(reply.to_owned())]);
+            let failure = script.run(Action::Quit { disconnect: false }).unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Io(message) if message == "invalid_response"),
+                "{reply}: {failure:?}"
+            );
+        }
     }
 
     #[test]
