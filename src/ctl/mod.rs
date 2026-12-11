@@ -18,7 +18,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The only wire protocol version this build speaks.
 pub const PROTOCOL: u32 = 1;
@@ -486,9 +486,10 @@ fn read_frame_string_zeroizing<R: Read>(
     // Move the validated buffer into the `String` without copying it.
     let mut bytes = bytes;
     let vec = std::mem::take(&mut *bytes);
-    // SAFETY: the bytes were just validated as UTF-8 above, and `vec` is the
-    // unmodified buffer that validation read.
-    Ok(Zeroizing::new(unsafe { String::from_utf8_unchecked(vec) }))
+    // Already validated above; `from_utf8` takes the buffer without copying.
+    String::from_utf8(vec)
+        .map(Zeroizing::new)
+        .map_err(|_| FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)))
 }
 
 /// Reads one frame (without its newline) into a buffer reserved up front
@@ -502,8 +503,10 @@ fn read_frame<R: Read>(
     deadline: Option<Instant>,
     prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
 ) -> Result<Zeroizing<Vec<u8>>, FrameError> {
-    let mut line = Vec::with_capacity(limit);
-    let mut chunk = [0u8; 4096];
+    // Zeroizing from the first byte: an error return mid-frame (timeout, EOF,
+    // too large) drops a partial frame that may hold a secret.
+    let mut line = Zeroizing::new(Vec::with_capacity(limit));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
     loop {
         if let Some(deadline) = deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -520,7 +523,7 @@ fn read_frame<R: Read>(
                 Err(error) => return Err(FrameError::Io(error)),
             }
         }
-        let read = match reader.read(&mut chunk) {
+        let read = match reader.read(&mut chunk[..]) {
             Ok(read) => read,
             // A read cut off by its own timeout at the deadline is the same
             // absolute-deadline expiry, not a fresh per-read allowance.
@@ -546,14 +549,14 @@ fn read_frame<R: Read>(
         match newline {
             Some(end) => {
                 if line.len() + end + 1 > limit {
-                    chunk[..read].fill(0);
+                    chunk[..read].zeroize();
                     return Err(FrameError::TooLarge);
                 }
                 line.extend_from_slice(&chunk[..end]);
             }
             None => {
                 if line.len() + read >= limit {
-                    chunk[..read].fill(0);
+                    chunk[..read].zeroize();
                     return Err(FrameError::TooLarge);
                 }
                 line.extend_from_slice(&chunk[..read]);
@@ -561,9 +564,9 @@ fn read_frame<R: Read>(
         }
         // The stack chunk held frame bytes too; wipe what was read so no
         // plain copy survives in it past the append.
-        chunk[..read].fill(0);
+        chunk[..read].zeroize();
         if newline.is_some() {
-            return Ok(Zeroizing::new(line));
+            return Ok(line);
         }
     }
 }
