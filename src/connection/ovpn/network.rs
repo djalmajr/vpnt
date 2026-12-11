@@ -109,25 +109,49 @@ fn index(s: &str) -> Result<Option<usize>, NetworkError> {
     Ok(Some(n))
 }
 /// The fields of an UP environment that explain a refused network, for the
-/// log: the server, the tunnel address and the pushed routes, in key order.
-/// Every other key (identity, certificate, user fields) is left out, and
-/// values are cut so a hostile block cannot flood the journal.
+/// log: the server and tunnel address first, then the pushed routes paired
+/// by index (`N=network/netmask`) in numeric order. Every other key (identity,
+/// certificate, user fields) is left out; values are cut and only the route
+/// list is capped, so the server never falls off a long line.
 pub fn refusal_summary(pairs: &[(String, String)]) -> String {
     const KEYS: [&str; 3] = ["trusted_ip", "ifconfig_local", "ifconfig_netmask"];
-    let mut fields: Vec<(&str, &str)> = pairs
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .filter(|(k, _)| {
-            KEYS.contains(k) || k.starts_with("route_network_") || k.starts_with("route_netmask_")
-        })
-        .collect();
-    fields.sort_unstable();
-    fields
-        .iter()
-        .take(128)
-        .map(|(k, v)| format!("{}={}", k, v.chars().take(64).collect::<String>()))
-        .collect::<Vec<_>>()
-        .join(" ")
+    const ROUTES: usize = 64;
+    let cut = |v: &str| v.chars().take(64).collect::<String>();
+    let mut parts = Vec::new();
+    for key in KEYS {
+        if let Some((_, value)) = pairs.iter().find(|(k, _)| k == key) {
+            parts.push(format!("{key}={}", cut(value)));
+        }
+    }
+    let mut routes = BTreeMap::<usize, (Option<&str>, Option<&str>)>::new();
+    for (key, value) in pairs {
+        let (n, network) = if let Some(n) = key.strip_prefix("route_network_") {
+            (n, true)
+        } else if let Some(n) = key.strip_prefix("route_netmask_") {
+            (n, false)
+        } else {
+            continue;
+        };
+        let Ok(n) = n.parse::<usize>() else { continue };
+        let entry = routes.entry(n).or_default();
+        if network {
+            entry.0 = Some(value);
+        } else {
+            entry.1 = Some(value);
+        }
+    }
+    let total = routes.len();
+    for (n, (network, mask)) in routes.into_iter().take(ROUTES) {
+        parts.push(format!(
+            "route_{n}={}/{}",
+            cut(network.unwrap_or("?")),
+            cut(mask.unwrap_or("?"))
+        ));
+    }
+    if total > ROUTES {
+        parts.push(format!("+{} more routes", total - ROUTES));
+    }
+    parts.join(" ")
 }
 
 pub fn from_env(pairs: &[(String, String)]) -> Result<NetworkConfig, NetworkError> {

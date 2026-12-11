@@ -770,7 +770,15 @@ fn classify_registry(
     tun: Option<&TunName>,
 ) -> Result<(), ErrorCode> {
     if let Some(reason) = classify_refusal_reason(state, own) {
-        log_configure_refused(uid, tun, &reason);
+        // Shared by OpenTun and Configure: the event names the registry, not
+        // one request.
+        let tun = tun
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "none".to_owned());
+        let _ = writeln!(
+            io::stderr().lock(),
+            "registry_refused {reason} uid={uid} tun={tun}"
+        );
         return Err(ErrorCode::RouteConflict);
     }
     Ok(())

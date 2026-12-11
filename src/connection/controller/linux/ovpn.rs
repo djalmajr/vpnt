@@ -604,7 +604,12 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
     /// is the attempt's own rejection, while a wire refusal is the helper's.
     /// The DNS step keeps its classification for both origins.
     fn configuration_failure(&self, error: NetFailure) -> Failure {
-        log_routes_refused(&net_failure_reason(&error));
+        // Not every NetFailure is a routes refusal (DNS, an unreachable
+        // helper), so this line names the configuration call instead.
+        eprintln!(
+            "vpnt: ovpn net configure failed: {}",
+            net_failure_reason(&error)
+        );
         match error {
             NetFailure::Validation(NetCode::InvalidDns) => {
                 self.record_local_rejection();

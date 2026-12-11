@@ -191,12 +191,26 @@ fn refusal_summary_keeps_only_server_address_and_routes() {
     .collect();
     assert_eq!(
         refusal_summary(&pairs),
-        "ifconfig_local=172.24.63.131 ifconfig_netmask=255.255.192.0 \
-         route_netmask_1=255.255.0.0 route_network_1=161.148.0.0 trusted_ip=161.148.93.9"
+        "trusted_ip=161.148.93.9 ifconfig_local=172.24.63.131 \
+         ifconfig_netmask=255.255.192.0 route_1=161.148.0.0/255.255.0.0"
     );
     let long = vec![("trusted_ip".to_string(), "9".repeat(500))];
     assert_eq!(
         refusal_summary(&long),
         format!("trusted_ip={}", "9".repeat(64))
     );
+}
+
+#[test]
+fn refusal_summary_keeps_the_server_and_orders_and_caps_long_route_lists() {
+    let mut pairs = vec![("trusted_ip".to_string(), "161.148.93.9".to_string())];
+    for n in (1..=70).rev() {
+        pairs.push((format!("route_network_{n}"), format!("10.{n}.0.0")));
+        pairs.push((format!("route_netmask_{n}"), "255.255.0.0".to_string()));
+    }
+    let summary = refusal_summary(&pairs);
+    assert!(summary.starts_with("trusted_ip=161.148.93.9 route_1=10.1.0.0/255.255.0.0 route_2="));
+    assert!(summary.contains("route_64=10.64.0.0/255.255.0.0"));
+    assert!(!summary.contains("route_65="));
+    assert!(summary.ends_with("+6 more routes"), "{summary}");
 }
