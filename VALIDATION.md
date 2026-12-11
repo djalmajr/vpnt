@@ -22,16 +22,18 @@ manual no PR da release para a `main`.
 Os PRs usam lint, tipagem e testes focados nos caminhos alterados. Mudanças
 em testes executam os testes de integração afetados (apoio compartilhado roda
 todos), um módulo de teste incluído pelo pai roda o filtro do módulo pai, e
-Rust fora do mapa roda a suíte portátil da biblioteca. A CI
-reserva a matriz completa, os oráculos nativos por host e os gates de
-runtime para o PR de release pronto para revisão. Esse PR é o último
-gate: o push na `main` e a tag não rodam testes. Cada execução valida o
+Rust fora do mapa roda a suíte portátil da biblioteca. Os PRs deste
+repositório para um branch `release/*` (PRs de fatia) também rodam a matriz
+completa e os gates de runtime, inclusive em rascunho, para que a suíte
+inteira rode na CI enquanto a revisão acontece; os oráculos nativos por host
+entram quando o PR de fatia fica pronto para revisão. O PR de release pronto
+para revisão roda tudo de novo e é o último gate: o push na `main` e a tag não rodam testes. Cada execução valida o
 SHA do head correspondente, e o merge na `main` exige que esse head
 contenha a `main` atual. Enquanto a `main` não tiver proteção de branch,
 confira com `git merge-base --is-ancestor origin/main <head>` antes do
 merge; se falhar, atualize o branch da release e espere a CI do head
-novo. A geração automática do pacote Arch segue o mesmo gatilho quando os
-caminhos de empacotamento mudam. O workflow também gera artefatos sob
+novo. A geração automática do pacote Arch roda só no PR de release pronto,
+quando os caminhos de empacotamento mudam. O workflow também gera artefatos sob
 demanda.
 
 Abra o PR de release para a `main` em draft enquanto as issues entram.
