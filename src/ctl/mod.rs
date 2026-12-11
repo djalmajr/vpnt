@@ -233,7 +233,15 @@ fn read_frame<R: Read>(
             if remaining.is_zero() {
                 return Err(FrameError::Timeout);
             }
-            prepare(remaining).map_err(FrameError::Io)?;
+            match prepare(remaining) {
+                Ok(()) => {}
+                // macOS refuses a new socket timeout (EINVAL) once the peer
+                // has closed, even with unread data still buffered. The
+                // previous, longer timeout stays in force, and the read
+                // below returns the buffered bytes or EOF at once.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(FrameError::Io(error)),
+            }
         }
         let read = match reader.read(&mut chunk) {
             Ok(read) => read,
@@ -1240,6 +1248,35 @@ mod tests {
         assert!(matches!(
             read_line_limited(&mut over.as_slice(), MAX_REPLY_FRAME),
             Err(FrameError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn a_refused_timeout_after_the_peer_closed_still_reads_the_buffered_frame() {
+        // Two chunks of buffered reply; the second prepare fails the way
+        // macOS does after the peer closed (EINVAL -> InvalidInput).
+        let payload = format!("{}\n", "x".repeat(6000));
+        let mut data = payload.as_bytes();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut calls = 0;
+        let line = read_line_deadline(&mut data, MAX_REPLY_FRAME, deadline, &mut |_| {
+            calls += 1;
+            if calls > 1 {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(line.len(), 6000);
+        assert!(calls > 1, "the frame must span more than one read");
+        // Any other prepare failure still aborts the read.
+        let mut data = payload.as_bytes();
+        assert!(matches!(
+            read_line_deadline(&mut data, MAX_REPLY_FRAME, deadline, &mut |_| {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }),
+            Err(FrameError::Io(_))
         ));
     }
 
