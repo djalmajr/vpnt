@@ -715,23 +715,62 @@ fn network_error(event: &str, error: io::Error) -> ErrorCode {
     ErrorCode::Backend
 }
 
+fn error_code_reason(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::BadRequest => "bad_request",
+        ErrorCode::UnsupportedVersion => "unsupported_version",
+        ErrorCode::NotOwned => "not_owned",
+        ErrorCode::Limit => "limit",
+        ErrorCode::InvalidAddress => "invalid_address",
+        ErrorCode::InvalidRoute => "invalid_route",
+        ErrorCode::RouteConflict => "route_conflict",
+        ErrorCode::InvalidDns => "invalid_dns",
+        ErrorCode::Backend => "backend",
+    }
+}
+fn registry_blocker(state: &LeaseState, own: &HashSet<String>) -> Option<(String, String)> {
+    if let Some(name) = state.malformed.iter().find(|name| !own.contains(*name)) {
+        return Some((name.clone(), "malformed".to_owned()));
+    }
+    if let Some(name) = state.pending.iter().find(|name| !own.contains(*name)) {
+        return Some((name.clone(), "pending".to_owned()));
+    }
+    state
+        .ready
+        .iter()
+        .find(|claim| claim.kind == LeaseKind::Openvpn && !own.contains(&claim.name))
+        .map(|claim| (claim.name.clone(), claim.kind.as_str().to_owned()))
+}
+fn classify_refusal_reason(state: &LeaseState, own: &HashSet<String>) -> Option<String> {
+    registry_blocker(state, own)
+        .map(|(name, kind)| format!("route_conflict name={name} kind={kind}"))
+}
+fn log_configure_refused(uid: u32, tun: Option<&TunName>, reason: &str) {
+    let tun = tun
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "none".to_owned());
+    let _ = writeln!(
+        io::stderr().lock(),
+        "configure_refused {reason} uid={uid} tun={tun}"
+    );
+}
+fn configure_failed_reason(error: &io::Error) -> String {
+    format!("error_kind={:?} error={error}", error.kind())
+}
 /// Registry admission shared by OpenTun and Configure. Names this helper
 /// owns (created, deferred, or pending cleanup) never block it. Established
 /// sibling scopes are compatible with both the inert open and a later
 /// proven Configure; legacy or pending markers, malformed content and any
 /// OpenVPN generation this helper cannot back with its own reserved link
 /// keep blocking, fail closed.
-fn classify_registry(state: &LeaseState, own: &HashSet<String>) -> Result<(), ErrorCode> {
-    let hostile = state
-        .malformed
-        .iter()
-        .chain(state.pending.iter())
-        .any(|name| !own.contains(name))
-        || state
-            .ready
-            .iter()
-            .any(|claim| claim.kind == LeaseKind::Openvpn && !own.contains(&claim.name));
-    if hostile {
+fn classify_registry(
+    state: &LeaseState,
+    own: &HashSet<String>,
+    uid: u32,
+    tun: Option<&TunName>,
+) -> Result<(), ErrorCode> {
+    if let Some(reason) = classify_refusal_reason(state, own) {
+        log_configure_refused(uid, tun, &reason);
         return Err(ErrorCode::RouteConflict);
     }
     Ok(())
@@ -894,7 +933,7 @@ impl<B: Backend + 'static> Session<'_, B> {
                 let state = lock
                     .lease_state()
                     .map_err(|error| network_error("lease_registry_failed", error))?;
-                classify_registry(&state, &self.server.lease_names())?;
+                classify_registry(&state, &self.server.lease_names(), self.uid, None)?;
                 self.server
                     .retry_inline(&lock, Instant::now() + RETRY_BUDGET);
                 let name = self.server.create(&lock, self.uid, &self.delegated)?;
@@ -902,17 +941,39 @@ impl<B: Backend + 'static> Session<'_, B> {
                 Ok(Response::Opened(name))
             }
             Request::Configure(request) => {
-                let name = TunName::parse(&request.ifname)?;
+                let name = match TunName::parse(&request.ifname) {
+                    Ok(name) => name,
+                    Err(code) => {
+                        log_configure_refused(self.uid, None, error_code_reason(code));
+                        return Err(code);
+                    }
+                };
                 if !self.owned.contains(&name) {
+                    log_configure_refused(
+                        self.uid,
+                        Some(&name),
+                        error_code_reason(ErrorCode::NotOwned),
+                    );
                     return Err(ErrorCode::NotOwned);
                 }
-                let config = request.validate()?;
+                let config = match request.validate() {
+                    Ok(config) => config,
+                    Err(code) => {
+                        log_configure_refused(self.uid, Some(&name), error_code_reason(code));
+                        return Err(code);
+                    }
+                };
                 // A legacy-version session never carries scope metadata:
                 // the field belongs to version two's schema, so offering
                 // it here is answered with the same pre-effect shape
                 // refusal the old parser gave, before any lock or backend
                 // effect is reached.
                 if self.version == VERSION && config.transport.is_some() {
+                    log_configure_refused(
+                        self.uid,
+                        Some(&name),
+                        error_code_reason(ErrorCode::BadRequest),
+                    );
                     return Err(ErrorCode::BadRequest);
                 }
                 let lock = self.server.request_lock(self.server.lock_deadline())?;
@@ -920,7 +981,7 @@ impl<B: Backend + 'static> Session<'_, B> {
                     .lease_state()
                     .map_err(|error| network_error("lease_registry_failed", error))?;
                 let own = self.server.lease_names();
-                classify_registry(&state, &own)?;
+                classify_registry(&state, &own, self.uid, Some(&name))?;
                 let own_claim = state.ready.iter().find(|claim| claim.name == name.as_str());
                 let published =
                     own_claim.and_then(|claim| NonZeroU32::new(claim.scope.tun_ifindex?));
@@ -997,7 +1058,12 @@ impl<B: Backend + 'static> Session<'_, B> {
                     });
                 }
                 self.server.backend.configure(&config).map_err(|error| {
-                    log_tun("configure_failed", self.uid, &name);
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "configure_failed uid={} tun={name} {}",
+                        self.uid,
+                        configure_failed_reason(&error)
+                    );
                     if error.kind() == io::ErrorKind::AlreadyExists {
                         ErrorCode::RouteConflict
                     } else {
