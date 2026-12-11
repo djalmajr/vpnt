@@ -257,7 +257,10 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
             match event {
                 Progress::Refused(SignError::Canceled) => return Err(rejected()),
                 Progress::Refused(_) => return Err(Failure::at(Step::Tunnel)),
-                Progress::BadNetwork(_) => return Err(Failure::at(Step::Routes)),
+                Progress::BadNetwork(error) => {
+                    eprintln!("vpnt: ovpn routes refused: bad_network variant={error:?}");
+                    return Err(Failure::at(Step::Routes));
+                }
                 Progress::State(state) | Progress::Restarting { state, .. }
                     if state.reason == Some(OvpnReason::AuthFailure) =>
                 {

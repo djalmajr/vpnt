@@ -1030,6 +1030,7 @@ fn drive_with_approval(
         if let Event::Env { key, value } = event {
             if let Some(Some(pairs)) = &mut block {
                 if pairs.len() == 1024 {
+                    eprintln!("vpnt: ovpn up refused: TooLarge fields=1024");
                     let _ = progress.send(Progress::BadNetwork(NetworkError::TooLarge));
                     let _ = send(control, management::TERMINATE);
                     block = Some(None);
@@ -1043,6 +1044,8 @@ fn drive_with_approval(
         // malformed (a broken UPDOWN record or any unparsable line) rejects it.
         if matches!(event, Event::MalformedEnv | Event::Malformed) {
             if matches!(block, Some(Some(_))) {
+                // The line itself is never logged: it is unparsed peer input.
+                eprintln!("vpnt: ovpn up refused: Malformed malformed_line");
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
                 let _ = send(control, management::TERMINATE);
                 block = Some(None);
@@ -1068,6 +1071,7 @@ fn drive_with_approval(
                     }
                 }
             } else {
+                eprintln!("vpnt: ovpn up refused: Malformed incomplete_block");
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
                 let _ = send(control, management::TERMINATE);
             }
