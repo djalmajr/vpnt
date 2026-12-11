@@ -147,6 +147,19 @@ fn recipient_schema_and_file_set_cannot_be_broadened_by_a_new_manifest() {
             "{field} cannot expand an installation"
         );
     }
+
+    // An extra file present on disk and declared with its real digest passes
+    // the inventory and digest proof, which only compares the tree with the
+    // manifest. Only the runtime-derived file set refuses it.
+    let f = Fixture::new();
+    let extra = f.root.join("adapters/shell");
+    fs::write(&extra, macho("/usr/lib/libSystem.B.dylib")).unwrap();
+    fs::set_permissions(&extra, fs::Permissions::from_mode(0o555)).unwrap();
+    f.manifest(601);
+    assert!(
+        matches!(f.inspect(), Err(Error::InvalidManifest)),
+        "a declared extra file cannot expand an installation"
+    );
 }
 
 #[test]

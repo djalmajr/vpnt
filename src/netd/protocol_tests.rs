@@ -66,6 +66,26 @@ fn responses_exact_wire() {
     }
 }
 #[test]
+fn hello_version_range_is_negotiable() {
+    for version in [VERSION, MAX_VERSION] {
+        assert!(
+            matches!(
+                parse(&json!({"op":"hello","version":version})),
+                Ok(Request::Hello { version: offered }) if offered == version
+            ),
+            "version {version}"
+        );
+    }
+    for version in [0, MAX_VERSION + 1, u32::MAX] {
+        assert_eq!(
+            parse(&json!({"op":"hello","version":version})).unwrap_err(),
+            ErrorCode::UnsupportedVersion,
+            "version {version}"
+        );
+    }
+}
+
+#[test]
 fn framing_and_unknown_fields() {
     let mut line = b"{\"op\":\"open_tun\"}".to_vec();
     line.resize(MAX_LINE - 1, b' ');
@@ -82,10 +102,12 @@ fn framing_and_unknown_fields() {
     ] {
         assert_eq!(parse_request(bytes).unwrap_err(), ErrorCode::BadRequest);
     }
-    assert_eq!(
-        parse(&json!({"op":"hello","version":2})).unwrap_err(),
-        ErrorCode::UnsupportedVersion
-    );
+    // Version two (the optional scope-metadata schema) is inside the
+    // accepted range; only versions outside 1..=2 are refused.
+    assert!(matches!(
+        parse(&json!({"op":"hello","version":2})),
+        Ok(Request::Hello { version: 2 })
+    ));
     for path in ["/extra", "/routes/0/extra", "/dns/extra"] {
         let mut v = valid();
         let (parent, _) = path.rsplit_once('/').unwrap();
@@ -222,6 +244,99 @@ fn dns_rules() {
         "d".repeat(61)
     )]);
     assert!(checked(&v).is_ok());
+}
+
+#[test]
+fn transport_metadata_is_optional_typed_and_shape_preserved() {
+    const LEGACY: &str = r#"{"ifname":"vpnt0","address":"10.1.2.3","prefix":18,"mtu":1500,"routes":[{"network":"10.0.0.0","prefix":8}],"dns":{"servers":["10.200.0.1"],"domains":["corp"]}}"#;
+    const EXTENDED: &str = r#"{"ifname":"vpnt0","address":"10.1.2.3","prefix":18,"mtu":1500,"routes":[{"network":"10.0.0.0","prefix":8}],"dns":{"servers":["10.200.0.1"],"domains":["corp"]},"transport":"203.0.113.7"}"#;
+    // Legacy configure inputs stay accepted and carry no metadata.
+    assert_eq!(checked(&valid()).unwrap().transport, None);
+    let Request::Configure(legacy) = parse(&valid()).unwrap() else {
+        panic!("expected configure")
+    };
+    assert_eq!(serde_json::to_string(&legacy).unwrap(), LEGACY);
+    // A valid IPv4 round-trips as typed metadata on the wire and through
+    // the Config/Configure conversion.
+    let mut v = valid();
+    v["transport"] = json!("203.0.113.7");
+    let config = checked(&v).unwrap();
+    assert_eq!(config.transport, Some("203.0.113.7".parse().unwrap()));
+    assert_eq!(serde_json::to_value(parse(&v).unwrap()).unwrap(), v);
+    let Request::Configure(extended) = parse(&v).unwrap() else {
+        panic!("expected configure")
+    };
+    assert_eq!(serde_json::to_string(&extended).unwrap(), EXTENDED);
+    assert_eq!(
+        serde_json::to_string(&Configure::from(&config)).unwrap(),
+        EXTENDED
+    );
+    // A malformed or not-a-literal IPv4 wire field is rejected at the
+    // boundary; nothing reaches the backend as a raw string.
+    for raw in [
+        "",
+        "garbage",
+        "256.1.1.1",
+        "10.1.2",
+        "::1",
+        "2001:db8::1",
+        "10.1.2.3 ",
+        " 10.1.2.3",
+        "10.1.2.3\n",
+        "010.1.2.3",
+        "10.1.2.3; rm -rf /",
+        "10.1.2.3:443",
+        "0x0a010203",
+    ] {
+        let mut v = valid();
+        v["transport"] = json!(raw);
+        assert_eq!(
+            checked(&v).unwrap_err(),
+            ErrorCode::InvalidAddress,
+            "{raw:?}"
+        );
+    }
+    // Non-unicast observations are unsupported on the wire and rejected.
+    for raw in [
+        "0.0.0.0",
+        "0.1.2.3",
+        "127.0.0.1",
+        "127.9.9.9",
+        "224.0.0.1",
+        "239.1.1.1",
+        "255.255.255.255",
+    ] {
+        let mut v = valid();
+        v["transport"] = json!(raw);
+        assert_eq!(
+            checked(&v).unwrap_err(),
+            ErrorCode::InvalidAddress,
+            "{raw:?}"
+        );
+    }
+    // Usable transport addresses are kept: link-local, private and public.
+    for raw in ["169.254.5.5", "10.20.30.40", "8.8.8.8", "192.0.2.1"] {
+        let mut v = valid();
+        v["transport"] = json!(raw);
+        assert_eq!(
+            checked(&v).unwrap().transport,
+            Some(raw.parse().unwrap()),
+            "{raw:?}"
+        );
+    }
+    // An explicit null is absent metadata; a non-string or a new unknown
+    // sibling field is rejected by the shape.
+    let mut v = valid();
+    v["transport"] = json!(null);
+    assert_eq!(checked(&v).unwrap().transport, None);
+    for bad in [json!(5), json!(true), json!(["203.0.113.7"])] {
+        let mut v = valid();
+        v["transport"] = bad;
+        assert_eq!(parse(&v).unwrap_err(), ErrorCode::BadRequest);
+    }
+    let mut v = valid();
+    v["transport2"] = json!("203.0.113.7");
+    assert_eq!(parse(&v).unwrap_err(), ErrorCode::BadRequest);
 }
 
 #[test]

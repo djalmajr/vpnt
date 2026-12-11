@@ -1,6 +1,7 @@
-use super::{backend::Backend, icon, placement};
-use crate::bridge::{Command, Request};
+use super::{Route, TrayRoutes, backend::Backend, icon, placement};
+use crate::bridge::{Command, Reply, Request};
 use std::{
+    collections::HashMap,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -565,20 +566,769 @@ fn parse_hyprland_responses_and_reject_malformed() {
 }
 
 #[test]
-fn icon_is_rgba_with_transparent_corners_and_opaque_white() {
-    let pixels = icon::open_lock_rgba();
-    assert_eq!(pixels.len(), 4096);
-    for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
-        assert_eq!(pixels[(y * 32 + x) * 4 + 3], 0);
+fn every_reading_is_a_white_rgba_mask_with_transparent_corners() {
+    for state in icon::TrayState::ALL {
+        let pixels = state.rgba();
+        assert_eq!(pixels.len(), 4096, "{state:?} is a 32x32 mask");
+        for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
+            assert_eq!(pixels[(y * 32 + x) * 4 + 3], 0, "{state:?} corner");
+        }
+        let chunks = pixels.as_chunks::<4>().0;
+        assert!(chunks.contains(&[255, 255, 255, 255]), "{state:?} is drawn");
+        assert!(
+            chunks
+                .iter()
+                .all(|p| p[3] == 0 || *p == [255, 255, 255, 255]),
+            "{state:?} is a pure white alpha mask: no color or size token"
+        );
+        assert!(state.icon().is_ok());
     }
-    let chunks = pixels.as_chunks::<4>().0;
-    assert!(chunks.contains(&[255, 255, 255, 255]));
-    assert!(
-        chunks
-            .iter()
-            .all(|p| p[3] == 0 || *p == [255, 255, 255, 255])
-    );
     assert!(icon::open_lock().is_ok());
+    // The four readings are four distinct shapes: a count change or a new
+    // warning always moves the picture.
+    for (i, a) in icon::TrayState::ALL.iter().enumerate() {
+        for b in icon::TrayState::ALL[i + 1..].iter() {
+            assert_ne!(a.rgba(), b.rgba(), "{a:?} and {b:?} read apart");
+        }
+    }
+}
+
+#[test]
+fn tray_art_takes_the_installed_path_only_under_omarchy() {
+    let alias = std::path::PathBuf::from("/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic");
+    assert_eq!(
+        icon::tray_art(true, Some(alias.clone())),
+        icon::TrayArt::SymbolicPath(alias.clone())
+    );
+    // The rule the Omarchy bar applies to decide whether to tint an icon is a
+    // suffix test on the published name, so the path has to keep it.
+    assert!(alias.to_string_lossy().ends_with("-symbolic"));
+    // Omarchy without the packaged resource, and any other desktop with it: the
+    // pixmap the app draws keeps the icon visible and the click working.
+    assert_eq!(icon::tray_art(true, None), icon::TrayArt::Pixmap);
+    assert_eq!(icon::tray_art(false, Some(alias)), icon::TrayArt::Pixmap);
+    assert_eq!(icon::tray_art(false, None), icon::TrayArt::Pixmap);
+}
+
+#[test]
+fn symbolic_name_is_the_packaged_file_and_the_published_icon_name() {
+    let pkgbuild = include_str!("../../packaging/arch/PKGBUILD");
+    // The art the launcher already ships, installed as the themed symbolic
+    // resource and as the extension-less file the tray publishes by path.
+    assert!(pkgbuild.contains(
+        "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg\""
+    ));
+    assert!(pkgbuild.contains(
+        "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic\""
+    ));
+    let mut names = Vec::new();
+    for state in icon::TrayState::ALL {
+        let symbolic = state.symbolic();
+        // The rule the Omarchy bar applies to decide whether to tint an icon.
+        assert!(symbolic.name.ends_with("-symbolic"), "{state:?}");
+        assert!(!symbolic.packaged.is_empty(), "{state:?} ships its art");
+        // The open lock installs through the explicit lines checked above; the
+        // other readings install through the per-reading loop.
+        let base = match state {
+            icon::TrayState::Open => "vpnt",
+            icon::TrayState::Single => "vpnt-one",
+            icon::TrayState::Stack => "vpnt-stack",
+            icon::TrayState::Warning => "vpnt-warn",
+        };
+        if state != icon::TrayState::Open {
+            assert!(
+                pkgbuild.contains(&format!("{base}:{}", symbolic.name)),
+                "the package installs the symbolic resource for {state:?}"
+            );
+        }
+        // The locked tray-icon backend publishes the name untouched, path and all.
+        assert_eq!(
+            tray_icon::NativeIcon::from_name(symbolic.name).freedesktop_name(),
+            symbolic.name.to_owned()
+        );
+        names.push(symbolic.name);
+    }
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 4, "one symbolic resource per reading");
+    // The open lock is the launcher file itself, kept from the first release.
+    assert!(names.contains(&"vpnt-symbolic"));
+    let path = "/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic";
+    assert_eq!(
+        tray_icon::NativeIcon::from_name(path).freedesktop_name(),
+        path.to_owned()
+    );
+    let open = icon::TrayState::Open.symbolic();
+    assert_eq!(icon::symbolic_alias(&[], open.name, open.packaged), None);
+}
+
+#[test]
+fn theme_icon_dirs_follow_xdg_and_the_spec_fallbacks() {
+    let home = std::path::Path::new("/home/u");
+    let default = [
+        std::path::PathBuf::from("/home/u/.local/share/icons"),
+        std::path::PathBuf::from("/usr/local/share/icons"),
+        std::path::PathBuf::from("/usr/share/icons"),
+    ];
+    assert_eq!(icon::theme_icon_dirs(home, None, None), default);
+    assert_eq!(
+        icon::theme_icon_dirs(
+            home,
+            Some(std::ffi::OsStr::new("rel/nope")),
+            Some(std::ffi::OsStr::new(""))
+        ),
+        default
+    );
+    assert_eq!(
+        icon::theme_icon_dirs(
+            home,
+            Some(std::ffi::OsStr::new("/home/u/other")),
+            Some(std::ffi::OsStr::new("/app/share:/usr/share"))
+        ),
+        [
+            std::path::PathBuf::from("/home/u/other/icons"),
+            std::path::PathBuf::from("/app/share/icons"),
+            std::path::PathBuf::from("/usr/share/icons"),
+        ]
+    );
+}
+
+#[test]
+fn symbolic_lookup_finds_only_the_installed_extension_less_alias() {
+    let root = std::env::temp_dir().join(format!(
+        "vpnt-icon-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dirs = [root.join("icons"), root.join("second")];
+    let open = icon::TrayState::Open.symbolic();
+    let (name, art) = (open.name, open.packaged);
+    let alias = dirs[0].join("hicolor/symbolic/apps/vpnt-symbolic");
+    std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dirs[1].join("hicolor/symbolic/apps")).unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs, name, art), None);
+    // The themed resource alone is not enough: a themed lookup appends ".svg",
+    // and the published name has to keep the suffix, so the alias is its own file.
+    std::fs::write(dirs[0].join("hicolor/symbolic/apps/vpnt-symbolic.svg"), art).unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs, name, art), None);
+    std::fs::write(&alias, art).unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs, name, art), Some(alias.clone()));
+    // The first matching asset wins. An invalid copy falls through to the next
+    // search directory.
+    std::fs::write(dirs[1].join("hicolor/symbolic/apps/vpnt-symbolic"), art).unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs, name, art), Some(alias.clone()));
+    assert_eq!(
+        icon::symbolic_alias(&dirs[1..], name, art),
+        Some(dirs[1].join("hicolor/symbolic/apps/vpnt-symbolic"))
+    );
+    assert_eq!(
+        icon::symbolic_alias(&dirs, "changes-prevent-symbolic", art),
+        None
+    );
+    std::fs::write(&alias, vec![b'x'; art.len()]).unwrap();
+    assert_eq!(
+        icon::symbolic_alias(&dirs, name, art),
+        Some(dirs[1].join("hicolor/symbolic/apps/vpnt-symbolic"))
+    );
+    assert_eq!(icon::symbolic_alias(&dirs[..1], name, art), None);
+    std::fs::write(&alias, "").unwrap();
+    assert_eq!(icon::symbolic_alias(&dirs[..1], name, art), None);
+    // Names the bar cannot carry in its icon URL are skipped for the next search
+    // directory, and a directory with a space or a `#` is not one of them.
+    let install = |dir: &str| {
+        let search = root.join(dir);
+        let alias = search.join("hicolor/symbolic/apps/vpnt-symbolic");
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::fs::write(&alias, art).unwrap();
+        search
+    };
+    let alias_of = |dir: &std::path::Path| dir.join("hicolor/symbolic/apps/vpnt-symbolic");
+    let space = install("space dir");
+    let hash = install("hash#dir");
+    let query = install("query?dir");
+    let percent = install("percent%dir");
+    assert_eq!(
+        icon::symbolic_alias(&[space.clone(), hash.clone()], name, art),
+        Some(alias_of(&space))
+    );
+    assert_eq!(
+        icon::symbolic_alias(&[query.clone(), space.clone()], name, art),
+        Some(alias_of(&space))
+    );
+    assert_eq!(
+        icon::symbolic_alias(&[query, percent.clone(), hash.clone()], name, art),
+        Some(alias_of(&hash))
+    );
+    assert_eq!(
+        icon::symbolic_alias(&[std::path::PathBuf::from("relative"), percent], name, art),
+        None
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn symbolic_lookup_reads_the_process_xdg_data_dirs() {
+    const PROBE_HOME: &str = "VPNT_TEST_SYMBOLIC_PROBE_HOME";
+    if let Some(home) = std::env::var_os(PROBE_HOME) {
+        assert_eq!(
+            icon::symbolic_installed(std::path::Path::new(&home), icon::TrayState::Open),
+            Some(std::path::PathBuf::from(
+                std::env::var("VPNT_TEST_SYMBOLIC_PROBE_ALIAS").unwrap()
+            ))
+        );
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("vpnt-icon-xdg-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let data = root.join("package");
+    let theme = data.join("icons/hicolor");
+    std::fs::create_dir_all(theme.join("symbolic/apps")).unwrap();
+    std::fs::write(
+        theme.join("index.theme"),
+        "[Icon Theme]\nName=Fixture\nDirectories=symbolic/apps\n",
+    )
+    .unwrap();
+    std::fs::write(
+        theme.join("symbolic/apps/vpnt-symbolic.svg"),
+        include_bytes!("../../packaging/linux/vpnt.svg"),
+    )
+    .unwrap();
+    std::fs::write(
+        theme.join("symbolic/apps/vpnt-symbolic"),
+        include_bytes!("../../packaging/linux/vpnt.svg"),
+    )
+    .unwrap();
+    let alias = data.join("icons/hicolor/symbolic/apps/vpnt-symbolic");
+    let search = std::env::join_paths([root.join("empty"), data]).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::symbolic_lookup_reads_the_process_xdg_data_dirs",
+        ])
+        .env(PROBE_HOME, root.join("home"))
+        .env("VPNT_TEST_SYMBOLIC_PROBE_ALIAS", alias)
+        .env("XDG_DATA_HOME", root.join("user"))
+        .env("XDG_DATA_DIRS", search)
+        .output();
+    std::fs::remove_dir_all(&root).unwrap();
+    let output = output.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
+// The tray reading: selector, dismissal identity, reply routing and the
+// packaged art. Fixtures are synthetic; no real profile data and no display.
+fn tray_profile(id: &str, kind: crate::model::VpnKind) -> crate::model::Profile {
+    crate::model::Profile {
+        id: id.into(),
+        name: format!("profile {id}"),
+        kind,
+        gateway: "vpn.example.com".into(),
+        username: "user.name".into(),
+        networks: Vec::new(),
+        dns_domains: Vec::new(),
+        port: 443,
+        certificate: String::new(),
+        probe_host: "10.20.0.15".into(),
+        probe_port: 8443,
+        probe_method: "ping_tcp".into(),
+        ovpn: None,
+    }
+}
+
+fn tray_view(
+    id: &str,
+    kind: crate::model::VpnKind,
+    state: crate::session::ConnectionState,
+    log: &[u64],
+) -> crate::model::VpnView {
+    crate::model::VpnView {
+        cleaning: false,
+        cleanup_verifying: false,
+        profile: tray_profile(id, kind),
+        state,
+        failure: None,
+        has_password: true,
+        has_psk: true,
+        log: log
+            .iter()
+            .map(|timestamp| crate::model::LogEntry {
+                timestamp: *timestamp,
+                state,
+                failure: None,
+            })
+            .collect(),
+    }
+}
+
+fn tray_snapshot(vpns: Vec<crate::model::VpnView>) -> crate::model::Snapshot {
+    crate::model::Snapshot {
+        version: "0.0.0-test",
+        demo: false,
+        helper: "installed",
+        component_operation: None,
+        preferences: crate::preferences::Preferences::default(),
+        vpns,
+        ovpn_route_diagnostics_available: None,
+        ovpn_route_diagnostic: None,
+    }
+}
+
+fn snapshot_reply(reply_id: &str, snapshot: crate::model::Snapshot) -> Reply {
+    Reply {
+        id: reply_id.into(),
+        snapshot: Some(snapshot),
+        error: None,
+        ovpn: None,
+        certificates: None,
+        detail: None,
+        quit: None,
+    }
+}
+
+fn empty_reply(reply_id: &str) -> Reply {
+    Reply {
+        id: reply_id.into(),
+        snapshot: None,
+        error: None,
+        ovpn: None,
+        certificates: None,
+        detail: None,
+        quit: None,
+    }
+}
+
+fn error_reply(reply_id: &str, error: &str) -> Reply {
+    Reply {
+        id: reply_id.into(),
+        snapshot: None,
+        error: Some(error.into()),
+        ovpn: None,
+        certificates: None,
+        detail: None,
+        quit: None,
+    }
+}
+
+fn tray_request(request_id: &str, command: Command) -> Request {
+    Request {
+        id: request_id.into(),
+        command,
+        locale: None,
+    }
+}
+
+fn dismiss(
+    profile: &str,
+    state: crate::session::ConnectionState,
+    log_len: u32,
+    last: Option<u64>,
+) -> Command {
+    Command::Dismiss {
+        id: profile.into(),
+        state,
+        log_len,
+        last_timestamp: last,
+    }
+}
+
+#[test]
+fn the_reading_counts_verified_tunnels_per_profile() {
+    use crate::model::VpnKind::{Ipsec, Ssl};
+    use crate::session::ConnectionState::Connected;
+    let none = HashMap::new();
+    assert_eq!(icon::tray_state(None, false, &none), icon::TrayState::Open);
+    let single = tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]);
+    assert_eq!(
+        icon::tray_state(Some(&single), false, &none),
+        icon::TrayState::Single
+    );
+    // Two profiles of the same family count as two tunnels: the count is per
+    // profile, never per kind.
+    let pair = tray_snapshot(vec![
+        tray_view("a", Ssl, Connected, &[1]),
+        tray_view("b", Ssl, Connected, &[2]),
+    ]);
+    assert_eq!(
+        icon::tray_state(Some(&pair), false, &none),
+        icon::TrayState::Stack
+    );
+    let mixed_kinds = tray_snapshot(vec![
+        tray_view("a", Ssl, Connected, &[1]),
+        tray_view("b", Ipsec, Connected, &[2]),
+    ]);
+    assert_eq!(
+        icon::tray_state(Some(&mixed_kinds), false, &none),
+        icon::TrayState::Stack
+    );
+    // Work in progress is neither a tunnel nor a problem: it reads like Off.
+    use crate::session::ConnectionState::*;
+    for state in [
+        Off,
+        Connecting,
+        AwaitingApproval,
+        Verifying,
+        Reconnecting,
+        Disconnecting,
+    ] {
+        let busy = tray_snapshot(vec![
+            tray_view("a", Ssl, Connected, &[1]),
+            tray_view("b", Ssl, state, &[2]),
+        ]);
+        assert_eq!(
+            icon::tray_state(Some(&busy), false, &none),
+            icon::TrayState::Single,
+            "{state:?} in progress keeps the verified reading"
+        );
+        let only_busy = tray_snapshot(vec![tray_view("b", Ssl, state, &[2])]);
+        assert_eq!(
+            icon::tray_state(Some(&only_busy), false, &none),
+            icon::TrayState::Open,
+            "{state:?} in progress claims no tunnel"
+        );
+    }
+}
+
+#[test]
+fn the_reading_gives_attention_precedence() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::*;
+    let none = HashMap::new();
+    let connected = || tray_view("a", Ssl, Connected, &[1]);
+    for state in [
+        Unresponsive,
+        Dropped,
+        CredentialsRejected,
+        GatewayTimeout,
+        MissingSecret,
+        MissingProgram,
+        Offline,
+        HelperMissing,
+        CleanupUnconfirmed,
+    ] {
+        // A real fault, an unresponsive or cleanup condition outranks any
+        // verified profile.
+        let snap = tray_snapshot(vec![connected(), tray_view("b", Ssl, state, &[2])]);
+        assert_eq!(
+            icon::tray_state(Some(&snap), false, &none),
+            icon::TrayState::Warning,
+            "{state:?} is attention even beside a tunnel"
+        );
+    }
+    // A helper that is not the installed one verifies nothing.
+    let mut missing = tray_snapshot(vec![connected()]);
+    missing.helper = "missing";
+    assert_eq!(
+        icon::tray_state(Some(&missing), false, &none),
+        icon::TrayState::Warning
+    );
+    // A privileged component operation in flight is attention, not a lock.
+    let mut op = tray_snapshot(vec![connected()]);
+    op.component_operation = Some("installing");
+    assert_eq!(
+        icon::tray_state(Some(&op), false, &none),
+        icon::TrayState::Warning
+    );
+    // A failed reply proves no tunnel even when it carries a snapshot.
+    let pair = tray_snapshot(vec![connected(), tray_view("b", Ssl, Connected, &[2])]);
+    assert_eq!(
+        icon::tray_state(Some(&pair), true, &none),
+        icon::TrayState::Warning
+    );
+    assert_eq!(
+        icon::tray_state(None, true, &none),
+        icon::TrayState::Warning
+    );
+    // A demonstration is never presented as a real tunnel.
+    let mut demo = pair.clone();
+    demo.demo = true;
+    assert_eq!(
+        icon::tray_state(Some(&demo), false, &none),
+        icon::TrayState::Open
+    );
+}
+
+#[test]
+fn a_closed_notice_restores_the_other_tunnels_at_once_and_a_fresh_log_returns_the_warning() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::{Connected, Dropped};
+    let mut routes = TrayRoutes::default();
+    let snap = tray_snapshot(vec![
+        tray_view("a", Ssl, Connected, &[1]),
+        tray_view("b", Ssl, Dropped, &[7]),
+    ]);
+    assert_eq!(
+        routes.note_reply(&snapshot_reply("r1", snap.clone())),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    // Closing b's notice reads it as off: a's tunnel shows immediately,
+    // before any further reply.
+    assert_eq!(
+        routes.note_request(&tray_request("d1", dismiss("b", Dropped, 1, Some(7)))),
+        Route::Publish(icon::TrayState::Single)
+    );
+    // Closing it again (the same identity) changes nothing new: the same
+    // reading is what the snapshot proves.
+    assert_eq!(
+        routes.note_request(&tray_request("d2", dismiss("b", Dropped, 1, Some(7)))),
+        Route::Publish(icon::TrayState::Single)
+    );
+    // A fresh log entry is new news: the identity no longer matches and the
+    // triangle returns for the reopened notice.
+    let grew = tray_snapshot(vec![
+        tray_view("a", Ssl, Connected, &[1]),
+        tray_view("b", Ssl, Dropped, &[7, 8]),
+    ]);
+    assert_eq!(
+        routes.note_reply(&snapshot_reply("r2", grew)),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    // Closing the fresh notice restores the reading again.
+    assert_eq!(
+        routes.note_request(&tray_request("d3", dismiss("b", Dropped, 2, Some(8)))),
+        Route::Publish(icon::TrayState::Single)
+    );
+}
+
+#[test]
+fn dismissal_identity_is_the_notice_that_was_closed() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::{CredentialsRejected, Dropped};
+    let base = || tray_snapshot(vec![tray_view("b", Ssl, Dropped, &[7])]);
+    // A close naming a different log length does not mask this notice.
+    let mut routes = TrayRoutes::default();
+    routes.note_reply(&snapshot_reply("r1", base()));
+    assert_eq!(
+        routes.note_request(&tray_request("d1", dismiss("b", Dropped, 0, Some(7)))),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    // A close naming another state does not mask it either, even in the same
+    // second.
+    let mut routes = TrayRoutes::default();
+    routes.note_reply(&snapshot_reply("r1", base()));
+    assert_eq!(
+        routes.note_request(&tray_request(
+            "d1",
+            dismiss("b", CredentialsRejected, 1, Some(7))
+        )),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    // A state the card may not close is refused by the shared contract.
+    let mut routes = TrayRoutes::default();
+    routes.note_reply(&snapshot_reply("r1", base()));
+    assert_eq!(
+        routes.note_request(&tray_request(
+            "d1",
+            dismiss(
+                "b",
+                crate::session::ConnectionState::Unresponsive,
+                1,
+                Some(7)
+            )
+        )),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    // Both notices closed: nothing left claims attention or a tunnel.
+    let mut routes = TrayRoutes::default();
+    let two = tray_snapshot(vec![
+        tray_view("b", Ssl, Dropped, &[7]),
+        tray_view("c", Ssl, Dropped, &[9]),
+    ]);
+    routes.note_reply(&snapshot_reply("r1", two));
+    routes.note_request(&tray_request("d1", dismiss("b", Dropped, 1, Some(7))));
+    assert_eq!(
+        routes.note_request(&tray_request("d2", dismiss("c", Dropped, 1, Some(9)))),
+        Route::Publish(icon::TrayState::Open)
+    );
+}
+
+#[test]
+fn metadata_answers_and_snapshot_free_replies_never_move_the_tray() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    let mut routes = TrayRoutes::default();
+    let one = tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]);
+    assert_eq!(
+        routes.note_reply(&snapshot_reply("r1", one)),
+        Route::Publish(icon::TrayState::Single)
+    );
+    // Certificate and OpenVPN answers are metadata: their errors are not VPN
+    // faults and never move the tray.
+    routes.note_request(&tray_request(
+        "m1",
+        Command::ListCertificates {
+            module: "ecdsa".into(),
+        },
+    ));
+    assert_eq!(
+        routes.note_reply(&error_reply("m1", "token_unavailable")),
+        Route::Keep
+    );
+    routes.note_request(&tray_request(
+        "m2",
+        Command::InspectOvpn {
+            content: "client".into(),
+        },
+    ));
+    let mut meta = error_reply("m2", "invalid_ovpn");
+    // Even a metadata answer that echoes something back keeps the reading.
+    meta.detail = Some("fixture".into());
+    assert_eq!(routes.note_reply(&meta), Route::Keep);
+    // A reply with neither snapshot nor error (a resize echo, a hide) keeps
+    // the snapshot and the reading.
+    assert_eq!(routes.note_reply(&empty_reply("r2")), Route::Keep);
+    // The stored snapshot survived all of it: a close still reads from it.
+    assert_eq!(
+        routes.note_request(&tray_request(
+            "d1",
+            dismiss("a", crate::session::ConnectionState::Dropped, 1, Some(1))
+        )),
+        Route::Publish(icon::TrayState::Single)
+    );
+    // A request that never reached the actor: metadata proves nothing, any
+    // other failed request proves no tunnel.
+    routes.note_request(&tray_request(
+        "m3",
+        Command::ListCertificates {
+            module: "ecdsa".into(),
+        },
+    ));
+    assert_eq!(routes.note_send_failure("m3"), Route::Keep);
+    assert_eq!(
+        routes.note_send_failure("r3"),
+        Route::Publish(icon::TrayState::Warning)
+    );
+}
+
+/// Rasterizes the packaged symbolic art (1-px path runs and plain rects) into
+/// the opaque pixel set, so the parity test can compare it with the mask the
+/// Rust code draws.
+fn rasterize_packaged_svg(svg: &str) -> std::collections::BTreeSet<(u32, u32)> {
+    let mut px = std::collections::BTreeSet::new();
+    let mut rest = svg;
+    while let Some(start) = rest.find("<rect ") {
+        let after = &rest[start + 6..];
+        let attrs = &after[..after.find("/>").expect("closed rect")];
+        let num = |key: &str| -> u32 {
+            let from = attrs.find(&format!("{key}=\"")).expect(key) + key.len() + 2;
+            attrs[from..attrs[from..].find('"').unwrap() + from]
+                .parse()
+                .unwrap()
+        };
+        for y in num("y")..num("y") + num("height") {
+            for x in num("x")..num("x") + num("width") {
+                px.insert((x, y));
+            }
+        }
+        rest = after;
+    }
+    let d = svg
+        .split("d=\"")
+        .nth(1)
+        .expect("path data")
+        .split('"')
+        .next()
+        .unwrap();
+    // Runs are separated by their closer `z`: each `Mx yhWv1h-W` is one row of
+    // W opaque pixels at (x, y). The space between x and y is part of a run, so
+    // the split happens on the closer and never inside a run.
+    for run in d.split('z') {
+        let Some(run) = run.trim().strip_prefix('M') else {
+            continue;
+        };
+        let (coords, rest) = run.split_once('h').expect("run width");
+        let (x, y) = coords.split_once(' ').expect("run origin");
+        let (width, back) = rest.split_once("v1h-").expect("single-pixel row");
+        assert_eq!(width, back, "run closes over its own width");
+        let (x, y, width) = (
+            x.parse::<u32>().unwrap(),
+            y.parse::<u32>().unwrap(),
+            width.parse::<u32>().unwrap(),
+        );
+        for x in x..x + width {
+            px.insert((x, y));
+        }
+    }
+    px
+}
+
+#[test]
+fn each_packaged_svg_is_the_very_mask_the_code_draws() {
+    for state in icon::TrayState::ALL {
+        let svg = std::str::from_utf8(state.symbolic().packaged).expect("utf-8 svg");
+        let packaged = rasterize_packaged_svg(svg);
+        let drawn: std::collections::BTreeSet<(u32, u32)> = state
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[3] != 0)
+            .map(|(i, _)| ((i as u32) % 32, (i as u32) / 32))
+            .collect();
+        assert!(!packaged.is_empty(), "{state:?} ships visible art");
+        assert_eq!(packaged, drawn, "{state:?}: SVG and code mask agree");
+    }
+}
+
+#[test]
+fn one_broken_variant_falls_back_to_pixmap_for_that_reading_only() {
+    let root = std::env::temp_dir().join(format!(
+        "vpnt-icon-variants-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let dirs = [root.join("icons")];
+    let alias_of = |name: &str| dirs[0].join("hicolor/symbolic/apps").join(name);
+    for state in icon::TrayState::ALL {
+        let symbolic = state.symbolic();
+        std::fs::create_dir_all(alias_of(symbolic.name).parent().unwrap()).unwrap();
+        std::fs::write(alias_of(symbolic.name), symbolic.packaged).unwrap();
+    }
+    // Every reading publishes its verified installed file under Omarchy.
+    for state in icon::TrayState::ALL {
+        let symbolic = state.symbolic();
+        let found = icon::symbolic_alias(&dirs, symbolic.name, symbolic.packaged);
+        assert_eq!(found, Some(alias_of(symbolic.name)), "{state:?}");
+        assert_eq!(
+            icon::tray_art(true, found.clone()),
+            icon::TrayArt::SymbolicPath(found.unwrap())
+        );
+    }
+    // A corrupt copy of one variant cannot shadow the pixmap: only that
+    // reading falls back, and it never publishes art the bar cannot load.
+    std::fs::write(alias_of("vpnt-stack-symbolic"), b"corrupt").unwrap();
+    let stack = icon::TrayState::Stack.symbolic();
+    assert_eq!(
+        icon::symbolic_alias(&dirs, stack.name, stack.packaged),
+        None
+    );
+    assert_eq!(icon::tray_art(true, None), icon::TrayArt::Pixmap);
+    for state in icon::TrayState::ALL {
+        if state == icon::TrayState::Stack {
+            continue;
+        }
+        let symbolic = state.symbolic();
+        assert!(
+            icon::symbolic_alias(&dirs, symbolic.name, symbolic.packaged).is_some(),
+            "{state:?} keeps its symbolic path"
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn tray_builder_registers_the_same_identity_with_either_art() {
+    let path = std::path::PathBuf::from("/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic");
+    let symbolic = super::tray_builder(&icon::TrayArt::SymbolicPath(path)).unwrap();
+    let pixmap = super::tray_builder(&icon::TrayArt::Pixmap).unwrap();
+    assert_eq!(symbolic.id(), pixmap.id());
+    assert_eq!(*symbolic.id(), super::TRAY_ID);
 }
 
 #[test]
@@ -689,7 +1439,7 @@ fn opening_rule_uses_monitor_local_coordinates_and_rejects_invalid_names() {
         assert_eq!(
             placement::lua_opening_rule(&monitors[0], &frame),
             format!(
-                r#"hl.window_rule({{ name = "vpnt-tray", match = {{ class = "^(vpnt)$", title = "^(VPN Tray)$" }}, float = true, pin = true, monitor = "{name}", size = {{ 320, 360 }}, move = {{ {local_x}, 26 }}, animation = "popin 100%" }})"#
+                r#"hl.window_rule({{ name = "vpnt-tray", match = {{ class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }}, float = true, pin = true, monitor = "{name}", size = {{ 320, 360 }}, move = {{ {local_x}, 26 }}, animation = "popin 100%" }})"#
             )
         );
     }
@@ -700,7 +1450,7 @@ fn opening_rule_uses_monitor_local_coordinates_and_rejects_invalid_names() {
             placement::frame(placement::Anchor { x: 100.0, y: 10.0 }, &monitors, 360).unwrap();
         assert_eq!(
             placement::lua_opening_rule(&monitors[0], &frame),
-            r#"hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt)$", title = "^(VPN Tray)$" }, float = true, pin = true, size = { 320, 360 }, animation = "popin 100%" })"#,
+            r#"hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, float = true, pin = true, size = { 320, 360 }, animation = "popin 100%" })"#,
             "{name:?}"
         );
     }
@@ -709,9 +1459,40 @@ fn opening_rule_uses_monitor_local_coordinates_and_rejects_invalid_names() {
 #[test]
 fn prepare_rule_registers_with_omarchy_or_falls_back_to_hyprland() {
     assert_eq!(
-        placement::PREPARE_RULE,
-        r#"if o and o.window then o.window({ class = "^(vpnt)$", title = "^(VPN Tray)$" }, { name = "vpnt-tray", float = true, pin = true }) else hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt)$", title = "^(VPN Tray)$" }, float = true, pin = true }) end"#
+        placement::prepare_rule(),
+        r#"if o and o.window then o.window({ class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, { name = "vpnt-tray", float = true, pin = true }) else hl.window_rule({ name = "vpnt-tray", match = { class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, float = true, pin = true }) end"#
     );
+}
+
+#[test]
+fn panel_and_opening_rules_share_one_window_selector() {
+    // The prepare rule, the opening rule and its alternatives must match the
+    // same window: the default class and the Omarchy panel id, dots escaped.
+    let prepare = placement::prepare_rule();
+    assert!(prepare.match_indices(placement::WINDOW_MATCH_TABLE).count() == 2);
+    let monitors = monitors(
+        r#"[{"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080,"scale":1,"reserved":[0,26,0,0]}]"#,
+    );
+    let frame = placement::Frame {
+        x: 8,
+        y: 26,
+        height: 480,
+    };
+    for rule in placement::lua_opening_rules(&monitors[0], &frame) {
+        assert!(rule.contains(placement::WINDOW_MATCH_TABLE), "{rule}");
+    }
+    assert_eq!(
+        placement::WINDOW_MATCH_TABLE,
+        r#"{ class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }"#
+    );
+}
+
+#[test]
+fn panel_prgname_uses_the_hidden_id_only_under_omarchy_on_hyprland() {
+    assert_eq!(super::panel_prgname(true, true), "dev.djalmajr.vpnt.panel");
+    assert_eq!(super::panel_prgname(true, false), "vpnt");
+    assert_eq!(super::panel_prgname(false, true), "vpnt");
+    assert_eq!(super::panel_prgname(false, false), "vpnt");
 }
 
 #[test]
@@ -985,7 +1766,7 @@ fn opening_rule_turns_off_omarchy_titlebars_only_while_the_plugin_is_loaded() {
         height: 480,
     };
     let [titlebar_free, plain, still] = placement::lua_opening_rules(&monitors[0], &frame);
-    let table = r#"{ name = "vpnt-tray", match = { class = "^(vpnt)$", title = "^(VPN Tray)$" }, float = true, pin = true, monitor = "HDMI-A-1", size = { 320, 480 }, move = { 1507, 33 }, animation = "popin 100%" }"#;
+    let table = r#"{ name = "vpnt-tray", match = { class = "^(vpnt|dev\\.djalmajr\\.vpnt\\.panel)$", title = "^(VPN Tray)$" }, float = true, pin = true, monitor = "HDMI-A-1", size = { 320, 480 }, move = { 1507, 33 }, animation = "popin 100%" }"#;
     assert_eq!(
         titlebar_free,
         format!(
@@ -1029,4 +1810,142 @@ fn opening_rules_stop_at_the_first_one_hyprland_accepts() {
     );
     assert_eq!(tried, ["first", "second", "third"]);
     assert!(placement::first_accepted(&[], |_| Ok(())).is_err());
+}
+
+#[test]
+fn the_typed_exit_reply_is_the_only_reply_that_closes_the_host() {
+    use crate::{
+        app::App,
+        bridge::{QuitResult, QuitTargetView, Reply, exit_authorized, normalize_legacy_quit},
+    };
+    let snapshot = App::demo().snapshot();
+
+    // A valid exit, carrying the normal snapshot, authorizes the close.
+    let exit = Reply::exit_quit("exit".into(), snapshot.clone());
+    assert!(exit_authorized(&exit));
+
+    // A confirmation with fictional targets does not.
+    let confirm = Reply::confirm_quit(
+        "confirm".into(),
+        snapshot.clone(),
+        vec![
+            QuitTargetView {
+                id: "one".into(),
+                name: "One".into(),
+            },
+            QuitTargetView {
+                id: "two".into(),
+                name: "Two".into(),
+            },
+        ],
+    );
+    assert!(!exit_authorized(&confirm));
+
+    // An error never authorizes the close.
+    let error = Reply::error("error".into(), "backend_unavailable");
+    assert!(!exit_authorized(&error));
+
+    // The common result of any other action cannot close the host either.
+    let common = Reply::from_result("common".into(), Ok(snapshot.clone()));
+    assert!(!exit_authorized(&common));
+
+    // Hostile synthetic replies: the typed exit mark with an error attached,
+    // or a confirmation with an error attached, never authorize the close.
+    let exit_with_error = Reply {
+        error: Some("backend_unavailable".into()),
+        quit: Some(QuitResult::Exit {}),
+        snapshot: Some(snapshot.clone()),
+        ..Reply::default()
+    };
+    assert!(!exit_authorized(&exit_with_error));
+    let confirm_with_error = Reply {
+        error: Some("backend_unavailable".into()),
+        quit: Some(QuitResult::Confirm {
+            targets: vec![QuitTargetView {
+                id: "one".into(),
+                name: "One".into(),
+            }],
+        }),
+        snapshot: Some(snapshot.clone()),
+        ..Reply::default()
+    };
+    assert!(!exit_authorized(&confirm_with_error));
+
+    // The legacy WebView call is retired at the boundary: it normalizes to
+    // a selection query with no confirmed ids -- never an automatic
+    // confirmation -- while the typed variants pass through unchanged.
+    let normalized = normalize_legacy_quit(Command::Quit {});
+    assert!(matches!(
+        normalized,
+        Command::RequestQuit {
+            confirmed_ids: None
+        }
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::RequestQuit {
+            confirmed_ids: None,
+        }),
+        Command::RequestQuit {
+            confirmed_ids: None
+        }
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::RequestQuit {
+            confirmed_ids: Some(vec!["one".into(), "two".into()]),
+        }),
+        Command::RequestQuit {
+            confirmed_ids: Some(ids)
+        } if ids.len() == 2 && ids[0] == "one" && ids[1] == "two"
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::GetSnapshot {}),
+        Command::GetSnapshot {}
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::Hide {}),
+        Command::Hide {}
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::OpenProject {}),
+        Command::OpenProject {}
+    ));
+    assert!(matches!(
+        normalize_legacy_quit(Command::Resize { height: 320 }),
+        Command::Resize { height: 320 }
+    ));
+
+    // The typed exit remains the only close: a reply to the normalized
+    // legacy request that asks for confirmation with targets does not
+    // close the host, and neither does a typed confirmation with an error.
+    let legacy_confirm = Reply::confirm_quit(
+        "legacy-query".into(),
+        snapshot.clone(),
+        vec![QuitTargetView {
+            id: "one".into(),
+            name: "One".into(),
+        }],
+    );
+    assert!(!exit_authorized(&legacy_confirm));
+}
+
+#[test]
+fn the_request_quit_budget_matches_the_interactive_category() {
+    use crate::desktop_actor::Actor;
+    use std::sync::atomic::AtomicU64;
+    let (send, receive) = mpsc::sync_channel(1);
+    let actor = Actor {
+        input: send,
+        intent: Arc::new(AtomicU64::new(1)),
+        idle_cycles: Arc::new(AtomicU64::new(0)),
+    };
+    let body = serde_json::json!({"id":"fixture","command":{"type":"request_quit"}}).to_string();
+    let received = Instant::now();
+    actor
+        .send(crate::bridge::parse_request(&body).unwrap(), received)
+        .unwrap();
+    let work = receive.try_recv().unwrap();
+    assert_eq!(
+        work.expires.duration_since(received),
+        Duration::from_secs(119)
+    );
 }

@@ -3,7 +3,7 @@ import { flushSync } from "react-dom";
 import type { MessageKey } from "../i18n";
 import { active, type VpnView } from "../model";
 import type { Navigate, Run } from "../navigation";
-import { Icon, Notice, type T } from "./common";
+import { Help, Icon, Notice, type T } from "./common";
 
 // Failure codes the Linux backend reports for a dropped attempt; in dropped
 // state they replace the generic reason and keep everything else.
@@ -55,16 +55,7 @@ function VerifyCleanup({
   );
 }
 
-export function VpnCard({
-  vpn,
-  t,
-  run,
-  navigate,
-  secrets,
-  dismissed = false,
-  dismiss,
-  otherConnectedName,
-}: {
+export type VpnCardProps = {
   vpn: VpnView;
   t: T;
   run: Run;
@@ -72,10 +63,24 @@ export function VpnCard({
   secrets: () => void;
   dismissed?: boolean;
   dismiss?: () => void;
-  // Name of the one other IPsec/SSL profile connected in this snapshot;
-  // renders only when a single candidate proves the identity of the other VPN.
-  otherConnectedName?: string;
-}) {
+};
+
+/**
+ * Hook-free render of one card, so the manual-intent suite can execute it as
+ * a pure function. During an OpenVPN approval wait the card stays neutral:
+ * the status line and the switch name keep the `state.connecting` label, and
+ * the approval guidance is only the passive `Help` on the status line, which
+ * the reader opens by focus or pointer.
+ */
+export function VpnCardBody({
+  vpn,
+  t,
+  run,
+  navigate,
+  secrets,
+  dismissed = false,
+  dismiss,
+}: VpnCardProps) {
   const { profile, cleaning } = vpn;
   const isOvpn = profile.kind === "ovpn";
   const state = isOvpn && vpn.state === "missing_secret" ? "off" : vpn.state;
@@ -89,6 +94,12 @@ export function VpnCard({
   // hidden and the log is untouched.
   const neutralized = dismissible && dismissed;
   const statusState = neutralized ? "off" : state;
+  // Without proof that a phone request was delivered, the OpenVPN protocol
+  // state must not rewrite the card: the status line and the accessible name
+  // of the switch stay on `state.connecting` for the whole approval wait.
+  // Any other protocol reaching this state keeps its existing label.
+  const approvalWait = isOvpn && state === "awaiting_approval";
+  const shownState = approvalWait ? "connecting" : statusState;
   const cleanupId = `cleanup-${profile.id}`;
   // While cleaning, the Notice action stays focusable (aria-disabled, inert
   // click) so the keyboard reaches it and hears why it is unavailable.
@@ -150,9 +161,7 @@ export function VpnCard({
       : linuxCode === "fortinet_local_address_denied"
         ? "addressDeniedHint"
         : linuxCode === "tunnel_lease_present"
-          ? otherConnectedName
-            ? "leaseConnectedHint"
-            : "leaseHint"
+          ? "leaseHint"
           : linuxCode === "fortinet_route_conflict"
             ? "routeConflictHint"
             : state === "cleanup_unconfirmed"
@@ -172,14 +181,11 @@ export function VpnCard({
                       : state === "missing_program"
                         ? "programHint"
                         : null;
-  const hintValues: Record<string, string | number> =
-    linuxCode === "tunnel_lease_present" && otherConnectedName
-      ? { name: otherConnectedName }
-      : linuxCode
-        ? {}
-        : vpn.failure
-          ? { step: t(`step.${vpn.failure.step}`) }
-          : {};
+  const hintValues: Record<string, string | number> = linuxCode
+    ? {}
+    : vpn.failure
+      ? { step: t(`step.${vpn.failure.step}`) }
+      : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {
@@ -215,7 +221,7 @@ export function VpnCard({
               aria-disabled={
                 dismissed && dismissible && disabled ? true : undefined
               }
-              aria-label={`${profile.name}: ${t(`state.${statusState}`)}`}
+              aria-label={`${profile.name}: ${t(`state.${shownState}`)}`}
               aria-pressed={on}
               className={`switch ${on ? "on" : ""} ${busy || disabled ? "dim" : ""}`}
             >
@@ -240,7 +246,8 @@ export function VpnCard({
               <span className={color}>
                 <span className="dot" />
               </span>
-              <span>{t(`state.${statusState}`)}</span>
+              <span>{t(`state.${shownState}`)}</span>
+              {approvalWait && <Help text={t("ovpnApprovalHint")} />}
             </span>
             {cancelable && (
               <button
@@ -254,9 +261,6 @@ export function VpnCard({
               </button>
             )}
           </span>
-        )}
-        {state === "awaiting_approval" && (
-          <small>{t("ovpnApprovalHint")}</small>
         )}
       </div>
       {hint && !(dismissible && dismissed) && (
@@ -355,4 +359,10 @@ export function VpnCard({
       )}
     </article>
   );
+}
+
+// The connected component: the card now follows the snapshot alone, so this
+// stays a plain render of the pure body above (no timers, no local state).
+export function VpnCard(props: VpnCardProps) {
+  return VpnCardBody(props);
 }

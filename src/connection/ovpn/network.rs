@@ -108,6 +108,69 @@ fn index(s: &str) -> Result<Option<usize>, NetworkError> {
     }
     Ok(Some(n))
 }
+/// The fields of an UP environment that explain a refused network, for the
+/// log: the server and tunnel address first, then the pushed routes paired
+/// by index (`route_N=network/netmask`) in numeric order. It reads the block
+/// the way `from_env` does (the last duplicate wins, index 0 and non-digit
+/// indexes are skipped) and prints a value only when it is an IPv4 address,
+/// `invalid` otherwise, so peer text never reaches the journal. Every other
+/// key (identity, certificate, user fields) is left out; only the route list
+/// is capped, so the server never falls off a long line.
+pub fn refusal_summary(pairs: &[(String, String)]) -> String {
+    const KEYS: [&str; 3] = ["trusted_ip", "ifconfig_local", "ifconfig_netmask"];
+    const ROUTES: usize = 64;
+    let shown = |value: Option<&str>| match value {
+        None => "?".to_owned(),
+        Some(v) => v
+            .parse::<Ipv4Addr>()
+            .map_or_else(|_| "invalid".to_owned(), |ip| ip.to_string()),
+    };
+    let mut vars = BTreeMap::new();
+    for (k, v) in pairs {
+        vars.insert(k.as_str(), v.as_str());
+    }
+    let mut parts = Vec::new();
+    for key in KEYS {
+        if let Some(value) = vars.get(key) {
+            parts.push(format!("{key}={}", shown(Some(value))));
+        }
+    }
+    let mut routes = BTreeMap::<usize, (Option<&str>, Option<&str>)>::new();
+    let mut out_of_range = false;
+    for (&key, &value) in &vars {
+        let (n, network) = if let Some(n) = key.strip_prefix("route_network_") {
+            (n, true)
+        } else if let Some(n) = key.strip_prefix("route_netmask_") {
+            (n, false)
+        } else {
+            continue;
+        };
+        match index(n) {
+            Ok(Some(0)) | Ok(None) => continue,
+            Ok(Some(n)) => {
+                let entry = routes.entry(n).or_default();
+                if network {
+                    entry.0 = Some(value);
+                } else {
+                    entry.1 = Some(value);
+                }
+            }
+            Err(_) => out_of_range = true,
+        }
+    }
+    let total = routes.len();
+    for (n, (network, mask)) in routes.into_iter().take(ROUTES) {
+        parts.push(format!("route_{n}={}/{}", shown(network), shown(mask)));
+    }
+    if total > ROUTES {
+        parts.push(format!("+{} more routes", total - ROUTES));
+    }
+    if out_of_range {
+        parts.push("route_index_out_of_range".to_owned());
+    }
+    parts.join(" ")
+}
+
 pub fn from_env(pairs: &[(String, String)]) -> Result<NetworkConfig, NetworkError> {
     use NetworkError::*;
     if pairs.len() > 1024 {
@@ -166,11 +229,13 @@ pub fn from_env(pairs: &[(String, String)]) -> Result<NetworkConfig, NetworkErro
         if p < 8 {
             return Err(DefaultRoute);
         }
-        let bits = u32::from(ip);
-        let mask = u32::MAX.checked_shl(32 - u32::from(p)).unwrap_or(0);
-        if bits & !mask != 0 || ip.octets()[0] == 0 || ip.is_loopback() || ip.is_multicast() {
+        // The same network address rules hold the OpenVPN profile's extra
+        // networks; they live in the portable model, not in a platform module.
+        if !crate::model::valid_route_network(ip, p) {
             return Err(InvalidRoute);
         }
+        let bits = u32::from(ip);
+        let mask = u32::MAX.checked_shl(32 - u32::from(p)).unwrap_or(0);
         if server.is_some_and(|s| u32::from(s) & mask == bits) {
             return Err(RouteCoversServer);
         }

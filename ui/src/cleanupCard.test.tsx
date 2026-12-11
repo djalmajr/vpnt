@@ -166,7 +166,7 @@ const linuxFailure = (code: string, step: "routes" | "tunnel" = "routes") => ({
 });
 
 for (const locale of ["pt-BR", "en-US"] as const) {
-  const renderLinux = (vpn: VpnView, otherConnectedName?: string) =>
+  const renderLinux = (vpn: VpnView) =>
     renderToStaticMarkup(
       createElement(VpnCard, {
         vpn,
@@ -174,7 +174,6 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         run: async () => true,
         navigate: () => {},
         secrets: () => {},
-        otherConnectedName,
         dismiss: () => {},
       }),
     );
@@ -225,28 +224,33 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     expect(html).not.toContain(t("reaprovalHint"));
   });
 
-  test(`${locale} dropped tunnel_lease_present: generic without a connected identity`, () => {
+  test(`${locale} dropped tunnel_lease_present: the generic hint replaces the reason`, () => {
     const t: T = (key, values) => translate(locale, key, values);
     const html = renderLinux(droppedCard("tunnel_lease_present"));
     expect(html).toContain(t("leaseHint"));
-    expect(html).not.toContain(t("leaseConnectedHint", { name: "Fixture" }));
     expect(html).not.toContain(t("failedAtHint", { step: t("step.routes") }));
+    expect(html).not.toContain(t("droppedHint"));
   });
 
-  test(`${locale} dropped tunnel_lease_present: names the one identified other VPN`, () => {
+  test(`${locale} dropped tunnel_lease_present: the notice names no VPN`, () => {
     const t: T = (key, values) => translate(locale, key, values);
-    const name = "Alpha VPN";
-    const html = renderLinux(droppedCard("tunnel_lease_present"), name);
-    expect(html).toContain(t("leaseConnectedHint", { name }));
-    expect(html).not.toContain(t("leaseHint"));
-    // The name arrives as plain text through React's escaping.
+    // The backend does not identify which lease caused the failure, so the
+    // rendered notice names no VPN: not a competing profile, and not even
+    // this card's own name, which stays only in the card identity.
+    const notice = (html: string) => html.split('class="notice ')[1] ?? "";
+    const html = renderLinux(droppedCard("tunnel_lease_present"));
+    expect(html).toContain(t("leaseHint"));
+    expect(notice(html)).not.toContain(fixtures.profile.name);
+    // Even a profile name that looks like markup never reaches the notice,
+    // raw or escaped.
     const hostile = "<img src=x onerror=alert(1)>";
-    const hostileHtml = renderLinux(
-      droppedCard("tunnel_lease_present"),
-      hostile,
-    );
-    expect(hostileHtml).not.toContain(hostile);
-    expect(hostileHtml).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    const hostileHtml = renderLinux({
+      ...droppedCard("tunnel_lease_present"),
+      profile: { ...fixtures.profile, name: hostile },
+    });
+    expect(hostileHtml).toContain(t("leaseHint"));
+    expect(notice(hostileHtml)).not.toContain(hostile);
+    expect(notice(hostileHtml)).not.toContain(escaped(hostile));
   });
 
   test(`${locale} dropped fortinet_route_conflict: specific reason only`, () => {

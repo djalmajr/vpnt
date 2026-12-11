@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { isValidElement, type ReactElement, type ReactNode } from "react";
-import { Icon } from "./components/common";
-import { VpnCard } from "./components/VpnCard";
+import { Help, Icon } from "./components/common";
+import { VpnCardBody } from "./components/VpnCard";
 import { translate } from "./i18n";
 import {
   active,
@@ -43,8 +43,9 @@ type Props = Record<string, unknown> & { children?: ReactNode };
 
 const props = (element: ReactElement): Props => element.props as Props;
 
-/** Typed traversal of the returned elements: VpnCard is a pure function
- * component, so its handlers are executable without a DOM renderer. */
+/** Typed traversal of the returned elements: VpnCardBody is the pure render
+ * of the card (the connected VpnCard adds nothing to it), so its handlers
+ * are executable without a DOM renderer. */
 function walk(node: ReactNode, visit: (element: ReactElement) => void) {
   if (Array.isArray(node)) {
     for (const child of node) walk(child, visit);
@@ -92,6 +93,7 @@ function card(
   cleaning = false,
   locale: "pt-BR" | "en-US" = "pt-BR",
   dismissed = false,
+  kind: "ipsec" | "ovpn" = "ipsec",
 ) {
   const commands: Command[] = [];
   const routes: unknown[] = [];
@@ -100,8 +102,8 @@ function card(
     commands.push(command);
     return true;
   };
-  const tree = VpnCard({
-    vpn: { ...view(state), cleaning },
+  const tree = VpnCardBody({
+    vpn: { ...view(state), cleaning, profile: { ...profile, kind } },
     dismissed,
     dismiss: () => {},
     t: (key, values) => translate(locale, key, values),
@@ -164,8 +166,12 @@ for (const locale of ["pt-BR", "en-US"] as const) {
           expect(control.type).toBe("button");
           expect(props(control).disabled).toBe(disabled);
           expect(props(control)["aria-pressed"]).toBe(active(state));
+          // This fixture is IPsec: a non-OpenVPN profile reaching the approval
+          // state keeps its own label. The OpenVPN neutralization is covered
+          // by the wait tests below.
+          const shown = state;
           expect(props(control)["aria-label"]).toBe(
-            `${profile.name}: ${translate(locale, `state.${state}`)}`,
+            `${profile.name}: ${translate(locale, `state.${shown}`)}`,
           );
           click(control);
           expect(s.routes).toEqual([]);
@@ -304,6 +310,57 @@ for (const locale of ["pt-BR", "en-US"] as const) {
             muted.push(element);
         });
         expect(muted).toHaveLength(1);
+      }
+    });
+    test("espera de aprovação OpenVPN: rótulo neutro com ajuda passiva, sem instrução injetada", () => {
+      const s = card("awaiting_approval", false, locale, false, "ovpn");
+      const hint = translate(locale, "ovpnApprovalHint");
+      expect(textOf(statusLine(s.tree))).toContain(
+        translate(locale, "state.connecting"),
+      );
+      expect(textOf(s.tree)).not.toContain(
+        translate(locale, "state.awaiting_approval"),
+      );
+      // The guidance text never enters the rendered tree by itself: it lives
+      // only as the passive Help's text, opened by focus or pointer.
+      expect(textOf(s.tree)).not.toContain(hint);
+      const onLine: ReactElement[] = [];
+      walk(statusLine(s.tree), (element) => {
+        if (element.type === Help) onLine.push(element);
+      });
+      expect(onLine).toHaveLength(1);
+      expect(props(onLine[0]).text).toBe(hint);
+      expect(props(principal(s.tree))["aria-label"]).toBe(
+        `${profile.name}: ${translate(locale, "state.connecting")}`,
+      );
+      // Same tree shape as plain connecting: Cancel with the only spinner.
+      expect(loaders(s.tree)).toHaveLength(1);
+      expect(loaders(statusLine(s.tree))).toHaveLength(0);
+    });
+    test("outro protocolo em awaiting mantém o rótulo e não recebe a ajuda", () => {
+      const s = card("awaiting_approval", false, locale);
+      expect(textOf(statusLine(s.tree))).toContain(
+        translate(locale, "state.awaiting_approval"),
+      );
+      expect(textOf(s.tree)).not.toContain(
+        translate(locale, "ovpnApprovalHint"),
+      );
+      let helps = 0;
+      walk(s.tree, (element) => {
+        if (element.type === Help) helps += 1;
+      });
+      expect(helps).toBe(0);
+    });
+    test("esperas sem aprovação não oferecem a ajuda", () => {
+      for (const state of ["connecting", "reconnecting"] as const) {
+        for (const kind of ["ipsec", "ovpn"] as const) {
+          const s = card(state, false, locale, false, kind);
+          let helps = 0;
+          walk(s.tree, (element) => {
+            if (element.type === Help) helps += 1;
+          });
+          expect(helps).toBe(0);
+        }
       }
     });
     test("senha pendente só oferece o switch e detalhes, sem aviso extra", () => {

@@ -33,13 +33,13 @@ impl Peer {
             // response races an intentional channel close.
             .arg(
                 r#"import pathlib, runpy, sys, time
-script, mode, marker = sys.argv[1:]
+script, mode, marker, version = sys.argv[1:]
 if mode == 'forced-broken-pipe':
     import socket
     def fail_send(*args, **kwargs):
         raise BrokenPipeError('fixture closed writer')
     socket.socket.sendall = fail_send
-sys.argv = [script, mode, marker]
+sys.argv = [script, mode, marker, version]
 try:
     runpy.run_path(script, run_name='__main__')
 except (BrokenPipeError, ConnectionResetError):
@@ -59,6 +59,9 @@ except (BrokenPipeError, ConnectionResetError):
             )
             .arg(mode)
             .arg(&marker)
+            // The worker scrubs the child environment, so the fixture learns
+            // the current version from a harness-controlled argument.
+            .arg(env!("CARGO_PKG_VERSION"))
             .env("VPNT_MUST_NOT_REACH_HELPER", "fictional");
         let client = Client::fixture(command).unwrap();
         let state = client.state.clone();

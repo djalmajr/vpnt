@@ -1,6 +1,8 @@
 //! Private pipe protocol. Runtime commands cannot modify administrative policy.
 #[cfg(unix)]
 use crate::connection::ovpn::signing::{Hash, Padding};
+#[cfg(target_os = "linux")]
+use crate::netd::protocol::supported_transport;
 use crate::{
     model::{Profile, VpnKind, valid_profile_id},
     preferences::ProbeInterval,
@@ -18,6 +20,8 @@ use serde::de::{Deserializer, Error as DeserializeError};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::net::Ipv4Addr;
 use std::{
     collections::HashSet,
     io::{BufRead, Write},
@@ -35,6 +39,12 @@ pub const CLEANUP_ACK_SNAPSHOT_ID: &str = "snapshot-cleanup-ack-v1";
 /// predates it echoes the probe ID and never sends a note.
 pub const FAILURE_NOTE_PROBE_SNAPSHOT_ID: &str = "failure-note-v1";
 pub const FAILURE_NOTE_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v1";
+/// Same probe/ack pattern as cleanup, limited to the Linux runtime: only an
+/// app that sends this snapshot ID to a helper that answers with the ack ID
+/// may send the private route-evidence command. A helper that predates it
+/// echoes the probe ID and the app never sends the command.
+pub const OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID: &str = "snapshot-ovpn-route-evidence-v1";
+pub const OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID: &str = "snapshot-ovpn-route-evidence-ack-v1";
 pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
 
@@ -90,6 +100,15 @@ pub enum Command {
     /// profile or network authority; the closed interval type is the only value.
     SetProbeInterval {
         interval: ProbeInterval,
+    },
+    /// Private query for one literal IPv4 destination of one OpenVPN
+    /// generation. It starts no attempt, changes no route and probes no TCP;
+    /// the wire carries no CIDR list and no raw parser detail.
+    #[cfg(target_os = "linux")]
+    OvpnRouteEvidence {
+        profile: String,
+        generation: u64,
+        destination: Ipv4Addr,
     },
     /// App to component. No pending signature request may exist when this
     /// arrives in this slice; the runtime answers `InvalidRequest`.
@@ -256,6 +275,19 @@ pub enum Message {
     Fatal {
         error: ErrorCode,
     },
+    /// Correlated answer to `OvpnRouteEvidence`: only the states the worker's
+    /// observation distinguishes. `interface` names the attempt's own
+    /// interface while it is active, never a name rebuilt from the profile.
+    #[cfg(target_os = "linux")]
+    OvpnRouteEvidence {
+        id: String,
+        profile: String,
+        generation: u64,
+        destination: Ipv4Addr,
+        interface: Option<String>,
+        coverage: RouteCoverage,
+        configuration: RouteConfiguration,
+    },
     /// Component to app. The app never signs in this slice.
     #[cfg(unix)]
     SignRequest {
@@ -275,6 +307,36 @@ pub enum DiagnosticsStatus {
     Ready,
     Shared,
     Unavailable,
+}
+
+/// Observed coverage of the queried destination in the latest UP, before any
+/// union with profile routes. `Unknown` means this generation has no
+/// observation at all.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteCoverage {
+    Unknown,
+    NotObserved,
+    Covered,
+    NotCovered,
+}
+
+/// Where the network configuration of this generation stands. Only states the
+/// worker's observation distinguishes; raw details and CIDR lists never
+/// cross the wire.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteConfiguration {
+    /// No confirmed result, including while configuration is in flight.
+    Unknown,
+    NotAttempted,
+    ParserRejected,
+    LocalRejected,
+    HelperRejected,
+    Applied,
+    Withdrawn,
 }
 
 /// Strict base64 text. `Debug` shows only its length: a certificate DER from
@@ -551,6 +613,19 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
         Command::Disconnect { id, generation } | Command::Probe { id, generation } => {
             validate_operation(id, *generation)?
         }
+        #[cfg(target_os = "linux")]
+        Command::OvpnRouteEvidence {
+            profile,
+            generation,
+            destination,
+        } => {
+            validate_operation(profile, *generation)?;
+            // A literal usable unicast IPv4 only, under the same rule the
+            // transport metadata obeys; a name is never resolved here.
+            if !supported_transport(*destination) {
+                return Err(ProtocolError::InvalidRequest);
+            }
+        }
         #[cfg(unix)]
         Command::SignReply {
             profile,
@@ -701,6 +776,12 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Option<Message>, Protoc
             validate_sign_operation(op)?;
         }
         Message::Accepted { id } | Message::Failed { id, .. } if !valid_profile_id(id) => {
+            return Err(ProtocolError::InvalidRequest);
+        }
+        #[cfg(target_os = "linux")]
+        Message::OvpnRouteEvidence { id, profile, .. }
+            if !valid_profile_id(id) || !valid_profile_id(profile) =>
+        {
             return Err(ProtocolError::InvalidRequest);
         }
         Message::Changed {

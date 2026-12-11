@@ -6,7 +6,8 @@
     "cut": "Cut",
     "copy": "Copy",
     "paste": "Paste",
-    "selectAll": "Select All"
+    "selectAll": "Select All",
+    "quit": "Quit"
   },
   "pt-BR": {
     "edit": "Editar",
@@ -15,6 +16,7 @@
     "cut": "Recortar",
     "copy": "Copiar",
     "paste": "Colar",
-    "selectAll": "Selecionar Tudo"
+    "selectAll": "Selecionar Tudo",
+    "quit": "Sair"
   }
 }

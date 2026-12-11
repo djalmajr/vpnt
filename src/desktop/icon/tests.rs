@@ -72,6 +72,8 @@ fn snapshot(demo: bool, helper: &'static str, vpns: Vec<VpnView>) -> Snapshot {
         component_operation: None,
         preferences: Preferences::default(),
         vpns,
+        ovpn_route_diagnostics_available: None,
+        ovpn_route_diagnostic: None,
     }
 }
 

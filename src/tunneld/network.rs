@@ -11,7 +11,7 @@ mod route_proof_inventory;
 mod route_proof_plan;
 use super::observer::{DrainOutcome, Observer};
 use super::protocol::{CidrV4, Generation, ProbeBinding};
-use crate::netlease::NetworkGuard;
+use crate::netlease::{LeaseClaim, LeaseKind, LeaseScope, NetworkGuard, RegistryView, RouteRange};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -58,6 +58,35 @@ struct Egress {
     prefsrc: Ipv4Addr,
     gateway: Option<Ipv4Addr>,
     ifindex: u32,
+}
+
+/// Assemble the complete claim without counting repeated routes or endpoints.
+pub(super) fn lease_scope(
+    routes: impl IntoIterator<Item = (Ipv4Addr, u8)>,
+    gateways: impl IntoIterator<Item = Ipv4Addr>,
+    dns_domains: Vec<String>,
+) -> LeaseScope {
+    let mut seen: Vec<RouteRange> = Vec::new();
+    for (address, prefix) in routes {
+        // Every caller passes already-validated prefixes (1..=32).
+        let range = RouteRange::new(address, prefix).expect("validated prefix");
+        if !seen.contains(&range) {
+            seen.push(range);
+        }
+    }
+    let mut ports: Vec<Ipv4Addr> = Vec::new();
+    for gateway in gateways {
+        if !ports.contains(&gateway) {
+            ports.push(gateway);
+        }
+    }
+    LeaseScope {
+        routes: seen,
+        gateways: ports,
+        dns_domains,
+        default_dns: false,
+        tun_ifindex: None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +136,19 @@ pub(super) fn valid_generation(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The local identity an established IPsec session proves about itself from
+/// its own record: enough for a reader to look for that link in the kernel, and
+/// not enough to authorize anything before it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LocalIdentity {
+    pub address: Ipv4Addr,
+    pub interface: String,
+    pub ifindex: u32,
+    /// The XFRM interface id the receipt reserves, which only an XFRM link of
+    /// this VPN's making answers to.
+    pub if_id: u32,
+}
+
 impl Receipt {
     /// The receipt is provably the plan that precedes the first effect: no vip,
     /// no link creation, no link identity, no write intent and no confirmation.
@@ -133,7 +175,7 @@ impl Receipt {
         Ok(())
     }
 
-    fn name(&self) -> String {
+    pub(super) fn name(&self) -> String {
         format!("vpnti{}", self.reqid)
     }
 
@@ -141,8 +183,46 @@ impl Receipt {
         self.vip
     }
 
+    /// The XFRM interface id this receipt reserves, which the kernel link of
+    /// the session must answer to.
+    pub(super) fn if_id(&self) -> u32 {
+        self.if_id
+    }
+
+    /// A lease records the virtual host address alongside destination routes.
+    /// Only a VIP that is exclusively local can be shared with another tunnel.
+    pub(super) fn shareable_vip(&self) -> Option<Ipv4Addr> {
+        self.vip.filter(|vip| {
+            !self
+                .routes
+                .iter()
+                .any(|route| overlaps(route_key(route), ((*vip).into(), 32)))
+        })
+    }
+
     fn marker(&self) -> String {
         format!("vpnt:{}", self.generation)
+    }
+
+    /// What this session proves about its own local identity once it was
+    /// confirmed on a link the kernel identified, before its cleanup completed
+    /// and with the address proven exclusively local: the address, the
+    /// interface that holds it, that link's kernel index and the XFRM interface
+    /// id the receipt reserves for it. `None` when the session cannot be the
+    /// owner of an address a sibling shares. The generation, namespace and boot
+    /// identity are the ones [`Receipt::load`] validated for the directory it
+    /// came from, and the kernel index and interface id are what a reader must
+    /// find on the live link before trusting this record for a row.
+    pub(super) fn proven_local_identity(&self) -> Option<LocalIdentity> {
+        if !self.confirmed || self.complete {
+            return None;
+        }
+        Some(LocalIdentity {
+            address: self.shareable_vip()?,
+            interface: self.name(),
+            ifindex: self.ifindex?,
+            if_id: self.if_id,
+        })
     }
 
     fn validate(&self, directory: &Path, namespace: &Namespace) -> io::Result<()> {
@@ -162,7 +242,20 @@ impl Receipt {
         Ok(())
     }
 
+    /// A writer's load of the record. The guard is the proof that the caller
+    /// holds the network lock, which is a discipline the read does not consume.
     pub(super) fn load(directory: &Path, _guard: &NetworkGuard) -> io::Result<Self> {
+        Self::load_at(directory)
+    }
+
+    /// The same record read by a reader that cannot mutate anything: the
+    /// view is the reader's proof that the registry was read under the shared
+    /// lock, and it names no effect.
+    pub(super) fn read_under(directory: &Path, _view: &RegistryView<'_>) -> io::Result<Self> {
+        Self::load_at(directory)
+    }
+
+    fn load_at(directory: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -259,6 +352,8 @@ struct Link {
     link: Option<String>,
     ifalias: Option<String>,
     flags: Vec<String>,
+    #[serde(default)]
+    link_type: Option<String>,
     linkinfo: Option<LinkInfo>,
 }
 
@@ -303,11 +398,35 @@ struct Route {
     prefsrc: Option<std::net::IpAddr>,
     encap: Option<serde_json::Value>,
     via: Option<serde_json::Value>,
+    #[serde(default)]
+    flags: Vec<String>,
 }
 
 impl Route {
     fn main_table(&self) -> bool {
         self.table.as_deref().is_none_or(|table| table == "main")
+    }
+
+    /// The row names no next hop, no encapsulation, no metric and no flag:
+    /// it reaches its destination directly, so nothing behind it can hold an
+    /// address the inventory does not already list.
+    fn direct(&self) -> bool {
+        self.gateway.is_none()
+            && self.metric.is_none()
+            && self.nhid.is_none()
+            && self.nexthops.is_none()
+            && self.encap.is_none()
+            && self.via.is_none()
+            && self.flags.is_empty()
+    }
+
+    /// The destination of the row, when it names one: `default` and
+    /// `0.0.0.0/0` name none and are never a sibling's row.
+    fn destination(&self) -> io::Result<Option<(u32, u8)>> {
+        if matches!(self.dst.as_str(), "default" | "0.0.0.0/0") {
+            return Ok(None);
+        }
+        fib_destination(&self.dst).map(Some)
     }
 
     fn connected_network(&self) -> bool {
@@ -344,7 +463,8 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     serde_json::from_slice(bytes).map_err(|_| invalid("invalid network JSON response"))
 }
 
-fn number(s: &str) -> io::Result<u32> {
+/// A kernel identifier: decimal or `0x`-prefixed hexadecimal.
+pub(super) fn number(s: &str) -> io::Result<u32> {
     s.strip_prefix("0x")
         .map_or_else(|| s.parse(), |hex| u32::from_str_radix(hex, 16))
         .map_err(|_| invalid("invalid XFRM identifier"))
@@ -687,6 +807,104 @@ pub(super) fn check_shadow(
         )),
         _ => Ok(()),
     }
+}
+
+/// The alias the network helper puts on every TUN it owns.
+const HELPER_ALIAS: &str = "vpnt-helper";
+
+/// The one local host row of an established sibling this session may share:
+/// the address, the interface that holds it and the generation that owns that
+/// interface. The sibling's own receipt and READY claim declare it, and every
+/// field is rechecked against the kernel under the writer lock before the
+/// first effect of this session: an address that merely equals one is not a
+/// reason to skip a collision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SiblingLocal {
+    pub(super) address: Ipv4Addr,
+    pub(super) interface: String,
+    pub(super) ifindex: u32,
+    pub(super) generation: String,
+}
+
+pub(super) struct InstallScope<'a> {
+    pub(super) vip: Ipv4Addr,
+    pub(super) approved: &'a [Ipv4Addr],
+    pub(super) shared: Option<&'a SiblingLocal>,
+}
+
+impl SiblingLocal {
+    /// The kernel alias that marks the sibling's own link.
+    fn marker(&self) -> String {
+        format!("vpnt:{}", self.generation)
+    }
+
+    /// The kernel's own host row for the shared address on the sibling's
+    /// interface: a `local` route in the `local` table, of the kernel
+    /// protocol, host scope, direct, sourced from that address. A row of
+    /// another type, in another table, on another interface, or naming a next
+    /// hop, is not the sibling's row: it stays a collision.
+    fn owns_local_route(&self, row: &Route) -> bool {
+        row.dev.as_deref() == Some(self.interface.as_str())
+            && row.table.as_deref() == Some("local")
+            && row.kind.as_deref() == Some("local")
+            && row.scope.as_deref() == Some("host")
+            && row.protocol.as_deref() == Some("kernel")
+            && row.prefsrc == Some(IpAddr::V4(self.address))
+            && row.direct()
+            && fib_destination(&row.dst).ok() == Some((self.address.into(), 32))
+    }
+
+    /// The link that must carry the row now: exactly one link answers to the
+    /// sibling's name and exactly one to its index, both of them the same PPP
+    /// link, marked with the sibling's generation and up. A renamed, replaced,
+    /// duplicated or down link proves nothing about the address.
+    fn link_is_live(&self, links: &[Link]) -> bool {
+        let marker = self.marker();
+        let mut possible = links
+            .iter()
+            .filter(|link| link.ifname == self.interface || link.ifindex == self.ifindex);
+        let Some(link) = possible.next() else {
+            return false;
+        };
+        link.ifname == self.interface
+            && link.ifindex == self.ifindex
+            && link.ifalias.as_deref() == Some(marker.as_str())
+            && link.link_type.as_deref() == Some("ppp")
+            && link.flags.iter().any(|flag| flag == "UP")
+            && possible.next().is_none()
+    }
+}
+
+/// Whether one row of the snapshot is the helper's own route over the
+/// corroborated TUN of a sibling: the shape `ip route add <network> dev
+/// vpnt<n>` leaves in the kernel — unicast in the main table, direct, link
+/// scope, no preferred source, the protocol of the routes the writers add —
+/// over a unique link the current inventory proves to be a helper-owned tun
+/// that is up. The connected range of that TUN carries the kernel protocol and
+/// a source address, so it can never be excused by this predicate.
+fn helper_broad_route(row: &Route, name: &str, ifindex: u32, links: &[Link]) -> bool {
+    row.dev.as_deref() == Some(name)
+        && row.main_table()
+        && row.kind.as_deref() == Some("unicast")
+        && row.protocol.as_deref() == Some(PROTOCOL)
+        && row.scope.as_deref() == Some("link")
+        && row.direct()
+        && row.prefsrc.is_none()
+        && ifindex != 0
+        && {
+            let mut named = links.iter().filter(|link| link.ifname == name);
+            let Some(link) = named.next() else {
+                return false;
+            };
+            named.next().is_none()
+                && link.ifindex == ifindex
+                && link
+                    .linkinfo
+                    .as_ref()
+                    .is_some_and(|info| info.info_kind == "tun")
+                && link.ifalias.as_deref() == Some(HELPER_ALIAS)
+                && link.flags.iter().any(|flag| flag == "UP")
+        }
 }
 
 /// The smallest address of `route` that none of the more specific destinations
@@ -1287,6 +1505,56 @@ impl Network {
         )
     }
 
+    /// The candidate scope a new IPsec admission must show before any effect:
+    /// the policy routes it will protect and the physical endpoints its
+    /// egress will use, so an established claim capturing the transport or a
+    /// destination is refused before the first write. Read-only: the probe is
+    /// the same route lookup the plan performs later under the same lock.
+    pub(super) fn admission_scope(
+        &self,
+        remote: Ipv4Addr,
+        approved: &[Ipv4Addr],
+        routes: &[CidrV4],
+    ) -> io::Result<LeaseScope> {
+        let egress = self.egress(remote)?;
+        Ok(lease_scope(
+            routes.iter().map(|route| (route.network(), route.prefix())),
+            [Some(remote), Some(egress.prefsrc), egress.gateway]
+                .into_iter()
+                .flatten()
+                .chain(approved.iter().copied()),
+            Vec::new(),
+        ))
+    }
+
+    /// The exact effect scope of this installation: the accepted selection,
+    /// the virtual IPv4 and the proved physical endpoints. The published
+    /// claim names exactly this scope, nothing more: attempted-but-uninstalled
+    /// routes never entered `receipt.routes` before installation completed.
+    pub(super) fn effect_scope(
+        &self,
+        receipt: &Receipt,
+        vip: Ipv4Addr,
+        approved: &[Ipv4Addr],
+    ) -> io::Result<LeaseScope> {
+        Ok(lease_scope(
+            receipt
+                .routes
+                .iter()
+                .map(|route| (route.network(), route.prefix()))
+                .chain([(vip, 32)]),
+            [
+                Some(receipt.remote),
+                Some(receipt.egress.prefsrc),
+                receipt.egress.gateway,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(approved.iter().copied()),
+            Vec::new(),
+        ))
+    }
+
     fn egress(&self, remote: Ipv4Addr) -> io::Result<Egress> {
         self.egress_until(remote, None, None)
     }
@@ -1393,6 +1661,97 @@ impl Network {
         check_ipv4_rules(|args| self.ip_until(args, deadline, cancel), &policy_scope)
     }
 
+    /// Prove a sibling's shared host row in the kernel as it stands now: the
+    /// row of the exact address on the exact interface, and the single live
+    /// link that carries it. Two bounded reads under the caller's lock; the
+    /// row and the link must agree, and nothing here writes.
+    pub(super) fn sibling_local_is_proven(
+        &self,
+        shared: &SiblingLocal,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<bool> {
+        if !self
+            .routes_until("-4", deadline, cancel)?
+            .iter()
+            .any(|row| shared.owns_local_route(row))
+        {
+            return Ok(false);
+        }
+        Ok(shared.link_is_live(&self.links(deadline, cancel)?))
+    }
+
+    /// Whether one IPsec candidate scope may be installed beside every sibling
+    /// claim, each judged on its own and never through another sibling. Two
+    /// overlaps can be excused, and only these:
+    /// - the sibling's proven local `/32` of `shared`, against this session's
+    ///   own `/32` at the same address, and only for the sibling that owns it;
+    /// - a strictly broader route of a corroborated OpenVPN sibling, when this
+    ///   snapshot holds the row of exactly that destination in the shape the
+    ///   helper leaves, over the helper TUN the claim names.
+    ///
+    /// Equal destinations, next hops, the sibling's connected range, its
+    /// transport capture and DNS always keep the refusal. Read-only, under the
+    /// caller's lock; the kernel is read only when a broader helper route is
+    /// the reason to look.
+    pub(super) fn ipsec_beside_is_clear(
+        &self,
+        candidate: &LeaseScope,
+        siblings: &[&LeaseClaim],
+        shared: Option<&SiblingLocal>,
+        deadline: Option<Instant>,
+        cancel: Option<&SetupCancellation>,
+    ) -> io::Result<bool> {
+        let mut rows: Option<Vec<Route>> = None;
+        let mut links: Option<Vec<Link>> = None;
+        for sibling in siblings {
+            let helper = sibling.kind == LeaseKind::Openvpn
+                && sibling.scope.tun_ifindex.is_some_and(|index| index != 0);
+            if helper
+                && candidate.routes.iter().any(|ours| {
+                    sibling
+                        .scope
+                        .routes
+                        .iter()
+                        .any(|theirs| theirs.prefix() < ours.prefix() && theirs.overlaps(ours))
+                })
+                && rows.is_none()
+            {
+                rows = Some(self.routes_until("-4", deadline, cancel)?);
+                links = Some(self.links(deadline, cancel)?);
+            }
+            let rows = rows.as_deref().unwrap_or_default();
+            let links = links.as_deref().unwrap_or_default();
+            let tun = sibling
+                .scope
+                .tun_ifindex
+                .filter(|_| sibling.kind == LeaseKind::Openvpn);
+            let name = sibling.name.as_str();
+            if candidate.conflicts_except_routes(&sibling.scope, |ours, theirs| {
+                if shared.is_some_and(|shared| {
+                    sibling.name == shared.generation
+                        && ours.prefix() == 32
+                        && theirs.prefix() == 32
+                        && ours.network() == shared.address
+                        && theirs.network() == shared.address
+                }) {
+                    return true;
+                }
+                tun.is_some_and(|ifindex| {
+                    theirs.prefix() < ours.prefix()
+                        && rows.iter().any(|row| {
+                            row.destination().ok().flatten()
+                                == Some((theirs.network().into(), theirs.prefix()))
+                                && helper_broad_route(row, name, ifindex, links)
+                        })
+                })
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn fib_clear(
         &self,
         requested: &[(u32, u8)],
@@ -1400,13 +1759,38 @@ impl Network {
         approved: &[Ipv4Addr],
         remote: Ipv4Addr,
         egress: &Egress,
+        shared: Option<&SiblingLocal>,
     ) -> io::Result<PolicyInventory> {
         let inventory = self.policy_inventory(requested, vip, approved, remote, egress)?;
         let mut default_count = 0;
         let mut has_egress_device = false;
         let mut has_egress_default = false;
         let mut others = Vec::new();
-        for existing in self.routes("-4")? {
+        let existing = self.routes("-4")?;
+        // A shared sibling row is only exempt while the kernel still shows
+        // that row and the live link that carries it. A proof the caller
+        // brought that the snapshot no longer backs refuses the install.
+        let shared = shared
+            .map(|shared| {
+                existing
+                    .iter()
+                    .any(|row| shared.owns_local_route(row))
+                    .then_some(shared)
+                    .ok_or_else(|| invalid("sibling host route is not proven"))
+            })
+            .transpose()?;
+        let shared_links;
+        let shared = match shared {
+            Some(shared) => {
+                shared_links = self.links(None, None)?;
+                if !shared.link_is_live(&shared_links) {
+                    return Err(invalid("sibling link is not live"));
+                }
+                Some(shared)
+            }
+            None => None,
+        };
+        for existing in &existing {
             if matches!(existing.dst.as_str(), "default" | "0.0.0.0/0") {
                 if existing.kind.as_deref() != Some("unicast")
                     || existing.dev.as_deref().is_none_or(str::is_empty)
@@ -1451,6 +1835,7 @@ impl Network {
                 .copied()
                 .chain(vip.map(|ip| (ip.into(), 32)))
                 .any(|wanted| wanted == destination)
+                && !(shared.is_some_and(|shared| shared.owns_local_route(existing)))
             {
                 return Err(collision(destination.1, existing.dev.as_deref()));
             }
@@ -1620,7 +2005,7 @@ impl Network {
         let namespace = Namespace::current()?;
         let egress = self.egress(remote)?;
         let requested: Vec<_> = routes.iter().map(route_key).collect();
-        self.fib_clear(&requested, None, approved, remote, &egress)?;
+        self.fib_clear(&requested, None, approved, remote, &egress, None)?;
         let links = self.links(None, None)?;
         let ids = self.xfrm_ids()?;
         let link_ids: Vec<_> = links.iter().map(Link::xfrm_id).collect::<io::Result<_>>()?;
@@ -1665,8 +2050,11 @@ impl Network {
             guard,
             directory,
             receipt,
-            vip,
-            approved,
+            InstallScope {
+                vip,
+                approved,
+                shared: None,
+            },
             &SetupCancellation::default(),
             None,
         )
@@ -1678,11 +2066,15 @@ impl Network {
         guard: &NetworkGuard,
         directory: &Path,
         receipt: &mut Receipt,
-        vip: Ipv4Addr,
-        approved: &[Ipv4Addr],
+        scope: InstallScope<'_>,
         cancel: &SetupCancellation,
         deadline: Option<Instant>,
     ) -> io::Result<Option<Observer>> {
+        let InstallScope {
+            vip,
+            approved,
+            shared,
+        } = scope;
         cancel.check()?;
         let namespace = Namespace::current()?;
         receipt.validate(directory, &namespace)?;
@@ -1700,6 +2092,7 @@ impl Network {
             approved,
             receipt.remote,
             &receipt.egress,
+            shared,
         )?;
         let name = receipt.name();
         if self.link(receipt)?.is_some() {
@@ -2445,6 +2838,18 @@ pub(super) mod coexistence_tests {
     const REMOTE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 20);
     const APPROVED: &[Ipv4Addr] = &[REMOTE, Ipv4Addr::new(192, 0, 2, 21)];
 
+    #[test]
+    fn lease_scope_keeps_every_protected_address_from_a_full_policy() {
+        let gateways: Vec<_> = (1..=23)
+            .map(|host| Ipv4Addr::new(192, 0, 2, host))
+            .collect();
+        let scope = lease_scope([], gateways.iter().copied(), Vec::new());
+        let conflicting = lease_scope([(gateways[22], 32)], [], Vec::new());
+
+        assert!(scope.conflicts(&conflicting));
+        assert_eq!(scope.gateways, gateways);
+    }
+
     pub(super) fn standard_rules() -> Vec<Value> {
         vec![
             json!({"priority":0,"src":"all","table":"local"}),
@@ -2563,6 +2968,457 @@ pub(super) mod coexistence_tests {
             existing,
             defaults("eth-fixture")[..1].to_vec(),
         )
+    }
+
+    // ---- sharing an established sibling: the install's own proof ----------
+
+    const VIP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
+    const PPP: &str = "vpntp1";
+    const HELPER: &str = "vpnt0";
+    const HELPER_INDEX: u32 = 11;
+    const PPP_INDEX: u32 = 9;
+
+    /// The egress every fixture here proves.
+    fn egress() -> Egress {
+        Egress {
+            dev: "eth-fixture".into(),
+            prefsrc: Ipv4Addr::new(192, 0, 2, 2),
+            gateway: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            ifindex: 2,
+        }
+    }
+
+    /// The host row of an address installed on a sibling's link, as the kernel
+    /// lists it. `dev` and `table` vary to break that identity.
+    fn sibling_row(address: &str, dev: &str, table: &str) -> Value {
+        json!({"dst":address,"dev":dev,"type":"local","table":table,
+               "protocol":"kernel","scope":"host","prefsrc":address,"flags":[]})
+    }
+
+    /// The same row with a next hop: the kernel's host row reaches the address
+    /// directly, so this one is somebody else's route to it.
+    fn sibling_row_via(address: &str) -> Value {
+        json!({"dst":address,"dev":PPP,"type":"local","table":"local",
+               "protocol":"kernel","scope":"host","prefsrc":address,
+               "gateway":"169.254.2.1","flags":[]})
+    }
+
+    /// The sibling's PPP link, marked with the generation that owns it.
+    fn ppp_link(ifindex: u32, generation: &str, up: bool) -> Value {
+        json!({"ifname":PPP,"ifindex":ifindex,"link_type":"ppp",
+               "flags":if up { vec!["UP"] } else { vec![] },
+               "ifalias":format!("vpnt:{generation}"),
+               "linkinfo":{"info_kind":"ppp"}})
+    }
+
+    /// The helper's own TUN, as the corroboration of an OpenVPN claim needs it.
+    fn helper_tun(ifindex: u32) -> Value {
+        json!({"ifname":HELPER,"ifindex":ifindex,"flags":["UP"],
+               "ifalias":"vpnt-helper","linkinfo":{"info_kind":"tun"}})
+    }
+
+    /// A route the helper put over its TUN. `ip route add` leaves the first
+    /// shape; the connected range of the same link carries the kernel protocol
+    /// and a preferred source.
+    fn helper_row(dst: &str, connected: bool) -> Value {
+        if connected {
+            json!({"dst":dst,"dev":HELPER,"type":"unicast","table":"main",
+                   "protocol":"kernel","scope":"link","prefsrc":"10.88.0.2","flags":[]})
+        } else {
+            json!({"dst":dst,"dev":HELPER,"type":"unicast","table":"main",
+                   "protocol":"boot","scope":"link","flags":[]})
+        }
+    }
+
+    fn egress_link() -> Value {
+        json!({"ifname":"eth-fixture","ifindex":2,"flags":["UP"]})
+    }
+
+    /// The identity a sibling's receipt proved for its local address.
+    fn sibling_local(generation: &str) -> SiblingLocal {
+        SiblingLocal {
+            address: VIP,
+            interface: PPP.into(),
+            ifindex: PPP_INDEX,
+            generation: generation.into(),
+        }
+    }
+
+    /// A scope over the given routes, with one physical next hop of its own.
+    fn scope_of(routes: &[(&str, u8)], tun: Option<u32>) -> LeaseScope {
+        LeaseScope {
+            routes: routes
+                .iter()
+                .map(|&(dst, prefix)| RouteRange::new(dst.parse().unwrap(), prefix).unwrap())
+                .collect(),
+            gateways: vec![Ipv4Addr::new(192, 168, 9, 1)],
+            dns_domains: Vec::new(),
+            default_dns: false,
+            tun_ifindex: tun,
+        }
+    }
+
+    /// A sibling's published claim.
+    fn claim(name: &str, kind: LeaseKind, routes: &[(&str, u8)], tun: Option<u32>) -> LeaseClaim {
+        LeaseClaim {
+            name: name.into(),
+            kind,
+            scope: scope_of(routes, tun),
+        }
+    }
+
+    /// This session's own scope: the tunnel routes it is about to install, and
+    /// the transport it is bound to.
+    fn candidate(routes: &[(&str, u8)]) -> LeaseScope {
+        LeaseScope {
+            tun_ifindex: None,
+            ..scope_of(routes, None)
+        }
+    }
+
+    /// The install's FIB check for a session that takes the virtual address
+    /// `VIP` over the route `10.20.0.0/16`, against the rows and links the
+    /// kernel answers now and the sibling identity the caller brought.
+    fn fib_check(
+        rows: Vec<Value>,
+        links: Vec<Value>,
+        shared: Option<&SiblingLocal>,
+    ) -> io::Result<()> {
+        let rules = standard_rules();
+        let network = Network::fake(move |_, args| {
+            let data = match args {
+                ["-4", "-j", "rule", "show"] => json!(rules),
+                ["-4", "-j", "-d", "route", "show", "table", "all"] => json!(rows),
+                ["-j", "-d", "link", "show"] => json!(links),
+                ["xfrm", "state", "list", "nokeys"] | ["xfrm", "policy", "list"] => {
+                    return Ok(vec![]);
+                }
+                _ => panic!("unexpected command: {args:?}"),
+            };
+            Ok(serde_json::to_vec(&data).unwrap())
+        });
+        network
+            .fib_clear(
+                &[prefix("10.20.0.0/16").unwrap()],
+                Some(VIP),
+                APPROVED,
+                REMOTE,
+                &egress(),
+                shared,
+            )
+            .map(|_| ())
+    }
+
+    /// The claim comparison of an IPsec install, which may read nothing but the
+    /// FIB dump and the link inventory.
+    fn beside_is_clear(
+        candidate: &LeaseScope,
+        siblings: &[&LeaseClaim],
+        rows: Vec<Value>,
+        links: Vec<Value>,
+        shared: Option<&SiblingLocal>,
+    ) -> io::Result<bool> {
+        let network = Network::fake(move |_, args| {
+            let data = match args {
+                ["-4", "-j", "-d", "route", "show", "table", "all"] => json!(rows),
+                ["-j", "-d", "link", "show"] => json!(links),
+                _ => panic!("unexpected command: {args:?}"),
+            };
+            Ok(serde_json::to_vec(&data).unwrap())
+        });
+        network.ipsec_beside_is_clear(candidate, siblings, shared, None, None)
+    }
+
+    #[test]
+    fn the_shared_host_row_is_only_the_sibling_own_row() {
+        let proved = sibling_local(GENERATION);
+        let live = vec![egress_link(), ppp_link(PPP_INDEX, GENERATION, true)];
+        let clear = fib_check(
+            vec![sibling_row("10.99.0.2", PPP, "local")],
+            live.clone(),
+            Some(&proved),
+        );
+        assert!(clear.is_ok(), "{}", clear.unwrap_err());
+        // Every other row of the same address stays a row to refuse: the host
+        // row of that address on that link is one shape, and a proof that the
+        // snapshot no longer backs refuses the install instead of ignoring it.
+        for (label, rows) in [
+            ("absent row", vec![]),
+            (
+                "row of another interface",
+                vec![sibling_row("10.99.0.2", "veth9", "local")],
+            ),
+            (
+                "row of the main table",
+                vec![sibling_row("10.99.0.2", PPP, "main")],
+            ),
+            ("row with a next hop", vec![sibling_row_via("10.99.0.2")]),
+            (
+                "row of another address",
+                vec![sibling_row("10.99.0.7", PPP, "local")],
+            ),
+        ] {
+            let error = fib_check(rows, live.clone(), Some(&proved)).unwrap_err();
+            assert_eq!(
+                route_refusal(&error),
+                None,
+                "{label}: refused as a route rule: {error}"
+            );
+            assert!(
+                error.to_string().contains("sibling host route"),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_host_row_without_a_live_sibling_link_refuses_the_install() {
+        let proved = sibling_local(GENERATION);
+        let row = vec![sibling_row("10.99.0.2", PPP, "local")];
+        // The link is down, carries another generation, answers to no marker at
+        // all, or is not unique for that index: none of them proves that the
+        // sibling still holds the address.
+        for (label, links) in [
+            (
+                "down",
+                vec![egress_link(), ppp_link(PPP_INDEX, GENERATION, false)],
+            ),
+            (
+                "another generation",
+                vec![
+                    egress_link(),
+                    ppp_link(PPP_INDEX, "fedcba9876543210fedcba9876543210", true),
+                ],
+            ),
+            (
+                "no marker",
+                vec![
+                    egress_link(),
+                    json!({"ifname":PPP,"ifindex":PPP_INDEX,
+                           "link_type":"ppp","flags":["UP"]}),
+                ],
+            ),
+            (
+                "duplicate index",
+                vec![
+                    egress_link(),
+                    ppp_link(PPP_INDEX, GENERATION, true),
+                    ppp_link(PPP_INDEX, GENERATION, true),
+                ],
+            ),
+            ("no link at all", vec![egress_link()]),
+        ] {
+            let error = fib_check(row.clone(), links, Some(&proved)).unwrap_err();
+            assert!(
+                error.to_string().contains("sibling link"),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unproven_sibling_still_holds_the_address_as_a_collision() {
+        // Without the proof of an established sibling, the very same row is a
+        // destination the tunnel cannot take: the exception never reaches it.
+        let error = fib_check(
+            vec![sibling_row("10.99.0.2", PPP, "local")],
+            vec![egress_link()],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(route_refusal(&error), Some(RouteRefusal::DestinationTaken));
+        // And a proof of another sibling's identity does not excuse it: the row
+        // is only shared with the generation that owns the link holding it.
+        let other = fib_check(
+            vec![sibling_row("10.99.0.2", PPP, "local")],
+            vec![egress_link(), ppp_link(PPP_INDEX, GENERATION, true)],
+            Some(&sibling_local("fedcba9876543210fedcba9876543210")),
+        )
+        .unwrap_err();
+        assert!(other.to_string().contains("sibling link"), "{other}");
+    }
+
+    #[test]
+    fn a_broader_helper_route_yields_to_the_narrower_tunnel_only_on_its_own_proof() {
+        let live = vec![egress_link(), helper_tun(HELPER_INDEX)];
+        let ours = candidate(&[("10.20.0.0", 16)]);
+        let broad = claim(
+            HELPER,
+            LeaseKind::Openvpn,
+            &[("10.0.0.0", 8), ("10.88.0.0", 24)],
+            Some(HELPER_INDEX),
+        );
+        let siblings: Vec<&LeaseClaim> = vec![&broad];
+        assert!(
+            beside_is_clear(
+                &ours,
+                &siblings,
+                vec![
+                    helper_row("10.0.0.0/8", false),
+                    helper_row("10.88.0.0/24", true)
+                ],
+                live.clone(),
+                None,
+            )
+            .unwrap(),
+            "the helper's own superprefix must not keep the narrower tunnel out"
+        );
+        // The same claim stands again when that row is missing, is the
+        // connected range rather than the route the helper added, or runs over
+        // a link the kernel does not show as the helper's own.
+        for (label, rows, links) in [
+            ("no rows", vec![], live.clone()),
+            (
+                "connected form",
+                vec![helper_row("10.0.0.0/8", true)],
+                live.clone(),
+            ),
+            (
+                "row of a link that is not the helper's",
+                vec![helper_row("10.0.0.0/8", false)],
+                vec![egress_link()],
+            ),
+            (
+                "helper link down",
+                vec![helper_row("10.0.0.0/8", false)],
+                vec![
+                    egress_link(),
+                    json!({"ifname":HELPER,"ifindex":HELPER_INDEX,
+                                          "flags":[],"ifalias":"vpnt-helper",
+                                          "linkinfo":{"info_kind":"tun"}}),
+                ],
+            ),
+        ] {
+            assert!(
+                !beside_is_clear(&ours, &siblings, rows, links, None).unwrap(),
+                "{label}: the broader route was excused anyway"
+            );
+        }
+        // A claim route that is not broader than the tunnel's — the very same
+        // destination, or a block inside it — is never excused: the longest
+        // prefix only favours the tunnel against a route above it.
+        for (label, route) in [
+            ("the very same destination", "10.20.0.0/16"),
+            ("narrower than the tunnel", "10.20.10.0/24"),
+        ] {
+            let (network, length) = route.split_once('/').unwrap();
+            let other = claim(
+                HELPER,
+                LeaseKind::Openvpn,
+                &[(network, length.parse::<u8>().unwrap())],
+                Some(HELPER_INDEX),
+            );
+            let others: Vec<&LeaseClaim> = vec![&other];
+            assert!(
+                !beside_is_clear(
+                    &ours,
+                    &others,
+                    vec![helper_row(route, false)],
+                    live.clone(),
+                    None,
+                )
+                .unwrap(),
+                "{label}: a route that is not broader was excused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sibling_local_address_is_shared_only_with_the_session_own_generation() {
+        let fortinet = claim(
+            GENERATION,
+            LeaseKind::Fortinet,
+            &[("10.30.0.0", 16), ("10.99.0.2", 32)],
+            None,
+        );
+        let ours = candidate(&[("10.20.0.0", 16), ("10.99.0.2", 32)]);
+        let siblings: Vec<&LeaseClaim> = vec![&fortinet];
+        let clear = beside_is_clear(
+            &ours,
+            &siblings,
+            vec![],
+            vec![egress_link(), ppp_link(PPP_INDEX, GENERATION, true)],
+            Some(&sibling_local(GENERATION)),
+        )
+        .unwrap();
+        assert!(clear, "the sibling's own /32 is shared on its proof");
+        // Another sibling's proof, or no proof at all, never excuses it.
+        let stranger = sibling_local("fedcba9876543210fedcba9876543210");
+        for (label, shared) in [
+            ("wrong sibling", Some(&stranger as &SiblingLocal)),
+            ("no proof", None),
+        ] {
+            let clear =
+                beside_is_clear(&ours, &siblings, vec![], vec![egress_link()], shared).unwrap();
+            assert!(!clear, "{label}: the /32 collision was excused");
+        }
+        // The sibling's other routes still stand in the way: the exception
+        // covers one host address, not the range that claim holds.
+        let overlapping = candidate(&[("10.30.0.0", 16), ("10.99.0.2", 32)]);
+        assert!(
+            !beside_is_clear(
+                &overlapping,
+                &siblings,
+                vec![],
+                vec![egress_link()],
+                Some(&sibling_local(GENERATION))
+            )
+            .unwrap(),
+            "a delivered range is shared by nothing"
+        );
+    }
+
+    /// The exception is the one shared local `/32` and nothing else. A session
+    /// that also asks for the transport capture the sibling protects, or for
+    /// DNS the sibling already holds, keeps the refusal with that `/32` fully
+    /// proven: sharing an address never widens the other comparisons.
+    #[test]
+    fn the_shared_address_excuses_no_transport_capture_and_no_dns() {
+        const TRANSPORT: (&str, u8) = ("169.254.2.1", 32);
+        let proved = sibling_local(GENERATION);
+        let live = vec![egress_link(), ppp_link(PPP_INDEX, GENERATION, true)];
+        let sibling = claim(
+            GENERATION,
+            LeaseKind::Fortinet,
+            &[("10.99.0.2", 32), TRANSPORT],
+            None,
+        );
+        let rows = vec![sibling_row("10.99.0.2", PPP, "local")];
+        let control = candidate(&[("10.20.0.0", 16), ("10.99.0.2", 32)]);
+        let siblings: Vec<&LeaseClaim> = vec![&sibling];
+        assert!(
+            beside_is_clear(
+                &control,
+                &siblings,
+                rows.clone(),
+                live.clone(),
+                Some(&proved)
+            )
+            .unwrap(),
+            "the control lost the shared address"
+        );
+        let wants_transport = candidate(&[("10.20.0.0", 16), ("10.99.0.2", 32), TRANSPORT]);
+        assert!(
+            !beside_is_clear(
+                &wants_transport,
+                &siblings,
+                rows.clone(),
+                live.clone(),
+                Some(&proved)
+            )
+            .unwrap(),
+            "the sibling's protected transport is not the shared /32"
+        );
+        // The same session, with DNS of its own over the sibling's domain.
+        let mut ours = control.clone();
+        ours.dns_domains = vec!["example.com".into()];
+        let mut holding = sibling.clone();
+        holding.scope.dns_domains = vec!["example.com".into()];
+        let siblings: Vec<&LeaseClaim> = vec![&holding];
+        assert!(
+            !beside_is_clear(&ours, &siblings, rows, live, Some(&proved)).unwrap(),
+            "the shared address excused a DNS conflict"
+        );
     }
 
     #[test]

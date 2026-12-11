@@ -5,7 +5,11 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod ovpn_route_evidence;
+#[cfg(target_os = "linux")]
 pub use linux::run_linux;
+#[cfg(target_os = "linux")]
+use ovpn_route_evidence::Observation;
 #[cfg(target_os = "macos")]
 mod native;
 #[cfg(target_os = "macos")]
@@ -54,6 +58,35 @@ impl Failure {
         }
     }
 }
+
+/// One privacy-safe line for a macOS `Step::Routes` failure: stable `op`,
+/// error `kind` and raw `errno` only — never addresses, routes or secrets.
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn routes_failure(op: &str, error: &std::io::Error) -> String {
+    let errno = error
+        .raw_os_error()
+        .map_or_else(|| "none".to_owned(), |errno| errno.to_string());
+    format!(
+        "vpnt: ovpn routes failed: op={op} kind={:?} errno={errno}",
+        error.kind()
+    )
+}
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn routes_failure_kind(op: &str, kind: &str) -> String {
+    format!("vpnt: ovpn routes failed: op={op} kind={kind} errno=none")
+}
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn log_routes_failure(op: &str, error: &std::io::Error) {
+    eprintln!("{}", routes_failure(op, error));
+}
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn log_routes_failure_kind(op: &str, kind: &str) {
+    eprintln!("{}", routes_failure_kind(op, kind));
+}
 trait Attempt {
     fn start(&mut self, canceled: &AtomicBool, expires: Instant) -> Result<(), Failure>;
     /// true only after owned interface discovery and complete route leases.
@@ -76,6 +109,13 @@ trait Attempt {
     /// Stop only owned children; return true only after observed cleanup.
     /// Repeated calls must retain all uncertain resources.
     fn cleanup(&mut self) -> bool;
+    /// The attempt's route-evidence observation, when it keeps one; the
+    /// default attempt keeps none. The engine installs it into the worker's
+    /// cell before the worker runs; prefixes never leave the attempt.
+    #[cfg(target_os = "linux")]
+    fn route_evidence(&self) -> Option<Arc<Mutex<Observation>>> {
+        None
+    }
     /// Without a durable inventory, retain the existing cleanup lock.
     #[allow(dead_code)] // The worker is intentionally unchanged in this slice.
     fn abandon(&mut self, _reason: Reason) -> Result<(), AbandonError> {
@@ -150,5 +190,37 @@ impl ProbeClock {
     }
     fn set(&self, interval: Duration) {
         *self.0.lock().unwrap_or_else(|error| error.into_inner()) = interval;
+    }
+}
+
+#[cfg(test)]
+mod routes_failure_tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn io_failure_names_op_kind_and_errno_without_a_message() {
+        let error = io::Error::from_raw_os_error(13);
+        assert_eq!(
+            routes_failure("set_mtu", &error),
+            "vpnt: ovpn routes failed: op=set_mtu kind=PermissionDenied errno=13"
+        );
+    }
+
+    #[test]
+    fn io_failure_without_os_error_reports_errno_none() {
+        let error = io::Error::new(io::ErrorKind::InvalidData, "203.0.113.7/32");
+        assert_eq!(
+            routes_failure("journal", &error),
+            "vpnt: ovpn routes failed: op=journal kind=InvalidData errno=none"
+        );
+    }
+
+    #[test]
+    fn kind_failure_reports_errno_none() {
+        assert_eq!(
+            routes_failure_kind("routes_lock", "poisoned"),
+            "vpnt: ovpn routes failed: op=routes_lock kind=poisoned errno=none"
+        );
     }
 }

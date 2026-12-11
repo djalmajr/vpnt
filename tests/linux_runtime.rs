@@ -887,6 +887,55 @@ fn real_backend_saves_profile_through_bridge() {
                 .iter()
                 .any(|entry| entry.profile.id == "first")
         );
+
+        // Exercise the existing desktop bridge and real runtime handshake.
+        // No attempt or external socket is needed to negotiate diagnostics.
+        let capability_deadline = Instant::now() + Duration::from_secs(8);
+        let mut query = 0;
+        loop {
+            query += 1;
+            let reply = send_request(
+                &format!("route-capability-{query}"),
+                serde_json::json!({"type":"get_snapshot"}),
+            );
+            let snapshot = serde_json::to_value(reply.snapshot.unwrap()).unwrap();
+            if snapshot["ovpnRouteDiagnosticsAvailable"] == true {
+                break;
+            }
+            assert!(
+                Instant::now() < capability_deadline,
+                "runtime did not acknowledge the OpenVPN route diagnostic capability"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let mut ovpn = ovpn_profile();
+        ovpn.id = "fixture-ovpn".into();
+        let saved_ovpn = send_request(
+            "save-openvpn",
+            serde_json::json!({
+                "type":"save_profile", "profile":ovpn, "ovpn_config":IMPORTED_OVPN
+            }),
+        );
+        assert!(
+            saved_ovpn.error.is_none(),
+            "save OpenVPN fixture: {:?}",
+            saved_ovpn.error
+        );
+        let route = send_request(
+            "route",
+            serde_json::json!({
+                "type":"inspect_ovpn_route", "id":"fixture-ovpn", "destination":"192.0.2.50"
+            }),
+        );
+        assert!(route.error.is_none(), "route diagnostic: {:?}", route.error);
+        let snapshot = serde_json::to_value(route.snapshot.unwrap()).unwrap();
+        assert_eq!(snapshot["ovpnRouteDiagnosticsAvailable"], true);
+        assert_eq!(
+            snapshot["ovpnRouteDiagnostic"],
+            serde_json::json!({
+                "profileId":"fixture-ovpn", "destination":"192.0.2.50", "status":"unavailable"
+            })
+        );
         drop(backend);
         assert!(
             matches!(

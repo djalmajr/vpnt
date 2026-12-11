@@ -1,5 +1,5 @@
 pkgname=vpnt
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='A menu bar app for configurable VPN connections'
 arch=('x86_64')
@@ -75,7 +75,19 @@ package() {
     done
     install -Dm644 packaging/linux/vpnt.sysusers "$pkgdir/usr/lib/sysusers.d/vpnt.conf"
     install -Dm644 packaging/linux/vpnt.desktop "$pkgdir/usr/share/applications/vpnt.desktop"
+    install -Dm644 packaging/linux/dev.djalmajr.vpnt.panel.desktop "$pkgdir/usr/share/applications/dev.djalmajr.vpnt.panel.desktop"
     install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vpnt.svg"
+    # Theme lookups can resolve the SVG under the generic symbolic name.
+    install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg"
+    # Use the extensionless path as IconName in Omarchy. Quickshell opens the
+    # art directly, and the path ends in "-symbolic" so the bar can tint it.
+    install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic"
+    # One symbolic resource per tray reading (open lock, one tunnel, stacked
+    # pair, warning): the tray publishes the one that matches the snapshot.
+    for art in "vpnt-one:vpnt-one-symbolic" "vpnt-stack:vpnt-stack-symbolic" "vpnt-warn:vpnt-warn-symbolic"; do
+        install -Dm644 "packaging/linux/${art%%:*}.svg" "$pkgdir/usr/share/icons/hicolor/symbolic/apps/${art##*:}.svg"
+        install -Dm644 "packaging/linux/${art%%:*}.svg" "$pkgdir/usr/share/icons/hicolor/symbolic/apps/${art##*:}"
+    done
     if [[ -f LICENSE ]]; then
         install -Dm644 LICENSE "$pkgdir/usr/share/licenses/vpnt/LICENSE"
     fi

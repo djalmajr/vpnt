@@ -40,6 +40,12 @@ pub(super) fn refresh(
                 slot.failures = 0;
                 slot.cleaning = false;
                 slot.failure = None;
+                // The profile was replaced and the generation moved: no
+                // observation of the old identity may survive.
+                #[cfg(target_os = "linux")]
+                {
+                    slot.evidence_terminal = None;
+                }
             }
         } else {
             slots.insert(
@@ -51,6 +57,8 @@ pub(super) fn refresh(
                     failures: 0,
                     cleaning: false,
                     failure: None,
+                    #[cfg(target_os = "linux")]
+                    evidence_terminal: None,
                     interval: ProbeClock::new(default.get()),
                     worker: None,
                     pending: None,
@@ -77,6 +85,8 @@ mod tests {
             failures: 0,
             cleaning: false,
             failure: None,
+            #[cfg(target_os = "linux")]
+            evidence_terminal: None,
             interval: ProbeClock::new(std::time::Duration::from_secs(60)),
             worker: None,
             pending: pending.then(|| Pending {

@@ -1,8 +1,16 @@
-//! Version-one JSON-line protocol. Only validated values reach the network backend.
+//! JSON-line protocol at netd version one or two. Only validated values
+//! reach the network backend. Sessions negotiate in the first Hello: the
+//! helper accepts both versions and echoes exactly the accepted one.
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt, net::Ipv4Addr};
 
+/// The legacy protocol version: the metadata-free wire shape. Kept as the
+/// floor of the accepted range and the offer of the fallback Hello, so
+/// mixed-version helpers and version-independent probes keep working.
 pub const VERSION: u32 = 1;
+/// The newest netd wire version this build speaks: the optional scope
+/// metadata (`Configure::transport`) exists only from version two up.
+pub const MAX_VERSION: u32 = 2;
 pub const MAX_LINE: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +86,13 @@ pub struct Configure {
     pub mtu: u16,
     routes: Vec<WireRoute>,
     dns: WireDns,
+    /// Observed transport IPv4 for this tunnel (the OpenVPN UP `trusted_ip`).
+    /// Optional metadata describing the connection observation; it stays off
+    /// the wire when absent, so legacy configure data serializes unchanged
+    /// and legacy inputs parse. It never establishes ownership or
+    /// authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport: Option<String>,
 }
 fn default_mtu() -> u16 {
     1500
@@ -103,6 +118,9 @@ pub struct Config {
     pub mtu: u16,
     pub routes: Vec<Route>,
     pub dns: Dns,
+    /// Observed transport IPv4 carried as configure metadata; see
+    /// `Configure::transport`. Only a unicast address may be carried.
+    pub transport: Option<Ipv4Addr>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Route {
@@ -120,6 +138,12 @@ fn unicast(address: Ipv4Addr) -> bool {
         && !address.is_broadcast()
         && !address.is_multicast()
         && !address.is_loopback()
+}
+/// The transport endpoint a controller may carry as configure metadata:
+/// only a usable unicast IPv4 observation qualifies; anything else stays
+/// off the wire and the single-tunnel path is unaffected.
+pub(crate) fn supported_transport(address: Ipv4Addr) -> bool {
+    unicast(address)
 }
 fn valid_domain(domain: &str) -> bool {
     !domain.is_empty()
@@ -157,6 +181,14 @@ impl Configure {
             .iter()
             .map(|s| s.parse().map_err(|_| ErrorCode::InvalidDns))
             .collect::<Result<Vec<_>, _>>()?;
+        // The optional transport field is validated as a typed IPv4 here,
+        // at the wire boundary; a raw string never reaches the backend.
+        let transport = self
+            .transport
+            .as_deref()
+            .map(|transport| transport.parse::<Ipv4Addr>())
+            .transpose()
+            .map_err(|_| ErrorCode::InvalidAddress)?;
         let config = Config {
             name,
             address,
@@ -167,6 +199,7 @@ impl Configure {
                 servers,
                 domains: self.dns.domains.clone(),
             },
+            transport,
         };
         config.validate()?;
         Ok(config)
@@ -206,6 +239,9 @@ impl Config {
         {
             return Err(ErrorCode::InvalidDns);
         }
+        if self.transport.is_some_and(|t| !unicast(t)) {
+            return Err(ErrorCode::InvalidAddress);
+        }
         let mut domains = HashSet::new();
         for domain in &self.dns.domains {
             if !valid_domain(domain) || !domains.insert(domain) {
@@ -223,7 +259,7 @@ pub fn parse_request(line: &[u8]) -> Result<Request, ErrorCode> {
     let text = std::str::from_utf8(line).map_err(|_| ErrorCode::BadRequest)?;
     let request: Request = serde_json::from_str(text).map_err(|_| ErrorCode::BadRequest)?;
     match &request {
-        Request::Hello { version } if *version != VERSION => {
+        Request::Hello { version } if !(VERSION..=MAX_VERSION).contains(version) => {
             return Err(ErrorCode::UnsupportedVersion);
         }
         Request::CloseTun { ifname } => {
@@ -304,6 +340,7 @@ impl From<&Config> for Configure {
                 servers: config.dns.servers.iter().map(ToString::to_string).collect(),
                 domains: config.dns.domains.clone(),
             },
+            transport: config.transport.map(|t| t.to_string()),
         }
     }
 }

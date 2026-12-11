@@ -1,8 +1,11 @@
 /*
- * Pure fixture for the VPT-29 local-IPCP scope helper (no gateway, no pppd,
- * no privileges, no sockets). It uses only the production API declared in
- * src/vpnt_ipcp_policy.h and linked from src/vpnt_ipcp_policy.c of the source
- * tree prepared by the Arch PKGBUILD.
+ * Pure fixture for the VPT-29 local-IPCP scope helper and the VPT-56 pin
+ * (no gateway, no pppd, no privileges, no sockets). It uses only the
+ * production API declared in src/vpnt_ipcp_policy.h and linked from
+ * src/vpnt_ipcp_policy.c of the source tree prepared by the Arch PKGBUILD.
+ * The pin sequence runs the production call order of ssl_read() — check,
+ * confirm, check — so the narrowed /32 is proven against the same validator
+ * the whole session uses.
  *
  * IPCP layout (pppd v2.5.4): the buffer starts at the 2-octet PPP Protocol
  * field (0x8021), followed by code, id, big-endian length and options.
@@ -91,6 +94,15 @@ static const uint8_t ack_modern_neighbour32[] = {
 };
 static const uint8_t ack_modern_neighbour24[] = {
 	0x80, 0x21, 0x02, 0x36, 0x00, 0x0a, 0x03, 0x06, 10, 20, 31, 7
+};
+
+/* The same neighbour in the other accepted encodings (for the pin). */
+static const uint8_t nak_modern_neighbour32[] = {
+	0x80, 0x21, 0x03, 0x3e, 0x00, 0x0a, 0x03, 0x06, 10, 20, 30, 8
+};
+static const uint8_t ack_legacy_neighbour32[] = {
+	0x80, 0x21, 0x02, 0x3f, 0x00, 0x0e, 0x01, 0x0a,
+	10, 20, 30, 8, 169, 254, 2, 1
 };
 
 /* Traffic that does not change the local address must pass unchanged. */
@@ -229,6 +241,137 @@ static void check_allows(const struct vpnt_ipcp_local_scope *scope,
 	}
 }
 
+/*
+ * VPT-56: the receive path pins its scope to the first ConfAck the
+ * validator accepted (the order ssl_read() uses: check, confirm, check).
+ * The invariant is that the confirmed address keeps passing in every
+ * encoding and every other local proposal of the session — inside the
+ * initial range or not, ConfAck, ConfNak or legacy CI_ADDRS — fails the
+ * same validator before pppd. The negative cases break the invariant; the
+ * controls keep it.
+ */
+static void check_pinned(void)
+{
+	struct vpnt_ipcp_local_scope scope = { 0, 0 };
+	struct vpnt_ipcp_local_scope scope2 = { 0, 0 };
+	struct vpnt_ipcp_ack ack;
+	char detail[192];
+
+	if (!vpnt_ipcp_local_scope_parse("10.20.30.0/24", &scope)) {
+		report(false, "pin setup", "parse(\"10.20.30.0/24\") returned false");
+		return;
+	}
+
+	/* The first accepted ConfAck commits its address; confirm narrows. */
+	report(vpnt_ipcp_check(&scope, ack_modern_in, sizeof(ack_modern_in),
+	                       &ack) && ack.local == 0x0a141e07u,
+	       "pin: first ConfAck accepted",
+	       "10.20.30.7 accepted inside 10.20.30.0/24, commits 0x0a141e07");
+	vpnt_ipcp_scope_confirm(&scope, &ack);
+	snprintf(detail, sizeof(detail),
+		 "network=0x%08x prefix=%u expected 0x0a141e07/32",
+		 (unsigned)scope.network, (unsigned)scope.prefix);
+	report(scope.network == 0x0a141e07u && scope.prefix == 32,
+	       "pin: reader scope narrowed to the ConfAck's /32", detail);
+
+	/* Controls: the pinned address keeps passing in every accepted form. */
+	report(vpnt_ipcp_check(&scope, ack_modern_in, sizeof(ack_modern_in),
+	                       &ack) && ack.local == 0x0a141e07u,
+	       "pin: same modern ConfAck still accepted",
+	       "renegotiation of the pinned address passes the /32");
+	report(vpnt_ipcp_check(&scope, ack_legacy_in, sizeof(ack_legacy_in),
+	                       &ack) && ack.local == 0x0a141e07u,
+	       "pin: same legacy ConfAck still accepted",
+	       "ciaddr1 10.20.30.7 passes the /32");
+	report(vpnt_ipcp_local_scope_allows(&scope, nak_modern_in,
+	                                    sizeof(nak_modern_in)),
+	       "pin: ConfNak of the same address still accepted",
+	       "a ConfNak that keeps the pinned address passes");
+	report(vpnt_ipcp_local_scope_allows(&scope, req_modern_peer,
+	                                    sizeof(req_modern_peer)),
+	       "pin: ConfReq peer address is not a local offer",
+	       "the technical peer stays unchecked on the pinned scope");
+	report(vpnt_ipcp_local_scope_allows(&scope, dns_only, sizeof(dns_only)),
+	       "pin: DNS-only IPCP still transits",
+	       "no address option, no interaction with the pin");
+
+	/* Negatives: another local inside the initial range breaks the pin. */
+	report(!vpnt_ipcp_local_scope_allows(&scope, ack_modern_neighbour32,
+	                                     sizeof(ack_modern_neighbour32)),
+	       "pin: ConfAck of another in-range address refused",
+	       "10.20.30.8 is inside 10.20.30.0/24 but outside the /32");
+	report(!vpnt_ipcp_local_scope_allows(&scope, nak_modern_neighbour32,
+	                                     sizeof(nak_modern_neighbour32)),
+	       "pin: ConfNak of another in-range address refused",
+	       "a ConfNak may not move the address either");
+	report(!vpnt_ipcp_local_scope_allows(&scope, ack_legacy_neighbour32,
+	                                     sizeof(ack_legacy_neighbour32)),
+	       "pin: legacy ConfAck of another in-range ciaddr1 refused",
+	       "ciaddr1 10.20.30.8 fails the /32 like the modern form");
+	report(!vpnt_ipcp_local_scope_allows(&scope, ack_modern_neighbour24,
+	                                     sizeof(ack_modern_neighbour24)),
+	       "pin: address outside the initial range still refused",
+	       "10.20.31.7 stays refused after the pin");
+
+	/* A refused frame carries no commit: the pin does not move. */
+	report(!vpnt_ipcp_check(&scope, ack_modern_out, sizeof(ack_modern_out),
+	                        &ack) && ack.local == 0,
+	       "pin: refused ConfAck commits nothing",
+	       "203.0.113.9 refused, ack.local stayed zero");
+	vpnt_ipcp_scope_confirm(&scope, &ack);
+	snprintf(detail, sizeof(detail),
+		 "network=0x%08x prefix=%u expected 0x0a141e07/32",
+		 (unsigned)scope.network, (unsigned)scope.prefix);
+	report(scope.network == 0x0a141e07u && scope.prefix == 32,
+	       "pin: confirm after a refusal keeps the pin", detail);
+	report(vpnt_ipcp_local_scope_allows(&scope, ack_modern_in,
+	                                    sizeof(ack_modern_in)),
+	       "pin: pinned address passes after a refusal",
+	       "the refusal closed nothing, the /32 is unchanged");
+
+	/* Confirming again with the same ConfAck is the identity. */
+	report(vpnt_ipcp_check(&scope, ack_modern_in, sizeof(ack_modern_in),
+	                       &ack),
+	       "pin: re-ack re-confirms the same /32", "control before identity");
+	vpnt_ipcp_scope_confirm(&scope, &ack);
+	snprintf(detail, sizeof(detail),
+		 "network=0x%08x prefix=%u expected 0x0a141e07/32",
+		 (unsigned)scope.network, (unsigned)scope.prefix);
+	report(scope.network == 0x0a141e07u && scope.prefix == 32,
+	       "pin: re-confirm is the identity", detail);
+
+	/* A ConfReq never pins, even with an in-scope legacy local address. */
+	if (!vpnt_ipcp_local_scope_parse("10.20.30.0/24", &scope2)) {
+		report(false, "pin setup 2",
+		       "parse(\"10.20.30.0/24\") returned false");
+		return;
+	}
+	report(vpnt_ipcp_check(&scope2, req_legacy_in, sizeof(req_legacy_in),
+	                       &ack) && ack.local == 0,
+	       "pin: ConfReq commits nothing",
+	       "legacy ConfReq local 10.20.30.7 at ciaddr2 leaves ack.local zero");
+	vpnt_ipcp_scope_confirm(&scope2, &ack);
+	snprintf(detail, sizeof(detail),
+		 "network=0x%08x prefix=%u expected 0x0a141e00/24",
+		 (unsigned)scope2.network, (unsigned)scope2.prefix);
+	report(scope2.network == 0x0a141e00u && scope2.prefix == 24,
+	       "pin: confirm of a ConfAck-less ack keeps the range", detail);
+	report(vpnt_ipcp_local_scope_allows(&scope2, ack_modern_neighbour32,
+	                                    sizeof(ack_modern_neighbour32)),
+	       "pin: a later in-range ConfAck is accepted before the pin",
+	       "10.20.30.8 is accepted while no ConfAck has arrived");
+	report(vpnt_ipcp_check(&scope2, ack_modern_in, sizeof(ack_modern_in),
+	                       &ack),
+	       "pin: the first ConfAck is what pins",
+	       "10.20.30.7 accepted, then confirm narrows");
+	vpnt_ipcp_scope_confirm(&scope2, &ack);
+	report(scope2.network == 0x0a141e07u && scope2.prefix == 32 &&
+	       !vpnt_ipcp_local_scope_allows(&scope2, ack_modern_neighbour32,
+	                                   sizeof(ack_modern_neighbour32)),
+	       "pin: only the first ConfAck narrowed the range",
+	       "10.20.30.8 refused after 10.20.30.7 pinned");
+}
+
 int main(void)
 {
 	static const struct frame_case frames24[] = {
@@ -312,6 +455,7 @@ int main(void)
 	} else {
 		report(false, "scope /32 setup", "parse(\"10.20.30.7/32\") returned false");
 	}
+	check_pinned();
 	printf("checks=%d failures=%d\n", checks, failures);
 	if (failures == 0) {
 		printf("RESULT: all cases behave as required\n");

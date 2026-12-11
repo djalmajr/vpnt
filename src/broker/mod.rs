@@ -22,6 +22,8 @@ mod diagnostics;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod ovpn_route_evidence;
+#[cfg(target_os = "linux")]
 use linux::component;
 mod quit;
 mod retry;
@@ -69,6 +71,10 @@ struct Connection {
     pending: Option<Pending>,
     failures: u32,
     policy: behavior::Policy,
+    /// Counts real state transitions of this connection. Route-evidence
+    /// answers record it so a later transition (a reconnect at the same
+    /// generation included) invalidates them without reading the state name.
+    transitions: u64,
 }
 
 fn needs_credentials(kind: VpnKind) -> bool {
@@ -115,6 +121,14 @@ pub struct Broker<S: SecretStore> {
     /// The helper answered `FAILURE_NOTE_PROBE_SNAPSHOT_ID` with its ack.
     failure_capable: bool,
     failure_probe: Option<BTreeMap<String, u64>>,
+    /// The helper answered `OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID` with its ack.
+    #[cfg(target_os = "linux")]
+    route_evidence_capable: bool,
+    #[cfg(target_os = "linux")]
+    route_evidence_probe: Option<BTreeMap<String, u64>>,
+    /// The single published slot: a well-formed request replaces it.
+    #[cfg(target_os = "linux")]
+    route_evidence: Option<ovpn_route_evidence::RouteEvidence>,
     /// A quit ran (or was pending) with an active session, a pending teardown,
     /// or a previous session the helper reported as finishing, and the helper
     /// was lost since: a complete, compatible, accepted initial snapshot is
@@ -213,6 +227,12 @@ impl<S: SecretStore> Broker<S> {
             cleanup_verify: None,
             failure_capable: false,
             failure_probe: None,
+            #[cfg(target_os = "linux")]
+            route_evidence_capable: false,
+            #[cfg(target_os = "linux")]
+            route_evidence_probe: None,
+            #[cfg(target_os = "linux")]
+            route_evidence: None,
             quit_needs_snapshot: false,
             preferences_host: Box::new(crate::preferences::host::Coordinator::memory()),
         };
@@ -282,6 +302,8 @@ impl<S: SecretStore> Broker<S> {
         self.cleanup_verify = None;
         self.failure_capable = false;
         self.failure_probe = None;
+        #[cfg(target_os = "linux")]
+        self.lose_route_evidence();
         self.automatic.clear();
         #[cfg(target_os = "macos")]
         {
@@ -367,6 +389,8 @@ impl<S: SecretStore> Broker<S> {
         #[cfg(target_os = "macos")]
         self.poll_component();
         self.reconcile_interval();
+        #[cfg(target_os = "linux")]
+        self.reconcile_route_evidence(Instant::now());
     }
     fn receive(&mut self, message: Message) -> Result<(), ()> {
         match message {
@@ -474,6 +498,19 @@ impl<S: SecretStore> Broker<S> {
                     self.failure_capable = false;
                     return Ok(());
                 }
+                #[cfg(target_os = "linux")]
+                if self.route_evidence_probe.is_some()
+                    && (id == protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID
+                        || id == protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID)
+                {
+                    self.route_evidence_probe = None;
+                    self.route_evidence_capable = false;
+                    return Ok(());
+                }
+                #[cfg(target_os = "linux")]
+                if self.fail_route_evidence(&id) {
+                    return Ok(());
+                }
                 if self
                     .cleanup_verify
                     .as_ref()
@@ -568,6 +605,22 @@ impl<S: SecretStore> Broker<S> {
                 self.lost(false);
             }
             Message::AdminReady { .. } => return Err(()),
+            #[cfg(target_os = "linux")]
+            Message::OvpnRouteEvidence {
+                id,
+                profile,
+                generation,
+                destination,
+                interface,
+                coverage,
+                configuration,
+            } => self.receive_route_evidence(
+                id,
+                profile,
+                generation,
+                destination,
+                (interface, coverage, configuration),
+            ),
         }
         Ok(())
     }
@@ -577,6 +630,7 @@ impl<S: SecretStore> Broker<S> {
             .cleanup_verify
             .as_ref()
             .map(|pending| pending.profile.as_str());
+        let (ovpn_route_diagnostics_available, ovpn_route_diagnostic) = self.route_diagnostics();
         Snapshot {
             version: env!("CARGO_PKG_VERSION"),
             demo: false,
@@ -598,7 +652,21 @@ impl<S: SecretStore> Broker<S> {
                     view
                 })
                 .collect(),
+            ovpn_route_diagnostics_available,
+            ovpn_route_diagnostic,
         }
+    }
+}
+
+/// No route diagnostics outside the Linux runtime: the bridge has no command
+/// and the helper protocol has no observation for them.
+#[cfg(not(target_os = "linux"))]
+impl<S: SecretStore> Broker<S> {
+    fn route_diagnostics(&self) -> (Option<bool>, Option<Box<crate::model::OvpnRouteDiagnostic>>) {
+        (None, None)
+    }
+    fn take_route_probe(&mut self, _: &str) -> Option<BTreeMap<String, u64>> {
+        None
     }
 }
 
@@ -620,6 +688,7 @@ fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
         return;
     }
     c.view.state = state;
+    c.transitions = c.transitions.saturating_add(1);
     c.view.log.push(LogEntry {
         timestamp: SystemTime::now()
             .duration_since(UNIX_EPOCH)

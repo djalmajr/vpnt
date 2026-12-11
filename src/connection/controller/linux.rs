@@ -2,6 +2,7 @@
 use super::{Attempt, Factory, Failure, Timing, engine, profiles::Profiles};
 mod ovpn;
 mod tunnel;
+use super::ovpn_route_evidence::Observation;
 use crate::{
     helper::protocol::{ErrorCode, Message, Request},
     model::{Profile, VpnKind},
@@ -10,7 +11,7 @@ use crate::{
 use ovpn::{OvpnAttempt, RealNetwork, RealTunnel};
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::AtomicBool,
         mpsc::{Receiver, SyncSender},
     },
@@ -111,6 +112,15 @@ impl Attempt for LinuxAttempt {
         match self {
             Self::Ovpn(attempt) => attempt.abandon(reason),
             Self::Tunnel(attempt) => attempt.abandon(reason),
+        }
+    }
+
+    /// Only the OpenVPN attempt keeps a route-evidence observation; a tunnel
+    /// attempt answers unknown evidence.
+    fn route_evidence(&self) -> Option<Arc<Mutex<Observation>>> {
+        match self {
+            Self::Ovpn(attempt) => attempt.route_evidence(),
+            Self::Tunnel(_) => None,
         }
     }
 }

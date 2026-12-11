@@ -1,5 +1,6 @@
 use super::*;
 use crate::netd::protocol::{Request, parse_request};
+use serde_json::json;
 use std::{
     fs,
     sync::atomic::{AtomicU64, Ordering},
@@ -13,6 +14,59 @@ fn config(servers: &str, domains: &str) -> Config {
         panic!()
     };
     c.validate().unwrap()
+}
+
+#[test]
+fn narrower_partner_routes_require_live_owned_link_and_exact_kernel_shape() {
+    let name = "0123456789abcdef0123456789abcdef";
+    let partner = LeaseClaim {
+        kind: LeaseKind::Fortinet,
+        name: name.into(),
+        scope: Default::default(),
+    };
+    let links = json!([{
+        "ifname": "vpntp1", "ifindex": 17, "ifalias": format!("vpnt:{name}"),
+        "link_type": "ppp", "flags": ["UP", "POINTOPOINT"]
+    }]);
+    let routes = json!([
+        {"dst":"10.50.60.0/24", "dev":"vpntp1", "table":"main", "type":"unicast",
+         "protocol":"boot", "scope":"link"},
+        {"dst":"10.99.0.2", "dev":"vpntp1", "table":"local", "type":"local",
+         "protocol":"kernel", "scope":"host", "prefsrc":"10.99.0.2"},
+    ]);
+    let expected = [
+        RouteRange::new("10.50.60.0".parse().unwrap(), 24).unwrap(),
+        RouteRange::new("10.99.0.2".parse().unwrap(), 32).unwrap(),
+    ];
+    let matches = |links: &serde_json::Value, routes: &serde_json::Value| {
+        let links: Vec<PartnerLink> = serde_json::from_value(links.clone()).unwrap();
+        let routes: Vec<PartnerRoute> = serde_json::from_value(routes.clone()).unwrap();
+        partner_routes_match(&links, &routes, &partner, &expected)
+    };
+    assert!(matches(&links, &routes));
+    let mut bad = links.clone();
+    bad[0]["ifalias"] = json!("vpnt:fedcba9876543210fedcba9876543210");
+    assert!(!matches(&bad, &routes));
+    let mut bad = links.clone();
+    bad[0]["flags"] = json!(["POINTOPOINT"]);
+    assert!(!matches(&bad, &routes));
+    let mut bad = routes.clone();
+    bad[0]["gateway"] = json!("192.0.2.1");
+    assert!(!matches(&links, &bad));
+    let mut bad = routes.clone();
+    // A peer's technical kernel route is never a precedented destination.
+    bad[1]["table"] = json!("main");
+    bad[1]["scope"] = json!("link");
+    bad[1]["type"] = json!("unicast");
+    assert!(!matches(&links, &bad));
+    let mut bad = routes.clone();
+    bad.as_array_mut().unwrap().push(routes[0].clone());
+    assert!(!matches(&links, &bad));
+    let mut bad = routes.clone();
+    let mut competitor = routes[0].clone();
+    competitor["dev"] = json!("eth0");
+    bad.as_array_mut().unwrap().push(competitor);
+    assert!(!matches(&links, &bad));
 }
 #[test]
 fn exact_argv_and_dns_branches() {
@@ -295,5 +349,99 @@ fn only_tun_with_exact_alias_is_owned() {
             .map(|entry| entry.owned)
             .collect::<Vec<_>>(),
         [true, false, false, false]
+    );
+}
+
+#[test]
+fn transport_egress_parses_kernel_shapes() {
+    let destination: std::net::Ipv4Addr = "198.51.100.7".parse().unwrap();
+    assert_eq!(
+        route_get_args(destination),
+        ["-j", "-4", "route", "get", "198.51.100.7"]
+    );
+    // Routed destination: egress device plus the next hop to compare against.
+    assert_eq!(
+        parse_route_get(
+            br#"[{"from":"192.0.2.1","to":"198.51.100.7","via":"192.0.2.2","dev":"wlan0"}]"#
+        )
+        .unwrap(),
+        Some(Egress {
+            dev: "wlan0".to_string(),
+            via: Some("192.0.2.2".parse().unwrap()),
+            src: None,
+        })
+    );
+    // The current iproute2 JSON names the same next hop `gateway` and adds
+    // the IPv4 preferred source: both are physical facts to protect.
+    assert_eq!(
+        parse_route_get(
+            br#"[{"dst":"198.51.100.7","gateway":"10.66.0.2","dev":"vpnt7","prefsrc":"10.66.0.1","flags":[]}]"#
+        )
+        .unwrap(),
+        Some(Egress {
+            dev: "vpnt7".to_string(),
+            via: Some("10.66.0.2".parse().unwrap()),
+            src: Some("10.66.0.1".parse().unwrap()),
+        })
+    );
+    // On-link: device only, no next hop.
+    assert_eq!(
+        parse_route_get(br#"[{"to":"198.51.100.7","dev":"lo"}]"#).unwrap(),
+        Some(Egress {
+            dev: "lo".to_string(),
+            via: None,
+            src: None,
+        })
+    );
+    // No route entry, or output without a device, proves nothing.
+    assert_eq!(parse_route_get(b"[]").unwrap(), None);
+    assert_eq!(
+        parse_route_get(br#"[{"to":"198.51.100.7"}]"#).unwrap(),
+        None
+    );
+    assert_eq!(
+        parse_route_get(br#"[{"to":"198.51.100.7","dev":""}]"#).unwrap(),
+        None
+    );
+    // More than one answer is an ambiguous observation, never proof.
+    assert_eq!(
+        parse_route_get(
+            br#"[{"to":"198.51.100.7","dev":"eth0"},{"to":"198.51.100.7","dev":"eth1"}]"#
+        )
+        .unwrap(),
+        None
+    );
+    // Hostile next-hop or source text is a failure, never trusted metadata.
+    assert!(parse_route_get(br#"[{"to":"198.51.100.7","via":"not-an-ip","dev":"lo"}]"#).is_err());
+    assert!(parse_route_get(br#"[{"to":"198.51.100.7","dev":"lo","prefsrc":"nope"}]"#).is_err());
+    assert!(parse_route_get(br#"{"dev":"lo"}"#).is_err());
+    assert!(parse_route_get(b"not json").is_err());
+}
+
+#[test]
+fn transport_egress_maps_command_outcomes() {
+    // A nonzero status (no route/unreachable) proves nothing but is not a
+    // backend failure.
+    let failing = IpRoute::with_paths(
+        "/usr/bin/false".into(),
+        "/usr/bin/false".into(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        failing
+            .transport_egress("198.51.100.7".parse().unwrap())
+            .unwrap(),
+        None
+    );
+    // A missing binary stays a backend failure, never an absent proof.
+    let missing = IpRoute::with_paths(
+        "/nonexistent/vpnt-ip".into(),
+        "/nonexistent/vpnt-resolvectl".into(),
+        Duration::from_secs(5),
+    );
+    assert!(
+        missing
+            .transport_egress("198.51.100.7".parse().unwrap())
+            .is_err()
     );
 }

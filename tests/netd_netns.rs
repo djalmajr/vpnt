@@ -225,6 +225,64 @@ fn isolated_network_replacement_and_cleanup() {
     assert_eq!(routes[0]["dev"], "vpnt0");
     assert_eq!(routes[0]["protocol"], "kernel");
 
+    // Real-kernel shapes of the transport egress lookup used for sharing proof.
+    for args in [
+        ["link", "set", "vpnt7", "up"].as_slice(),
+        ["addr", "add", "10.66.0.1/24", "dev", "vpnt7"].as_slice(),
+        [
+            "route",
+            "add",
+            "203.0.113.0/24",
+            "via",
+            "10.66.0.2",
+            "dev",
+            "vpnt7",
+        ]
+        .as_slice(),
+    ] {
+        assert!(
+            Command::new("/usr/bin/ip")
+                .args(args)
+                .env_clear()
+                .env("LC_ALL", "C")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let on_link = fixture
+        .backend
+        .transport_egress("198.51.100.9".parse::<std::net::Ipv4Addr>().unwrap())
+        .unwrap()
+        .expect("route through lo");
+    assert_eq!(on_link.dev, "lo");
+    assert_eq!(on_link.via, None);
+    assert_eq!(on_link.src, Some("192.0.2.1".parse().unwrap()));
+    let routed = fixture
+        .backend
+        .transport_egress("203.0.113.7".parse::<std::net::Ipv4Addr>().unwrap())
+        .unwrap()
+        .expect("route through a next hop");
+    assert_eq!(routed.dev, "vpnt7");
+    assert_eq!(routed.via, Some("10.66.0.2".parse().unwrap()));
+    assert_eq!(routed.src, Some("10.66.0.1".parse().unwrap()));
+    // A destination the configured VPN captures is reported through the tun:
+    // exactly the wrong-device shape the server must refuse to share over.
+    let wrong_device = fixture
+        .backend
+        .transport_egress("10.9.0.5".parse::<std::net::Ipv4Addr>().unwrap())
+        .unwrap()
+        .expect("connected tun route");
+    assert_eq!(wrong_device.dev, "vpnt0");
+    // No route at all proves nothing and is not a backend failure.
+    assert_eq!(
+        fixture
+            .backend
+            .transport_egress("10.77.0.1".parse::<std::net::Ipv4Addr>().unwrap())
+            .unwrap(),
+        None
+    );
+
     let entries = fixture.backend.existing().unwrap();
     assert!(
         entries

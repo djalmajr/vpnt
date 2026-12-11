@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=VPN Tray Panel
+Exec=vpnt
+Icon=vpnt
+Categories=Network;
+Terminal=false
+StartupNotify=false
+NoDisplay=true

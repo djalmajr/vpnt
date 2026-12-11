@@ -249,7 +249,13 @@ impl Wire {
         };
         let probe = self.request();
         self.send(snapshot(probe.id));
-        for _ in 0..2 {
+        // Cleanup and failure-note probes always follow; the Linux runtime
+        // adds the optional route-evidence probe after them.
+        #[cfg(target_os = "linux")]
+        let probes = 3;
+        #[cfg(not(target_os = "linux"))]
+        let probes = 2;
+        for _ in 0..probes {
             self.messages.send(snapshot(self.request().id)).unwrap();
         }
         self.broker.poll();

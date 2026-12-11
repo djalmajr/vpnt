@@ -14,6 +14,8 @@ fn main() {
             eprintln!("{error}\n{USAGE}");
             #[cfg(target_os = "linux")]
             eprintln!("{}", vpnt::cli::TUNNEL_POLICY_USAGE);
+            #[cfg(target_os = "linux")]
+            eprintln!("{}", vpnt::cli::OVPN_ROUTE_CHECK_USAGE);
             std::process::exit(2);
         }
     };
@@ -49,10 +51,41 @@ fn main() {
                 std::process::exit(2);
             }
         }
+        #[cfg(target_os = "linux")]
+        Options::OvpnRouteCheck {
+            interface,
+            destination,
+            port,
+        } => {
+            use std::io::Write;
+            let report = vpnt::netd::route_check::run(
+                &vpnt::netd::iproute::IpRoute::system(),
+                &vpnt::netd::route_check::SocketConnector,
+                &interface,
+                destination,
+                port,
+            );
+            let result = serde_json::to_string(&report)
+                .map_err(|error| std::io::Error::other(error.to_string()))
+                .and_then(|json| {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(json.as_bytes())
+                        .and_then(|_| out.write_all(b"\n"))
+                        .map_err(|_| {
+                            std::io::Error::other("Could not write the route check report.")
+                        })
+                });
+            if let Err(error) = result {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        }
         Options::Help => {
             println!("{USAGE}");
             #[cfg(target_os = "linux")]
             println!("{}", vpnt::cli::TUNNEL_POLICY_USAGE);
+            #[cfg(target_os = "linux")]
+            println!("{}", vpnt::cli::OVPN_ROUTE_CHECK_USAGE);
         }
         Options::Version => println!("vpnt {}", env!("CARGO_PKG_VERSION")),
         Options::InspectComponent => {

@@ -1,9 +1,10 @@
 name: Checks
 
-# Light focused checks on every pull request; the full heavy gate only on a
-# ready release PR from this repository (base main, head release/*, head repo
-# == this repository, draft false). That PR is the last gate: a push to main
-# and a tag push run no checks.
+# Light focused checks on every pull request, plus a light macOS job when the
+# diff selects macOS-only Rust code; the full heavy gate only on a ready
+# release PR from this repository (base main, head release/*, head repo ==
+# this repository, draft false). That PR is the last gate: a push to main and a
+# tag push run no checks.
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, converted_to_draft, reopened]
@@ -38,7 +39,9 @@ jobs:
           selection=$(git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" -- |
             python3 scripts/ci/release_scope.py)
           if ! git diff --quiet "$BASE_SHA...$HEAD_SHA" -- scripts/ci/; then
-            python3 scripts/ci/test_release_scope.py
+            for test in scripts/ci/test_*.py; do
+              python3 "$test" || exit 1
+            done
           fi
           echo "Light check selection: $selection"
           printf 'selection=%s\n' "$selection" >> "$GITHUB_OUTPUT"
@@ -165,37 +168,12 @@ jobs:
           SELECTION: ${{ needs.release-scope.outputs.selection }}
         run: |
           python3 - << 'PY'
-          import json, os, re, subprocess, sys
+          import json, os, subprocess, sys
           d = json.loads(os.environ["SELECTION"])
-          filters = d.get("lib_filters") or []
-          bad = [f for f in filters if not re.fullmatch(r"[a-z0-9_]+(::[a-z0-9_]+)*", f)]
-          if bad:
-              sys.exit("lib test filters rejected by validation: %r" % (bad,))
-          # The features a test module compiles under depend on the module
-          # (a `#[path]` module and a `feature = "desktop"` module are not
-          # reachable through --no-default-features), so every filter runs
-          # with --all-features. A filter that matches no test exits 0 with
-          # "0 passed", so first list what each filter matches; any filter
-          # matching nothing is replaced by one whole-library run.
-          base = ["cargo", "+1.99.0", "test", "--locked", "--all-features", "--lib"]
-          unmatched = []
-          for module in filters:
-              list_cmd = base + ["--", "--list", module]
-              print("+ " + " ".join(list_cmd), flush=True)
-              listing = subprocess.run(
-                  list_cmd, check=True, stdout=subprocess.PIPE, text=True,
-              ).stdout
-              if sum(1 for line in listing.splitlines() if line.endswith(": test")) == 0:
-                  unmatched.append(module)
-                  continue
-              cmd = base + [module]
-              print("+ " + " ".join(cmd), flush=True)
-              subprocess.run(cmd, check=True)
-          if unmatched or not filters:
-              for module in unmatched:
-                  print("filter matched no tests: %s" % module, flush=True)
-              print("+ " + " ".join(base), flush=True)
-              subprocess.run(base, check=True)
+          # The runner validates the filters again before running cargo.
+          cmd = [sys.executable, "scripts/ci/run_lib_filters.py", "--features", "all"]
+          cmd += d.get("lib_filters") or []
+          subprocess.run(cmd, check=True)
           PY
       - name: 'Rust portable suite: manifests, lock and outside-the-map changes'
         if: fromJSON(needs.release-scope.outputs.selection).rust_check
@@ -252,6 +230,62 @@ jobs:
           if d.get("shared_fallback"):
               checks.append("shared fallback: portable lint, typecheck, rustfmt")
           print("light checks ran: " + ("; ".join(checks) if checks else "none (explicit empty selection)"))
+          PY
+
+  light-macos:
+    needs: release-scope
+    if: ${{ !cancelled() && needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).macos }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      RUST_TEST_THREADS: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
+      - name: Build UI
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Check formatting
+        run: cargo +1.99.0 fmt --check
+      - name: Lint
+        run: cargo +1.99.0 clippy --locked --all-targets --all-features -- -D warnings
+      - name: 'Rust library tests: macOS selection'
+        env:
+          SELECTION: ${{ needs.release-scope.outputs.selection }}
+        run: |
+          python3 - << 'PY'
+          import json, os, subprocess, sys
+          d = json.loads(os.environ["SELECTION"])
+          cmd = [sys.executable, "scripts/ci/run_lib_filters.py", "--features", "all"]
+          if d.get("macos_full_lib"):
+              cmd.append("--full")
+          cmd += d.get("macos_lib_filters") or []
+          subprocess.run(cmd, check=True)
+          PY
+      - name: Report which macOS light checks ran
+        env:
+          SELECTION: ${{ needs.release-scope.outputs.selection }}
+        run: |
+          python3 - << 'PY'
+          import json, os
+          d = json.loads(os.environ["SELECTION"])
+          filters = d.get("macos_lib_filters") or []
+          if d.get("macos_full_lib"):
+              ran = "whole lib suite"
+              if filters:
+                  ran += " (filters skipped: %s)" % ", ".join(filters)
+          else:
+              ran = "lib filters: %s" % ", ".join(filters)
+          print("macOS light checks ran: " + ran)
           PY
 
   linux-desktop:
