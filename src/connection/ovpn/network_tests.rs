@@ -173,3 +173,30 @@ fn oversized_numeric_indices_are_rejected_and_unknown_keys_ignored() {
     ));
     assert_eq!(from_env(&env).unwrap().dns_servers.len(), 1);
 }
+
+#[test]
+fn refusal_summary_keeps_only_server_address_and_routes() {
+    let pairs: Vec<(String, String)> = [
+        ("common_name", "someone"),
+        ("username", "someone"),
+        ("route_netmask_1", "255.255.0.0"),
+        ("route_network_1", "161.148.0.0"),
+        ("trusted_ip", "161.148.93.9"),
+        ("ifconfig_local", "172.24.63.131"),
+        ("ifconfig_netmask", "255.255.192.0"),
+        ("X509_0_CN", "someone"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(
+        refusal_summary(&pairs),
+        "ifconfig_local=172.24.63.131 ifconfig_netmask=255.255.192.0 \
+         route_netmask_1=255.255.0.0 route_network_1=161.148.0.0 trusted_ip=161.148.93.9"
+    );
+    let long = vec![("trusted_ip".to_string(), "9".repeat(500))];
+    assert_eq!(
+        refusal_summary(&long),
+        format!("trusted_ip={}", "9".repeat(64))
+    );
+}

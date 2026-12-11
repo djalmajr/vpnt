@@ -1059,6 +1059,10 @@ fn drive_with_approval(
                         let _ = progress.send(Progress::Up(config));
                     }
                     Err(error) => {
+                        eprintln!(
+                            "vpnt: ovpn up refused: {error:?} {}",
+                            network::refusal_summary(&pairs)
+                        );
                         let _ = progress.send(Progress::BadNetwork(error));
                         let _ = send(control, management::TERMINATE);
                     }

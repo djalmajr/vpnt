@@ -108,6 +108,28 @@ fn index(s: &str) -> Result<Option<usize>, NetworkError> {
     }
     Ok(Some(n))
 }
+/// The fields of an UP environment that explain a refused network, for the
+/// log: the server, the tunnel address and the pushed routes, in key order.
+/// Every other key (identity, certificate, user fields) is left out, and
+/// values are cut so a hostile block cannot flood the journal.
+pub fn refusal_summary(pairs: &[(String, String)]) -> String {
+    const KEYS: [&str; 3] = ["trusted_ip", "ifconfig_local", "ifconfig_netmask"];
+    let mut fields: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .filter(|(k, _)| {
+            KEYS.contains(k) || k.starts_with("route_network_") || k.starts_with("route_netmask_")
+        })
+        .collect();
+    fields.sort_unstable();
+    fields
+        .iter()
+        .take(128)
+        .map(|(k, v)| format!("{}={}", k, v.chars().take(64).collect::<String>()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn from_env(pairs: &[(String, String)]) -> Result<NetworkConfig, NetworkError> {
     use NetworkError::*;
     if pairs.len() > 1024 {
