@@ -16,13 +16,16 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The only wire protocol version this build speaks.
 pub const PROTOCOL: u32 = 1;
-/// Largest frame each way, newline included.
+/// Largest request frame, newline included.
 pub const MAX_FRAME: usize = 65_536;
+/// Largest reply frame, newline included. A snapshot with many profiles and
+/// their logs outgrows the request limit, so replies get their own bound.
+pub const MAX_REPLY_FRAME: usize = 4_194_304;
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 const LONG_TIMEOUT: Duration = Duration::from_secs(135);
 /// `sun_path` keeps one NUL terminator for itself; a longer path is refused,
@@ -186,15 +189,65 @@ fn resolve_socket_path(
 #[derive(Debug)]
 pub(crate) enum FrameError {
     TooLarge,
+    Timeout,
     Io(io::Error),
 }
 
-/// Reads one newline-terminated frame, refusing anything over [`MAX_FRAME`].
-pub(crate) fn read_line<R: Read>(reader: &mut R) -> Result<String, FrameError> {
+/// Reads one newline-terminated frame under an explicit limit. Callers who
+/// must bound the whole frame by a deadline use [`read_line_deadline`];
+/// this is the same reader without one.
+#[allow(dead_code)]
+pub(crate) fn read_line_limited<R: Read>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<String, FrameError> {
+    read_frame(reader, limit, None, &mut |_| Ok(()))
+}
+
+/// Reads one frame under `limit` against one absolute deadline: before each
+/// read `prepare` receives the remaining time so the caller can bound that
+/// read by it, and a deadline already reached fails with
+/// [`FrameError::Timeout`] instead of starting another read.
+pub(crate) fn read_line_deadline<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Instant,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<String, FrameError> {
+    read_frame(reader, limit, Some(deadline), prepare)
+}
+
+fn read_frame<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Option<Instant>,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<String, FrameError> {
     let mut line = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let read = reader.read(&mut chunk).map_err(FrameError::Io)?;
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(FrameError::Timeout);
+            }
+            prepare(remaining).map_err(FrameError::Io)?;
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(read) => read,
+            // A read cut off by its own timeout at the deadline is the same
+            // absolute-deadline expiry, not a fresh per-read allowance.
+            Err(error)
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Err(FrameError::Timeout);
+            }
+            Err(error) => return Err(FrameError::Io(error)),
+        };
         if read == 0 {
             return Err(FrameError::Io(io::Error::from(
                 io::ErrorKind::UnexpectedEof,
@@ -202,14 +255,14 @@ pub(crate) fn read_line<R: Read>(reader: &mut R) -> Result<String, FrameError> {
         }
         line.extend_from_slice(&chunk[..read]);
         if let Some(end) = line.iter().position(|&byte| byte == b'\n') {
-            if end + 1 > MAX_FRAME {
+            if end + 1 > limit {
                 return Err(FrameError::TooLarge);
             }
             line.truncate(end);
             return String::from_utf8(line)
                 .map_err(|_| FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)));
         }
-        if line.len() >= MAX_FRAME {
+        if line.len() >= limit {
             return Err(FrameError::TooLarge);
         }
     }
@@ -238,7 +291,7 @@ pub(crate) fn reply_frame(reply: &str) -> Result<String, ()> {
         reply.to_owned()
     };
     let frame = format!("{{\"protocol\":{},\"reply\":{reply}}}", PROTOCOL);
-    if frame.len() + 1 > MAX_FRAME {
+    if frame.len() + 1 > MAX_REPLY_FRAME {
         return Err(());
     }
     Ok(frame)
@@ -1127,22 +1180,24 @@ mod tests {
         let mut exact = vec![b'a'; MAX_FRAME - 1];
         exact.push(b'\n');
         assert_eq!(
-            read_line(&mut exact.as_slice()).unwrap().len(),
+            read_line_limited(&mut exact.as_slice(), MAX_FRAME)
+                .unwrap()
+                .len(),
             MAX_FRAME - 1
         );
         let mut over = vec![b'a'; MAX_FRAME];
         over.push(b'\n');
         assert!(matches!(
-            read_line(&mut over.as_slice()),
+            read_line_limited(&mut over.as_slice(), MAX_FRAME),
             Err(FrameError::TooLarge)
         ));
         // Streaming the same bytes chunks the same answer.
         assert!(matches!(
-            read_line(&mut std::io::Cursor::new(vec![b'a'; MAX_FRAME])),
+            read_line_limited(&mut std::io::Cursor::new(vec![b'a'; MAX_FRAME]), MAX_FRAME),
             Err(FrameError::TooLarge)
         ));
         assert!(matches!(
-            read_line(&mut std::io::Cursor::new(Vec::new())),
+            read_line_limited(&mut std::io::Cursor::new(Vec::new()), MAX_FRAME),
             Err(FrameError::Io(_))
         ));
     }
@@ -1154,14 +1209,57 @@ mod tests {
             reply_frame("{\"id\":\"x\",\n  \"snapshot\":{\"vpns\":[]}}").unwrap(),
             r#"{"protocol":1,"reply":{"id":"x","snapshot":{"vpns":[]}}}"#
         );
-        let exact_payload = "x".repeat(MAX_FRAME - 1 - "{\"protocol\":1,\"reply\":}".len());
+        let exact_payload = "x".repeat(MAX_REPLY_FRAME - 1 - "{\"protocol\":1,\"reply\":}".len());
         assert!(reply_frame(&exact_payload).is_ok());
-        let over = "x".repeat(MAX_FRAME - "{\"protocol\":1,\"reply\":}".len());
+        let over = "x".repeat(MAX_REPLY_FRAME - "{\"protocol\":1,\"reply\":}".len());
         assert!(reply_frame(&over).is_err());
         assert_eq!(
             error_frame("timeout"),
             r#"{"protocol":1,"error":"timeout"}"#
         );
+    }
+
+    #[test]
+    fn a_reply_read_uses_the_reply_limit_not_the_request_limit() {
+        // About 100 KiB: over MAX_FRAME, well under MAX_REPLY_FRAME.
+        let mut reply = vec![b'x'; 100_000];
+        reply.push(b'\n');
+        assert_eq!(
+            read_line_limited(&mut reply.as_slice(), MAX_REPLY_FRAME)
+                .unwrap()
+                .len(),
+            100_000
+        );
+        // One frame byte over the reply limit is still refused.
+        let mut over = vec![b'x'; MAX_REPLY_FRAME];
+        over.push(b'\n');
+        assert!(matches!(
+            read_line_limited(&mut over.as_slice(), MAX_REPLY_FRAME),
+            Err(FrameError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn a_deadline_already_reached_is_a_timeout_before_any_read() {
+        let mut data: &[u8] = b" buffered\n";
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(matches!(
+            read_line_deadline(&mut data, MAX_FRAME, past, &mut |_| Ok(())),
+            Err(FrameError::Timeout)
+        ));
+        // With time left, the prepare hook sees a positive remaining time.
+        let seen = std::sync::Mutex::new(Vec::new());
+        let mut data: &[u8] = b"ok\n";
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let line = read_line_deadline(&mut data, MAX_FRAME, deadline, &mut |remaining| {
+            seen.lock().unwrap().push(remaining);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(line, "ok");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0] > Duration::ZERO && seen[0] <= Duration::from_secs(30));
     }
 
     #[test]

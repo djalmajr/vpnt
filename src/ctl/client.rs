@@ -3,7 +3,7 @@
 use std::{
     io::{self, Write},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::helper::local_socket::{Budget, connect_deadline};
@@ -33,20 +33,28 @@ impl ClientError {
     }
 }
 
-/// Sends one framed request and reads the framed reply, all inside `timeout`.
+/// Sends one framed request and reads the framed reply, all inside `timeout`:
+/// one absolute deadline bounds the connect, the write and every reply read,
+/// so a peer that drips one byte at a time cannot stretch the exchange past
+/// the per-command budget.
 pub(crate) fn exchange(path: &Path, line: &str, timeout: Duration) -> Result<String, ClientError> {
-    let budget = Budget::new(timeout).map_err(ClientError::Io)?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| ClientError::Io(io::Error::from(io::ErrorKind::TimedOut)))?;
+    let budget = Budget::until(deadline, None).map_err(ClientError::Io)?;
     let stream = connect_deadline(path, &budget).map_err(map_connect)?;
     // `connect_deadline` leaves the descriptor nonblocking; the socket
     // timeouts below require blocking mode.
     stream.set_nonblocking(false).map_err(ClientError::Io)?;
-    let remaining = budget.poll_timeout().map_err(ClientError::Io)?;
-    let deadline = Duration::from_millis(remaining.max(1) as u64);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ClientError::Io(io::Error::from(io::ErrorKind::TimedOut)));
+    }
     stream
-        .set_read_timeout(Some(deadline))
+        .set_read_timeout(Some(remaining))
         .map_err(ClientError::Io)?;
     stream
-        .set_write_timeout(Some(deadline))
+        .set_write_timeout(Some(remaining))
         .map_err(ClientError::Io)?;
     let mut writer = &stream;
     writer
@@ -54,11 +62,20 @@ pub(crate) fn exchange(path: &Path, line: &str, timeout: Duration) -> Result<Str
         .and_then(|()| writer.write_all(b"\n"))
         .map_err(ClientError::Io)?;
     let mut reader = &stream;
-    crate::ctl::read_line(&mut reader).map_err(|error| match error {
+    crate::ctl::read_line_deadline(
+        &mut reader,
+        crate::ctl::MAX_REPLY_FRAME,
+        deadline,
+        &mut |remaining| stream.set_read_timeout(Some(remaining)),
+    )
+    .map_err(|error| match error {
         crate::ctl::FrameError::TooLarge => ClientError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame_too_large",
         )),
+        crate::ctl::FrameError::Timeout => {
+            ClientError::Io(io::Error::from(io::ErrorKind::TimedOut))
+        }
         crate::ctl::FrameError::Io(error) => ClientError::Io(error),
     })
 }

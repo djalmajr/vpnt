@@ -166,6 +166,29 @@ fn set_networks_sends_the_edited_profile_and_prints_the_read_back() {
 }
 
 #[test]
+fn status_json_reads_a_reply_well_over_the_request_limit() {
+    let fixture = Fixture::new("big-reply");
+    let padding = "x".repeat(100_000);
+    let snapshot = format!(r#"{{"demo":false,"vpns":[],"padding":"{padding}"}}"#);
+    let listener = Listener::spawn(&fixture.socket(), move |pending: Pending| {
+        let reply = format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap();
+    let output = fixture.run(&["status", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.len() > 100_000, "stdout was {} bytes", stdout.len());
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(
+        printed["padding"].as_str().unwrap().len(),
+        100_000,
+        "the end-to-end reply must survive the listener and the client"
+    );
+    drop(listener);
+}
+
+#[test]
 fn an_answered_error_code_exits_one_with_the_code_on_stderr() {
     let fixture = Fixture::new("error-code");
     let listener = Listener::spawn(&fixture.socket(), move |pending: Pending| {
