@@ -25,9 +25,15 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "vpnt-ctl-cli-{label}-{}-{nanos}",
-            std::process::id()
+        // Short on every host: a macOS temp_dir() would push the socket
+        // path past the 104-byte `sun_path` limit.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let _ = label;
+        let root = PathBuf::from("/tmp").join(format!(
+            "vcc{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            nanos % 1_000_000
         ));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();

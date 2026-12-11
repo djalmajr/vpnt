@@ -450,17 +450,18 @@ mod tests {
             #[cfg(unix)]
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             use std::time::{SystemTime, UNIX_EPOCH};
-            #[cfg(target_os = "linux")]
-            let base =
-                std::path::PathBuf::from("/home/djalmajr/Developer/djalmajr/vpnt/.tmp/vpt72");
-            #[cfg(not(target_os = "linux"))]
-            let base = std::env::temp_dir();
-            std::fs::create_dir_all(&base).unwrap();
+            // Short on every host and independent of the checkout: the
+            // socket path must stay under the 104-byte macOS limit.
+            let base = std::path::PathBuf::from("/tmp");
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = base.join(format!("s{}-{nanos}", std::process::id()));
+            let path = base.join(format!(
+                "vcs{}-{}",
+                std::process::id(),
+                nanos % 1_000_000_000
+            ));
             #[cfg(unix)]
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -524,9 +525,7 @@ mod integration {
                 .unwrap()
                 .as_nanos()
                 % 1_000_000;
-            let base = PathBuf::from("/home/djalmajr/Developer/djalmajr/vpnt/.tmp/vpt72");
-            fs::create_dir_all(&base).unwrap();
-            let path = base.join(format!("i{}-{nanos}", std::process::id()));
+            let path = PathBuf::from("/tmp").join(format!("vci{}-{nanos}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             Self(path)

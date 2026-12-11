@@ -440,8 +440,16 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("vpnt-ctl-{label}-{}-{nanos}", std::process::id()));
+            // Short on every host: a macOS temp_dir() would push the socket
+            // path past the 104-byte `sun_path` limit.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let _ = label;
+            let path = PathBuf::from("/tmp").join(format!(
+                "vcl{}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                nanos % 1_000_000
+            ));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             Self { path }
@@ -904,7 +912,31 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         assert_eq!(receive(&seventeenth), r#"{"protocol":1,"error":"busy"}"#);
+        drop(seventeenth);
         drop(held);
+        // Closing the held connections ends their threads (each sees EOF),
+        // so their slots come back and the next connections are served.
+        let deadline = std::time::Instant::now() + Duration::from_secs(7);
+        loop {
+            let stream = connect(listener.path());
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            send(
+                &stream,
+                &request("ctl-test-after-busy", r#"{"type":"get_snapshot"}"#),
+            );
+            let answer = receive(&stream);
+            if answer != r#"{"protocol":1,"error":"busy"}"# {
+                assert_eq!(answer, r#"{"protocol":1,"reply":{"id":"ignored"}}"#);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slots never came back"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     #[test]
