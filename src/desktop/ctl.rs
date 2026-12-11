@@ -56,6 +56,8 @@ impl Router {
     /// `send` is the host's actor entry (`Backend::send` on Linux,
     /// `Worker::send` on macOS). It is called only for an allowed request whose
     /// id is not already in flight, and its answer is routed by [`Self::deliver`].
+    /// The macOS host answers metadata itself and calls `submit_with_metadata`.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn submit(
         &mut self,
         pending: Pending,
