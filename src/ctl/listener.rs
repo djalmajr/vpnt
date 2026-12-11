@@ -420,6 +420,11 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::Connect { .. }
             | crate::bridge::Command::Disconnect { .. }
             | crate::bridge::Command::SaveProfile { .. }
+            | crate::bridge::Command::DisconnectAll {}
+            | crate::bridge::Command::Reconnect { .. }
+            | crate::bridge::Command::Probe { .. }
+            | crate::bridge::Command::RemoveProfile { .. }
+            | crate::bridge::Command::SetPreferences { .. }
             | crate::bridge::Command::RequestQuit { .. }
     )
 }
@@ -627,6 +632,41 @@ mod tests {
             r#"{"protocol":1,"reply":{"id":"ctl-test-quit","quit":{"type":"exit"}}}"#
         );
         assert_eq!(submitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_new_ctl_commands_are_allowed_and_reach_the_host() {
+        let root = TempRoot::new("new-verbs");
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&submitted);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = format!(
+                r#"{{"id":"{}","snapshot":{{"demo":false,"vpns":[]}}}}"#,
+                pending.id
+            );
+            let _ = pending.reply.send(reply);
+        })
+        .unwrap();
+        for (index, command) in [
+            r#"{"type":"disconnect_all"}"#,
+            r#"{"type":"reconnect","id":"fixture-a"}"#,
+            r#"{"type":"probe","id":"fixture-a"}"#,
+            r#"{"type":"remove_profile","id":"fixture-a"}"#,
+            r#"{"type":"set_preferences","preferences":{"interval":30,"notify":false,"reconnect":true,"startup":false}}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let stream = connect(listener.path());
+            let id = format!("ctl-test-new-{index}");
+            send(&stream, &request(&id, command));
+            let expected = format!(
+                r#"{{"protocol":1,"reply":{{"id":"{id}","snapshot":{{"demo":false,"vpns":[]}}}}}}"#
+            );
+            assert_eq!(receive(&stream), expected, "{command}");
+        }
+        assert_eq!(submitted.load(Ordering::SeqCst), 5);
     }
 
     #[test]

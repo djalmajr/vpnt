@@ -60,13 +60,20 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vpnt"))
+        self.run_with_tz(args, None)
+    }
+
+    fn run_with_tz(&self, args: &[&str], tz: Option<&str>) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vpnt"));
+        command
             .arg("ctl")
             .args(args)
             .env("XDG_RUNTIME_DIR", &self.root)
-            .env("HOME", &self.root)
-            .output()
-            .unwrap()
+            .env("HOME", &self.root);
+        if let Some(tz) = tz {
+            command.env("TZ", tz);
+        }
+        command.output().unwrap()
     }
 }
 
@@ -102,6 +109,328 @@ fn spawn_fixture(
         let _ = pending.reply.send(reply);
     })
     .unwrap()
+}
+
+const BETA_PROFILE: &str = r#"{"id":"fixture-b","name":"Beta","kind":"ovpn"}"#;
+const ALPHA_LOG: &str = r#"[{"timestamp":0,"state":"off"},{"timestamp":1700000000,"state":"failed","failure":{"code":"backend_failure","step":"routes"}}]"#;
+const BASE_PREFS: &str = r#"{"interval":30,"notify":false,"reconnect":true,"startup":false}"#;
+
+fn verb_snapshot(demo: bool, preferences: &str, vpns: &str) -> String {
+    format!(r#"{{"demo":{demo},"preferences":{preferences},"vpns":[{vpns}]}}"#)
+}
+
+fn alpha_vpn(state: &str) -> String {
+    format!(r#"{{"profile":{PROFILE},"state":"{state}","log":{ALPHA_LOG}}}"#)
+}
+
+fn beta_vpn(state: &str) -> String {
+    format!(r#"{{"profile":{BETA_PROFILE},"state":"{state}"}}"#)
+}
+
+/// A fixture for the VPT-76 verbs: answers `get_snapshot` with Alpha (carrying
+/// a log) and Beta, echoes `set_preferences`, drops Alpha on
+/// `remove_profile`, and scripts two error codes (`unavailable` for a probe
+/// of Beta, `startup_requires_approval` when startup is switched on).
+fn spawn_verb_fixture(path: &Path, recorded: Arc<Mutex<Vec<String>>>, demo: bool) -> Listener {
+    Listener::spawn(path, move |pending: Pending| {
+        recorded.lock().unwrap().push(pending.body.clone());
+        let body: serde_json::Value = serde_json::from_str(&pending.body).unwrap();
+        let command = &body["command"];
+        let reply_for =
+            |snapshot: String| format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        let reply = match command["type"].as_str().unwrap_or_default() {
+            "get_snapshot" => reply_for(verb_snapshot(
+                demo,
+                BASE_PREFS,
+                &format!("{},{}", alpha_vpn("off"), beta_vpn("off")),
+            )),
+            "disconnect_all" => reply_for(verb_snapshot(
+                false,
+                BASE_PREFS,
+                &format!("{},{}", alpha_vpn("disconnecting"), beta_vpn("off")),
+            )),
+            "reconnect" => {
+                let vpns = if command["id"] == "fixture-b" {
+                    beta_vpn("connecting")
+                } else {
+                    format!(
+                        r#"{{"profile":{PROFILE},"state":"connecting"}},{}"#,
+                        beta_vpn("off")
+                    )
+                };
+                reply_for(verb_snapshot(false, BASE_PREFS, &vpns))
+            }
+            "probe" => {
+                if command["id"] == "fixture-b" {
+                    format!(r#"{{"id":"{}","error":"unavailable"}}"#, pending.id)
+                } else {
+                    reply_for(verb_snapshot(
+                        false,
+                        BASE_PREFS,
+                        &format!("{},{}", alpha_vpn("connected"), beta_vpn("off")),
+                    ))
+                }
+            }
+            "remove_profile" => reply_for(verb_snapshot(false, BASE_PREFS, &beta_vpn("off"))),
+            "set_preferences" => {
+                if command["preferences"]["startup"] == true {
+                    format!(
+                        r#"{{"id":"{}","error":"startup_requires_approval"}}"#,
+                        pending.id
+                    )
+                } else {
+                    let preferences = command["preferences"].to_string();
+                    reply_for(verb_snapshot(
+                        false,
+                        &preferences,
+                        &format!("{},{}", alpha_vpn("off"), beta_vpn("off")),
+                    ))
+                }
+            }
+            _ => reply_for(verb_snapshot(false, BASE_PREFS, "")),
+        };
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap()
+}
+
+fn recorded_commands(recorded: &Arc<Mutex<Vec<String>>>) -> Vec<serde_json::Value> {
+    recorded
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["command"].clone())
+        .collect()
+}
+
+#[test]
+fn disconnect_all_sends_the_command_and_prints_one_line_per_profile() {
+    let fixture = Fixture::new("disconnect-all");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["disconnect-all"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-a\tdisconnecting\nfixture-b\toff\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands[0], serde_json::json!({"type": "get_snapshot"}));
+    assert_eq!(commands[1], serde_json::json!({"type": "disconnect_all"}));
+    drop(listener);
+}
+
+#[test]
+fn disconnect_all_json_prints_the_reply_snapshot() {
+    let fixture = Fixture::new("disconnect-all-json");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["disconnect-all", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(printed["vpns"][0]["state"], "disconnecting");
+    assert_eq!(printed["vpns"][1]["profile"]["id"], "fixture-b");
+    drop(listener);
+}
+
+#[test]
+fn reconnect_and_probe_send_the_resolved_id_and_print_the_state() {
+    let fixture = Fixture::new("reconnect");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["reconnect", "Beta"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-b\tconnecting\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(
+        commands[1],
+        serde_json::json!({"type": "reconnect", "id": "fixture-b"})
+    );
+    drop(listener);
+
+    let fixture = Fixture::new("probe");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["probe", "Alpha"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-a\tconnected\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(
+        commands[1],
+        serde_json::json!({"type": "probe", "id": "fixture-a"})
+    );
+    drop(listener);
+}
+
+#[test]
+fn probe_error_code_passes_through_with_exit_one() {
+    let fixture = Fixture::new("probe-error");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["probe", "Beta"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: unavailable\n"
+    );
+    drop(listener);
+}
+
+#[test]
+fn profile_remove_sends_the_resolved_id_and_prints_removed() {
+    let fixture = Fixture::new("profile-remove");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["profile", "remove", "Alpha"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-a\tremoved\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(
+        commands[1],
+        serde_json::json!({"type": "remove_profile", "id": "fixture-a"})
+    );
+    drop(listener);
+}
+
+#[test]
+fn mutating_verbs_refuse_demo_mode_before_sending_the_command() {
+    for args in [
+        &["disconnect-all"][..],
+        &["reconnect", "Alpha"][..],
+        &["probe", "Alpha"][..],
+        &["profile", "remove", "Alpha"][..],
+        &["prefs", "set", "interval", "60"][..],
+    ] {
+        let fixture = Fixture::new("demo-refusal");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), true);
+        let output = fixture.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: demo_mode\n",
+            "{args:?}"
+        );
+        // Only the snapshot that revealed demo mode was sent.
+        let commands = recorded_commands(&recorded);
+        assert_eq!(commands.len(), 1, "{args:?}: {commands:?}");
+        assert_eq!(commands[0], serde_json::json!({"type": "get_snapshot"}));
+        drop(listener);
+    }
+}
+
+#[test]
+fn log_prints_local_timestamps_with_the_failure_step_and_code() {
+    let fixture = Fixture::new("log");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run_with_tz(&["log", "Alpha"], Some("America/Sao_Paulo"));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1969-12-31T21:00:00-03:00\toff\n2023-11-14T19:13:20-03:00\tfailed\troutes:backend_failure\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    drop(listener);
+}
+
+#[test]
+fn log_json_prints_the_raw_array_and_read_verbs_work_in_demo() {
+    let fixture = Fixture::new("log-json");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), true);
+    let output = fixture.run(&["log", "Alpha", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::from_str::<serde_json::Value>(ALPHA_LOG).unwrap()
+    );
+    drop(listener);
+}
+
+#[test]
+fn prefs_get_prints_the_fields_and_the_document_as_json() {
+    let fixture = Fixture::new("prefs-get");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["prefs", "get"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "interval\t30\nnotify\toff\nreconnect\ton\nstartup\toff\n"
+    );
+    let output = fixture.run(&["prefs", "get", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::json!({"interval": 30, "notify": false, "reconnect": true, "startup": false})
+    );
+    drop(listener);
+}
+
+#[test]
+fn prefs_set_sends_the_full_document_from_the_snapshot_and_prints_the_result() {
+    let fixture = Fixture::new("prefs-set");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["prefs", "set", "interval", "60", "startup", "off"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "interval\t60\nnotify\toff\nreconnect\ton\nstartup\toff\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    // Only interval changed from the snapshot document; notify and reconnect
+    // keep their snapshot values, startup was already off.
+    assert_eq!(
+        commands[1],
+        serde_json::json!({
+            "type": "set_preferences",
+            "preferences": {"interval": 60, "notify": false, "reconnect": true, "startup": false},
+        })
+    );
+    drop(listener);
+}
+
+#[test]
+fn prefs_set_startup_failure_is_reported_verbatim_with_exit_one() {
+    let fixture = Fixture::new("prefs-set-startup-error");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["prefs", "set", "startup", "on"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: startup_requires_approval\n"
+    );
+    drop(listener);
 }
 
 #[test]

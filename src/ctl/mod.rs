@@ -56,9 +56,41 @@ pub enum Action {
         profile: String,
         networks: Vec<String>,
     },
+    ProfileRemove {
+        profile: String,
+    },
+    DisconnectAll {
+        json: bool,
+    },
+    Reconnect {
+        profile: String,
+    },
+    Probe {
+        profile: String,
+    },
+    Log {
+        profile: String,
+        json: bool,
+    },
+    PrefsGet {
+        json: bool,
+    },
+    PrefsSet {
+        patch: PrefsPatch,
+    },
     Quit {
         disconnect: bool,
     },
+}
+
+/// The named preferences a `prefs set` changes; every other field is kept
+/// from the snapshot fetched in the same invocation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PrefsPatch {
+    pub interval: Option<u16>,
+    pub notify: Option<bool>,
+    pub reconnect: Option<bool>,
+    pub startup: Option<bool>,
 }
 
 impl Invocation {
@@ -79,12 +111,28 @@ impl Invocation {
             "disconnect" => Action::Disconnect {
                 profile: selector(rest)?,
             },
+            "disconnect-all" => match rest {
+                [] => Action::DisconnectAll { json: false },
+                [flag] if flag == "--json" => Action::DisconnectAll { json: true },
+                _ => return Err("Expected vpnt ctl disconnect-all [--json]."),
+            },
+            "reconnect" => Action::Reconnect {
+                profile: selector(rest)?,
+            },
+            "probe" => Action::Probe {
+                profile: selector(rest)?,
+            },
+            "log" => parse_log(rest)?,
+            "prefs" => parse_prefs(rest)?,
             "profile" => {
                 let Some((subcommand, rest)) = rest.split_first() else {
-                    return Err("Expected vpnt ctl profile get|set-networks <profile>.");
+                    return Err("Expected vpnt ctl profile get|set-networks|remove <profile>.");
                 };
                 match subcommand.as_str() {
                     "get" => Action::ProfileGet {
+                        profile: selector(rest)?,
+                    },
+                    "remove" => Action::ProfileRemove {
                         profile: selector(rest)?,
                     },
                     "set-networks" => {
@@ -97,7 +145,9 @@ impl Invocation {
                             networks: networks.to_vec(),
                         }
                     }
-                    _ => return Err("Expected vpnt ctl profile get|set-networks <profile>."),
+                    _ => {
+                        return Err("Expected vpnt ctl profile get|set-networks|remove <profile>.");
+                    }
                 }
             }
             "quit" => match rest {
@@ -120,6 +170,93 @@ fn selector(args: &[String]) -> Result<String, &'static str> {
         return Err("Provide a non-empty profile selector.");
     }
     Ok(selector.clone())
+}
+
+/// `vpnt ctl log <profile> [--json]`.
+fn parse_log(rest: &[String]) -> Result<Action, &'static str> {
+    match rest {
+        [profile] => Ok(Action::Log {
+            profile: selector(std::slice::from_ref(profile))?,
+            json: false,
+        }),
+        [profile, flag] if flag == "--json" => Ok(Action::Log {
+            profile: selector(std::slice::from_ref(profile))?,
+            json: true,
+        }),
+        _ => Err("Expected vpnt ctl log <profile> [--json]."),
+    }
+}
+
+/// `vpnt ctl prefs get [--json]` or `vpnt ctl prefs set <key> <value>...`.
+fn parse_prefs(rest: &[String]) -> Result<Action, &'static str> {
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err("Expected vpnt ctl prefs get|set ... .");
+    };
+    match subcommand.as_str() {
+        "get" => match rest {
+            [] => Ok(Action::PrefsGet { json: false }),
+            [flag] if flag == "--json" => Ok(Action::PrefsGet { json: true }),
+            _ => Err("Expected vpnt ctl prefs get [--json]."),
+        },
+        "set" => Ok(Action::PrefsSet {
+            patch: parse_prefs_patch(rest)?,
+        }),
+        _ => Err("Expected vpnt ctl prefs get|set ... ."),
+    }
+}
+
+/// The `<key> <value>` pairs of `prefs set`: an unknown key, a bad value, a
+/// duplicate key or a dangling pair is a usage error.
+fn parse_prefs_patch(rest: &[String]) -> Result<PrefsPatch, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl prefs set <key> <value> [<key> <value>...].";
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
+        return Err(USAGE);
+    }
+    let mut patch = PrefsPatch::default();
+    for pair in rest.chunks(2) {
+        let (key, value) = (&pair[0], &pair[1]);
+        match key.as_str() {
+            "interval" => {
+                if patch.interval.is_some() {
+                    return Err("Duplicate prefs key: interval.");
+                }
+                patch.interval = Some(match value.as_str() {
+                    "10" => 10,
+                    "30" => 30,
+                    "60" => 60,
+                    _ => return Err("Invalid interval value; expected 10, 30 or 60."),
+                });
+            }
+            "notify" => {
+                if patch.notify.is_some() {
+                    return Err("Duplicate prefs key: notify.");
+                }
+                patch.notify = Some(parse_on_off(value)?);
+            }
+            "reconnect" => {
+                if patch.reconnect.is_some() {
+                    return Err("Duplicate prefs key: reconnect.");
+                }
+                patch.reconnect = Some(parse_on_off(value)?);
+            }
+            "startup" => {
+                if patch.startup.is_some() {
+                    return Err("Duplicate prefs key: startup.");
+                }
+                patch.startup = Some(parse_on_off(value)?);
+            }
+            _ => return Err("Unknown prefs key."),
+        }
+    }
+    Ok(patch)
+}
+
+fn parse_on_off(value: &str) -> Result<bool, &'static str> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("Expected on or off."),
+    }
 }
 
 /// Resolves the socket path over the real environment.
@@ -344,6 +481,29 @@ fn disconnect_line(id: &str) -> String {
     request_line(serde_json::json!({"type": "disconnect", "id": id}))
 }
 
+fn disconnect_all_line() -> String {
+    request_line(serde_json::json!({"type": "disconnect_all"}))
+}
+
+fn reconnect_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "reconnect", "id": id}))
+}
+
+fn probe_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "probe", "id": id}))
+}
+
+fn remove_profile_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "remove_profile", "id": id}))
+}
+
+fn set_preferences_line(preferences: &serde_json::Value) -> String {
+    request_line(serde_json::json!({
+        "type": "set_preferences",
+        "preferences": preferences,
+    }))
+}
+
 fn request_quit_line(confirmed_ids: Option<&[String]>) -> String {
     // The absence of `confirmed_ids` is the selection query; only a confirmed
     // second step carries the field, with exactly the returned ids.
@@ -498,6 +658,107 @@ fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
             let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
             state_line(snapshot, &id)
         }
+        Action::DisconnectAll { json } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let reply = call(exchange, &disconnect_all_line(), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&snapshot).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let view = SnapshotView::from_value(snapshot)?;
+            let mut output = String::new();
+            for vpn in &view.vpns {
+                let profile = vpn.summary()?;
+                output.push_str(&format!("{}\t{}\n", profile.id, vpn.state));
+            }
+            Ok(output)
+        }
+        Action::Reconnect { profile } => send_profile_command(exchange, &profile, reconnect_line),
+        Action::Probe { profile } => send_profile_command(exchange, &profile, probe_line),
+        Action::ProfileRemove { profile } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let reply = call(exchange, &remove_profile_line(&id), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            // The reply snapshot no longer carries the profile; validate its
+            // shape, then report the removal by the resolved id.
+            let _ = SnapshotView::from_value(snapshot)?;
+            Ok(format!("{id}\tremoved\n"))
+        }
+        Action::Log { profile, json } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
+            let id = select(&view.vpns, &profile)?;
+            let vpn = find_vpn(&view, &id)?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&vpn.log).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let entries: Vec<LogEntryView> =
+                serde_json::from_value(vpn.log.clone()).map_err(|_| Failure::invalid_response())?;
+            let mut output = String::new();
+            for entry in &entries {
+                let timestamp =
+                    format_log_timestamp(entry.timestamp).ok_or_else(Failure::invalid_response)?;
+                match &entry.failure {
+                    Some(failure) => output.push_str(&format!(
+                        "{timestamp}\t{}\t{}:{}\n",
+                        entry.state, failure.step, failure.code
+                    )),
+                    None => output.push_str(&format!("{timestamp}\t{}\n", entry.state)),
+                }
+            }
+            Ok(output)
+        }
+        Action::PrefsGet { json } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
+            let preferences = view.preferences.ok_or_else(Failure::invalid_response)?;
+            if json {
+                let value =
+                    serde_json::to_value(preferences).map_err(|_| Failure::invalid_response())?;
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&value).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            Ok(format_prefs(&preferences))
+        }
+        Action::PrefsSet { patch } => {
+            use crate::preferences::{Preferences, ProbeInterval};
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let base = view.preferences.ok_or_else(Failure::invalid_response)?;
+            // The complete document, like the panel composes it: the snapshot
+            // values with only the named keys changed.
+            let composed = Preferences {
+                interval: patch
+                    .interval
+                    .and_then(ProbeInterval::from_seconds)
+                    .unwrap_or(base.interval),
+                notify: patch.notify.unwrap_or(base.notify),
+                reconnect: patch.reconnect.unwrap_or(base.reconnect),
+                startup: patch.startup.unwrap_or(base.startup),
+            };
+            let document =
+                serde_json::to_value(composed).map_err(|_| Failure::invalid_response())?;
+            let reply = call(exchange, &set_preferences_line(&document), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            let preferences = view.preferences.ok_or_else(Failure::invalid_response)?;
+            Ok(format_prefs(&preferences))
+        }
         Action::ProfileGet { profile } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
             let id = select(&view.vpns, &profile)?;
@@ -637,6 +898,8 @@ struct SnapshotView {
     #[serde(default)]
     demo: bool,
     #[serde(default)]
+    preferences: Option<crate::preferences::Preferences>,
+    #[serde(default)]
     vpns: Vec<VpnEntry>,
 }
 
@@ -645,6 +908,24 @@ struct VpnEntry {
     /// Kept as received so `profile get` prints the app's own object.
     profile: serde_json::Value,
     state: String,
+    /// Kept as received so `log --json` prints the app's own array; the text
+    /// form parses it into [`LogEntryView`]s.
+    #[serde(default)]
+    log: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct LogEntryView {
+    timestamp: u64,
+    state: String,
+    #[serde(default)]
+    failure: Option<LogFailureView>,
+}
+
+#[derive(Deserialize)]
+struct LogFailureView {
+    step: String,
+    code: String,
 }
 
 #[derive(Deserialize)]
@@ -695,6 +976,78 @@ fn find_vpn<'a>(view: &'a SnapshotView, id: &str) -> Result<&'a VpnEntry, Failur
     Err(Failure::invalid_response())
 }
 
+/// The shared shape of `reconnect`/`probe`: resolve the selector against a
+/// snapshot (refusing demo mode there), send the one-profile command and
+/// print its state from the reply snapshot.
+fn send_profile_command(
+    exchange: &Exchange<'_>,
+    profile: &str,
+    line: fn(&str) -> String,
+) -> Result<String, Failure> {
+    let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+    if view.demo {
+        return Err(Failure::code("demo_mode"));
+    }
+    let id = select(&view.vpns, profile)?;
+    let reply = call(exchange, &line(&id), LONG_TIMEOUT)?;
+    let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+    state_line(snapshot, &id)
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+fn format_prefs(preferences: &crate::preferences::Preferences) -> String {
+    format!(
+        "interval\t{}\nnotify\t{}\nreconnect\t{}\nstartup\t{}\n",
+        preferences.interval.seconds(),
+        on_off(preferences.notify),
+        on_off(preferences.reconnect),
+        on_off(preferences.startup),
+    )
+}
+
+/// A log timestamp (epoch seconds) as a local ISO-8601 instant.
+fn format_log_timestamp(timestamp: u64) -> Option<String> {
+    let seconds = libc::time_t::try_from(timestamp).ok()?;
+    // SAFETY: `localtime_r` writes only the initialized stack-owned `tm` and
+    // reads the process timezone (set from `TZ` before this process starts).
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut tm).is_null() {
+            return None;
+        }
+        Some(format_iso8601(
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            tm.tm_gmtoff,
+        ))
+    }
+}
+
+fn format_iso8601(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    offset_seconds: i64,
+) -> String {
+    let sign = if offset_seconds < 0 { '-' } else { '+' };
+    let offset = offset_seconds.unsigned_abs();
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{sign}{:02}:{:02}",
+        offset / 3600,
+        (offset % 3600) / 60,
+    )
+}
+
 fn state_line(snapshot: serde_json::Value, id: &str) -> Result<String, Failure> {
     let view = SnapshotView::from_value(snapshot)?;
     let vpn = find_vpn(&view, id)?;
@@ -713,7 +1066,7 @@ mod tests {
 
     fn snapshot(vpns: &str, demo: bool) -> String {
         format!(
-            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":{demo},"helper":"idle","preferences":{{}},"vpns":[{vpns}]}}}}}}"#
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":{demo},"helper":"idle","preferences":{{"interval":10,"notify":true,"reconnect":false,"startup":false}},"vpns":[{vpns}]}}}}}}"#
         )
     }
 
@@ -866,6 +1219,315 @@ mod tests {
     }
 
     #[test]
+    fn invocation_parses_the_new_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        assert!(matches!(
+            parse(&["disconnect-all"]).unwrap().action,
+            Action::DisconnectAll { json: false }
+        ));
+        assert!(matches!(
+            parse(&["disconnect-all", "--json"]).unwrap().action,
+            Action::DisconnectAll { json: true }
+        ));
+        let Action::Reconnect { profile } = parse(&["reconnect", "Beta"]).unwrap().action else {
+            panic!("expected reconnect");
+        };
+        assert_eq!(profile, "Beta");
+        let Action::Probe { profile } = parse(&["probe", "fixture-a"]).unwrap().action else {
+            panic!("expected probe");
+        };
+        assert_eq!(profile, "fixture-a");
+        let Action::ProfileRemove { profile } =
+            parse(&["profile", "remove", "Alpha"]).unwrap().action
+        else {
+            panic!("expected profile remove");
+        };
+        assert_eq!(profile, "Alpha");
+        assert!(matches!(
+            parse(&["log", "Alpha"]).unwrap().action,
+            Action::Log { json: false, .. }
+        ));
+        assert!(matches!(
+            parse(&["log", "Alpha", "--json"]).unwrap().action,
+            Action::Log { json: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["prefs", "get"]).unwrap().action,
+            Action::PrefsGet { json: false }
+        ));
+        assert!(matches!(
+            parse(&["prefs", "get", "--json"]).unwrap().action,
+            Action::PrefsGet { json: true }
+        ));
+        let Action::PrefsSet { patch } = parse(&[
+            "prefs", "set", "interval", "60", "notify", "off", "startup", "on",
+        ])
+        .unwrap()
+        .action
+        else {
+            panic!("expected prefs set");
+        };
+        assert_eq!(
+            patch,
+            PrefsPatch {
+                interval: Some(60),
+                notify: Some(false),
+                reconnect: None,
+                startup: Some(true),
+            }
+        );
+        for args in [
+            &["disconnect-all", "extra"][..],
+            &["disconnect-all", "--bogus"][..],
+            &["disconnect-all", "--json", "--json"][..],
+            &["reconnect"][..],
+            &["reconnect", "Alpha", "Beta"][..],
+            &["probe"][..],
+            &["probe", "Alpha", "--active"][..],
+            &["profile", "remove"][..],
+            &["profile", "remove", "Alpha", "Beta"][..],
+            &["log"][..],
+            &["log", ""][..],
+            &["log", "Alpha", "--bogus"][..],
+            &["log", "Alpha", "--json", "extra"][..],
+            &["log", "--json", "Alpha"][..],
+            &["prefs"][..],
+            &["prefs", "bogus"][..],
+            &["prefs", "get", "extra"][..],
+            &["prefs", "get", "--bogus"][..],
+            &["prefs", "set"][..],
+            &["prefs", "set", "interval"][..],
+            &["prefs", "set", "interval", "60", "notify"][..],
+            &["prefs", "set", "bogus", "on"][..],
+            &["prefs", "set", "interval", "15"][..],
+            &["prefs", "set", "interval", "fast"][..],
+            &["prefs", "set", "notify", "yes"][..],
+            &["prefs", "set", "notify", "on", "notify", "off"][..],
+            &["prefs", "set", "interval", "30", "interval", "60"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn disconnect_all_prints_one_state_line_per_profile_from_the_reply() {
+        let reply = snapshot(
+            &format!(
+                "{}, {}",
+                vpn(PROFILE_ALPHA, "disconnecting"),
+                vpn(PROFILE_BETA, "off")
+            ),
+            false,
+        );
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(reply)]);
+        let output = script.run(Action::DisconnectAll { json: false }).unwrap();
+        assert_eq!(output, "fixture-a\tdisconnecting\nfixture-b\toff\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "disconnect_all"})
+        );
+    }
+
+    #[test]
+    fn disconnect_all_json_prints_the_reply_snapshot() {
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(fixture_snapshot())]);
+        let output = script.run(Action::DisconnectAll { json: true }).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed["vpns"][0]["profile"]["id"], "fixture-a");
+        assert_eq!(printed["vpns"][1]["state"], "connected");
+    }
+
+    #[test]
+    fn reconnect_and_probe_send_the_resolved_id_and_print_the_state() {
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(state_reply("fixture-b", "connecting")),
+        ]);
+        let output = script
+            .run(Action::Reconnect {
+                profile: "Beta".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-b\tconnecting\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "reconnect", "id": "fixture-b"})
+        );
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(state_reply("fixture-a", "connected")),
+        ]);
+        let output = script
+            .run(Action::Probe {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tconnected\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "probe", "id": "fixture-a"})
+        );
+    }
+
+    #[test]
+    fn profile_remove_prints_removed_after_the_reply() {
+        // The reply snapshot no longer carries the removed profile.
+        let after = snapshot(&vpn(PROFILE_BETA, "off"), false);
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(after)]);
+        let output = script
+            .run(Action::ProfileRemove {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tremoved\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "remove_profile", "id": "fixture-a"})
+        );
+    }
+
+    #[test]
+    fn log_prints_timestamp_state_and_failure_step_code() {
+        let entry_vpn = r#"{"profile":{"id":"fixture-a","name":"Alpha","kind":"ipsec"},"state":"off","log":[{"timestamp":0,"state":"off"},{"timestamp":1700000000,"state":"failed","failure":{"code":"backend_failure","step":"routes"}}]}"#;
+        let script = Scripted::new(vec![Ok(snapshot(entry_vpn, false))]);
+        let output = script
+            .run(Action::Log {
+                profile: "Alpha".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        let first: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(first.len(), 2, "{output}");
+        assert_eq!(first[1], "off");
+        // ISO-8601 with a numeric local offset: 25 chars, `T` separator.
+        assert_eq!(first[0].len(), 25, "{}", first[0]);
+        assert_eq!(first[0].chars().nth(10), Some('T'));
+        let second: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(second.len(), 3, "{output}");
+        assert_eq!(second[1], "failed");
+        assert_eq!(second[2], "routes:backend_failure");
+    }
+
+    #[test]
+    fn log_json_prints_the_raw_log_array() {
+        let raw_log = r#"[{"timestamp":0,"state":"off"},{"timestamp":1700000000,"state":"failed","failure":{"code":"backend_failure","step":"routes"}}]"#;
+        let entry_vpn = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","log":{raw_log}}}"#);
+        let script = Scripted::new(vec![Ok(snapshot(&entry_vpn, false))]);
+        let output = script
+            .run(Action::Log {
+                profile: "Alpha".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::from_str::<serde_json::Value>(raw_log).unwrap()
+        );
+    }
+
+    #[test]
+    fn log_timestamp_formats_the_local_offset() {
+        assert_eq!(
+            format_iso8601(2026, 12, 11, 10, 50, 37, -3 * 3600),
+            "2026-12-11T10:50:37-03:00"
+        );
+        assert_eq!(
+            format_iso8601(2026, 1, 2, 3, 4, 5, 0),
+            "2026-01-02T03:04:05+00:00"
+        );
+        assert_eq!(
+            format_iso8601(2026, 1, 2, 3, 4, 5, 5 * 3600 + 30 * 60),
+            "2026-01-02T03:04:05+05:30"
+        );
+    }
+
+    fn prefs_snapshot(preferences: &str) -> String {
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":false,"preferences":{preferences},"vpns":[]}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn prefs_get_prints_the_four_fields_and_json_the_document() {
+        let prefs = r#"{"interval":30,"notify":false,"reconnect":true,"startup":true}"#;
+        let script = Scripted::new(vec![Ok(prefs_snapshot(prefs))]);
+        let output = script.run(Action::PrefsGet { json: false }).unwrap();
+        assert_eq!(
+            output,
+            "interval\t30\nnotify\toff\nreconnect\ton\nstartup\ton\n"
+        );
+        let script = Scripted::new(vec![Ok(prefs_snapshot(prefs))]);
+        let output = script.run(Action::PrefsGet { json: true }).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"interval": 30, "notify": false, "reconnect": true, "startup": true})
+        );
+        assert_eq!(
+            request_command(&script.lines()[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+    }
+
+    #[test]
+    fn prefs_set_sends_the_full_document_with_only_the_named_keys_changed() {
+        let base = r#"{"interval":30,"notify":false,"reconnect":true,"startup":false}"#;
+        let applied = r#"{"interval":60,"notify":true,"reconnect":true,"startup":false}"#;
+        let script = Scripted::new(vec![Ok(prefs_snapshot(base)), Ok(prefs_snapshot(applied))]);
+        let output = script
+            .run(Action::PrefsSet {
+                patch: PrefsPatch {
+                    interval: Some(60),
+                    notify: Some(true),
+                    reconnect: None,
+                    startup: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            output,
+            "interval\t60\nnotify\ton\nreconnect\ton\nstartup\toff\n"
+        );
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({
+                "type": "set_preferences",
+                "preferences": {"interval": 60, "notify": true, "reconnect": true, "startup": false},
+            })
+        );
+    }
+
+    #[test]
+    fn prefs_set_reports_startup_failure_codes_verbatim() {
+        for code in ["startup_requires_approval", "startup_unavailable"] {
+            let base = r#"{"interval":10,"notify":true,"reconnect":false,"startup":false}"#;
+            let error_reply =
+                format!(r#"{{"protocol":1,"reply":{{"id":"ctl-test","error":"{code}"}}}}"#);
+            let script = Scripted::new(vec![Ok(prefs_snapshot(base)), Ok(error_reply)]);
+            let failure = script
+                .run(Action::PrefsSet {
+                    patch: PrefsPatch {
+                        startup: Some(true),
+                        ..PrefsPatch::default()
+                    },
+                })
+                .unwrap_err();
+            assert_eq!(exit_code(&failure), 1);
+            assert_eq!(failure.message(), code);
+        }
+    }
+
+    #[test]
     fn request_lines_carry_the_bridge_command_without_a_locale() {
         assert_eq!(
             request_command(&get_snapshot_line()),
@@ -878,6 +1540,29 @@ mod tests {
         assert_eq!(
             request_command(&disconnect_line("fixture-b")),
             serde_json::json!({"type": "disconnect", "id": "fixture-b"})
+        );
+        assert_eq!(
+            request_command(&disconnect_all_line()),
+            serde_json::json!({"type": "disconnect_all"})
+        );
+        assert_eq!(
+            request_command(&reconnect_line("fixture-a")),
+            serde_json::json!({"type": "reconnect", "id": "fixture-a"})
+        );
+        assert_eq!(
+            request_command(&probe_line("fixture-a")),
+            serde_json::json!({"type": "probe", "id": "fixture-a"})
+        );
+        assert_eq!(
+            request_command(&remove_profile_line("fixture-a")),
+            serde_json::json!({"type": "remove_profile", "id": "fixture-a"})
+        );
+        let preferences = serde_json::json!({
+            "interval": 30, "notify": false, "reconnect": true, "startup": false
+        });
+        assert_eq!(
+            request_command(&set_preferences_line(&preferences)),
+            serde_json::json!({"type": "set_preferences", "preferences": preferences})
         );
         let profile = serde_json::json!({"id": "fixture-a", "name": "Alpha"});
         assert_eq!(
@@ -940,7 +1625,7 @@ mod tests {
                 "version": "test",
                 "demo": false,
                 "helper": "idle",
-                "preferences": {},
+                "preferences": {"interval": 10, "notify": true, "reconnect": false, "startup": false},
                 "vpns": [
                     {"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": "off"},
                     {"profile": {"id": "fixture-b", "name": "Beta", "kind": "ovpn"}, "state": "connected"},
@@ -1004,6 +1689,22 @@ mod tests {
             Action::ProfileSetNetworks {
                 profile: "Alpha".to_owned(),
                 networks: vec!["192.0.2.0/24".to_owned()],
+            },
+            Action::DisconnectAll { json: false },
+            Action::Reconnect {
+                profile: "Alpha".to_owned(),
+            },
+            Action::Probe {
+                profile: "Alpha".to_owned(),
+            },
+            Action::ProfileRemove {
+                profile: "Alpha".to_owned(),
+            },
+            Action::PrefsSet {
+                patch: PrefsPatch {
+                    interval: Some(30),
+                    ..PrefsPatch::default()
+                },
             },
         ] {
             let script = Scripted::new(vec![Ok(demo_snapshot())]);

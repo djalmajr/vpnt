@@ -131,6 +131,11 @@ fn allowed(command: &Command) -> bool {
             | Command::Connect { .. }
             | Command::Disconnect { .. }
             | Command::SaveProfile { .. }
+            | Command::DisconnectAll {}
+            | Command::Reconnect { .. }
+            | Command::Probe { .. }
+            | Command::RemoveProfile { .. }
+            | Command::SetPreferences { .. }
             | Command::RequestQuit { .. }
     )
 }
@@ -361,6 +366,32 @@ mod tests {
             move |reply| record.lock().unwrap().push(reply),
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_new_ctl_commands_are_forwarded_to_the_actor() {
+        for command in [
+            serde_json::json!({"type": "disconnect_all"}),
+            serde_json::json!({"type": "reconnect", "id": "fixture-a"}),
+            serde_json::json!({"type": "probe", "id": "fixture-a"}),
+            serde_json::json!({"type": "remove_profile", "id": "fixture-a"}),
+            serde_json::json!({"type": "set_preferences", "preferences": {"interval": 30, "notify": false, "reconnect": true, "startup": false}}),
+        ] {
+            let mut router = Router::new();
+            let (pending, replies) = request("ctl-test-new", command.clone());
+            let requests = recorded();
+            let handle = Arc::clone(&requests);
+            router.submit(pending, move |request| {
+                handle.lock().unwrap().push(request);
+                Ok(())
+            });
+            assert_eq!(forwarded(&requests), 1, "{command}");
+            router.deliver(
+                Reply::error("ctl-test-new".to_owned(), "not_found"),
+                |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+            );
+            assert_eq!(reply_line(&replies)["error"], "not_found", "{command}");
+        }
     }
 
     #[test]
