@@ -7,6 +7,8 @@ pub mod bridge;
 pub mod cli;
 #[cfg(unix)]
 pub mod connection;
+#[cfg(unix)]
+pub mod ctl;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 pub mod desktop;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
