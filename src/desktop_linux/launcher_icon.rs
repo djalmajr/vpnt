@@ -31,23 +31,23 @@ pub(super) enum Outcome {
     Nothing,
 }
 
-/// Where the launcher looks first: `$XDG_DATA_HOME/icons/...` when the
-/// variable is set and absolute, otherwise `$HOME/.local/share/icons/...`.
-pub(super) fn target_path(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
-    let base = match xdg_data_home {
-        Some(path) if path.is_absolute() => path.to_path_buf(),
-        _ => home.join(".local/share"),
-    };
-    base.join("icons/hicolor/scalable/apps/vpnt.svg")
+/// Where the launcher looks first. Its index (`AppLibrary.qml`,
+/// `iconIndexScanCommand`) scans `$HOME/.icons`, then
+/// `$HOME/.local/share/icons`, then `$XDG_DATA_DIRS`; it never reads
+/// `XDG_DATA_HOME`, so the copy goes where the launcher reads, not where XDG
+/// would put it. `None` when the home is empty or relative: a relative path
+/// would land under the working directory.
+pub(super) fn target_path(home: &Path) -> Option<PathBuf> {
+    home.is_absolute()
+        .then(|| home.join(".local/share/icons/hicolor/scalable/apps/vpnt.svg"))
 }
 
-fn target_from_env(home: &Path) -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-    if xdg.as_deref().is_none_or(|path| !path.is_absolute()) && home.as_os_str().is_empty() {
-        eprintln!("vpnt: no home for the Omarchy launcher icon, skipping it");
-        return None;
+fn target_or_log(home: &Path) -> Option<PathBuf> {
+    let target = target_path(home);
+    if target.is_none() {
+        eprintln!("vpnt: no absolute home for the Omarchy launcher icon, skipping it");
     }
-    Some(target_path(home, xdg.as_deref()))
+    target
 }
 
 /// The `fill` paint (plus `fill-opacity` for a translucent color) for one
@@ -223,33 +223,35 @@ pub(super) fn remove_stale(target: &Path) -> Result<Outcome, String> {
     Ok(Outcome::Removed)
 }
 
-fn apply(target: &Path, color: Option<&str>) {
-    if let Err(error) = sync(target, color) {
-        eprintln!("Could not update the Omarchy launcher icon: {error}");
+fn log_error(result: Result<Outcome, String>) -> Option<Outcome> {
+    match result {
+        Ok(outcome) => Some(outcome),
+        Err(error) => {
+            eprintln!("Could not update the Omarchy launcher icon: {error}");
+            None
+        }
     }
 }
 
 /// Startup: under Omarchy, write the tinted copy for the initial theme when
 /// one resolved; otherwise remove a stale copy of ours.
-pub(super) fn sync_at_startup(home: &Path, omarchy: bool, theme: Option<&omarchy::Theme>) {
-    let Some(target) = target_from_env(home) else {
-        return;
-    };
-    if omarchy {
-        apply(
-            target.as_path(),
-            theme.and_then(omarchy::Theme::launcher_icon_color),
-        );
-    } else if let Err(error) = remove_stale(&target) {
-        eprintln!("Could not remove the stale launcher icon: {error}");
-    }
+pub(super) fn sync_at_startup(
+    home: &Path,
+    omarchy: bool,
+    theme: Option<&omarchy::Theme>,
+) -> Option<Outcome> {
+    let target = target_or_log(home)?;
+    log_error(if omarchy {
+        sync(&target, theme.and_then(omarchy::Theme::launcher_icon_color))
+    } else {
+        remove_stale(&target)
+    })
 }
 
 /// Every theme change rewrites the tint with the new menu text color.
-pub(super) fn sync_on_theme(home: &Path, theme: &omarchy::Theme) {
-    if let Some(target) = target_from_env(home) {
-        apply(target.as_path(), theme.launcher_icon_color());
-    }
+pub(super) fn sync_on_theme(home: &Path, theme: &omarchy::Theme) -> Option<Outcome> {
+    let target = target_or_log(home)?;
+    log_error(sync(&target, theme.launcher_icon_color()))
 }
 
 #[cfg(test)]
@@ -271,7 +273,7 @@ mod tests {
             Self(path)
         }
         fn target(&self) -> PathBuf {
-            target_path(&self.0, None)
+            target_path(&self.0).unwrap()
         }
     }
     impl Drop for Temp {
@@ -452,24 +454,55 @@ mod tests {
     }
 
     #[test]
-    fn xdg_data_home_is_honored_only_when_absolute() {
-        let home = Path::new("/home/u");
-        let suffix = "icons/hicolor/scalable/apps/vpnt.svg";
+    fn target_is_the_launcher_home_dir_and_needs_an_absolute_home() {
         assert_eq!(
-            target_path(home, Some(Path::new("/data"))),
-            Path::new("/data").join(suffix)
+            target_path(Path::new("/home/u")),
+            Some(PathBuf::from(
+                "/home/u/.local/share/icons/hicolor/scalable/apps/vpnt.svg"
+            ))
+        );
+        assert_eq!(target_path(Path::new("")), None);
+        assert_eq!(target_path(Path::new("relative/home")), None);
+        assert_eq!(sync_at_startup(Path::new(""), true, None), None);
+    }
+
+    #[test]
+    fn startup_writes_under_omarchy_and_removes_ours_off_it() {
+        let temp = Temp::new("startup");
+        let target = temp.target();
+        let theme = theme_from("foreground = \"#a9b1d6\"", "");
+        assert_eq!(
+            sync_at_startup(&temp.0, true, Some(&theme)),
+            Some(Outcome::Written)
+        );
+        assert!(
+            fs::read_to_string(&target)
+                .unwrap()
+                .contains("fill=\"#a9b1d6\"")
         );
         assert_eq!(
-            target_path(home, Some(Path::new("relative/data"))),
-            home.join(".local/share").join(suffix)
+            sync_at_startup(&temp.0, false, Some(&theme)),
+            Some(Outcome::Removed)
         );
+        assert!(!target.exists());
+        // Off Omarchy nothing is written, even with a theme at hand.
         assert_eq!(
-            target_path(home, Some(Path::new(""))),
-            home.join(".local/share").join(suffix)
+            sync_at_startup(&temp.0, false, Some(&theme)),
+            Some(Outcome::Nothing)
         );
-        assert_eq!(
-            target_path(home, None),
-            home.join(".local/share").join(suffix)
-        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_theme_change_retints_the_copy() {
+        let temp = Temp::new("theme");
+        let target = temp.target();
+        let first = theme_from("foreground = \"#a9b1d6\"", "");
+        sync_at_startup(&temp.0, true, Some(&first));
+        let next = theme_from("foreground = \"#a9b1d6\"", "[menu]\ntext = \"#112233\"");
+        assert_eq!(sync_on_theme(&temp.0, &next), Some(Outcome::Written));
+        let copy = fs::read_to_string(&target).unwrap();
+        assert!(copy.contains("fill=\"#112233\""), "{copy}");
+        assert_eq!(sync_on_theme(&temp.0, &next), Some(Outcome::Unchanged));
     }
 }
