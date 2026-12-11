@@ -85,7 +85,7 @@ impl Router {
             answer(reply, &Reply::error(id, "invalid_request"));
             return;
         }
-        let request = match parse_request(&body) {
+        let request = match parse_request(body.as_str()) {
             Ok(request) => request,
             Err(_) => {
                 answer(reply, &Reply::error(id, "invalid_request"));
@@ -184,7 +184,7 @@ mod tests {
         (
             Pending {
                 id: id.to_owned(),
-                body,
+                body: zeroize::Zeroizing::new(body),
                 reply,
             },
             replies,
@@ -196,7 +196,7 @@ mod tests {
         (
             Pending {
                 id: id.to_owned(),
-                body: body.to_owned(),
+                body: zeroize::Zeroizing::new(body.to_owned()),
                 reply,
             },
             replies,

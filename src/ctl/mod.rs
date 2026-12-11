@@ -432,7 +432,7 @@ pub(crate) fn read_line_limited<R: Read>(
     reader: &mut R,
     limit: usize,
 ) -> Result<String, FrameError> {
-    read_frame(reader, limit, None, &mut |_| Ok(()))
+    read_frame_string(reader, limit, None, &mut |_| Ok(()))
 }
 
 /// Reads one frame under `limit` against one absolute deadline: before each
@@ -445,16 +445,64 @@ pub(crate) fn read_line_deadline<R: Read>(
     deadline: Instant,
     prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
 ) -> Result<String, FrameError> {
-    read_frame(reader, limit, Some(deadline), prepare)
+    read_frame_string(reader, limit, Some(deadline), prepare)
 }
 
-fn read_frame<R: Read>(
+/// [`read_line_deadline`] for the long-lived app side, where a request frame
+/// may carry a secret: the decoded line stays in a `Zeroizing<String>` until
+/// its owner drops it, instead of a plain `String` copy. The short-lived CLI
+/// keeps the plain-string reader above.
+pub(crate) fn read_line_deadline_zeroizing<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Instant,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<Zeroizing<String>, FrameError> {
+    read_frame_string_zeroizing(reader, limit, Some(deadline), prepare)
+}
+
+fn read_frame_string<R: Read>(
     reader: &mut R,
     limit: usize,
     deadline: Option<Instant>,
     prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
 ) -> Result<String, FrameError> {
-    let mut line = Vec::new();
+    let mut line = read_frame_string_zeroizing(reader, limit, deadline, prepare)?;
+    // Move the buffer out without copying it; the emptied wrapper that stays
+    // behind zeroizes nothing.
+    Ok(std::mem::take(&mut *line))
+}
+
+fn read_frame_string_zeroizing<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Option<Instant>,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<Zeroizing<String>, FrameError> {
+    let bytes = read_frame(reader, limit, deadline, prepare)?;
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)));
+    }
+    // Move the validated buffer into the `String` without copying it.
+    let mut bytes = bytes;
+    let vec = std::mem::take(&mut *bytes);
+    // SAFETY: the bytes were just validated as UTF-8 above, and `vec` is the
+    // unmodified buffer that validation read.
+    Ok(Zeroizing::new(unsafe { String::from_utf8_unchecked(vec) }))
+}
+
+/// Reads one frame (without its newline) into a buffer reserved up front
+/// for the whole limit, so the bytes never move through a reallocation:
+/// a frame may carry a secret, and every reallocation would leave an
+/// unzeroized copy behind in freed heap. A chunk is only appended when it
+/// still fits under the limit, which the reserved capacity already covers.
+fn read_frame<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Option<Instant>,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+    let mut line = Vec::with_capacity(limit);
     let mut chunk = [0u8; 4096];
     loop {
         if let Some(deadline) = deadline {
@@ -492,17 +540,30 @@ fn read_frame<R: Read>(
                 io::ErrorKind::UnexpectedEof,
             )));
         }
-        line.extend_from_slice(&chunk[..read]);
-        if let Some(end) = line.iter().position(|&byte| byte == b'\n') {
-            if end + 1 > limit {
-                return Err(FrameError::TooLarge);
+        // The newline, when this chunk carries one, ends the frame; bytes
+        // past it belong to no frame and are discarded.
+        let newline = chunk[..read].iter().position(|&byte| byte == b'\n');
+        match newline {
+            Some(end) => {
+                if line.len() + end + 1 > limit {
+                    chunk[..read].fill(0);
+                    return Err(FrameError::TooLarge);
+                }
+                line.extend_from_slice(&chunk[..end]);
             }
-            line.truncate(end);
-            return String::from_utf8(line)
-                .map_err(|_| FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)));
+            None => {
+                if line.len() + read >= limit {
+                    chunk[..read].fill(0);
+                    return Err(FrameError::TooLarge);
+                }
+                line.extend_from_slice(&chunk[..read]);
+            }
         }
-        if line.len() >= limit {
-            return Err(FrameError::TooLarge);
+        // The stack chunk held frame bytes too; wipe what was read so no
+        // plain copy survives in it past the append.
+        chunk[..read].fill(0);
+        if newline.is_some() {
+            return Ok(Zeroizing::new(line));
         }
     }
 }
@@ -769,14 +830,26 @@ fn input_bytes(inputs: &Inputs<'_>, file: &str, cap: usize) -> Result<Zeroizing<
 }
 
 fn read_path_bytes(path: &str, cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    // Stat before open: opening a FIFO would block, and a directory must be
-    // refused, never read. The path is the user's own; nothing expands it.
-    let metadata = std::fs::metadata(path).map_err(|_| Failure::code("input_unavailable"))?;
+    // Open once, nonblocking, then judge the descriptor that was actually
+    // opened: a stat-then-open pair resolves the path twice, and a FIFO
+    // swapped in between would block the open forever. `O_NONBLOCK` makes
+    // that open return at once; the metadata check then refuses anything
+    // that is not a regular file. No `O_NOFOLLOW`: a symlink to the user's
+    // own regular file stays valid. The path is the user's own; nothing
+    // expands it.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .map_err(|_| Failure::code("input_unavailable"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| Failure::code("input_unavailable"))?;
     if !metadata.is_file() {
         return Err(Failure::code("not_regular_file"));
     }
-    let mut file = std::fs::File::open(path).map_err(|_| Failure::code("input_unavailable"))?;
-    read_capped(&mut file, cap)
+    read_capped(&mut &file, cap)
 }
 
 fn read_stdin_bytes(cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
@@ -1060,7 +1133,14 @@ fn execute_with(
             check_frame(&line)?;
             let reply = call(exchange, &line, LONG_TIMEOUT)?;
             let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
-            let _ = SnapshotView::from_value(snapshot)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            let vpn = find_vpn(&view, &id)?;
+            // The broker stores nothing for a kind that needs no credentials
+            // (today OVPN for empty secrets) yet still answers a snapshot:
+            // only claim `stored` when the reply snapshot shows a secret.
+            if !vpn.has_password && !vpn.has_psk {
+                return Err(Failure::code("no_secret_stored"));
+            }
             Ok(format!("{id}\tstored\n"))
         }
         Action::OvpnInspect { file, json } => {
@@ -1160,6 +1240,8 @@ struct ReplyBody {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
     snapshot: Option<serde_json::Value>,
     #[serde(default)]
     ovpn: Option<serde_json::Value>,
@@ -1215,7 +1297,16 @@ fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
     }
     let reply = envelope.reply.ok_or_else(Failure::invalid_response)?;
     if let Some(error) = reply.error {
-        return Err(Failure::Code(error));
+        // An `invalid_ovpn` answer carries the inspector's reason in
+        // `detail` (malformed, no_remote, a forbidden directive, ...);
+        // keep it so the verb diagnosing a file can print why. Every other
+        // code keeps its bare form, as before.
+        return Err(match (error.as_str(), &reply.detail) {
+            ("invalid_ovpn", Some(detail)) if !detail.is_empty() => {
+                Failure::Code(format!("invalid_ovpn: {detail}"))
+            }
+            _ => Failure::Code(error),
+        });
     }
     Ok(reply)
 }
@@ -1235,6 +1326,13 @@ struct VpnEntry {
     /// Kept as received so `profile get` prints the app's own object.
     profile: serde_json::Value,
     state: String,
+    /// Whether the app holds a password / PSK for this profile, as the
+    /// snapshot's `hasPassword` / `hasPsk` report. Absent in older or
+    /// fixture snapshots, where they read as not stored.
+    #[serde(default, rename = "hasPassword")]
+    has_password: bool,
+    #[serde(default, rename = "hasPsk")]
+    has_psk: bool,
     /// Kept as received so `log --json` prints the app's own array; the text
     /// form parses it into [`LogEntryView`]s.
     #[serde(default)]
@@ -1399,6 +1497,24 @@ mod tests {
 
     fn vpn(profile: &str, state: &str) -> String {
         format!(r#"{{"profile":{profile},"state":"{state}"}}"#)
+    }
+
+    fn vpn_with_secrets(profile: &str, state: &str, has_password: bool, has_psk: bool) -> String {
+        format!(
+            r#"{{"profile":{profile},"state":"{state}","hasPassword":{has_password},"hasPsk":{has_psk}}}"#
+        )
+    }
+
+    /// The snapshot after the app stored a password for Alpha.
+    fn stored_snapshot() -> String {
+        snapshot(
+            &format!(
+                "{}, {}",
+                vpn_with_secrets(PROFILE_ALPHA, "off", true, false),
+                vpn(PROFILE_BETA, "connected")
+            ),
+            false,
+        )
     }
 
     fn fixture_snapshot() -> String {
@@ -2894,7 +3010,7 @@ mod tests {
         let stdin = br#"{"password":"fixture-password","psk":"fixture-psk"}"#;
         let files = fake_files(&[]);
         let inputs = fake_inputs(&files, stdin, false);
-        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(fixture_snapshot())]);
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(stored_snapshot())]);
         let output = script
             .run_with(
                 Action::ProfileSetSecrets {
@@ -2933,7 +3049,7 @@ mod tests {
             (&br#"{"password":"fixture-password","psk":""}"#[..], ""),
         ] {
             let inputs = fake_inputs(&files, stdin, false);
-            let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(fixture_snapshot())]);
+            let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(stored_snapshot())]);
             let output = script
                 .run_with(
                     Action::ProfileSetSecrets {
@@ -3069,7 +3185,7 @@ mod tests {
                 "{path}: {failure:?}"
             );
         }
-        // A FIFO is refused by stat, before an open that would block.
+        // A FIFO is refused on the opened descriptor, without blocking.
         let fifo = root.join("pipe");
         let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
@@ -3081,6 +3197,369 @@ mod tests {
         let failure = read_path_bytes(file.to_str().unwrap(), 4).unwrap_err();
         assert!(
             matches!(&failure, Failure::Code(code) if code == "too_large"),
+            "{failure:?}"
+        );
+    }
+
+    /// Builds the document whose encoded request line is exactly `target`
+    /// bytes, by growing or shrinking a filler run until the measured
+    /// line lands on the byte. The request id carries a global sequence
+    /// whose digit count grows at powers of ten, shifting every later
+    /// line by one byte, so the result is only accepted once sixteen
+    /// further builds measure the same length: the action under test
+    /// builds its line within the next two builds, inside that stable
+    /// window.
+    fn framed_at<F, M>(build: F, measure: M, target: usize) -> String
+    where
+        F: Fn(usize) -> String,
+        M: Fn(&str) -> usize,
+    {
+        let mut filler = 0usize;
+        'sizing: for _ in 0..32 {
+            let document = loop {
+                let document = build(filler);
+                let len = measure(&document);
+                if len == target {
+                    break document;
+                }
+                filler = if len < target {
+                    filler + (target - len)
+                } else {
+                    filler.saturating_sub(len - target)
+                };
+            };
+            for _ in 0..16 {
+                let len = measure(&document);
+                if len != target {
+                    filler = if len < target {
+                        filler + (target - len)
+                    } else {
+                        filler.saturating_sub(len - target)
+                    };
+                    continue 'sizing;
+                }
+            }
+            return document;
+        }
+        panic!("could not size a document to a {target}-byte line");
+    }
+
+    #[test]
+    fn frame_reads_return_zeroizing_buffers() {
+        // Compile-level pin: the frame reader hands back zeroizing buffers
+        // (the app side of the socket must not hold a plain secret copy),
+        // reserved up front for the limit so growth never reallocates.
+        let mut data: &[u8] = b"fixture-secret\n";
+        let bytes: Zeroizing<Vec<u8>> =
+            read_frame(&mut data, MAX_FRAME, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(&bytes[..], b"fixture-secret");
+        assert!(bytes.capacity() >= MAX_FRAME, "{}", bytes.capacity());
+        let mut data: &[u8] = b"fixture-secret\n";
+        let line: Zeroizing<String> = read_line_deadline_zeroizing(
+            &mut data,
+            MAX_FRAME,
+            Instant::now() + Duration::from_secs(5),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(line.as_str(), "fixture-secret");
+    }
+
+    #[test]
+    fn profile_save_frame_bound_is_checked_against_the_encoded_line() {
+        let document = |filler: usize| {
+            format!(
+                r#"{{"id":"fixture-c","name":"{}","kind":"ovpn"}}"#,
+                "x".repeat(filler)
+            )
+        };
+        let measure = |doc: &str| {
+            let profile: serde_json::Value = serde_json::from_str(doc).unwrap();
+            save_profile_line(&profile).len()
+        };
+        for target in [MAX_FRAME - 1, MAX_FRAME] {
+            let doc = framed_at(document, measure, target);
+            assert!(doc.len() <= MAX_FRAME, "raw document over its read cap");
+            let files = fake_files(&[("gamma.json", &doc)]);
+            let inputs = fake_inputs(&files, b"", false);
+            if target < MAX_FRAME {
+                let script = Scripted::new(vec![
+                    Ok(snapshot(&vpn(GAMMA_PROFILE, "off"), false)),
+                    Ok(snapshot(&vpn(GAMMA_PROFILE, "off"), false)),
+                ]);
+                let output = script
+                    .run_with(
+                        Action::ProfileSave {
+                            file: "gamma.json".to_owned(),
+                            ovpn_file: None,
+                        },
+                        &inputs,
+                    )
+                    .unwrap();
+                assert!(output.starts_with("fixture-c\t"), "{output:.40}");
+                let lines = script.lines();
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[1].len(), target);
+            } else {
+                let script = Scripted::new(vec![]);
+                let failure = script
+                    .run_with(
+                        Action::ProfileSave {
+                            file: "gamma.json".to_owned(),
+                            ovpn_file: None,
+                        },
+                        &inputs,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&failure, Failure::Code(code) if code == "too_large"),
+                    "{failure:?}"
+                );
+                assert!(script.lines().is_empty(), "no line may be exchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn set_secrets_frame_bound_is_checked_against_the_encoded_line() {
+        let document =
+            |filler: usize| format!(r#"{{"password":"{}","psk":""}}"#, "x".repeat(filler));
+        let measure = |doc: &str| {
+            let secrets: SecretsInput = serde_json::from_str(doc).unwrap();
+            save_secrets_line("fixture-a", secrets.password.as_str(), secrets.psk.as_str()).len()
+        };
+        for target in [MAX_FRAME - 1, MAX_FRAME] {
+            let doc = framed_at(document, measure, target);
+            assert!(doc.len() <= MAX_FRAME, "raw document over its read cap");
+            let files = fake_files(&[]);
+            let inputs = fake_inputs(&files, doc.as_bytes(), false);
+            if target < MAX_FRAME {
+                let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(stored_snapshot())]);
+                let output = script
+                    .run_with(
+                        Action::ProfileSetSecrets {
+                            profile: "Alpha".to_owned(),
+                        },
+                        &inputs,
+                    )
+                    .unwrap();
+                assert_eq!(output, "fixture-a\tstored\n");
+                let lines = script.lines();
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[1].len(), target);
+            } else {
+                let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+                let failure = script
+                    .run_with(
+                        Action::ProfileSetSecrets {
+                            profile: "Alpha".to_owned(),
+                        },
+                        &inputs,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&failure, Failure::Code(code) if code == "too_large"),
+                    "{failure:?}"
+                );
+                // Only the resolving snapshot went out; the oversize
+                // secrets line was never exchanged.
+                let lines = script.lines();
+                assert_eq!(lines.len(), 1);
+                assert_eq!(
+                    request_command(&lines[0]),
+                    serde_json::json!({"type": "get_snapshot"})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ovpn_inspect_frame_bound_is_checked_against_the_encoded_line() {
+        // Each control byte costs one raw byte but six encoded bytes
+        // (`\u0001`), so the encoded line can reach the frame bound while
+        // the document stays far under the `.ovpn` read cap. The filler
+        // count is the encoded size: control bytes contribute six each
+        // and the trailing `x` run the remainder, so every length is
+        // reachable exactly.
+        let document =
+            |filler: usize| format!("{}{}", "\u{1}".repeat(filler / 6), "x".repeat(filler % 6));
+        let measure = |doc: &str| inspect_ovpn_line(doc).len();
+        for target in [MAX_FRAME - 1, MAX_FRAME] {
+            let doc = framed_at(document, measure, target);
+            assert!(doc.len() <= MAX_OVPN_BYTES, "raw document over its cap");
+            let files = fake_files(&[("vpn.ovpn", &doc)]);
+            let inputs = fake_inputs(&files, b"", false);
+            if target < MAX_FRAME {
+                let script = Scripted::new(vec![Ok(ovpn_reply())]);
+                script
+                    .run_with(
+                        Action::OvpnInspect {
+                            file: "vpn.ovpn".to_owned(),
+                            json: false,
+                        },
+                        &inputs,
+                    )
+                    .unwrap();
+                let lines = script.lines();
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].len(), target);
+            } else {
+                let script = Scripted::new(vec![]);
+                let failure = script
+                    .run_with(
+                        Action::OvpnInspect {
+                            file: "vpn.ovpn".to_owned(),
+                            json: false,
+                        },
+                        &inputs,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&failure, Failure::Code(code) if code == "too_large"),
+                    "{failure:?}"
+                );
+                assert!(script.lines().is_empty(), "no line may be exchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn call_refuses_an_oversize_line_from_a_slice_a_action() {
+        // `connect` is a slice A verb: it resolves the selector, then sends
+        // through `call`, whose frame check must refuse an oversize line
+        // before the exchange carries it.
+        let huge_id = "x".repeat(MAX_FRAME);
+        let profile = format!(r#"{{"id":"{huge_id}","name":"Huge","kind":"ipsec"}}"#);
+        let script = Scripted::new(vec![Ok(snapshot(&vpn(&profile, "off"), false))]);
+        let failure = script
+            .run(Action::Connect { profile: huge_id })
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "too_large"),
+            "{failure:?}"
+        );
+        let lines = script.lines();
+        assert_eq!(lines.len(), 1, "only the resolving snapshot may go out");
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+    }
+
+    #[test]
+    fn set_secrets_for_an_ovpn_profile_with_empty_secrets_reports_no_secret_stored() {
+        let files = fake_files(&[]);
+        let inputs = fake_inputs(&files, br#"{"password":"","psk":""}"#, false);
+        let before = snapshot(&vpn(GAMMA_PROFILE, "off"), false);
+        let after = snapshot(&vpn_with_secrets(GAMMA_PROFILE, "off", false, false), false);
+        let script = Scripted::new(vec![Ok(before.clone()), Ok(after)]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Gamma".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        // Nothing was stored for this OVPN profile, so `stored` would lie.
+        assert_eq!(failure.message(), "no_secret_stored");
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(script.lines().len(), 2);
+        // Control: a reply snapshot that does hold a secret says `stored`.
+        let stored = snapshot(&vpn_with_secrets(GAMMA_PROFILE, "off", false, true), false);
+        let script = Scripted::new(vec![Ok(before), Ok(stored)]);
+        let output = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Gamma".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-c\tstored\n");
+    }
+
+    #[test]
+    fn ovpn_inspect_carries_the_reply_detail_for_invalid_ovpn() {
+        let files = fake_files(&[("vpn.ovpn", OVPN_FIXTURE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let detailed = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"invalid_ovpn","detail":"no_remote"}}"#;
+        let script = Scripted::new(vec![Ok(detailed.to_owned())]);
+        let failure = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_ovpn: no_remote");
+        assert_eq!(exit_code(&failure), 1);
+        // Without a detail the code stays bare, as before.
+        let bare = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"invalid_ovpn"}}"#;
+        let script = Scripted::new(vec![Ok(bare.to_owned())]);
+        let failure = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_ovpn");
+    }
+
+    #[test]
+    fn a_fifo_path_is_refused_without_blocking_on_open() {
+        // The single nonblocking open returns at once even with no writer;
+        // the descriptor check then refuses the FIFO. (If the open blocked,
+        // this test would hang rather than fail.)
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000;
+        let root = PathBuf::from("/tmp").join(format!("vcf{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let fifo = root.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let failure = read_path_bytes(fifo.to_str().unwrap(), 16).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "not_regular_file"),
+            "{failure:?}"
+        );
+        // A symlink to a regular file stays valid; a symlink to the FIFO
+        // is refused the same way.
+        let file = root.join("doc.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(
+            read_path_bytes(link.to_str().unwrap(), 16)
+                .unwrap()
+                .as_slice(),
+            b"fixture"
+        );
+        let fifo_link = root.join("fifo-link");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let failure = read_path_bytes(fifo_link.to_str().unwrap(), 16).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "not_regular_file"),
             "{failure:?}"
         );
     }

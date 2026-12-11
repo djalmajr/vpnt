@@ -24,6 +24,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(130);
@@ -34,8 +35,11 @@ const MAX_CONNECTIONS: usize = 16;
 pub struct Pending {
     /// The request id, already validated by the bridge parser.
     pub id: String,
-    /// The inner bridge `Request` JSON exactly as it arrived.
-    pub body: String,
+    /// The inner bridge `Request` JSON exactly as it arrived. Zeroizing:
+    /// a `save_secrets` body carries the secret in plain text, and this
+    /// process is long-lived, so the buffer is wiped when it is spent —
+    /// the same rule the WebView path applies at its edge.
+    pub body: Zeroizing<String>,
     /// Where the host sends the serialized bridge `Reply` JSON.
     pub reply: SyncSender<String>,
 }
@@ -316,7 +320,7 @@ fn handle_connection<U, S>(
     if !matches!(peer_uid(&stream), Ok(uid) if uid == euid) {
         return;
     }
-    let line = match crate::ctl::read_line_deadline(
+    let line = match crate::ctl::read_line_deadline_zeroizing(
         &mut (&stream),
         crate::ctl::MAX_FRAME,
         deadline,
@@ -336,15 +340,21 @@ fn handle_connection<U, S>(
             return;
         }
     };
-    let envelope: WireRequest = match serde_json::from_str::<WireRequest>(&line) {
+    let _envelope: WireRequest = match serde_json::from_str::<WireRequest>(&line) {
         Ok(envelope) if envelope.protocol == crate::ctl::PROTOCOL => envelope,
         _ => {
             let _ = write_error(&stream, "invalid_request");
             return;
         }
     };
-    let body = request_body(&line, &envelope.request);
-    let request = match crate::bridge::parse_request(&body) {
+    let Some(body) = request_body(&line) else {
+        let _ = write_error(&stream, "invalid_request");
+        return;
+    };
+    // The envelope copy is spent once the body slice is taken; the body
+    // copy is the one handed on and wiped when the router is done with it.
+    drop(line);
+    let request = match crate::bridge::parse_request(body.as_str()) {
         Ok(request) => request,
         Err(_) => {
             let _ = write_error(&stream, "invalid_request");
@@ -409,7 +419,12 @@ fn write_error(stream: &UnixStream, code: &str) -> io::Result<()> {
 #[serde(deny_unknown_fields)]
 struct WireRequest {
     protocol: u32,
-    request: serde_json::Value,
+    // Present and well-formed, but never materialised: a `save_secrets`
+    // request would otherwise build a plain `serde_json::Value` tree
+    // holding the secret in ordinary strings. The body slice below is
+    // parsed by the bridge validator instead.
+    #[serde(rename = "request")]
+    _request: serde::de::IgnoredAny,
 }
 
 /// Only these bridge commands may cross the socket.
@@ -431,19 +446,17 @@ fn allowed(command: &crate::bridge::Command) -> bool {
     )
 }
 
-/// The inner request JSON as the client sent it; re-encoded only when the
-/// envelope was not written in the exact shape this build's client uses.
-fn request_body(line: &str, request: &serde_json::Value) -> String {
-    const TAG: &str = "\"request\":";
-    if let Some(index) = line.find(TAG)
-        && line.ends_with('}')
-    {
-        let body = &line[index + TAG.len()..line.len() - 1];
-        if serde_json::from_str::<serde_json::Value>(body).is_ok_and(|parsed| &parsed == request) {
-            return body.to_owned();
-        }
-    }
-    serde_json::to_string(request).unwrap_or_default()
+/// The inner request JSON as the client sent it: the slice between the
+/// `request` key's colon and the envelope's closing brace, copied once
+/// into a zeroizing buffer. The bridge parser validates that slice next,
+/// so a malformed body is refused there, never re-encoded here.
+fn request_body(line: &str) -> Option<Zeroizing<String>> {
+    const TAG: &str = "\"request\"";
+    let key = line.find(TAG)?;
+    let after_key = line[key + TAG.len()..].trim_start();
+    let body = after_key.strip_prefix(':')?.trim_start();
+    let body = body.strip_suffix('}')?;
+    Some(Zeroizing::new(body.to_owned()))
 }
 
 #[cfg(test)]
@@ -531,7 +544,7 @@ mod tests {
             recorded
                 .lock()
                 .unwrap()
-                .push((pending.id.clone(), pending.body.clone()));
+                .push((pending.id.clone(), (*pending.body).clone()));
             let reply = format!(
                 r#"{{"id":"{}","snapshot":{{"demo":false,"vpns":[]}}}}"#,
                 pending.id
@@ -556,6 +569,48 @@ mod tests {
         assert_eq!(
             received[0].1,
             r#"{"id":"ctl-test-1","command":{"type":"get_snapshot"}}"#
+        );
+    }
+
+    #[test]
+    fn pending_body_is_a_zeroizing_string() {
+        // Compile-level pin: handing a `save_secrets` body to the host must
+        // stay in a buffer that wipes itself, never a plain `String`.
+        let (reply, _replies) = mpsc::sync_channel(1);
+        let pending = Pending {
+            id: "ctl-test-types".to_owned(),
+            body: Zeroizing::new("fixture-body".to_owned()),
+            reply,
+        };
+        let body: &Zeroizing<String> = &pending.body;
+        assert_eq!(body.as_str(), "fixture-body");
+    }
+
+    #[test]
+    fn a_request_body_with_spaces_around_the_colon_is_handed_over_verbatim() {
+        // The raw slice path: whitespace before the value is not part of
+        // the body, and the rest arrives byte for byte.
+        let root = TempRoot::new("spaced-request");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            recorded.lock().unwrap().push((*pending.body).clone());
+            let _ = pending.reply.send(format!(r#"{{"id":"{}"}}"#, pending.id));
+        })
+        .unwrap();
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            r#"{"protocol":1,"request" : {"id":"ctl-test-spaced","command":{"type":"get_snapshot"}}}"#,
+        );
+        assert_eq!(
+            receive(&stream),
+            r#"{"protocol":1,"reply":{"id":"ctl-test-spaced"}}"#
+        );
+        let received = received.lock().unwrap();
+        assert_eq!(
+            received[0],
+            r#"{"id":"ctl-test-spaced","command":{"type":"get_snapshot"}}"#
         );
     }
 

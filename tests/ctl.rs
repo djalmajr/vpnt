@@ -112,8 +112,8 @@ fn spawn_fixture(
     profile: &'static str,
 ) -> Listener {
     Listener::spawn(path, move |pending: Pending| {
-        recorded.lock().unwrap().push(pending.body.clone());
-        let body: serde_json::Value = serde_json::from_str(&pending.body).unwrap();
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
         let profile = if body["command"]["type"] == "save_profile" {
             body["command"]["profile"].clone()
         } else {
@@ -144,14 +144,21 @@ fn beta_vpn(state: &str) -> String {
     format!(r#"{{"profile":{BETA_PROFILE},"state":"{state}"}}"#)
 }
 
+/// Alpha as the snapshot reports it after a secret was stored for it.
+fn alpha_vpn_stored(state: &str) -> String {
+    format!(
+        r#"{{"profile":{PROFILE},"state":"{state}","hasPassword":true,"hasPsk":false,"log":{ALPHA_LOG}}}"#
+    )
+}
+
 /// A fixture for the VPT-76 verbs: answers `get_snapshot` with Alpha (carrying
 /// a log) and Beta, echoes `set_preferences`, drops Alpha on
 /// `remove_profile`, and scripts two error codes (`unavailable` for a probe
 /// of Beta, `startup_requires_approval` when startup is switched on).
 fn spawn_verb_fixture(path: &Path, recorded: Arc<Mutex<Vec<String>>>, demo: bool) -> Listener {
     Listener::spawn(path, move |pending: Pending| {
-        recorded.lock().unwrap().push(pending.body.clone());
-        let body: serde_json::Value = serde_json::from_str(&pending.body).unwrap();
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
         let command = &body["command"];
         let reply_for =
             |snapshot: String| format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
@@ -219,8 +226,8 @@ const OVPN_CONTENT: &str = "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n
 /// and answers an ovpn inspection. `demo` turns the snapshot demo on.
 fn spawn_slice_b_fixture(path: &Path, recorded: Arc<Mutex<Vec<String>>>, demo: bool) -> Listener {
     Listener::spawn(path, move |pending: Pending| {
-        recorded.lock().unwrap().push(pending.body.clone());
-        let body: serde_json::Value = serde_json::from_str(&pending.body).unwrap();
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
         let command = &body["command"];
         let reply_for =
             |snapshot: String| format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
@@ -241,7 +248,7 @@ fn spawn_slice_b_fixture(path: &Path, recorded: Arc<Mutex<Vec<String>>>, demo: b
                     reply_for(verb_snapshot(
                         false,
                         BASE_PREFS,
-                        &format!("{},{}", alpha_vpn("off"), beta_vpn("off")),
+                        &format!("{},{}", alpha_vpn_stored("off"), beta_vpn("off")),
                     ))
                 }
             }
@@ -383,6 +390,29 @@ fn ovpn_inspect_prints_text_and_json_from_a_file_or_stdin() {
         String::from_utf8_lossy(&output.stdout),
         "Fixture\tvpn.example.test\t1194\n"
     );
+    drop(listener);
+}
+
+#[test]
+fn ovpn_inspect_prints_the_reply_detail_for_invalid_ovpn() {
+    let fixture = Fixture::new("ovpn-inspect-detail");
+    let listener = Listener::spawn(&fixture.socket(), move |pending: Pending| {
+        let reply = format!(
+            r#"{{"id":"{}","error":"invalid_ovpn","detail":"no_remote"}}"#,
+            pending.id
+        );
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap();
+    let file = fixture.root.join("bad.ovpn");
+    fs::write(&file, OVPN_CONTENT).unwrap();
+    let output = fixture.run(&["ovpn", "inspect", "--file", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: invalid_ovpn: no_remote\n"
+    );
+    assert!(output.stdout.is_empty());
     drop(listener);
 }
 
@@ -840,7 +870,7 @@ fn spawn_quit_fixture(
 ) -> Listener {
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
     Listener::spawn(path, move |pending: Pending| {
-        recorded.lock().unwrap().push(pending.body.clone());
+        recorded.lock().unwrap().push((*pending.body).clone());
         let quit = queue
             .lock()
             .unwrap()
