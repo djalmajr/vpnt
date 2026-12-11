@@ -13,11 +13,12 @@ pub use listener::{Listener, Pending};
 
 use serde::Deserialize;
 use std::{
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 /// The only wire protocol version this build speaks.
 pub const PROTOCOL: u32 = 1;
@@ -26,6 +27,9 @@ pub const MAX_FRAME: usize = 65_536;
 /// Largest reply frame, newline included. A snapshot with many profiles and
 /// their logs outgrows the request limit, so replies get their own bound.
 pub const MAX_REPLY_FRAME: usize = 4_194_304;
+/// Largest `.ovpn` document the UI accepts (`ui/src/bridge.ts`); the ctl
+/// client applies the same cap before the content crosses the socket.
+pub const MAX_OVPN_BYTES: usize = 32 * 1024;
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 const LONG_TIMEOUT: Duration = Duration::from_secs(135);
 /// `sun_path` keeps one NUL terminator for itself; a longer path is refused,
@@ -58,6 +62,17 @@ pub enum Action {
     },
     ProfileRemove {
         profile: String,
+    },
+    ProfileSave {
+        file: String,
+        ovpn_file: Option<String>,
+    },
+    ProfileSetSecrets {
+        profile: String,
+    },
+    OvpnInspect {
+        file: String,
+        json: bool,
     },
     DisconnectAll {
         json: bool,
@@ -123,13 +138,20 @@ impl Invocation {
                 profile: selector(rest)?,
             },
             "log" => parse_log(rest)?,
+            "ovpn" => parse_ovpn(rest)?,
             "prefs" => parse_prefs(rest)?,
             "profile" => {
                 let Some((subcommand, rest)) = rest.split_first() else {
-                    return Err("Expected vpnt ctl profile get|set-networks|remove <profile>.");
+                    return Err(
+                        "Expected vpnt ctl profile get|set-networks|remove|save|set-secrets ... .",
+                    );
                 };
                 match subcommand.as_str() {
                     "get" => Action::ProfileGet {
+                        profile: selector(rest)?,
+                    },
+                    "save" => parse_profile_save(rest)?,
+                    "set-secrets" => Action::ProfileSetSecrets {
                         profile: selector(rest)?,
                     },
                     "remove" => Action::ProfileRemove {
@@ -146,7 +168,9 @@ impl Invocation {
                         }
                     }
                     _ => {
-                        return Err("Expected vpnt ctl profile get|set-networks|remove <profile>.");
+                        return Err(
+                            "Expected vpnt ctl profile get|set-networks|remove|save|set-secrets ... .",
+                        );
                     }
                 }
             }
@@ -170,6 +194,61 @@ fn selector(args: &[String]) -> Result<String, &'static str> {
         return Err("Provide a non-empty profile selector.");
     }
     Ok(selector.clone())
+}
+
+/// `vpnt ctl profile save --file <path|-> [--ovpn-file <path>]`: each flag
+/// once, with a non-empty value; `-` reads stdin.
+fn parse_profile_save(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl profile save --file <path|-> [--ovpn-file <path>].";
+    let mut file = None;
+    let mut ovpn_file = None;
+    let mut args = rest.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or(USAGE)?;
+        if value.is_empty() {
+            return Err(USAGE);
+        }
+        match flag.as_str() {
+            "--file" if file.is_none() => file = Some(value.clone()),
+            "--ovpn-file" if ovpn_file.is_none() => ovpn_file = Some(value.clone()),
+            _ => return Err(USAGE),
+        }
+    }
+    Ok(Action::ProfileSave {
+        file: file.ok_or(USAGE)?,
+        ovpn_file,
+    })
+}
+
+/// `vpnt ctl ovpn inspect --file <path|-> [--json]`.
+fn parse_ovpn(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl ovpn inspect --file <path|-> [--json].";
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err(USAGE);
+    };
+    if subcommand != "inspect" {
+        return Err(USAGE);
+    }
+    let mut file = None;
+    let mut json = false;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--file" if file.is_none() => {
+                let value = args.next().ok_or(USAGE)?;
+                if value.is_empty() {
+                    return Err(USAGE);
+                }
+                file = Some(value.clone());
+            }
+            "--json" if !json => json = true,
+            _ => return Err(USAGE),
+        }
+    }
+    Ok(Action::OvpnInspect {
+        file: file.ok_or(USAGE)?,
+        json,
+    })
 }
 
 /// `vpnt ctl log <profile> [--json]`.
@@ -524,6 +603,40 @@ fn save_profile_line(profile: &serde_json::Value) -> String {
     request_line(serde_json::json!({"type": "save_profile", "profile": profile}))
 }
 
+fn save_profile_with_ovpn_line(profile: &serde_json::Value, ovpn_config: Option<&str>) -> String {
+    match ovpn_config {
+        Some(content) => request_line(serde_json::json!({
+            "type": "save_profile",
+            "profile": profile,
+            "ovpn_config": content,
+        })),
+        None => save_profile_line(profile),
+    }
+}
+
+fn inspect_ovpn_line(content: &str) -> String {
+    request_line(serde_json::json!({"type": "inspect_ovpn", "content": content}))
+}
+
+fn save_secrets_line(id: &str, password: &str, psk: &str) -> String {
+    request_line(serde_json::json!({
+        "type": "save_secrets",
+        "id": id,
+        "password": password,
+        "psk": psk,
+    }))
+}
+
+/// Refuses an encoded request one byte over the frame limit, before it is
+/// sent anywhere.
+fn check_frame(line: &str) -> Result<(), Failure> {
+    if line.len() + 1 > MAX_FRAME {
+        Err(Failure::code("too_large"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Runs one invocation against the resolved socket and returns the exit code.
 pub fn run(invocation: Invocation) -> i32 {
     let path = match socket_path() {
@@ -552,6 +665,7 @@ fn report(failure: Failure) -> i32 {
 
 fn exit_code(failure: &Failure) -> i32 {
     match failure {
+        Failure::Usage(_) => 2,
         Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
         Failure::NotRunning => 3,
         Failure::Io(_) => 4,
@@ -568,6 +682,9 @@ enum Failure {
     NotRunning,
     /// Local I/O, framing or a malformed answer.
     Io(String),
+    /// The invocation cannot be honoured as given (a secret read from a
+    /// terminal): the usage-error exit code, with the sentence to print.
+    Usage(&'static str),
     /// A quit the app will not finish without confirmation (or with a
     /// changed selection): the code plus the offered targets, printed one
     /// per line after it.
@@ -590,6 +707,7 @@ impl Failure {
             }
             Self::NotRunning => "VPN Tray is not running".to_owned(),
             Self::Io(message) => message.clone(),
+            Self::Usage(text) => (*text).to_owned(),
         }
     }
 
@@ -616,9 +734,80 @@ type Reply = Result<String, client::ClientError>;
 /// The socket, injected so the whole subcommand contract is testable without one.
 type Exchange<'a> = dyn Fn(&str, Duration) -> Reply + 'a;
 
+/// The file and stdin reads an action needs, injected so the whole
+/// subcommand contract is testable without touching the real filesystem or
+/// the terminal. Buffers are `Zeroizing` so secrets and imported `.ovpn`
+/// content are wiped when the read is spent.
+type PathRead<'a> = Box<dyn Fn(&str, usize) -> Result<Zeroizing<Vec<u8>>, Failure> + 'a>;
+type StdinRead<'a> = Box<dyn Fn(usize) -> Result<Zeroizing<Vec<u8>>, Failure> + 'a>;
+
+struct Inputs<'a> {
+    read_path: PathRead<'a>,
+    read_stdin: StdinRead<'a>,
+    stdin_is_tty: bool,
+}
+
+impl Inputs<'_> {
+    fn real() -> Self {
+        Self {
+            read_path: Box::new(read_path_bytes),
+            read_stdin: Box::new(read_stdin_bytes),
+            stdin_is_tty: io::stdin().is_terminal(),
+        }
+    }
+}
+
+/// Reads one input document: `-` is stdin, anything else must name a
+/// regular file. The cap is enforced while reading, so an oversize input
+/// is refused without ever being held whole.
+fn input_bytes(inputs: &Inputs<'_>, file: &str, cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    if file == "-" {
+        (inputs.read_stdin)(cap)
+    } else {
+        (inputs.read_path)(file, cap)
+    }
+}
+
+fn read_path_bytes(path: &str, cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    // Stat before open: opening a FIFO would block, and a directory must be
+    // refused, never read. The path is the user's own; nothing expands it.
+    let metadata = std::fs::metadata(path).map_err(|_| Failure::code("input_unavailable"))?;
+    if !metadata.is_file() {
+        return Err(Failure::code("not_regular_file"));
+    }
+    let mut file = std::fs::File::open(path).map_err(|_| Failure::code("input_unavailable"))?;
+    read_capped(&mut file, cap)
+}
+
+fn read_stdin_bytes(cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let mut stdin = io::stdin().lock();
+    read_capped(&mut stdin, cap)
+}
+
+fn read_capped<R: Read>(reader: &mut R, cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let mut bytes = Vec::new();
+    reader
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::code("input_unavailable"))?;
+    if bytes.len() > cap {
+        return Err(Failure::code("too_large"));
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
 /// Runs one action against the injected exchange so the whole subcommand
 /// contract is testable without a socket.
 fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
+    let inputs = Inputs::real();
+    execute_with(action, exchange, &inputs)
+}
+
+fn execute_with(
+    action: Action,
+    exchange: &Exchange<'_>,
+    inputs: &Inputs<'_>,
+) -> Result<String, Failure> {
     match action {
         Action::Status { json } => {
             let snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;
@@ -801,6 +990,108 @@ fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
                 .map_err(|_| Failure::invalid_response())?;
             Ok(format!("{id}\tnetworks={}\n", read_back.networks.join(",")))
         }
+        Action::ProfileSave { file, ovpn_file } => {
+            // The documents are read and the encoded request sized before
+            // any socket contact: an oversize or unparsable input never
+            // reaches the app. Create vs edit is the broker's call, decided
+            // by whether the document's id already exists there; the CLI
+            // mints no id (the panel mints one for a blank profile, but a
+            // document an agent writes carries its own).
+            let profile_bytes = input_bytes(inputs, &file, MAX_FRAME)?;
+            let profile_text = std::str::from_utf8(&profile_bytes)
+                .map_err(|_| Failure::code("invalid_profile"))?;
+            let profile: serde_json::Value =
+                serde_json::from_str(profile_text).map_err(|_| Failure::code("invalid_profile"))?;
+            let id = profile
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| Failure::code("invalid_profile"))?
+                .to_owned();
+            let ovpn_config = match &ovpn_file {
+                Some(path) => {
+                    let bytes = input_bytes(inputs, path, MAX_OVPN_BYTES)?;
+                    if bytes.len() > MAX_OVPN_BYTES {
+                        return Err(Failure::code("too_large"));
+                    }
+                    Some(
+                        std::str::from_utf8(&bytes)
+                            .map_err(|_| Failure::code("invalid_ovpn"))?
+                            .to_owned(),
+                    )
+                }
+                None => None,
+            };
+            let line = save_profile_with_ovpn_line(&profile, ovpn_config.as_deref());
+            check_frame(&line)?;
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let reply = call(exchange, &line, LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let saved = SnapshotView::from_value(snapshot)?;
+            let vpn = find_vpn(&saved, &id)?;
+            let summary = vpn.summary()?;
+            Ok(format!("{}\t{}\n", summary.id, summary.name))
+        }
+        Action::ProfileSetSecrets { profile } => {
+            // Secrets arrive as JSON on stdin only, never argv: a terminal
+            // would echo them into scrollback and logs, so it is refused as
+            // a usage error before anything is read or sent.
+            if inputs.stdin_is_tty {
+                return Err(Failure::Usage(
+                    "Expected secrets as JSON on stdin (pipe them; a terminal is refused).",
+                ));
+            }
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let bytes = (inputs.read_stdin)(MAX_FRAME)?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| Failure::code("invalid_secret"))?;
+            let secrets: SecretsInput =
+                serde_json::from_str(text).map_err(|_| Failure::code("invalid_secret"))?;
+            // The parsed copy is the only one left; the raw buffer is wiped
+            // here, and the line and the parsed secrets on scope exit.
+            drop(bytes);
+            let line = Zeroizing::new(save_secrets_line(&id, &secrets.password, &secrets.psk));
+            check_frame(&line)?;
+            let reply = call(exchange, &line, LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let _ = SnapshotView::from_value(snapshot)?;
+            Ok(format!("{id}\tstored\n"))
+        }
+        Action::OvpnInspect { file, json } => {
+            // Read-only: no snapshot and no demo check. The Linux actor and
+            // the macOS host both answer an inspect before the demo/broker
+            // dispatch, so the demo app answers it too; where neither does,
+            // the app's own code (today `unsupported`) passes through.
+            let bytes = input_bytes(inputs, &file, MAX_OVPN_BYTES)?;
+            if bytes.len() > MAX_OVPN_BYTES {
+                return Err(Failure::code("too_large"));
+            }
+            let content = std::str::from_utf8(&bytes).map_err(|_| Failure::code("invalid_ovpn"))?;
+            let line = inspect_ovpn_line(content);
+            check_frame(&line)?;
+            let reply = call(exchange, &line, SHORT_TIMEOUT)?;
+            let ovpn = reply.ovpn.ok_or_else(Failure::invalid_response)?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&ovpn).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let view: OvpnView =
+                serde_json::from_value(ovpn).map_err(|_| Failure::invalid_response())?;
+            Ok(format!(
+                "{}\t{}\t{}\n",
+                view.name.as_deref().unwrap_or_default(),
+                view.gateway,
+                view.port
+            ))
+        }
         Action::Quit { disconnect } => {
             // Quitting the demo app is allowed, so no snapshot/demo check.
             let first = call(exchange, &request_quit_line(None), LONG_TIMEOUT)?;
@@ -859,6 +1150,7 @@ fn snapshot_value(
 }
 
 fn call(exchange: &Exchange<'_>, line: &str, timeout: Duration) -> Result<ReplyBody, Failure> {
+    check_frame(line)?;
     let raw = exchange(line, timeout).map_err(Failure::from_client)?;
     parse_reply(&raw)
 }
@@ -870,7 +1162,28 @@ struct ReplyBody {
     #[serde(default)]
     snapshot: Option<serde_json::Value>,
     #[serde(default)]
+    ovpn: Option<serde_json::Value>,
+    #[serde(default)]
     quit: Option<QuitReply>,
+}
+
+/// The secrets document `profile set-secrets` reads from stdin. `psk` may be
+/// absent or empty (an SSL profile needs a password only); the broker
+/// validates the pair against the profile kind.
+#[derive(Deserialize)]
+struct SecretsInput {
+    password: Zeroizing<String>,
+    #[serde(default)]
+    psk: Zeroizing<String>,
+}
+
+/// The text form of an `ovpn inspect` reply.
+#[derive(Deserialize)]
+struct OvpnView {
+    #[serde(default)]
+    name: Option<String>,
+    gateway: String,
+    port: u16,
 }
 
 #[derive(Deserialize)]
@@ -1129,14 +1442,23 @@ mod tests {
         }
 
         fn run(&self, action: Action) -> Result<String, Failure> {
-            execute(action, &|line: &str, _timeout: Duration| {
-                self.lines.lock().unwrap().push(line.to_owned());
-                self.replies
-                    .lock()
-                    .unwrap()
-                    .next()
-                    .expect("the action asked for more replies than the fixture queued")
-            })
+            let inputs = Inputs::real();
+            self.run_with(action, &inputs)
+        }
+
+        fn run_with(&self, action: Action, inputs: &Inputs<'_>) -> Result<String, Failure> {
+            execute_with(
+                action,
+                &|line: &str, _timeout: Duration| {
+                    self.lines.lock().unwrap().push(line.to_owned());
+                    self.replies
+                        .lock()
+                        .unwrap()
+                        .next()
+                        .expect("the action asked for more replies than the fixture queued")
+                },
+                inputs,
+            )
         }
 
         fn lines(&self) -> Vec<String> {
@@ -2256,6 +2578,511 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0] > Duration::ZERO && seen[0] <= Duration::from_secs(30));
+    }
+
+    const OVPN_FIXTURE: &str = "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n";
+    const FIXTURE_PASSWORD: &str = "fixture-password";
+    const GAMMA_PROFILE: &str = r#"{"id":"fixture-c","name":"Gamma","kind":"ovpn"}"#;
+
+    fn fake_files(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, Vec<u8>> {
+        pairs
+            .iter()
+            .map(|(path, content)| ((*path).to_owned(), content.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// In-memory inputs: named files and stdin, never the real filesystem.
+    /// `read_path` reports a missing name the way the real reader reports an
+    /// unreadable path; size caps stay the action's job (checked again after
+    /// the read), exactly so a removed cap is caught here.
+    fn fake_inputs<'a>(
+        files: &'a std::collections::HashMap<String, Vec<u8>>,
+        stdin: &'a [u8],
+        stdin_is_tty: bool,
+    ) -> Inputs<'a> {
+        Inputs {
+            read_path: Box::new(move |path: &str, _cap: usize| {
+                files
+                    .get(path)
+                    .map(|bytes| Zeroizing::new(bytes.clone()))
+                    .ok_or_else(|| Failure::code("input_unavailable"))
+            }),
+            read_stdin: Box::new(move |_cap: usize| Ok(Zeroizing::new(stdin.to_vec()))),
+            stdin_is_tty,
+        }
+    }
+
+    fn ovpn_reply() -> String {
+        r#"{"protocol":1,"reply":{"id":"ctl-test","ovpn":{"name":"Fixture","gateway":"vpn.example.test","port":1194}}}"#.to_owned()
+    }
+
+    #[test]
+    fn invocation_parses_the_slice_b_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let Action::ProfileSave { file, ovpn_file } =
+            parse(&["profile", "save", "--file", "profile.json"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected profile save");
+        };
+        assert_eq!(file, "profile.json");
+        assert_eq!(ovpn_file, None);
+        let Action::ProfileSave { file, ovpn_file } =
+            parse(&["profile", "save", "--ovpn-file", "vpn.ovpn", "--file", "-"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected profile save with ovpn file");
+        };
+        assert_eq!(file, "-");
+        assert_eq!(ovpn_file.as_deref(), Some("vpn.ovpn"));
+        let Action::ProfileSetSecrets { profile } =
+            parse(&["profile", "set-secrets", "Alpha"]).unwrap().action
+        else {
+            panic!("expected profile set-secrets");
+        };
+        assert_eq!(profile, "Alpha");
+        let Action::OvpnInspect { file, json } = parse(&["ovpn", "inspect", "--file", "vpn.ovpn"])
+            .unwrap()
+            .action
+        else {
+            panic!("expected ovpn inspect");
+        };
+        assert_eq!(file, "vpn.ovpn");
+        assert!(!json);
+        let Action::OvpnInspect { file, json } =
+            parse(&["ovpn", "inspect", "--json", "--file", "-"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected ovpn inspect json from stdin");
+        };
+        assert_eq!(file, "-");
+        assert!(json);
+        for args in [
+            &["profile", "save"][..],
+            &["profile", "save", "--file"][..],
+            &["profile", "save", "--file", "a.json", "--file", "b.json"][..],
+            &["profile", "save", "--ovpn-file"][..],
+            &["profile", "save", "--ovpn-file", "v.ovpn"][..],
+            &["profile", "save", "--file", "a.json", "--ovpn-file"][..],
+            &["profile", "save", "--file", "a.json", "extra"][..],
+            &["profile", "save", "--bogus", "x"][..],
+            &["profile", "save", "--file", ""][..],
+            &["profile", "set-secrets"][..],
+            &["profile", "set-secrets", "Alpha", "extra"][..],
+            &["profile", "set-secrets", "Alpha", "--password", "x"][..],
+            &["ovpn"][..],
+            &["ovpn", "bogus"][..],
+            &["ovpn", "inspect"][..],
+            &["ovpn", "inspect", "--json"][..],
+            &["ovpn", "inspect", "--file"][..],
+            &["ovpn", "inspect", "--file", "a.ovpn", "--file", "b.ovpn"][..],
+            &["ovpn", "inspect", "--file", "a.ovpn", "--json", "--json"][..],
+            &["ovpn", "inspect", "--file", "a.ovpn", "extra"][..],
+            &["ovpn", "inspect", "a.ovpn"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn new_request_lines_carry_the_bridge_commands() {
+        let profile: serde_json::Value = serde_json::from_str(GAMMA_PROFILE).unwrap();
+        assert_eq!(
+            request_command(&save_profile_with_ovpn_line(&profile, Some(OVPN_FIXTURE))),
+            serde_json::json!({"type": "save_profile", "profile": profile, "ovpn_config": OVPN_FIXTURE})
+        );
+        assert_eq!(
+            request_command(&save_profile_with_ovpn_line(&profile, None)),
+            serde_json::json!({"type": "save_profile", "profile": profile})
+        );
+        assert_eq!(
+            request_command(&inspect_ovpn_line(OVPN_FIXTURE)),
+            serde_json::json!({"type": "inspect_ovpn", "content": OVPN_FIXTURE})
+        );
+        assert_eq!(
+            request_command(&save_secrets_line(
+                "fixture-a",
+                FIXTURE_PASSWORD,
+                "fixture-psk"
+            )),
+            serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": FIXTURE_PASSWORD, "psk": "fixture-psk"})
+        );
+    }
+
+    #[test]
+    fn profile_save_sends_the_document_and_ovpn_config_and_prints_id_and_name() {
+        let files = fake_files(&[("gamma.json", GAMMA_PROFILE), ("vpn.ovpn", OVPN_FIXTURE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let after = snapshot(&vpn(GAMMA_PROFILE, "off"), false);
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(after)]);
+        let output = script
+            .run_with(
+                Action::ProfileSave {
+                    file: "gamma.json".to_owned(),
+                    ovpn_file: Some("vpn.ovpn".to_owned()),
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-c\tGamma\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({
+                "type": "save_profile",
+                "profile": serde_json::from_str::<serde_json::Value>(GAMMA_PROFILE).unwrap(),
+                "ovpn_config": OVPN_FIXTURE,
+            })
+        );
+        // Without --ovpn-file the command carries no ovpn_config at all.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(snapshot(&vpn(GAMMA_PROFILE, "off"), false)),
+        ]);
+        let output = script
+            .run_with(
+                Action::ProfileSave {
+                    file: "gamma.json".to_owned(),
+                    ovpn_file: None,
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-c\tGamma\n");
+        let command = request_command(&script.lines()[1]);
+        assert!(command.get("ovpn_config").is_none(), "{command}");
+    }
+
+    #[test]
+    fn profile_save_refuses_demo_mode_before_sending_the_save() {
+        let files = fake_files(&[("gamma.json", GAMMA_PROFILE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run_with(
+                Action::ProfileSave {
+                    file: "gamma.json".to_owned(),
+                    ovpn_file: None,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "demo_mode"),
+            "{failure:?}"
+        );
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn profile_save_refuses_oversize_and_unparsable_documents_before_any_socket_contact() {
+        let oversize = format!(
+            r#"{{"id":"fixture-c","name":"{}","kind":"ovpn"}}"#,
+            "x".repeat(66_000)
+        );
+        for (content, code) in [
+            (oversize.as_str(), "too_large"),
+            ("not json", "invalid_profile"),
+            (r#"{"name":"Gamma"}"#, "invalid_profile"),
+            (r#"{"id":""}"#, "invalid_profile"),
+        ] {
+            let files = fake_files(&[("gamma.json", content)]);
+            let inputs = fake_inputs(&files, b"", false);
+            let script = Scripted::new(vec![]);
+            let failure = script
+                .run_with(
+                    Action::ProfileSave {
+                        file: "gamma.json".to_owned(),
+                        ovpn_file: None,
+                    },
+                    &inputs,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Code(got) if got == code),
+                "{content:.40}: {failure:?}"
+            );
+            assert!(script.lines().is_empty(), "{content:.40}");
+        }
+    }
+
+    #[test]
+    fn ovpn_inspect_prints_name_gateway_port_and_the_object_as_json() {
+        let files = fake_files(&[("vpn.ovpn", OVPN_FIXTURE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let output = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "Fixture\tvpn.example.test\t1194\n");
+        // One request only: a read-only verb makes no snapshot/demo check.
+        let lines = script.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "inspect_ovpn", "content": OVPN_FIXTURE})
+        );
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let output = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: true,
+                },
+                &inputs,
+            )
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"name": "Fixture", "gateway": "vpn.example.test", "port": 1194})
+        );
+        // `-` reads the same document from stdin.
+        let stdin_files = fake_files(&[]);
+        let stdin_inputs = fake_inputs(&stdin_files, OVPN_FIXTURE.as_bytes(), false);
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let output = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "-".to_owned(),
+                    json: false,
+                },
+                &stdin_inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "Fixture\tvpn.example.test\t1194\n");
+    }
+
+    #[test]
+    fn ovpn_inspect_refuses_an_oversize_document_before_any_socket_contact() {
+        let oversize = "x".repeat(MAX_OVPN_BYTES + 1);
+        let files = fake_files(&[("vpn.ovpn", &oversize)]);
+        let inputs = fake_inputs(&files, b"", false);
+        // A reply is queued so a missing cap shows up as a wrong success,
+        // not as a drained fixture.
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let failure = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "too_large"),
+            "{failure:?}"
+        );
+        assert!(script.lines().is_empty());
+    }
+
+    #[test]
+    fn set_secrets_stores_without_ever_printing_the_values() {
+        let stdin = br#"{"password":"fixture-password","psk":"fixture-psk"}"#;
+        let files = fake_files(&[]);
+        let inputs = fake_inputs(&files, stdin, false);
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(fixture_snapshot())]);
+        let output = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-a\tstored\n");
+        assert!(!output.contains(FIXTURE_PASSWORD), "{output}");
+        assert!(!output.contains("fixture-psk"), "{output}");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": FIXTURE_PASSWORD, "psk": "fixture-psk"})
+        );
+        // An app-side refusal reports the code only, never the secret.
+        let error_reply = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"invalid_secret"}}"#;
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(error_reply.to_owned())]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_secret");
+        assert!(!failure.message().contains(FIXTURE_PASSWORD));
+    }
+
+    #[test]
+    fn set_secrets_psk_may_be_absent_and_bad_documents_name_no_secret() {
+        let files = fake_files(&[]);
+        for (stdin, stored_psk) in [
+            (&br#"{"password":"fixture-password"}"#[..], ""),
+            (&br#"{"password":"fixture-password","psk":""}"#[..], ""),
+        ] {
+            let inputs = fake_inputs(&files, stdin, false);
+            let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(fixture_snapshot())]);
+            let output = script
+                .run_with(
+                    Action::ProfileSetSecrets {
+                        profile: "fixture-a".to_owned(),
+                    },
+                    &inputs,
+                )
+                .unwrap();
+            assert_eq!(output, "fixture-a\tstored\n");
+            assert_eq!(request_command(&script.lines()[1])["psk"], stored_psk);
+        }
+        for stdin in [
+            &br#"{"password":"fixture-password""#[..],
+            &br#"{"password":42}"#[..],
+            &br#"{}}"#[..],
+            &b"fixture-password"[..],
+        ] {
+            let inputs = fake_inputs(&files, stdin, false);
+            let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+            let failure = script
+                .run_with(
+                    Action::ProfileSetSecrets {
+                        profile: "Alpha".to_owned(),
+                    },
+                    &inputs,
+                )
+                .unwrap_err();
+            assert_eq!(
+                failure.message(),
+                "invalid_secret",
+                "{:.40}",
+                String::from_utf8_lossy(stdin)
+            );
+            assert!(!failure.message().contains(FIXTURE_PASSWORD));
+            // Only the snapshot that resolved the profile was sent.
+            assert_eq!(script.lines().len(), 1);
+        }
+    }
+
+    #[test]
+    fn set_secrets_refuses_a_tty_as_a_usage_error_before_any_socket_contact() {
+        let stdin = br#"{"password":"fixture-password"}"#;
+        let files = fake_files(&[]);
+        let inputs = fake_inputs(&files, stdin, true);
+        let script = Scripted::new(vec![]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(matches!(&failure, Failure::Usage(_)), "{failure:?}");
+        assert_eq!(exit_code(&failure), 2);
+        assert!(failure.message().contains("stdin"), "{}", failure.message());
+        assert!(!failure.message().contains(FIXTURE_PASSWORD));
+        assert!(script.lines().is_empty());
+    }
+
+    #[test]
+    fn set_secrets_refuses_demo_mode_before_reading_stdin() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let read = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&read);
+        let inputs = Inputs {
+            read_path: Box::new(|_path: &str, _cap: usize| Err(Failure::code("input_unavailable"))),
+            read_stdin: Box::new(move |_cap: usize| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(Zeroizing::new(
+                    br#"{"password":"fixture-password"}"#.to_vec(),
+                ))
+            }),
+            stdin_is_tty: false,
+        };
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "demo_mode"),
+            "{failure:?}"
+        );
+        assert!(
+            !read.load(Ordering::SeqCst),
+            "stdin must not be read in demo mode"
+        );
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn the_real_reader_refuses_directories_fifos_missing_and_oversize_paths() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000;
+        let root = PathBuf::from("/tmp").join(format!("vcr{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let file = root.join("doc.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        assert_eq!(
+            read_path_bytes(file.to_str().unwrap(), 16)
+                .unwrap()
+                .as_slice(),
+            b"fixture"
+        );
+        for (path, code) in [
+            (root.to_str().unwrap(), "not_regular_file"),
+            ("/dev/null", "not_regular_file"),
+            (root.join("missing").to_str().unwrap(), "input_unavailable"),
+        ] {
+            let failure = read_path_bytes(path, 16).unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Code(got) if got == code),
+                "{path}: {failure:?}"
+            );
+        }
+        // A FIFO is refused by stat, before an open that would block.
+        let fifo = root.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let failure = read_path_bytes(fifo.to_str().unwrap(), 16).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "not_regular_file"),
+            "{failure:?}"
+        );
+        let failure = read_path_bytes(file.to_str().unwrap(), 4).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "too_large"),
+            "{failure:?}"
+        );
     }
 
     #[test]

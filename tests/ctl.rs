@@ -75,6 +75,23 @@ impl Fixture {
         }
         command.output().unwrap()
     }
+
+    fn run_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Output {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+            .arg("ctl")
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &self.root)
+            .env("HOME", &self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        child.wait_with_output().unwrap()
+    }
 }
 
 impl Drop for Fixture {
@@ -192,6 +209,273 @@ fn spawn_verb_fixture(path: &Path, recorded: Arc<Mutex<Vec<String>>>, demo: bool
         let _ = pending.reply.send(reply);
     })
     .unwrap()
+}
+
+const GAMMA_PROFILE: &str = r#"{"id":"fixture-c","name":"Gamma","kind":"ovpn","gateway":"vpn.example.test","username":"","networks":[],"port":1194,"certificate":"","probeHost":"probe.example.com","probePort":8443,"probeMethod":"ping_tcp","ovpn":{"certificateId":"00aa","module":"/fixture/token.so","tls":"pkcs1_only"}}"#;
+const OVPN_CONTENT: &str = "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n";
+
+/// A fixture for the slice-B verbs: echoes a saved profile into the reply
+/// snapshot, stores secrets (refusing the fixture password `fixture-refused`),
+/// and answers an ovpn inspection. `demo` turns the snapshot demo on.
+fn spawn_slice_b_fixture(path: &Path, recorded: Arc<Mutex<Vec<String>>>, demo: bool) -> Listener {
+    Listener::spawn(path, move |pending: Pending| {
+        recorded.lock().unwrap().push(pending.body.clone());
+        let body: serde_json::Value = serde_json::from_str(&pending.body).unwrap();
+        let command = &body["command"];
+        let reply_for =
+            |snapshot: String| format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        let reply = match command["type"].as_str().unwrap_or_default() {
+            "get_snapshot" => reply_for(verb_snapshot(
+                demo,
+                BASE_PREFS,
+                &format!("{},{}", alpha_vpn("off"), beta_vpn("off")),
+            )),
+            "save_profile" => {
+                let saved = format!(r#"{{"profile":{},"state":"off"}}"#, command["profile"]);
+                reply_for(verb_snapshot(false, BASE_PREFS, &saved))
+            }
+            "save_secrets" => {
+                if command["password"] == "fixture-refused" {
+                    format!(r#"{{"id":"{}","error":"invalid_secret"}}"#, pending.id)
+                } else {
+                    reply_for(verb_snapshot(
+                        false,
+                        BASE_PREFS,
+                        &format!("{},{}", alpha_vpn("off"), beta_vpn("off")),
+                    ))
+                }
+            }
+            "inspect_ovpn" => format!(
+                r#"{{"id":"{}","ovpn":{{"name":"Fixture","gateway":"vpn.example.test","port":1194}}}}"#,
+                pending.id
+            ),
+            _ => reply_for(verb_snapshot(false, BASE_PREFS, "")),
+        };
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap()
+}
+
+#[test]
+fn profile_save_sends_the_document_and_prints_id_and_name() {
+    let fixture = Fixture::new("profile-save");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let file = fixture.root.join("gamma.json");
+    fs::write(&file, GAMMA_PROFILE).unwrap();
+    let output = fixture.run(&["profile", "save", "--file", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-c\tGamma\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands[0], serde_json::json!({"type": "get_snapshot"}));
+    assert_eq!(
+        commands[1],
+        serde_json::json!({"type": "save_profile", "profile": serde_json::from_str::<serde_json::Value>(GAMMA_PROFILE).unwrap()})
+    );
+    drop(listener);
+}
+
+#[test]
+fn profile_save_with_ovpn_file_sends_its_content() {
+    let fixture = Fixture::new("profile-save-ovpn");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let profile_file = fixture.root.join("gamma.json");
+    fs::write(&profile_file, GAMMA_PROFILE).unwrap();
+    let ovpn_file = fixture.root.join("vpn.ovpn");
+    fs::write(&ovpn_file, OVPN_CONTENT).unwrap();
+    let output = fixture.run(&[
+        "profile",
+        "save",
+        "--file",
+        profile_file.to_str().unwrap(),
+        "--ovpn-file",
+        ovpn_file.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-c\tGamma\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands[1]["ovpn_config"], OVPN_CONTENT);
+    assert_eq!(commands[1]["profile"]["id"], "fixture-c");
+    drop(listener);
+}
+
+#[test]
+fn profile_save_refuses_demo_and_oversize_inputs_before_the_save() {
+    let fixture = Fixture::new("profile-save-demo");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), true);
+    let file = fixture.root.join("gamma.json");
+    fs::write(&file, GAMMA_PROFILE).unwrap();
+    let output = fixture.run(&["profile", "save", "--file", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: demo_mode\n"
+    );
+    assert_eq!(recorded_commands(&recorded).len(), 1);
+    drop(listener);
+
+    // An oversize document is refused before the listener is ever contacted.
+    let fixture = Fixture::new("profile-save-oversize");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let file = fixture.root.join("big.json");
+    fs::write(
+        &file,
+        format!(r#"{{"id":"fixture-c","name":"{}"}}"#, "x".repeat(66_000)),
+    )
+    .unwrap();
+    let output = fixture.run(&["profile", "save", "--file", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: too_large\n"
+    );
+    assert!(recorded.lock().unwrap().is_empty());
+    drop(listener);
+}
+
+#[test]
+fn ovpn_inspect_prints_text_and_json_from_a_file_or_stdin() {
+    let fixture = Fixture::new("ovpn-inspect");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let file = fixture.root.join("vpn.ovpn");
+    fs::write(&file, OVPN_CONTENT).unwrap();
+    let output = fixture.run(&["ovpn", "inspect", "--file", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Fixture\tvpn.example.test\t1194\n"
+    );
+    let output = fixture.run(&[
+        "ovpn",
+        "inspect",
+        "--file",
+        file.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::json!({"name": "Fixture", "gateway": "vpn.example.test", "port": 1194})
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(
+        commands[0],
+        serde_json::json!({"type": "inspect_ovpn", "content": OVPN_CONTENT})
+    );
+    let output =
+        fixture.run_with_stdin(&["ovpn", "inspect", "--file", "-"], OVPN_CONTENT.as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "Fixture\tvpn.example.test\t1194\n"
+    );
+    drop(listener);
+}
+
+#[test]
+fn ovpn_inspect_refuses_oversize_and_non_regular_inputs_before_the_socket() {
+    let fixture = Fixture::new("ovpn-inspect-input");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let big = fixture.root.join("big.ovpn");
+    fs::write(&big, "x".repeat(32 * 1024 + 1)).unwrap();
+    let output = fixture.run(&["ovpn", "inspect", "--file", big.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: too_large\n"
+    );
+    let dir = fixture.root.join("adir");
+    fs::create_dir(&dir).unwrap();
+    let output = fixture.run(&["ovpn", "inspect", "--file", dir.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: not_regular_file\n"
+    );
+    assert!(recorded.lock().unwrap().is_empty());
+    drop(listener);
+}
+
+#[test]
+fn set_secrets_reads_stdin_and_never_prints_the_values() {
+    let fixture = Fixture::new("set-secrets");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run_with_stdin(
+        &["profile", "set-secrets", "Alpha"],
+        br#"{"password":"fixture-password","psk":"fixture-psk"}"#,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(stdout, "fixture-a\tstored\n");
+    assert!(!stdout.contains("fixture-password") && !stderr.contains("fixture-password"));
+    assert!(!stdout.contains("fixture-psk") && !stderr.contains("fixture-psk"));
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(
+        commands[1],
+        serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": "fixture-password", "psk": "fixture-psk"})
+    );
+    drop(listener);
+}
+
+#[test]
+fn set_secrets_errors_name_no_secret_and_demo_refuses_before_storing() {
+    let fixture = Fixture::new("set-secrets-error");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run_with_stdin(
+        &["profile", "set-secrets", "Alpha"],
+        br#"{"password":"fixture-refused"}"#,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: invalid_secret\n"
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-refused"));
+    let output = fixture.run_with_stdin(
+        &["profile", "set-secrets", "Missing"],
+        br#"{"password":"fixture-password"}"#,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: not_found\n"
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-password"));
+    drop(listener);
+
+    let fixture = Fixture::new("set-secrets-demo");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_b_fixture(&fixture.socket(), Arc::clone(&recorded), true);
+    let output = fixture.run_with_stdin(
+        &["profile", "set-secrets", "Alpha"],
+        br#"{"password":"fixture-password"}"#,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: demo_mode\n"
+    );
+    assert_eq!(recorded_commands(&recorded).len(), 1);
+    drop(listener);
 }
 
 fn recorded_commands(recorded: &Arc<Mutex<Vec<String>>>) -> Vec<serde_json::Value> {

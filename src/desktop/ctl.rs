@@ -61,6 +61,22 @@ impl Router {
         pending: Pending,
         send: impl FnOnce(Request) -> Result<(), ()>,
     ) {
+        self.submit_with_metadata(pending, send, |_request| None);
+    }
+
+    /// [`Self::submit`] with a host metadata hook: when `metadata` answers a
+    /// request synchronously, that answer goes straight to the waiting
+    /// socket and the actor is never asked. The macOS host uses this for the
+    /// requests its WebView IPC handler answers itself (today
+    /// `InspectOvpn`, which the macOS actor would otherwise refuse as
+    /// `unsupported`); Linux passes no hook because its actor already
+    /// intercepts the same metadata before dispatch.
+    pub(crate) fn submit_with_metadata(
+        &mut self,
+        pending: Pending,
+        send: impl FnOnce(Request) -> Result<(), ()>,
+        metadata: impl FnOnce(&Request) -> Option<Reply>,
+    ) {
         let Pending { id, body, reply } = pending;
         // The two id namespaces stay apart: only a `ctl-` id may enter this
         // router, so a WebView id can never be consumed here. Refused before
@@ -84,6 +100,10 @@ impl Router {
         }
         if self.pending.contains_key(&id) {
             answer(reply, &Reply::error(id, "invalid_request"));
+            return;
+        }
+        if let Some(metadata_reply) = metadata(&request) {
+            answer(reply, &metadata_reply);
             return;
         }
         // Registered before the send: the actor may answer before it returns.
@@ -131,6 +151,8 @@ fn allowed(command: &Command) -> bool {
             | Command::Connect { .. }
             | Command::Disconnect { .. }
             | Command::SaveProfile { .. }
+            | Command::SaveSecrets { .. }
+            | Command::InspectOvpn { .. }
             | Command::DisconnectAll {}
             | Command::Reconnect { .. }
             | Command::Probe { .. }
@@ -375,6 +397,8 @@ mod tests {
             serde_json::json!({"type": "reconnect", "id": "fixture-a"}),
             serde_json::json!({"type": "probe", "id": "fixture-a"}),
             serde_json::json!({"type": "remove_profile", "id": "fixture-a"}),
+            serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": "fixture-password", "psk": ""}),
+            serde_json::json!({"type": "inspect_ovpn", "content": "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n"}),
             serde_json::json!({"type": "set_preferences", "preferences": {"interval": 30, "notify": false, "reconnect": true, "startup": false}}),
         ] {
             let mut router = Router::new();
@@ -392,6 +416,70 @@ mod tests {
             );
             assert_eq!(reply_line(&replies)["error"], "not_found", "{command}");
         }
+    }
+
+    #[test]
+    fn a_metadata_hook_answers_inspect_ovpn_synchronously_without_the_actor() {
+        // The macOS host contract: a command its WebView handler answers
+        // synchronously never reaches the actor from the socket either, and
+        // the waiting socket gets the same answer. Through plain `submit`
+        // (the Linux host) the same request is forwarded, where the actor
+        // intercepts it itself.
+        let content = "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n";
+        let mut router = Router::new();
+        let (pending, replies) = request(
+            "ctl-test-meta-1",
+            serde_json::json!({"type": "inspect_ovpn", "content": content}),
+        );
+        let sends = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&sends);
+        router.submit_with_metadata(
+            pending,
+            move |_request| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |request| crate::bridge::ovpn::reply(&request.id, &request.command),
+        );
+        assert_eq!(
+            sends.load(Ordering::SeqCst),
+            0,
+            "the actor must not be asked"
+        );
+        let value = reply_line(&replies);
+        assert_eq!(value["id"], "ctl-test-meta-1");
+        assert_eq!(value["ovpn"]["gateway"], "vpn.example.test");
+        assert_eq!(value["ovpn"]["port"], 1194);
+        assert!(value.get("error").is_none(), "{value}");
+        // Nothing stayed registered: a late actor answer reaches the host.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        router.deliver(
+            Reply::error("ctl-test-meta-1".to_owned(), "unsupported"),
+            move |reply| record.lock().unwrap().push(reply),
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Plain submit forwards the same command to the actor untouched.
+        let (pending, replies) = request(
+            "ctl-test-meta-2",
+            serde_json::json!({"type": "inspect_ovpn", "content": content}),
+        );
+        let requests = recorded();
+        let handle = Arc::clone(&requests);
+        router.submit(pending, move |request| {
+            handle.lock().unwrap().push(request);
+            Ok(())
+        });
+        assert_eq!(forwarded(&requests), 1);
+        assert!(matches!(
+            requests.lock().unwrap()[0].command,
+            Command::InspectOvpn { .. }
+        ));
+        router.deliver(
+            Reply::error("ctl-test-meta-2".to_owned(), "unsupported"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
+        assert_eq!(reply_line(&replies)["error"], "unsupported");
     }
 
     #[test]

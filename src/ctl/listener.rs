@@ -420,6 +420,8 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::Connect { .. }
             | crate::bridge::Command::Disconnect { .. }
             | crate::bridge::Command::SaveProfile { .. }
+            | crate::bridge::Command::SaveSecrets { .. }
+            | crate::bridge::Command::InspectOvpn { .. }
             | crate::bridge::Command::DisconnectAll {}
             | crate::bridge::Command::Reconnect { .. }
             | crate::bridge::Command::Probe { .. }
@@ -653,6 +655,8 @@ mod tests {
             r#"{"type":"reconnect","id":"fixture-a"}"#,
             r#"{"type":"probe","id":"fixture-a"}"#,
             r#"{"type":"remove_profile","id":"fixture-a"}"#,
+            r#"{"type":"save_secrets","id":"fixture-a","password":"fixture-password","psk":""}"#,
+            r#"{"type":"inspect_ovpn","content":"remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n"}"#,
             r#"{"type":"set_preferences","preferences":{"interval":30,"notify":false,"reconnect":true,"startup":false}}"#,
         ]
         .iter()
@@ -666,7 +670,7 @@ mod tests {
             );
             assert_eq!(receive(&stream), expected, "{command}");
         }
-        assert_eq!(submitted.load(Ordering::SeqCst), 5);
+        assert_eq!(submitted.load(Ordering::SeqCst), 7);
     }
 
     #[test]

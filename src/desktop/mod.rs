@@ -344,10 +344,23 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::Ctl(pending)) => {
                 // The listener allowlist already refused everything a client may
                 // not do; the router re-checks it, keeps the answer on its own
-                // socket and feeds the same actor the WebView uses.
-                ctl_router.submit(pending, |request| {
-                    application.send(request, std::time::Instant::now())
-                });
+                // socket and feeds the same actor the WebView uses. Metadata
+                // the WebView handler answers synchronously (`InspectOvpn`)
+                // is answered here too, from the same source, instead of
+                // reaching the actor's `unsupported` arm; everything else,
+                // `SaveProfile` with its `ovpn_config` included, follows to
+                // the actor exactly as a WebView save does.
+                ctl_router.submit_with_metadata(
+                    pending,
+                    |request| application.send(request, std::time::Instant::now()),
+                    |request| {
+                        if synchronous_metadata(&request.command) {
+                            crate::bridge::ovpn::reply(&request.id, &request.command)
+                        } else {
+                            None
+                        }
+                    },
+                );
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // A ctl answer belongs to the socket that asked: `deliver`
