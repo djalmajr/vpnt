@@ -37,6 +37,10 @@ mod backend;
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub use backend::Backend as TestBackend;
+/// The local control channel shared with macOS: the same file, included so
+/// both hosts route a `vpnt ctl` request into the same actor.
+#[path = "../desktop/ctl.rs"]
+mod ctl;
 /// The dismissal identity contract shared with macOS: the same file, included
 /// directly so both hosts record and match a closed notice identically. Its
 /// tests exercise the macOS selector and run only there.
@@ -74,6 +78,8 @@ use zeroize::Zeroizing;
 enum UserEvent {
     Tray(TrayIconEvent, Option<placement::Anchor>),
     Ipc(Zeroizing<String>, Instant),
+    /// One `vpnt ctl` request, handed over by the control listener.
+    Ctl(crate::ctl::Pending),
     Reply(Reply),
     Theme(omarchy::Theme),
     Show {
@@ -196,6 +202,15 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let backend = backend::Backend::new(demo, move |reply| {
         let _ = reply_proxy.send_event(UserEvent::Reply(reply));
     })?;
+    // The local control socket lives as long as the event loop: bound after the
+    // actor exists and unlinked on the way out. A bind failure never stops the
+    // app, so a second instance or an unwritable runtime directory only prints
+    // one line.
+    let ctl_proxy = event_loop.create_proxy();
+    let mut ctl_listener = ctl::start(move |pending| {
+        let _ = ctl_proxy.send_event(UserEvent::Ctl(pending));
+    });
+    let mut ctl_router = ctl::Router::new();
     let mut tray: Option<Tray> = None;
     let mut open = false;
     let mut opening = 0;
@@ -320,7 +335,18 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Ctl(pending)) => {
+                // The listener allowlist has already refused everything the UI
+                // may do that a client may not; the router re-checks it, keeps
+                // the reply on its own socket and feeds the same actor.
+                ctl_router.submit(pending, |request| backend.send(request, Instant::now()));
+            }
             Event::UserEvent(UserEvent::Reply(reply)) => {
+                // A ctl answer belongs to the socket that asked: it never
+                // reaches the webview, the tray or the exit path.
+                if ctl_router.route(&reply) {
+                    return;
+                }
                 // The reply is dispatched first; only the typed exit mark,
                 // with no error, authorizes the close. The pending placement
                 // generation is invalidated before the loop exits.
@@ -331,6 +357,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 send_reply(&webview, &reply);
                 if exit {
                     placement::advance(&generation);
+                    drop(ctl_listener.take());
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -400,6 +427,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 visible = false;
                 deadline = None;
                 window.set_visible(false);
+            }
+            Event::LoopDestroyed => {
+                // A normal quit unlinks the control socket; a crash leaves a
+                // stale file that the next start's bind replaces.
+                drop(ctl_listener.take());
             }
             _ => {}
         }
