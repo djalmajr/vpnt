@@ -227,6 +227,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     Ok(created) => tray = Some(created),
                     Err(error) => {
                         eprintln!("Could not create tray icon: {error}");
+                        ctl::stop(&mut ctl_listener);
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
@@ -342,24 +343,25 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 ctl_router.submit(pending, |request| backend.send(request, Instant::now()));
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
-                // A ctl answer belongs to the socket that asked: it never
-                // reaches the webview, the tray or the exit path.
-                if ctl_router.route(&reply) {
-                    return;
-                }
-                // The reply is dispatched first; only the typed exit mark,
-                // with no error, authorizes the close. The pending placement
-                // generation is invalidated before the loop exits.
-                let exit = crate::bridge::exit_authorized(&reply);
-                if let Some(tray) = &mut tray {
-                    tray.note_reply(&reply);
-                }
-                send_reply(&webview, &reply);
-                if exit {
-                    placement::advance(&generation);
-                    drop(ctl_listener.take());
-                    *control_flow = ControlFlow::Exit;
-                }
+                // A ctl answer belongs to the socket that asked: `deliver`
+                // consumes it there, so it never reaches the webview, the
+                // tray or the exit path. Everything below is the WebView
+                // reply's own handling, unchanged and in the same order.
+                ctl_router.deliver(reply, |reply| {
+                    // The reply is dispatched first; only the typed exit mark,
+                    // with no error, authorizes the close. The pending placement
+                    // generation is invalidated before the loop exits.
+                    let exit = crate::bridge::exit_authorized(&reply);
+                    if let Some(tray) = &mut tray {
+                        tray.note_reply(&reply);
+                    }
+                    send_reply(&webview, &reply);
+                    if exit {
+                        placement::advance(&generation);
+                        ctl::stop(&mut ctl_listener);
+                        *control_flow = ControlFlow::Exit;
+                    }
+                });
             }
             Event::UserEvent(UserEvent::Theme(theme)) => {
                 let _ = webview.evaluate_script(&omarchy::script(&theme));
@@ -431,7 +433,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             Event::LoopDestroyed => {
                 // A normal quit unlinks the control socket; a crash leaves a
                 // stale file that the next start's bind replaces.
-                drop(ctl_listener.take());
+                ctl::stop(&mut ctl_listener);
             }
             _ => {}
         }

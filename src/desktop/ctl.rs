@@ -34,6 +34,12 @@ pub(crate) fn start(submit: impl Fn(Pending) + Send + 'static) -> Option<Listene
     }
 }
 
+/// Stops the listener, unlinking its socket. A missing listener (the bind
+/// failed, or the loop already destroyed it) is a no-op.
+pub(crate) fn stop(listener: &mut Option<Listener>) {
+    drop(listener.take());
+}
+
 /// One map from a request id to the socket waiting for its answer.
 #[derive(Default)]
 pub(crate) struct Router {
@@ -49,13 +55,20 @@ impl Router {
     ///
     /// `send` is the host's actor entry (`Backend::send` on Linux,
     /// `Worker::send` on macOS). It is called only for an allowed request whose
-    /// id is not already in flight, and its answer is routed by [`Self::route`].
+    /// id is not already in flight, and its answer is routed by [`Self::deliver`].
     pub(crate) fn submit(
         &mut self,
         pending: Pending,
         send: impl FnOnce(Request) -> Result<(), ()>,
     ) {
         let Pending { id, body, reply } = pending;
+        // The two id namespaces stay apart: only a `ctl-` id may enter this
+        // router, so a WebView id can never be consumed here. Refused before
+        // the body is parsed any further.
+        if !id.starts_with("ctl-") {
+            answer(reply, &Reply::error(id, "invalid_request"));
+            return;
+        }
         let request = match parse_request(&body) {
             Ok(request) => request,
             Err(_) => {
@@ -84,19 +97,20 @@ impl Router {
         }
     }
 
-    /// Delivers one actor reply to its waiting socket; true when the reply
-    /// belongs to `vpnt ctl` and must not reach the WebView, the tray or the
-    /// exit path.
-    pub(crate) fn route(&mut self, reply: &Reply) -> bool {
+    /// Delivers one actor reply: a registered `ctl-` id is consumed here and
+    /// sent to its waiting socket, so it never reaches the WebView, the tray
+    /// or the exit path. Any other reply goes to `otherwise` unchanged, with
+    /// whatever handling the host puts there.
+    pub(crate) fn deliver(&mut self, reply: Reply, otherwise: impl FnOnce(Reply)) {
         let Some(sender) = self.pending.remove(&reply.id) else {
-            return false;
+            otherwise(reply);
+            return;
         };
-        if let Ok(json) = serde_json::to_string(reply) {
+        if let Ok(json) = serde_json::to_string(&reply) {
             // A closed channel only ends that one answer; the listener's own
             // deadline closes the connection.
             let _ = sender.try_send(json);
         }
-        true
     }
 }
 
@@ -185,25 +199,56 @@ mod tests {
         ));
 
         let reply = Reply::from_result("ctl-test-1".to_owned(), Err("not_found"));
-        assert!(router.route(&reply));
-        assert_eq!(
-            replies.try_recv().unwrap(),
-            serde_json::to_string(&reply).unwrap()
+        let expected = serde_json::to_string(&reply).unwrap();
+        let otherwise_calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&otherwise_calls);
+        router.deliver(reply, move |_reply| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(otherwise_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(replies.try_recv().unwrap(), expected);
+        // Served once: the entry is gone, so a second answer reaches the
+        // host's own handling, unchanged, and never the socket again.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        router.deliver(
+            Reply::from_result("ctl-test-1".to_owned(), Err("not_found")),
+            move |reply| record.lock().unwrap().push(reply),
         );
-        // Served once: the entry is gone, so a second answer finds nothing.
-        assert!(!router.route(&reply));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            serde_json::to_string(&seen[0]).unwrap(),
+            expected,
+            "the unregistered reply reaches `otherwise` unchanged"
+        );
         assert!(replies.try_recv().is_err());
     }
 
     #[test]
-    fn a_reply_with_an_unknown_id_is_not_consumed() {
+    fn a_reply_with_an_unknown_id_reaches_otherwise_unchanged() {
         let mut router = Router::new();
         let (pending, replies) = request("ctl-test-2", serde_json::json!({"type": "get_snapshot"}));
         router.submit(pending, |_request| Ok(()));
         // A WebView reply keeps its own path: the ctl map never eats it.
-        assert!(!router.route(&Reply::error("ui-7".to_owned(), "not_found")));
-        assert!(!router.route(&Reply::error("ctl-test-9".to_owned(), "not_found")));
-        assert!(router.route(&Reply::error("ctl-test-2".to_owned(), "not_found")));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for id in ["ui-7", "ctl-test-9"] {
+            let expected = Reply::error(id.to_owned(), "not_found");
+            let expected_json = serde_json::to_string(&expected).unwrap();
+            let record = Arc::clone(&seen);
+            router.deliver(expected, move |reply| record.lock().unwrap().push(reply));
+            let seen_now = seen.lock().unwrap();
+            assert_eq!(
+                serde_json::to_string(seen_now.last().unwrap()).unwrap(),
+                expected_json,
+                "{id} must reach `otherwise` unchanged"
+            );
+        }
+        assert!(replies.try_recv().is_err());
+        router.deliver(
+            Reply::error("ctl-test-2".to_owned(), "not_found"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
         assert_eq!(reply_line(&replies)["id"], "ctl-test-2");
     }
 
@@ -216,8 +261,14 @@ mod tests {
             request("ctl-test-4", serde_json::json!({"type": "get_snapshot"}));
         router.submit(first, |_request| Ok(()));
         router.submit(second, |_request| Ok(()));
-        assert!(router.route(&Reply::error("ctl-test-4".to_owned(), "not_found")));
-        assert!(router.route(&Reply::error("ctl-test-3".to_owned(), "not_found")));
+        router.deliver(
+            Reply::error("ctl-test-4".to_owned(), "not_found"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
+        router.deliver(
+            Reply::error("ctl-test-3".to_owned(), "not_found"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
         assert_eq!(reply_line(&second_replies)["id"], "ctl-test-4");
         assert_eq!(reply_line(&first_replies)["id"], "ctl-test-3");
     }
@@ -233,8 +284,15 @@ mod tests {
         let value = reply_line(&replies);
         assert_eq!(value["id"], "ctl-test-5");
         assert_eq!(value["error"], "backend_unavailable");
-        // No entry survives a failed send.
-        assert!(!router.route(&Reply::error("ctl-test-5".to_owned(), "not_found")));
+        // No entry survives a failed send: a late reply reaches `otherwise`.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        router.deliver(
+            Reply::error("ctl-test-5".to_owned(), "not_found"),
+            move |reply| record.lock().unwrap().push(reply),
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(replies.try_recv().is_err());
     }
 
     #[test]
@@ -254,7 +312,10 @@ mod tests {
         assert_eq!(sends.load(Ordering::SeqCst), 0);
         assert_eq!(reply_line(&second_replies)["error"], "invalid_request");
         // The first request still owns the id and gets its own answer.
-        assert!(router.route(&Reply::error("ctl-test-6".to_owned(), "not_found")));
+        router.deliver(
+            Reply::error("ctl-test-6".to_owned(), "not_found"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
         assert_eq!(reply_line(&first_replies)["id"], "ctl-test-6");
     }
 
@@ -283,8 +344,15 @@ mod tests {
                 "{command}"
             );
         }
-        // Nothing was registered, so no reply can be consumed later.
-        assert!(!router.route(&Reply::error("ctl-test-7".to_owned(), "not_found")));
+        // Nothing was registered, so no reply can be consumed later: it
+        // reaches the host's own handling instead.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        router.deliver(
+            Reply::error("ctl-test-7".to_owned(), "not_found"),
+            move |reply| record.lock().unwrap().push(reply),
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -318,8 +386,116 @@ mod tests {
         router.submit(pending, |_request| Ok(()));
         // The connection closed (its own deadline): the stored sender fails.
         drop(replies);
-        assert!(router.route(&Reply::error("ctl-test-10".to_owned(), "not_found")));
-        assert!(!router.route(&Reply::error("ctl-test-10".to_owned(), "not_found")));
+        router.deliver(
+            Reply::error("ctl-test-10".to_owned(), "not_found"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        router.deliver(
+            Reply::error("ctl-test-10".to_owned(), "not_found"),
+            move |reply| record.lock().unwrap().push(reply),
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_request_whose_id_does_not_start_with_ctl_is_refused_without_reaching_the_actor() {
+        let mut router = Router::new();
+        for id in ["ui-1", "ctltest-1", "CTL-1", "ctl"] {
+            let (pending, replies) = request(id, serde_json::json!({"type": "get_snapshot"}));
+            let sends = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&sends);
+            router.submit(pending, move |_request| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            assert_eq!(sends.load(Ordering::SeqCst), 0, "{id}");
+            let value = reply_line(&replies);
+            assert_eq!(value["id"], id, "{id}");
+            assert_eq!(value["error"], "invalid_request", "{id}");
+        }
+        // Nothing was registered for the refused WebView id: its reply still
+        // reaches the host's own handling, never this router's socket.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        router.deliver(Reply::error("ui-1".to_owned(), "not_found"), move |reply| {
+            record.lock().unwrap().push(reply)
+        });
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // A `ctl-` id still registers, forwards and is answered on its socket.
+        let (pending, replies) = request(
+            "ctl-test-prefix",
+            serde_json::json!({"type": "get_snapshot"}),
+        );
+        let sends = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&sends);
+        router.submit(pending, move |_request| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        router.deliver(
+            Reply::error("ctl-test-prefix".to_owned(), "not_found"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
+        assert_eq!(reply_line(&replies)["id"], "ctl-test-prefix");
+    }
+
+    /// A private root for a socket-file test, removed with the test.
+    struct StopRoot(std::path::PathBuf);
+
+    impl StopRoot {
+        fn new() -> Self {
+            #[cfg(unix)]
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            #[cfg(target_os = "linux")]
+            let base =
+                std::path::PathBuf::from("/home/djalmajr/Developer/djalmajr/vpnt/.tmp/vpt72");
+            #[cfg(not(target_os = "linux"))]
+            let base = std::env::temp_dir();
+            std::fs::create_dir_all(&base).unwrap();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = base.join(format!("s{}-{nanos}", std::process::id()));
+            #[cfg(unix)]
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            #[cfg(not(unix))]
+            std::fs::create_dir(&path).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for StopRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn stop_unlinks_the_socket_and_is_a_noop_on_none() {
+        let root = StopRoot::new();
+        let socket = root.0.join("ctl.sock");
+        let mut listener =
+            Some(Listener::spawn(&socket, |_pending| {}).expect("the listener must bind"));
+        assert!(socket.exists(), "the bound socket file must be there");
+        stop(&mut listener);
+        assert!(listener.is_none());
+        assert!(
+            !socket.exists(),
+            "stop must unlink the socket file a normal quit leaves behind"
+        );
+        // No listener (bind failed, or the loop already stopped it): a no-op.
+        stop(&mut listener);
+        assert!(listener.is_none());
     }
 }
 
@@ -337,19 +513,20 @@ mod integration {
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
-    /// A private root under the system temp directory, removed with the test.
+    /// A private root under `.tmp/vpt72` (kept short so the socket path stays
+    /// under the 108-byte limit), removed with the test.
     struct TempRoot(PathBuf);
 
     impl TempRoot {
-        fn new(label: &str) -> Self {
+        fn new(_label: &str) -> Self {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "vpnt-ctl-host-{label}-{}-{nanos}",
-                std::process::id()
-            ));
+                .as_nanos()
+                % 1_000_000;
+            let base = PathBuf::from("/home/djalmajr/Developer/djalmajr/vpnt/.tmp/vpt72");
+            fs::create_dir_all(&base).unwrap();
+            let path = base.join(format!("i{}-{nanos}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             Self(path)
@@ -400,7 +577,9 @@ mod integration {
         let reply = answered
             .recv_timeout(Duration::from_secs(5))
             .expect("the actor must answer");
-        assert!(router.route(&reply), "the reply belongs to the ctl request");
+        router.deliver(reply, |_reply| {
+            panic!("a registered ctl reply must not reach `otherwise`")
+        });
 
         let line = match client.join().unwrap() {
             Ok(line) => line,

@@ -181,7 +181,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|menu| menu.take_context_menu());
                 if let Err(error) = create_tray(&mut icons, context_menu) {
                     eprintln!("Could not create tray icon: {error}");
-                    drop(ctl_listener.take());
+                    ctl::stop(&mut ctl_listener);
                     *control_flow = ControlFlow::Exit;
                 }
                 if show {
@@ -350,57 +350,58 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
-                // A ctl answer belongs to the socket that asked: it never
-                // reaches the webview, the tray or the exit path.
-                if ctl_router.route(&reply) {
-                    return;
-                }
-                // The tray follows the same reply the webview receives, before
-                // it is serialized. The snapshot is kept so a dismiss can
-                // re-apply the icon before the next reply, and the closed
-                // notices are pruned against it.
-                if let Some(snapshot) = &reply.snapshot {
-                    last_snapshot = Some(snapshot.clone());
-                    dismissed::prune(&mut dismissed_notices, snapshot);
-                }
-                show_icon(
-                    &mut icons,
-                    reply.snapshot.as_ref(),
-                    reply.error.is_some(),
-                    &dismissed_notices,
-                );
-                // A typed confirmation, or a quit request that errored, is
-                // readable in the panel: when the window is closed, open it
-                // first — the reply is never delivered silently to a hidden
-                // webview. A metadata answer or an unrelated reply keeps the
-                // window hidden.
-                let readable = quit_reply_needs_panel(&reply, &mut pending_quit);
-                if readable && !open {
-                    reposition(&window, anchor, height);
-                    window.set_visible(true);
-                    window.set_focus();
-                    open = true;
-                }
-                if let Ok(json) = serde_json::to_string(&reply) {
-                    let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
-                }
-                // The reply is delivered first; only the typed exit mark,
-                // with no error, authorizes the close.
-                if crate::bridge::exit_authorized(&reply) {
-                    drop(ctl_listener.take());
-                    *control_flow = ControlFlow::Exit;
-                }
+                // A ctl answer belongs to the socket that asked: `deliver`
+                // consumes it there, so it never reaches the webview, the
+                // tray or the exit path. Everything below is the WebView
+                // reply's own handling, unchanged and in the same order.
+                ctl_router.deliver(reply, |reply| {
+                    // The tray follows the same reply the webview receives, before
+                    // it is serialized. The snapshot is kept so a dismiss can
+                    // re-apply the icon before the next reply, and the closed
+                    // notices are pruned against it.
+                    if let Some(snapshot) = &reply.snapshot {
+                        last_snapshot = Some(snapshot.clone());
+                        dismissed::prune(&mut dismissed_notices, snapshot);
+                    }
+                    show_icon(
+                        &mut icons,
+                        reply.snapshot.as_ref(),
+                        reply.error.is_some(),
+                        &dismissed_notices,
+                    );
+                    // A typed confirmation, or a quit request that errored, is
+                    // readable in the panel: when the window is closed, open it
+                    // first — the reply is never delivered silently to a hidden
+                    // webview. A metadata answer or an unrelated reply keeps the
+                    // window hidden.
+                    let readable = quit_reply_needs_panel(&reply, &mut pending_quit);
+                    if readable && !open {
+                        reposition(&window, anchor, height);
+                        window.set_visible(true);
+                        window.set_focus();
+                        open = true;
+                    }
+                    if let Ok(json) = serde_json::to_string(&reply) {
+                        let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                    }
+                    // The reply is delivered first; only the typed exit mark,
+                    // with no error, authorizes the close.
+                    if crate::bridge::exit_authorized(&reply) {
+                        ctl::stop(&mut ctl_listener);
+                        *control_flow = ControlFlow::Exit;
+                    }
+                });
             }
             Event::UserEvent(UserEvent::Metadata(reply)) => {
                 // A ctl answer can never be a metadata answer (its allowlist
-                // excludes them), and a WebView one is never consumed here.
-                if ctl_router.route(&reply) {
-                    return;
-                }
-                // A metadata answer never updates the authoritative tray snapshot.
-                if let Ok(json) = serde_json::to_string(&reply) {
-                    let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
-                }
+                // excludes them), and a WebView one is never consumed here:
+                // `deliver` routes each to its own path.
+                ctl_router.deliver(reply, |reply| {
+                    // A metadata answer never updates the authoritative tray snapshot.
+                    if let Ok(json) = serde_json::to_string(&reply) {
+                        let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                    }
+                });
             }
 
             Event::WindowEvent {
@@ -413,7 +414,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             Event::LoopDestroyed => {
                 // A normal quit unlinks the control socket; a crash leaves a
                 // stale file that the next start's bind replaces.
-                drop(ctl_listener.take());
+                ctl::stop(&mut ctl_listener);
             }
             _ => {}
         }
