@@ -110,21 +110,34 @@ fn index(s: &str) -> Result<Option<usize>, NetworkError> {
 }
 /// The fields of an UP environment that explain a refused network, for the
 /// log: the server and tunnel address first, then the pushed routes paired
-/// by index (`N=network/netmask`) in numeric order. Every other key (identity,
-/// certificate, user fields) is left out; values are cut and only the route
-/// list is capped, so the server never falls off a long line.
+/// by index (`route_N=network/netmask`) in numeric order. It reads the block
+/// the way `from_env` does (the last duplicate wins, index 0 and non-digit
+/// indexes are skipped) and prints a value only when it is an IPv4 address,
+/// `invalid` otherwise, so peer text never reaches the journal. Every other
+/// key (identity, certificate, user fields) is left out; only the route list
+/// is capped, so the server never falls off a long line.
 pub fn refusal_summary(pairs: &[(String, String)]) -> String {
     const KEYS: [&str; 3] = ["trusted_ip", "ifconfig_local", "ifconfig_netmask"];
     const ROUTES: usize = 64;
-    let cut = |v: &str| v.chars().take(64).collect::<String>();
+    let shown = |value: Option<&str>| match value {
+        None => "?".to_owned(),
+        Some(v) => v
+            .parse::<Ipv4Addr>()
+            .map_or_else(|_| "invalid".to_owned(), |ip| ip.to_string()),
+    };
+    let mut vars = BTreeMap::new();
+    for (k, v) in pairs {
+        vars.insert(k.as_str(), v.as_str());
+    }
     let mut parts = Vec::new();
     for key in KEYS {
-        if let Some((_, value)) = pairs.iter().find(|(k, _)| k == key) {
-            parts.push(format!("{key}={}", cut(value)));
+        if let Some(value) = vars.get(key) {
+            parts.push(format!("{key}={}", shown(Some(value))));
         }
     }
     let mut routes = BTreeMap::<usize, (Option<&str>, Option<&str>)>::new();
-    for (key, value) in pairs {
+    let mut out_of_range = false;
+    for (&key, &value) in &vars {
         let (n, network) = if let Some(n) = key.strip_prefix("route_network_") {
             (n, true)
         } else if let Some(n) = key.strip_prefix("route_netmask_") {
@@ -132,24 +145,28 @@ pub fn refusal_summary(pairs: &[(String, String)]) -> String {
         } else {
             continue;
         };
-        let Ok(n) = n.parse::<usize>() else { continue };
-        let entry = routes.entry(n).or_default();
-        if network {
-            entry.0 = Some(value);
-        } else {
-            entry.1 = Some(value);
+        match index(n) {
+            Ok(Some(0)) | Ok(None) => continue,
+            Ok(Some(n)) => {
+                let entry = routes.entry(n).or_default();
+                if network {
+                    entry.0 = Some(value);
+                } else {
+                    entry.1 = Some(value);
+                }
+            }
+            Err(_) => out_of_range = true,
         }
     }
     let total = routes.len();
     for (n, (network, mask)) in routes.into_iter().take(ROUTES) {
-        parts.push(format!(
-            "route_{n}={}/{}",
-            cut(network.unwrap_or("?")),
-            cut(mask.unwrap_or("?"))
-        ));
+        parts.push(format!("route_{n}={}/{}", shown(network), shown(mask)));
     }
     if total > ROUTES {
         parts.push(format!("+{} more routes", total - ROUTES));
+    }
+    if out_of_range {
+        parts.push("route_index_out_of_range".to_owned());
     }
     parts.join(" ")
 }

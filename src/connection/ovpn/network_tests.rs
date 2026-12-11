@@ -195,10 +195,7 @@ fn refusal_summary_keeps_only_server_address_and_routes() {
          ifconfig_netmask=255.255.192.0 route_1=161.148.0.0/255.255.0.0"
     );
     let long = vec![("trusted_ip".to_string(), "9".repeat(500))];
-    assert_eq!(
-        refusal_summary(&long),
-        format!("trusted_ip={}", "9".repeat(64))
-    );
+    assert_eq!(refusal_summary(&long), "trusted_ip=invalid");
 }
 
 #[test]
@@ -213,4 +210,28 @@ fn refusal_summary_keeps_the_server_and_orders_and_caps_long_route_lists() {
     assert!(summary.contains("route_64=10.64.0.0/255.255.0.0"));
     assert!(!summary.contains("route_65="));
     assert!(summary.ends_with("+6 more routes"), "{summary}");
+}
+
+#[test]
+fn refusal_summary_reads_the_block_like_the_parser_and_never_prints_peer_text() {
+    let pairs: Vec<(String, String)> = [
+        ("trusted_ip", "1.1.1.1"),
+        ("trusted_ip", "2.2.2.2"),
+        ("ifconfig_local", "1.1.1.1\r\u{1b}[2J"),
+        ("route_network_0", "10.0.0.0"),
+        ("route_network_+1", "9.9.9.9"),
+        ("route_network_1", "10.0.0.0 trusted_ip=6.6.6.6"),
+        ("route_netmask_1", "255.0.0.0"),
+        ("route_network_2", "10.2.0.0"),
+        ("route_netmask_3", "255.255.0.0"),
+        ("route_network_999999999999999999999999", "10.9.0.0"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(
+        refusal_summary(&pairs),
+        "trusted_ip=2.2.2.2 ifconfig_local=invalid route_1=invalid/255.0.0.0 \
+         route_2=10.2.0.0/? route_3=?/255.255.0.0 route_index_out_of_range"
+    );
 }
