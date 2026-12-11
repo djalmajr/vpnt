@@ -913,6 +913,14 @@ mod tests {
             .unwrap();
         assert_eq!(receive(&seventeenth), r#"{"protocol":1,"error":"busy"}"#);
         drop(seventeenth);
+        // More refusals than there are slots: a refusal must not keep one.
+        for _ in 0..MAX_CONNECTIONS + 4 {
+            let refused = connect(listener.path());
+            refused
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(receive(&refused), r#"{"protocol":1,"error":"busy"}"#);
+        }
         drop(held);
         // Closing the held connections ends their threads (each sees EOF),
         // so their slots come back and the next connections are served.
