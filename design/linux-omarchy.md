@@ -114,6 +114,15 @@ pixels com a máscara empilhada e o ID do item SNI não mudou em nenhuma troca. 
 receita Arch com o PKGBUILD das oito entradas simbólicas foi construída e o
 pacote conferido contra os SVGs de `packaging/linux`.
 
+## Ícone do lançador
+
+O lançador do Omarchy (Quickshell, `AppLibrary.qml`) desenha o arquivo do `Icon=` como uma imagem comum, sem tingir ícones de aplicativo pelo tema; com a arte monocromática `fill="currentColor"` do pacote, o cadeado aparecia preto sobre qualquer fundo. Duas peças resolvem cada ambiente:
+
+- **Todo desktop:** o pacote instala também um ícone colorido do aplicativo, `packaging/linux/vpnt-app.svg` (quadrado azul com escudo branco e cadeado, derivado de `assets/macos/AppIcon.svg`), em `usr/share/icons/hicolor/scalable/apps/vpnt.svg`. As instalações simbólicas continuam, byte a byte, da arte monocromática `packaging/linux/vpnt.svg`, e os dois `.desktop` mantêm `Icon=vpnt`.
+- **Omarchy:** o índice do lançador procura primeiro `~/.local/share/icons` e só depois o diretório do sistema. Quando `omarchy::detect` reconhece o Omarchy, o app em execução mantém ali uma cópia monocromática tingida em `$XDG_DATA_HOME/icons/hicolor/scalable/apps/vpnt.svg` (com `XDG_DATA_HOME` absoluto; sem ele, `$HOME/.local/share`), com o `fill="currentColor"` substituído pela cor do texto do menu do tema (`[menu] text` do `shell.toml` mesclado, resolvido como `[popups]`; sem ela, o `foreground` do `colors.toml`). A escrita acontece no arranque com o tema inicial e a cada `UserEvent::Theme`, de forma atômica (temporário no mesmo diretório e rename), e é pulada quando o conteúdo já é idêntico, para não tocar o índice do lançador à toa. Sem cor resolúvel, nada é escrito e o arquivo existente fica como está.
+
+A cópia traz o comentário `<!-- vpnt:omarchy-launcher-icon -->` logo após a tag raiz, que a identifica como nossa. Nunca seguimos nem substituímos um symlink no destino, e um arquivo sem o marcador — um ícone do próprio usuário — nunca é sobrescrito: é registrado uma vez e a escrita é pulada. Fora do Omarchy, no arranque, a cópia só é removida se for um arquivo regular com o marcador; symlink, diretório ou arquivo alheio permanecem intactos. Erros dessa manutenção cosmética são registrados e nunca derrubam o arranque. A lógica vive em `src/desktop_linux/launcher_icon.rs`, com a cor exposta por `Theme::launcher_icon_color` em `omarchy.rs`, sem alterar as variáveis CSS do painel.
+
 ## Mapa de cores
 
 `<original>` representa o último fallback da coluna à direita (claro / escuro). Valores iguais em ambos são repetidos. Os nomes são os tokens de cor de `styles.css`.
