@@ -220,12 +220,17 @@ fn parse_prefs_patch(rest: &[String]) -> Result<PrefsPatch, &'static str> {
                 if patch.interval.is_some() {
                     return Err("Duplicate prefs key: interval.");
                 }
-                patch.interval = Some(match value.as_str() {
-                    "10" => 10,
-                    "30" => 30,
-                    "60" => 60,
-                    _ => return Err("Invalid interval value; expected 10, 30 or 60."),
-                });
+                // The domain is the one the app accepts: a value it does not
+                // know is a usage error, never silently replaced.
+                patch.interval = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|seconds| {
+                            crate::preferences::ProbeInterval::from_seconds(*seconds).is_some()
+                        })
+                        .ok_or("Invalid interval value; expected 10, 30 or 60.")?,
+                );
             }
             "notify" => {
                 if patch.notify.is_some() {
@@ -707,6 +712,10 @@ fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
             let entries: Vec<LogEntryView> =
                 serde_json::from_value(vpn.log.clone()).map_err(|_| Failure::invalid_response())?;
             let mut output = String::new();
+            // A demo history is never presented as a real tunnel's.
+            if view.demo {
+                output.push_str("demo mode\n");
+            }
             for entry in &entries {
                 let timestamp =
                     format_log_timestamp(entry.timestamp).ok_or_else(Failure::invalid_response)?;
@@ -731,7 +740,12 @@ fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
                     serde_json::to_string(&value).map_err(|_| Failure::invalid_response())?
                 ));
             }
-            Ok(format_prefs(&preferences))
+            let text = format_prefs(&preferences);
+            Ok(if view.demo {
+                format!("demo mode\n{text}")
+            } else {
+                text
+            })
         }
         Action::PrefsSet { patch } => {
             use crate::preferences::{Preferences, ProbeInterval};
@@ -1503,6 +1517,44 @@ mod tests {
             serde_json::json!({
                 "type": "set_preferences",
                 "preferences": {"interval": 60, "notify": true, "reconnect": true, "startup": false},
+            })
+        );
+    }
+
+    #[test]
+    fn read_verbs_mark_demo_data_in_their_text_output() {
+        let prefs = r#"{"interval":30,"notify":false,"reconnect":true,"startup":false}"#;
+        let demo = format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":true,"preferences":{prefs},"vpns":[]}}}}}}"#
+        );
+        let output = Scripted::new(vec![Ok(demo.clone())])
+            .run(Action::PrefsGet { json: false })
+            .unwrap();
+        assert!(output.starts_with("demo mode\ninterval\t30\n"), "{output}");
+        let real = Scripted::new(vec![Ok(prefs_snapshot(prefs))])
+            .run(Action::PrefsGet { json: false })
+            .unwrap();
+        assert!(!real.contains("demo mode"), "{real}");
+    }
+
+    #[test]
+    fn prefs_set_keeps_an_unchanged_interval_and_startup() {
+        let base = r#"{"interval":60,"notify":true,"reconnect":false,"startup":true}"#;
+        let applied = r#"{"interval":60,"notify":false,"reconnect":false,"startup":true}"#;
+        let script = Scripted::new(vec![Ok(prefs_snapshot(base)), Ok(prefs_snapshot(applied))]);
+        script
+            .run(Action::PrefsSet {
+                patch: PrefsPatch {
+                    notify: Some(false),
+                    ..PrefsPatch::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({
+                "type": "set_preferences",
+                "preferences": {"interval": 60, "notify": false, "reconnect": false, "startup": true},
             })
         );
     }

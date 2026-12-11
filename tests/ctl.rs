@@ -368,6 +368,14 @@ fn log_json_prints_the_raw_array_and_read_verbs_work_in_demo() {
         printed,
         serde_json::from_str::<serde_json::Value>(ALPHA_LOG).unwrap()
     );
+    // The text form never shows a demo history as a real tunnel's.
+    let output = fixture.run(&["log", "Alpha"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).starts_with("demo mode\n"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     drop(listener);
 }
 
