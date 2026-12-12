@@ -692,6 +692,70 @@ fn partial_frames_expire_during_hello_and_when_tun_is_open() {
 }
 
 #[test]
+fn classify_refusal_reason_names_the_blocking_registry_entry() {
+    let own: HashSet<String> = ["vpnt0".to_owned()].into_iter().collect();
+    // Own pending/malformed entries never block; a foreign malformed one does.
+    let state = LeaseState {
+        malformed: vec!["vpnt0".into(), "gen-x".into()],
+        ..LeaseState::default()
+    };
+    assert_eq!(
+        classify_refusal_reason(&state, &own).as_deref(),
+        Some("route_conflict name=gen-x kind=malformed")
+    );
+    let name = TunName::parse("vpnt0").unwrap();
+    assert_eq!(
+        classify_registry(&state, &own, 1000, Some(&name)),
+        Err(ErrorCode::RouteConflict)
+    );
+    let state = LeaseState {
+        pending: vec!["gen-p".into()],
+        ..LeaseState::default()
+    };
+    assert_eq!(
+        classify_refusal_reason(&state, &own).as_deref(),
+        Some("route_conflict name=gen-p kind=pending")
+    );
+    let state = LeaseState {
+        ready: vec![LeaseClaim {
+            name: "gen-o".into(),
+            kind: LeaseKind::Openvpn,
+            scope: partner(vec![], &["192.0.2.1"], &[], false),
+        }],
+        ..LeaseState::default()
+    };
+    assert_eq!(
+        classify_refusal_reason(&state, &own).as_deref(),
+        Some("route_conflict name=gen-o kind=openvpn")
+    );
+    // A foreign sibling scope and own entries do not block.
+    let state = LeaseState {
+        pending: vec!["vpnt0".into()],
+        ready: vec![LeaseClaim {
+            name: "gen-f".into(),
+            kind: LeaseKind::Fortinet,
+            scope: partner(vec![], &["192.0.2.1"], &[], false),
+        }],
+        ..LeaseState::default()
+    };
+    assert_eq!(classify_refusal_reason(&state, &own), None);
+    assert_eq!(classify_registry(&state, &own, 1000, Some(&name)), Ok(()));
+}
+
+#[test]
+fn configure_refused_reasons_name_each_error_code() {
+    assert_eq!(error_code_reason(ErrorCode::NotOwned), "not_owned");
+    assert_eq!(error_code_reason(ErrorCode::BadRequest), "bad_request");
+    assert_eq!(error_code_reason(ErrorCode::InvalidRoute), "invalid_route");
+    assert_eq!(
+        error_code_reason(ErrorCode::RouteConflict),
+        "route_conflict"
+    );
+    let reason = configure_failed_reason(&io::Error::from(io::ErrorKind::AlreadyExists));
+    assert!(reason.contains("error_kind=AlreadyExists"), "{reason}");
+}
+
+#[test]
 fn route_conflict_is_distinct_and_preserves_session_ownership() {
     let f = Fixture::new(HELLO_TIMEOUT);
     let (mut wire, worker) = f.connection(1000);
