@@ -1106,6 +1106,7 @@ fn helper_install_and_remove_print_the_reply_helper_once() {
     drop(listener);
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn helper_remove_refuses_a_profile_that_is_not_off_before_sending() {
     let fixture = Fixture::new("helper-remove-connected");
@@ -1127,6 +1128,33 @@ fn helper_remove_refuses_a_profile_that_is_not_off_before_sending() {
     let commands = recorded_commands(&recorded);
     assert_eq!(commands.len(), 1, "{commands:?}");
     assert_eq!(commands[0], serde_json::json!({"type": "get_snapshot"}));
+    drop(listener);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_remove_on_linux_goes_straight_to_the_app_when_connected() {
+    // On Linux there is no component flow to protect: `--yes` sends the
+    // command without the connected pre-flight (the real app answers
+    // `unsupported`; this fixture answers its success snapshot).
+    let fixture = Fixture::new("helper-remove-linux-connected");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "connected",
+        "off",
+    );
+    let output = fixture.run(&["helper", "remove", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing\n");
+    let commands = recorded_commands(&recorded);
+    let types: Vec<&str> = commands
+        .iter()
+        .map(|command| command["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["get_snapshot", "remove_helper"]);
     drop(listener);
 }
 

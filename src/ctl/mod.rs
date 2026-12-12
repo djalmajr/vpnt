@@ -259,7 +259,7 @@ fn parse_profile_save(rest: &[String]) -> Result<Action, &'static str> {
 /// invocation is a usage error before any socket contact).
 fn parse_helper(rest: &[String]) -> Result<Action, &'static str> {
     let Some((subcommand, rest)) = rest.split_first() else {
-        return Err("Expected vpnt ctl helper status [--json].");
+        return Err("Expected vpnt ctl helper status|install|remove --yes.");
     };
     match subcommand.as_str() {
         "status" => match rest {
@@ -275,7 +275,7 @@ fn parse_helper(rest: &[String]) -> Result<Action, &'static str> {
             [flag] if flag == "--yes" => Ok(Action::HelperRemove),
             _ => Err("Expected vpnt ctl helper remove --yes."),
         },
-        _ => Err("Expected vpnt ctl helper status [--json]."),
+        _ => Err("Expected vpnt ctl helper status|install|remove --yes."),
     }
 }
 
@@ -1340,9 +1340,18 @@ fn execute_with(
             if view.demo {
                 return Err(Failure::code("demo_mode"));
             }
+            // The connected refusal is a macOS pre-flight: on Linux there
+            // is no component flow to protect, so the request goes
+            // straight to the app, which answers `unsupported` — an agent
+            // must not disconnect its VPNs only to learn that. The set is
+            // still evaluated on Linux (and table-tested there); only its
+            // effect is macOS-only.
+            #[cfg(not(target_os = "linux"))]
             if component_blocked(&view) {
                 return Err(Failure::code("component_busy"));
             }
+            #[cfg(target_os = "linux")]
+            let _blocked = component_blocked(&view);
             let reply = call(exchange, &remove_helper_line(), COMPONENT_TIMEOUT)?;
             let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
             let view = SnapshotView::from_value(snapshot)?;
@@ -1842,8 +1851,10 @@ fn is_dismissible_state(state: &str) -> bool {
 /// Whether any profile is in the set the UI's `componentBlocked`
 /// (`ui/src/useAppState.ts`) refuses a component change for: an active
 /// state, disconnecting, or a cleanup phase. Removing the helper while
-/// one of these holds would drop tunnels, so `helper remove` refuses it
-/// client-side with `component_busy` before sending anything.
+/// one of these holds would drop tunnels, so on macOS `helper remove`
+/// refuses it client-side with `component_busy` before sending anything;
+/// on Linux the set is evaluated but not enforced (the app answers
+/// `unsupported` to the forwarded request).
 fn component_blocked(view: &SnapshotView) -> bool {
     view.vpns.iter().any(|vpn| {
         vpn.cleaning
@@ -3833,6 +3844,39 @@ mod tests {
             request_command(&lines[1]),
             serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 1, "last_timestamp": 7})
         );
+        // A two-entry log sends the LAST entry's timestamp, never the
+        // first: the identity is the newest log entry's.
+        let two = r#"[{"timestamp":7,"state":"dropped"},{"timestamp":9,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![Ok(dropped_snapshot(two)), Ok(dropped_snapshot(two))]);
+        let output = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tdropped\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 2, "last_timestamp": 9})
+        );
+        // Every dismissible state dismisses successfully.
+        for state in [
+            "dropped",
+            "credentials_rejected",
+            "gateway_timeout",
+            "missing_program",
+        ] {
+            let snap = snapshot(&vpn_with_log(PROFILE_ALPHA, state, log), false);
+            let script = Scripted::new(vec![Ok(snap.clone()), Ok(snap)]);
+            let output = script
+                .run(Action::Dismiss {
+                    profile: "Alpha".to_owned(),
+                })
+                .unwrap();
+            assert_eq!(output, format!("fixture-a\t{state}\n"), "{state}");
+            let sent = request_command(&script.lines()[1]);
+            assert_eq!(sent["state"], state, "{state}");
+            assert_eq!(sent["last_timestamp"], 7, "{state}");
+        }
         // An empty log dismisses with a null last timestamp.
         let script = Scripted::new(vec![Ok(dropped_snapshot("[]")), Ok(dropped_snapshot("[]"))]);
         let output = script
@@ -3862,6 +3906,54 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.message(), "notice_changed");
         assert_eq!(exit_code(&failure), 1);
+        // Only the timestamp moved, same length: still a changed notice
+        // (a full log is capped, so timestamp and state are all that can
+        // move once it saturates).
+        let ts_only = r#"[{"timestamp":8,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![
+            Ok(dropped_snapshot(before)),
+            Ok(dropped_snapshot(ts_only)),
+        ]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed", "timestamp only");
+        // Only the state moved, same length and timestamp.
+        let state_only = snapshot(
+            &vpn_with_log(PROFILE_ALPHA, "credentials_rejected", before),
+            false,
+        );
+        let script = Scripted::new(vec![Ok(dropped_snapshot(before)), Ok(state_only)]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed", "state only");
+        // A saturated 60-entry log whose last timestamp alone moved.
+        let entries = |last: u64| {
+            let mut all: Vec<String> = (1..60)
+                .map(|i| format!("{{\"timestamp\":{i},\"state\":\"dropped\"}}"))
+                .collect();
+            all.push(format!("{{\"timestamp\":{last},\"state\":\"dropped\"}}"));
+            format!("[{}]", all.join(","))
+        };
+        let script = Scripted::new(vec![
+            Ok(dropped_snapshot(&entries(60))),
+            Ok(dropped_snapshot(&entries(999))),
+        ]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            failure.message(),
+            "notice_changed",
+            "60-entry last timestamp"
+        );
         // A matching identity in a state that cannot be dismissed still
         // records nothing, so it is not a success either.
         let connected = snapshot(&vpn_with_log(PROFILE_ALPHA, "connected", before), false);
@@ -3929,6 +4021,7 @@ mod tests {
         assert_eq!(script.lines().len(), 1);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn helper_remove_refuses_connected_and_cleaning_profiles_before_sending() {
         // Control: every profile off, the removal goes out and prints the
@@ -3963,6 +4056,100 @@ mod tests {
         let failure = script.run(Action::HelperRemove).unwrap_err();
         assert_eq!(failure.message(), "demo_mode");
         assert_eq!(script.lines().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_remove_on_linux_skips_the_connected_refusal_and_sends() {
+        // Beta is connected in the shared fixture: on Linux the remove
+        // goes straight to the app (which answers `unsupported` there)
+        // instead of refusing client-side with `component_busy`.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("missing"), None)),
+        ]);
+        assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "remove_helper"})
+        );
+        // A cleaning profile is likewise not a Linux pre-flight refusal.
+        let cleaning = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","cleaning":true}}"#);
+        let script = Scripted::new(vec![
+            Ok(snapshot(&cleaning, false)),
+            Ok(helper_snapshot(Some("missing"), None)),
+        ]);
+        assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
+        assert_eq!(script.lines().len(), 2);
+    }
+
+    #[test]
+    fn component_blocked_covers_every_connection_state_and_cleaning() {
+        let blocked_for = |state: &str, cleaning: bool| {
+            let view = SnapshotView::from_value(serde_json::json!({
+                "vpns": [{"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": state, "cleaning": cleaning}]
+            }))
+            .unwrap();
+            component_blocked(&view)
+        };
+        for state in [
+            "connecting",
+            "awaiting_approval",
+            "verifying",
+            "connected",
+            "unresponsive",
+            "reconnecting",
+            "disconnecting",
+        ] {
+            assert!(blocked_for(state, false), "{state} must block");
+        }
+        for state in [
+            "off",
+            "dropped",
+            "credentials_rejected",
+            "gateway_timeout",
+            "missing_secret",
+            "missing_program",
+            "offline",
+            "helper_missing",
+            "cleanup_unconfirmed",
+        ] {
+            assert!(!blocked_for(state, false), "{state} must not block");
+        }
+        assert!(blocked_for("off", true), "cleaning must block");
+        assert!(!blocked_for("off", false), "off and not cleaning");
+    }
+
+    #[test]
+    fn helper_remove_holds_one_component_exchange() {
+        use std::sync::Arc;
+        let timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_timeouts = Arc::clone(&timeouts);
+        let all_off = snapshot(
+            &format!("{},{}", vpn(PROFILE_ALPHA, "off"), vpn(PROFILE_BETA, "off")),
+            false,
+        );
+        let mut replies = vec![Ok(all_off), Ok(helper_snapshot(Some("missing"), None))].into_iter();
+        let replies = Mutex::new(&mut replies);
+        let inputs = Inputs::real();
+        let output = execute_with(
+            Action::HelperRemove,
+            &|line: &str, timeout: Duration| {
+                let _ = line;
+                seen_timeouts.lock().unwrap().push(timeout);
+                replies.lock().unwrap().next().unwrap()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(output, "missing\n");
+        assert_eq!(
+            timeouts.lock().unwrap().as_slice(),
+            [LONG_TIMEOUT, COMPONENT_TIMEOUT]
+        );
+        assert_eq!(COMPONENT_TIMEOUT, Duration::from_secs(610));
     }
 
     #[test]

@@ -234,7 +234,7 @@ fn help_lists_the_ctl_usage_line() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         stdout.contains(
-            "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | disconnect-all [--json] | reconnect <profile> | probe <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | profile remove <profile> | profile save --file <path|-> [--ovpn-file <path>] | profile set-secrets <profile> | ovpn inspect --file <path|-> [--json] | ovpn inspect-route <profile> <ipv4> [--json] | helper status [--json] | helper install | helper remove --yes (refuses while a profile is not off) | dismiss <profile> | certificates list --module <path> [--json] | log <profile> [--json] | prefs get [--json] | prefs set <key> <value> [<key> <value>...] | quit [--disconnect]"
+            "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | disconnect-all [--json] | reconnect <profile> | probe <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | profile remove <profile> | profile save --file <path|-> [--ovpn-file <path>] | profile set-secrets <profile> | ovpn inspect --file <path|-> [--json] | ovpn inspect-route <profile> <ipv4> [--json] | helper status [--json] | helper install | helper remove --yes (refuses while a profile is active, disconnecting or cleaning) | dismiss <profile> (clears the tray alert only) | certificates list --module <path> [--json] | log <profile> [--json] | prefs get [--json] | prefs set <key> <value> [<key> <value>...] | quit [--disconnect]"
         ),
         "{stdout}"
     );
