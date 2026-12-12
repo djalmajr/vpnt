@@ -396,14 +396,20 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // handling, unchanged and in the same order; an
                 // exit-authorized ctl reply reports `true` after delivery
                 // and runs the same exit steps below.
-                let ctl_exit = ctl_router.deliver(reply, |reply| {
+                let ctl_exit = ctl_router.deliver(reply, |mut reply| {
                     // The tray follows the same reply the webview receives, before
                     // it is serialized. The snapshot is kept so a dismiss can
                     // re-apply the icon before the next reply, and the closed
-                    // notices are pruned against it.
+                    // notices are pruned against it. After pruning, the
+                    // snapshot is stamped with the shared dismissal verdict
+                    // (VPT-83) so the panel reads the same dismissal as the
+                    // tray; the stamped reply is the one serialized below.
                     if let Some(snapshot) = &reply.snapshot {
                         last_snapshot = Some(snapshot.clone());
                         dismissed::prune(&mut dismissed_notices, snapshot);
+                    }
+                    if let Some(snapshot) = &mut reply.snapshot {
+                        dismissed::stamp(snapshot, &dismissed_notices);
                     }
                     show_icon(
                         &mut icons,

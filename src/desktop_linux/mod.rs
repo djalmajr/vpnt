@@ -370,13 +370,13 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // handling, unchanged and in the same order; an
                 // exit-authorized ctl reply reports `true` after delivery
                 // and runs the same exit steps below.
-                let ctl_exit = ctl_router.deliver(reply, |reply| {
+                let ctl_exit = ctl_router.deliver(reply, |mut reply| {
                     // The reply is dispatched first; only the typed exit mark,
                     // with no error, authorizes the close. The pending placement
                     // generation is invalidated before the loop exits.
                     let exit = crate::bridge::exit_authorized(&reply);
                     if let Some(tray) = &mut tray {
-                        tray.note_reply(&reply);
+                        tray.note_reply(&mut reply);
                     }
                     send_reply(&webview, &reply);
                     if exit {
@@ -790,14 +790,20 @@ impl TrayRoutes {
     /// reply carrying the snapshot replaces it and prunes the closed notices
     /// against it. A failed reply is attention whatever it carries. A reply
     /// with neither snapshot nor error (a resize echo, a hide) proves nothing
-    /// either way: the snapshot is kept and the reading stays put.
-    fn note_reply(&mut self, reply: &Reply) -> Route {
+    /// either way: the snapshot is kept and the reading stays put. A
+    /// snapshot-carrying reply is also stamped with the shared dismissal
+    /// verdict (VPT-83), strictly after `prune`, so the panel the caller
+    /// sends it to reads the same dismissal as the tray.
+    fn note_reply(&mut self, reply: &mut Reply) -> Route {
         if self.pending_metadata.remove(&reply.id) {
             return Route::Keep;
         }
         if let Some(snapshot) = &reply.snapshot {
             self.last_snapshot = Some(snapshot.clone());
             dismissed::prune(&mut self.dismissed_notices, snapshot);
+        }
+        if let Some(snapshot) = &mut reply.snapshot {
+            dismissed::stamp(snapshot, &self.dismissed_notices);
         }
         if reply.snapshot.is_some() || reply.error.is_some() {
             return Route::Publish(icon::tray_state(
@@ -830,6 +836,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
             profile,
             state: Dropped,
             failure: None,
+            notice_dismissed: false,
             has_password: true,
             has_psk: true,
             log: vec![crate::model::LogEntry {
@@ -842,13 +849,13 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
         ovpn_route_diagnostic: None,
     };
     let mut routes = TrayRoutes::default();
-    let reply = Reply {
+    let mut reply = Reply {
         id: "r1".to_owned(),
         snapshot: Some(snapshot),
         ..Reply::default()
     };
     assert_eq!(
-        routes.note_reply(&reply),
+        routes.note_reply(&mut reply),
         Route::Publish(icon::TrayState::Warning)
     );
     let request = Request {
@@ -973,7 +980,7 @@ impl Tray {
         }
     }
 
-    fn note_reply(&mut self, reply: &Reply) {
+    fn note_reply(&mut self, reply: &mut Reply) {
         if let Route::Publish(state) = self.routes.note_reply(reply) {
             self.publish(state);
         }

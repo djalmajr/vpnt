@@ -306,10 +306,14 @@ O estado do interruptor vem do snapshot autoritativo, sem atualização otimista
 ### Avisos fecháveis
 
 Os avisos de `dropped`, `credentials_rejected`, `gateway_timeout` e
-`missing_program`, e o erro de comando no topo, têm botão X. Após fechar, o
-card lê como desligado (`state.off`, ponto `muted`) e deixa de contar como
-alerta no ícone da bandeja, até o estado ou o log mudar; o histórico real fica
-em Opções → Ver log. Avisos de
+`missing_program`, e o erro de comando no topo, têm botão X. O fechamento
+é um só, guardado no host: fechar o aviso no card e `vpnt ctl dismiss
+<perfil>` têm o mesmo efeito no card e no ícone da bandeja, com o painel
+aberto ou fechado. Após fechar, o card lê como desligado (`state.off`,
+ponto `muted`) e deixa de contar como alerta no ícone da bandeja, até o
+estado ou o log mudar, quando os dois voltam a mostrar o aviso; o
+histórico real fica em Opções → Ver log. O fechamento vive só enquanto
+o aplicativo de bandeja executa. Avisos de
 `cleanup_unconfirmed`, `unresponsive`, helper, componente e diálogos
 permanecem visíveis.
 
@@ -321,10 +325,14 @@ pretende túnel real), um cadeado fechado (exatamente um túnel verificado), o p
 empilhado (dois ou mais — perfis da mesma família contam um por perfil) e o triângulo
 (de alerta). Só `connected` conta como túnel; falha real, condição sem resposta ou de
 limpeza, helper não instalado e operação de componente em curso têm precedência sobre
-qualquer túnel; um reply que falha não prova túnel. O card fecha aviso elegível com a
-identidade do card (estado, comprimento do log, carimbo da última entrada): o perfil
-lê como desligado e as demais leituras voltam na hora; log, estado ou perfil novo
-reapresentam o alerta. As quatro máscaras são monocromáticas em branco com alpha,
+qualquer túnel; um reply que falha não prova túnel. O fechamento do aviso
+elegível — pelo card ou por `vpnt ctl dismiss <perfil>`, com a identidade
+do aviso (estado, comprimento do log, carimbo da última entrada) — é
+guardado no host e vale para o card e para esta leitura, com o painel
+aberto ou fechado: o perfil lê como desligado no card e as demais
+leituras voltam na hora; log, estado ou perfil novo reapresentam o
+alerta, e o fechamento vive só enquanto o aplicativo executa. As quatro
+máscaras são monocromáticas em branco com alpha,
 32×32, sem token novo de cor ou tamanho, e cada SVG empacotado coincide pixel a pixel
 com a máscara que o código desenha.
 

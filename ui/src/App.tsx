@@ -192,12 +192,13 @@ export function App() {
                       key={vpn.profile.id}
                       vpn={vpn}
                       dismissed={
+                        vpn.noticeDismissed === true ||
                         dismissedNotices[vpn.profile.id]?.identity ===
-                        JSON.stringify([
-                          vpn.state,
-                          vpn.log.at(-1)?.timestamp ?? null,
-                          vpn.log.length,
-                        ])
+                          JSON.stringify([
+                            vpn.state,
+                            vpn.log.at(-1)?.timestamp ?? null,
+                            vpn.log.length,
+                          ])
                       }
                       dismiss={() => {
                         setDismissedNotices((previous) => ({

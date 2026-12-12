@@ -115,6 +115,7 @@ impl App {
                     state: connection.session.state(),
                     // The demo schedule simulates states; it carries no helper note.
                     failure: None,
+                    notice_dismissed: false,
                     has_password: connection.has_password,
                     has_psk: connection.has_psk,
                     log: connection.log.clone(),

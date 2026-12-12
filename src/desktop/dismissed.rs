@@ -76,6 +76,17 @@ pub(crate) fn closed(entries: &HashMap<String, Dismissed>, view: &VpnView) -> bo
         .is_some_and(|entry| entry.matches(view))
 }
 
+/// Writes the host's dismissal verdict into every view of `snapshot`:
+/// `notice_dismissed` becomes `closed(entries, view)` unconditionally, so a
+/// value arriving true from elsewhere is overwritten and a stale entry never
+/// stamps true. Call strictly after `prune` against the same snapshot.
+pub(crate) fn stamp(snapshot: &mut Snapshot, entries: &HashMap<String, Dismissed>) {
+    for view in &mut snapshot.vpns {
+        let dismissed = closed(entries, view);
+        view.notice_dismissed = dismissed;
+    }
+}
+
 /// Drops every entry whose identity no longer matches its profile (or whose
 /// profile has vanished).
 pub(crate) fn prune(entries: &mut HashMap<String, Dismissed>, snapshot: &Snapshot) {
@@ -122,6 +133,7 @@ mod tests {
             profile: profile(id),
             state,
             failure: None,
+            notice_dismissed: false,
             has_password: true,
             has_psk: true,
             log: log

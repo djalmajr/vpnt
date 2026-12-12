@@ -852,6 +852,7 @@ fn tray_view(
         profile: tray_profile(id, kind),
         state,
         failure: None,
+        notice_dismissed: false,
         has_password: true,
         has_psk: true,
         log: log
@@ -1062,7 +1063,7 @@ fn a_closed_notice_restores_the_other_tunnels_at_once_and_a_fresh_log_returns_th
         tray_view("b", Ssl, Dropped, &[7]),
     ]);
     assert_eq!(
-        routes.note_reply(&snapshot_reply("r1", snap.clone())),
+        routes.note_reply(&mut snapshot_reply("r1", snap.clone())),
         Route::Publish(icon::TrayState::Warning)
     );
     // Closing b's notice reads it as off: a's tunnel shows immediately,
@@ -1084,7 +1085,7 @@ fn a_closed_notice_restores_the_other_tunnels_at_once_and_a_fresh_log_returns_th
         tray_view("b", Ssl, Dropped, &[7, 8]),
     ]);
     assert_eq!(
-        routes.note_reply(&snapshot_reply("r2", grew)),
+        routes.note_reply(&mut snapshot_reply("r2", grew)),
         Route::Publish(icon::TrayState::Warning)
     );
     // Closing the fresh notice restores the reading again.
@@ -1101,7 +1102,7 @@ fn dismissal_identity_is_the_notice_that_was_closed() {
     let base = || tray_snapshot(vec![tray_view("b", Ssl, Dropped, &[7])]);
     // A close naming a different log length does not mask this notice.
     let mut routes = TrayRoutes::default();
-    routes.note_reply(&snapshot_reply("r1", base()));
+    routes.note_reply(&mut snapshot_reply("r1", base()));
     assert_eq!(
         routes.note_request(&tray_request("d1", dismiss("b", Dropped, 0, Some(7)))),
         Route::Publish(icon::TrayState::Warning)
@@ -1109,7 +1110,7 @@ fn dismissal_identity_is_the_notice_that_was_closed() {
     // A close naming another state does not mask it either, even in the same
     // second.
     let mut routes = TrayRoutes::default();
-    routes.note_reply(&snapshot_reply("r1", base()));
+    routes.note_reply(&mut snapshot_reply("r1", base()));
     assert_eq!(
         routes.note_request(&tray_request(
             "d1",
@@ -1119,7 +1120,7 @@ fn dismissal_identity_is_the_notice_that_was_closed() {
     );
     // A state the card may not close is refused by the shared contract.
     let mut routes = TrayRoutes::default();
-    routes.note_reply(&snapshot_reply("r1", base()));
+    routes.note_reply(&mut snapshot_reply("r1", base()));
     assert_eq!(
         routes.note_request(&tray_request(
             "d1",
@@ -1138,12 +1139,86 @@ fn dismissal_identity_is_the_notice_that_was_closed() {
         tray_view("b", Ssl, Dropped, &[7]),
         tray_view("c", Ssl, Dropped, &[9]),
     ]);
-    routes.note_reply(&snapshot_reply("r1", two));
+    routes.note_reply(&mut snapshot_reply("r1", two));
     routes.note_request(&tray_request("d1", dismiss("b", Dropped, 1, Some(7))));
     assert_eq!(
         routes.note_request(&tray_request("d2", dismiss("c", Dropped, 1, Some(9)))),
         Route::Publish(icon::TrayState::Open)
     );
+}
+
+#[test]
+fn reply_stamps_the_shared_dismissal_after_prune() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Dropped;
+    let notice = |reply: &Reply| {
+        serde_json::to_value(reply).unwrap()["snapshot"]["vpns"][0]
+            .get("noticeDismissed")
+            .cloned()
+    };
+    let mut routes = TrayRoutes::default();
+    // Hostile incoming verdict: a snapshot arriving with the field already
+    // true and no matching host entry must be overwritten to false, and
+    // the key is absent from the JSON.
+    let mut hostile = tray_view("b", Ssl, Dropped, &[7]);
+    hostile.notice_dismissed = true;
+    let mut reply = snapshot_reply("r1", tray_snapshot(vec![hostile]));
+    routes.note_reply(&mut reply);
+    assert!(!reply.snapshot.as_ref().unwrap().vpns[0].notice_dismissed);
+    assert_eq!(notice(&reply), None);
+    // A matching host dismissal (recorded the way a ctl dismiss records
+    // it) stamps true on the next reply.
+    routes.note_request(&tray_request("d1", dismiss("b", Dropped, 1, Some(7))));
+    let mut reply = snapshot_reply(
+        "r2",
+        tray_snapshot(vec![tray_view("b", Ssl, Dropped, &[7])]),
+    );
+    routes.note_reply(&mut reply);
+    assert!(reply.snapshot.as_ref().unwrap().vpns[0].notice_dismissed);
+    assert_eq!(notice(&reply), Some(serde_json::json!(true)));
+    // Dropping `log_len` from the comparison would stamp this view: same
+    // state and last timestamp, one more log entry.
+    let mut reply = snapshot_reply(
+        "r3",
+        tray_snapshot(vec![tray_view("b", Ssl, Dropped, &[7, 7])]),
+    );
+    routes.note_reply(&mut reply);
+    assert!(!reply.snapshot.as_ref().unwrap().vpns[0].notice_dismissed);
+    assert_eq!(notice(&reply), None);
+    // Dropping `last_timestamp` would stamp this one: same state and log
+    // length, a newer last entry.
+    routes.note_request(&tray_request("d2", dismiss("b", Dropped, 1, Some(7))));
+    let mut reply = snapshot_reply(
+        "r4",
+        tray_snapshot(vec![tray_view("b", Ssl, Dropped, &[8])]),
+    );
+    routes.note_reply(&mut reply);
+    assert!(!reply.snapshot.as_ref().unwrap().vpns[0].notice_dismissed);
+    // A new log entry after the close: prune drops the entry and the
+    // stamped reply omits the key (E2).
+    routes.note_request(&tray_request("d3", dismiss("b", Dropped, 1, Some(7))));
+    let mut reply = snapshot_reply(
+        "r5",
+        tray_snapshot(vec![tray_view("b", Ssl, Dropped, &[7, 8])]),
+    );
+    routes.note_reply(&mut reply);
+    assert!(!reply.snapshot.as_ref().unwrap().vpns[0].notice_dismissed);
+    assert!(routes.dismissed_notices.is_empty());
+    // Boundary: an empty log dismisses with log_len 0 and no timestamp.
+    routes.note_request(&tray_request("d4", dismiss("c", Dropped, 0, None)));
+    let mut reply = snapshot_reply("r6", tray_snapshot(vec![tray_view("c", Ssl, Dropped, &[])]));
+    routes.note_reply(&mut reply);
+    assert!(reply.snapshot.as_ref().unwrap().vpns[0].notice_dismissed);
+    // Boundary: a snapshot with zero profiles stamps nothing and prunes
+    // the vanished profile's entry.
+    routes.note_request(&tray_request("d5", dismiss("b", Dropped, 1, Some(7))));
+    let mut reply = snapshot_reply("r7", tray_snapshot(vec![]));
+    routes.note_reply(&mut reply);
+    assert!(reply.snapshot.as_ref().unwrap().vpns.is_empty());
+    assert!(!routes.dismissed_notices.contains_key("b"));
+    // Boundary: a snapshot-free reply has nothing to stamp.
+    let mut reply = empty_reply("r8");
+    assert_eq!(routes.note_reply(&mut reply), Route::Keep);
 }
 
 #[test]
@@ -1153,7 +1228,7 @@ fn metadata_answers_and_snapshot_free_replies_never_move_the_tray() {
     let mut routes = TrayRoutes::default();
     let one = tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]);
     assert_eq!(
-        routes.note_reply(&snapshot_reply("r1", one)),
+        routes.note_reply(&mut snapshot_reply("r1", one)),
         Route::Publish(icon::TrayState::Single)
     );
     // Certificate and OpenVPN answers are metadata: their errors are not VPN
@@ -1165,7 +1240,7 @@ fn metadata_answers_and_snapshot_free_replies_never_move_the_tray() {
         },
     ));
     assert_eq!(
-        routes.note_reply(&error_reply("m1", "token_unavailable")),
+        routes.note_reply(&mut error_reply("m1", "token_unavailable")),
         Route::Keep
     );
     routes.note_request(&tray_request(
@@ -1177,10 +1252,10 @@ fn metadata_answers_and_snapshot_free_replies_never_move_the_tray() {
     let mut meta = error_reply("m2", "invalid_ovpn");
     // Even a metadata answer that echoes something back keeps the reading.
     meta.detail = Some("fixture".into());
-    assert_eq!(routes.note_reply(&meta), Route::Keep);
+    assert_eq!(routes.note_reply(&mut meta), Route::Keep);
     // A reply with neither snapshot nor error (a resize echo, a hide) keeps
     // the snapshot and the reading.
-    assert_eq!(routes.note_reply(&empty_reply("r2")), Route::Keep);
+    assert_eq!(routes.note_reply(&mut empty_reply("r2")), Route::Keep);
     // The stored snapshot survived all of it: a close still reads from it.
     assert_eq!(
         routes.note_request(&tray_request(

@@ -258,6 +258,53 @@ test("en-US: dismissing a typed notice hides it and the card reads off", async (
   });
 });
 
+test("en-US: a host dismissal hides the notice with no dismiss command and a new log entry brings it back", async () => {
+  await mount("en-US", [
+    {
+      ...dropped,
+      log: [{ state: "dropped", timestamp: 1 }],
+      noticeDismissed: true,
+    },
+  ]);
+  // The host already dismissed this notice (e.g. via `vpnt ctl dismiss`):
+  // the card shows no notice, reads off, and the panel sent no dismiss.
+  expect(document.querySelector(".vpn-card .notice")).toBeNull();
+  expect(document.querySelector(".vpn-card .notice-dismiss")).toBeNull();
+  const line = document.querySelector(".vpn-card .card-state");
+  expect(line?.textContent).toContain("Disconnected");
+  expect(line?.textContent).not.toContain("Connection dropped");
+  expect(
+    document.querySelector(".vpn-card .card-state .dot")?.parentElement
+      ?.className,
+  ).toBe("muted");
+  const switchButton =
+    document.querySelector<HTMLButtonElement>(".vpn-card .switch");
+  expect(switchButton?.getAttribute("aria-label")).toBe(
+    `${dropped.profile.name}: Disconnected`,
+  );
+  expect(
+    commands.find((command) => command.type === "dismiss"),
+  ).toBeUndefined();
+  // A later poll with a new log entry and no host dismissal brings it back.
+  currentSnapshot = snapshotWith([
+    {
+      ...dropped,
+      log: [
+        { state: "dropped", timestamp: 1 },
+        { state: "dropped", timestamp: 2 },
+      ],
+    },
+  ]);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  });
+  expect(noticeText()).toContain(genericEn);
+  expect(document.querySelector(".vpn-card .notice-dismiss")).not.toBeNull();
+  expect(
+    commands.find((command) => command.type === "dismiss"),
+  ).toBeUndefined();
+});
+
 test("en-US: the dismissed typed notice reappears when the failure identity changes", async () => {
   await mount("en-US", [
     { ...dropped, log: [{ state: "dropped", timestamp: 1 }] },
