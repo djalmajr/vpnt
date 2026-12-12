@@ -48,6 +48,19 @@ const KEYS: [&str; 19] = [
 pub(super) struct Theme {
     mode: String,
     vars: BTreeMap<String, String>,
+    /// The launcher's menu text color, for the tinted launcher icon only.
+    /// It is not a panel CSS var, so it never reaches the webview script.
+    #[serde(skip)]
+    launcher_icon_color: Option<String>,
+}
+
+impl Theme {
+    /// `[menu] text` of the merged shell theme, resolved like `[popups]`,
+    /// falling back to `colors.toml` `foreground`; `None` when neither
+    /// resolves to a color.
+    pub(super) fn launcher_icon_color(&self) -> Option<&str> {
+        self.launcher_icon_color.as_deref()
+    }
 }
 
 pub(super) fn detect(env_path: Option<&Path>, default: &Path) -> bool {
@@ -238,6 +251,17 @@ pub(super) fn resolve(colors: &toml::Value, shell: &toml::Value, radius: u32) ->
         .unwrap_or(2.0);
     vars.insert("--omarchy-border-width".into(), format!("{width}px"));
     vars.insert("--omarchy-radius".into(), format!("{radius}px"));
+    let launcher_icon_color = shell
+        .get("menu")
+        .and_then(|menu| menu.get("text"))
+        .and_then(toml::Value::as_str)
+        .and_then(|value| resolved_color(shell, value))
+        .or_else(|| {
+            colors
+                .get("foreground")
+                .and_then(toml::Value::as_str)
+                .and_then(color)
+        });
     Theme {
         mode: if colors.get("mode").and_then(toml::Value::as_str) == Some("light") {
             "light"
@@ -246,6 +270,7 @@ pub(super) fn resolve(colors: &toml::Value, shell: &toml::Value, radius: u32) ->
         }
         .into(),
         vars,
+        launcher_icon_color,
     }
 }
 pub(super) fn script(theme: &Theme) -> String {

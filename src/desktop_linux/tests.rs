@@ -611,6 +611,35 @@ fn tray_art_takes_the_installed_path_only_under_omarchy() {
 }
 
 #[test]
+fn scalable_app_icon_is_the_colored_art_and_symbolic_stays_monochrome() {
+    let pkgbuild = include_str!("../../packaging/arch/PKGBUILD");
+    // Every desktop: the colored app icon, never the currentColor art.
+    assert!(pkgbuild.contains(
+        "packaging/linux/vpnt-app.svg \"$pkgdir/usr/share/icons/hicolor/scalable/apps/vpnt.svg\""
+    ));
+    assert!(!pkgbuild.contains(
+        "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/scalable/apps/vpnt.svg\""
+    ));
+    // The symbolic installs keep coming from the monochrome art byte for byte.
+    assert!(pkgbuild.contains(
+        "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg\""
+    ));
+    assert!(pkgbuild.contains(
+        "packaging/linux/vpnt.svg \"$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic\""
+    ));
+    // build.sh refuses to package from a HEAD without the colored art.
+    let build = include_str!("../../packaging/arch/build.sh");
+    assert!(build.contains("packaging/linux/vpnt-app.svg"));
+    // Both desktop entries keep pointing at the themed name.
+    for desktop in [
+        include_str!("../../packaging/linux/vpnt.desktop"),
+        include_str!("../../packaging/linux/dev.djalmajr.vpnt.panel.desktop"),
+    ] {
+        assert!(desktop.contains("Icon=vpnt"), "{desktop}");
+    }
+}
+
+#[test]
 fn symbolic_name_is_the_packaged_file_and_the_published_icon_name() {
     let pkgbuild = include_str!("../../packaging/arch/PKGBUILD");
     // The art the launcher already ships, installed as the themed symbolic
