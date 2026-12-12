@@ -34,16 +34,18 @@ bandeja do Omarchy: o mesmo ícone do produto e a aparência determinada pelo te
 O mecanismo é o do próprio shell, sem paleta nem arte especial do Omarchy.
 
 - O recurso de cada leitura é a arte do vpnt daquela leitura: `vpnt.svg` (cadeado
-  aberto), `vpnt-one.svg` (um túnel), `vpnt-stack.svg` (dois ou mais) e
-  `vpnt-warn.svg` (alerta), todas em `packaging/linux`. Rasterizadas em 32×32, suas
+  aberto), `vpnt-one.svg` (um ou mais túneis verificados, sem contagem nem
+  família) e `vpnt-warn.svg` (alerta), todas em `packaging/linux`. Por decisão do
+  Djalma em 2026-12-12 (VPT-81), o macOS usa os mesmos três SVGs como imagens
+  template na barra de menus: a mesma arte nos dois sistemas. Rasterizadas em 32×32, suas
   máscaras alpha coincidem pixel a pixel com as máscaras de 1.024 pixels que
   `icon::TrayState::rgba` desenha (o cadeado aberto são os mesmos 347 opacos de
   sempre, sem semi-transparência), então o desenho preservado é o mesmo nos dois
   caminhos, por leitura.
 - O PKGBUILD instala cada arte duas vezes em `usr/share/icons/hicolor/symbolic/apps`:
   como `<nome>.svg`, o recurso temático de sempre, e como `<nome>`, o mesmo arquivo
-  sem extensão (`vpnt-symbolic`, `vpnt-one-symbolic`, `vpnt-stack-symbolic`,
-  `vpnt-warn-symbolic`). Hicolor é o tema de reserva de toda busca por nome,
+  sem extensão (`vpnt-symbolic`, `vpnt-one-symbolic`, `vpnt-warn-symbolic`).
+  Hicolor é o tema de reserva de toda busca por nome,
   inclusive a do provedor de imagens da barra.
 - Quando `omarchy::detect` reconhece o Omarchy, o tray procura, **para a leitura
   atual**, o arquivo sem extensão nos diretórios do caminho de ícones
@@ -105,8 +107,10 @@ idêntica pixel a pixel aos 347 de 1.024 pixels da arte. O controle anterior à
 checagem de conteúdo reproduziu o quadrado com um aviso de carga para o caminho
 do alias. O aviso da barra real identificava o nome temático.
 
-Aceite das quatro leituras (host Omarchy do Djalma, 2026-12-01, no candidato
-desta fatia): as quatro transições e a dispensa com reapresentação rodaram no
+Aceite das quatro leituras então vigentes (host Omarchy do Djalma, 2026-12-01,
+no candidato desta fatia; desde a decisão de 2026-12-12, VPT-81, as leituras são
+três — aberto, fechado para um ou mais túneis e alerta — com os mesmos três SVGs
+no Linux e no macOS): as quatro transições e a dispensa com reapresentação rodaram no
 pipeline GTK/Tray real com D-Bus privado e snapshots sintéticos — zero, um, dois
 perfis da mesma família, alerta, alias inválido → pixmap e volta ao simbólico,
 painel oculto incluído; o pixmap ARGB publicado no D-Bus coincidiu nos 1.024

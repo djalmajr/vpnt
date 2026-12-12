@@ -1,6 +1,6 @@
 //! Focused tests for the menu-bar selector. They consume the same
 //! [`super::icon_for`] the UI adapter calls, so no selection rule is duplicated
-//! here. The AppKit test resolves the symbols creation preloads; it creates no
+//! here. The AppKit test loads the SVGs creation preloads; it creates no
 //! status item, launches no app and captures no screen.
 
 use super::dismissed::{Dismissed, is_dismissible};
@@ -110,7 +110,7 @@ fn every_connection_state_has_one_expected_icon() {
         (ConnectionState::Off, Icon::Open),
         (ConnectionState::Connecting, Icon::Open),
         (ConnectionState::Verifying, Icon::Open),
-        (ConnectionState::Connected, Icon::Ipsec),
+        (ConnectionState::Connected, Icon::Connected),
         (ConnectionState::Unresponsive, Icon::Warning),
         (ConnectionState::Reconnecting, Icon::Open),
         (ConnectionState::Disconnecting, Icon::Open),
@@ -133,44 +133,56 @@ fn every_connection_state_has_one_expected_icon() {
 }
 
 #[test]
-fn each_kind_alone_keeps_its_own_symbol() {
+fn each_kind_alone_is_the_closed_lock() {
     let ipsec = ready(vec![view("a", IPSEC, ConnectionState::Connected)]);
-    assert_eq!(icon_without_dismissals(Some(&ipsec), false), Icon::Ipsec);
+    assert_eq!(
+        icon_without_dismissals(Some(&ipsec), false),
+        Icon::Connected
+    );
     let ssl = ready(vec![view("b", SSL, ConnectionState::Connected)]);
-    assert_eq!(icon_without_dismissals(Some(&ssl), false), Icon::Ssl);
+    assert_eq!(icon_without_dismissals(Some(&ssl), false), Icon::Connected);
 }
 
 #[test]
-fn several_profiles_of_one_kind_keep_that_kind_symbol() {
+fn several_profiles_of_one_kind_are_the_closed_lock() {
     let ipsec = ready(vec![
         view("a", IPSEC, ConnectionState::Connected),
         view("b", IPSEC, ConnectionState::Connected),
     ]);
-    assert_eq!(icon_without_dismissals(Some(&ipsec), false), Icon::Ipsec);
+    assert_eq!(
+        icon_without_dismissals(Some(&ipsec), false),
+        Icon::Connected
+    );
     let ssl = ready(vec![
         view("a", SSL, ConnectionState::Connected),
         view("b", SSL, ConnectionState::Connected),
     ]);
-    assert_eq!(icon_without_dismissals(Some(&ssl), false), Icon::Ssl);
+    assert_eq!(icon_without_dismissals(Some(&ssl), false), Icon::Connected);
 }
 
 #[test]
 fn a_connected_openvpn_is_a_verified_tls_tunnel() {
     use ConnectionState::{Connected, Off};
     let alone = ready(vec![view("ovpn", VpnKind::Ovpn, Connected)]);
-    assert_eq!(icon_without_dismissals(Some(&alone), false), Icon::Ssl);
+    assert_eq!(
+        icon_without_dismissals(Some(&alone), false),
+        Icon::Connected
+    );
     let with_ssl = ready(vec![
         view("ovpn", VpnKind::Ovpn, Connected),
         view("ssl", VpnKind::Ssl, Connected),
     ]);
-    assert_eq!(icon_without_dismissals(Some(&with_ssl), false), Icon::Ssl);
+    assert_eq!(
+        icon_without_dismissals(Some(&with_ssl), false),
+        Icon::Connected
+    );
     let with_ipsec = ready(vec![
         view("ovpn", VpnKind::Ovpn, Connected),
         view("ipsec", VpnKind::Ipsec, Connected),
     ]);
     assert_eq!(
         icon_without_dismissals(Some(&with_ipsec), false),
-        Icon::Both
+        Icon::Connected
     );
     let off = ready(vec![view("ovpn", VpnKind::Ovpn, Off)]);
     assert_eq!(icon_without_dismissals(Some(&off), false), Icon::Open);
@@ -190,12 +202,15 @@ fn all_profiles_off_is_the_open_lock() {
 }
 
 #[test]
-fn both_kinds_connected_use_the_stack() {
+fn both_kinds_connected_are_the_closed_lock() {
     let snapshot = ready(vec![
         view("a", IPSEC, ConnectionState::Connected),
         view("b", SSL, ConnectionState::Connected),
     ]);
-    assert_eq!(icon_without_dismissals(Some(&snapshot), false), Icon::Both);
+    assert_eq!(
+        icon_without_dismissals(Some(&snapshot), false),
+        Icon::Connected
+    );
 }
 
 #[test]
@@ -214,15 +229,15 @@ fn attention_outranks_a_connected_profile() {
         icon_without_dismissals(Some(&connected_first), false),
         Icon::Warning
     );
-    // Work in progress on another profile is not attention: the verified kind
-    // keeps its lock and the one still connecting adds nothing.
+    // Work in progress on another profile is not attention: the verified
+    // tunnel keeps its closed lock and the one still connecting adds nothing.
     let in_progress = ready(vec![
         view("a", SSL, ConnectionState::Connected),
         view("b", IPSEC, ConnectionState::Connecting),
     ]);
     assert_eq!(
         icon_without_dismissals(Some(&in_progress), false),
-        Icon::Ssl
+        Icon::Connected
     );
 }
 
@@ -243,7 +258,7 @@ fn only_the_installed_helper_marker_closes_the_lock() {
     let installed = ready(vec![view("a", IPSEC, ConnectionState::Connected)]);
     assert_eq!(
         icon_without_dismissals(Some(&installed), false),
-        Icon::Ipsec
+        Icon::Connected
     );
 }
 
@@ -289,31 +304,39 @@ fn a_demonstration_always_shows_the_open_lock() {
 }
 
 #[test]
-fn fitting_keeps_the_symbol_aspect_ratio() {
+fn fitting_keeps_the_icon_aspect_ratio() {
     let square = super::fitted(NSSize::new(20.0, 20.0));
     assert_eq!((square.width, square.height), (18.0, 18.0));
-    // A wider symbol keeps its ratio instead of being squashed to 18 x 18.
+    // A wider icon keeps its ratio instead of being squashed to 18 x 18.
     let wide = super::fitted(NSSize::new(30.0, 20.0));
     assert!((wide.width - 27.0).abs() < 0.001);
     assert!((wide.height - 18.0).abs() < 0.001);
     assert!((wide.width / wide.height - 1.5).abs() < 0.001);
-    // A symbol that reports no height is never divided by zero.
+    // An icon that reports no height is never divided by zero.
     let empty = super::fitted(NSSize::new(0.0, 0.0));
     assert_eq!((empty.width, empty.height), (0.0, 0.0));
 }
 
 #[test]
-fn every_icon_names_a_distinct_symbol() {
-    let mut names: Vec<&str> = Icon::ALL.iter().map(|icon| icon.symbol()).collect();
-    assert_eq!(names.len(), 5);
-    names.sort_unstable();
-    names.dedup();
-    assert_eq!(names.len(), 5, "two icons share one symbol");
-    assert_eq!(Icon::Open.symbol(), "lock.open");
-    assert_eq!(Icon::Ipsec.symbol(), "lock.shield.fill");
-    assert_eq!(Icon::Ssl.symbol(), "lock.fill");
-    assert_eq!(Icon::Both.symbol(), "lock.square.stack.fill");
-    assert_eq!(Icon::Warning.symbol(), "exclamationmark.triangle.fill");
+fn every_icon_carries_its_own_packaged_svg() {
+    // The three readings embed the same three files the Linux side ships.
+    assert_eq!(
+        Icon::Open.svg(),
+        include_bytes!("../../../packaging/linux/vpnt.svg")
+    );
+    assert_eq!(
+        Icon::Connected.svg(),
+        include_bytes!("../../../packaging/linux/vpnt-one.svg")
+    );
+    assert_eq!(
+        Icon::Warning.svg(),
+        include_bytes!("../../../packaging/linux/vpnt-warn.svg")
+    );
+    let mut art: Vec<&[u8]> = Icon::ALL.iter().map(|icon| icon.svg()).collect();
+    assert_eq!(art.len(), 3);
+    art.sort_unstable();
+    art.dedup();
+    assert_eq!(art.len(), 3, "two icons share one SVG");
 }
 
 fn dismissed_entry(state: ConnectionState, log_len: u32, last_timestamp: Option<u64>) -> Dismissed {
@@ -373,7 +396,7 @@ fn a_dismissed_profile_does_not_count_as_a_tunnel() {
         "b".to_owned(),
         dismissed_entry(ConnectionState::Dropped, 0, None),
     );
-    assert_eq!(icon_for(Some(&snapshot), false, &entries), Icon::Ipsec);
+    assert_eq!(icon_for(Some(&snapshot), false, &entries), Icon::Connected);
 }
 
 #[test]
@@ -398,29 +421,23 @@ fn only_dismissible_states_are_closed_by_a_notice() {
     }
 }
 
-/// Resolves every symbol the selector can produce through the production
-/// [`super::load`], i.e. the real AppKit lookup and the real menu-bar fitting.
-/// It creates no status item, no window and no screen capture; only an immutable
-/// symbol image is read from the system catalog.
+/// Resolves every reading the selector can produce through the production
+/// [`super::load`], i.e. the real AppKit image-from-data load and the real
+/// menu-bar fitting. It creates no status item, no window and no screen
+/// capture; only an immutable image is built from the bundled SVG bytes.
 #[test]
-fn every_symbol_resolves_through_appkit() {
+fn every_reading_resolves_through_appkit() {
     for icon in Icon::ALL {
-        let image = super::load(icon).expect("every selector symbol must resolve");
+        let image = super::load(icon).expect("every selector reading must resolve");
         let size = image.size();
         assert!(
             size.height > 0.0 && size.width > 0.0,
-            "{} has an empty size",
-            icon.symbol()
+            "{icon:?} has an empty size"
         );
         assert!(
             (size.height - super::SYMBOL_HEIGHT).abs() < 0.001,
-            "{} is not fitted to the menu bar",
-            icon.symbol()
+            "{icon:?} is not fitted to the menu bar"
         );
-        assert!(
-            image.isTemplate(),
-            "{} must use template ink",
-            icon.symbol()
-        );
+        assert!(image.isTemplate(), "{icon:?} must use template ink");
     }
 }

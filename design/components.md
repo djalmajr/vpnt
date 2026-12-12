@@ -174,12 +174,14 @@ o idioma já validado do host. Sem novos tokens nem alteração visual da UI.
 
 ### Ícone da barra de menus
 
-Usar SF Symbols nativos como imagens de template, acompanhando a aparência da
-barra: `lock.shield.fill` para IPsec conectado, `lock.fill` para um túnel TLS
-conectado (Fortinet SSL ou OpenVPN), `lock.square.stack.fill` para IPsec junto
-com um túnel TLS e `lock.open` quando nenhum está conectado.
-`exclamationmark.triangle.fill` indica erro, túnel sem resposta ou componente
-não verificado. Por correção do Djalma em 2026-11-14, estados em andamento
+Usar os mesmos três SVGs empacotados do Linux (`packaging/linux/vpnt.svg`,
+`vpnt-one.svg` e `vpnt-warn.svg`) como imagens de template, acompanhando a
+aparência da barra: cadeado aberto quando nenhum túnel está verificado,
+cadeado fechado para um ou mais túneis verificados de qualquer família
+(IPsec, Fortinet SSL ou OpenVPN, sem contagem) e o triângulo de alerta para
+erro, túnel sem resposta ou componente não verificado. Por decisão do Djalma
+em 2026-12-12 (VPT-81), Linux e macOS compartilham as três leituras e a mesma
+arte; não se usam mais SF Symbols nesta leitura. Por correção do Djalma em 2026-11-14, estados em andamento
 (conectando, verificando, reconectando, desconectando) não são alerta: leem como
 desligado e não fecham o cadeado.
 Somente o snapshot autoritativo do helper instalado pode fechar o cadeado;

@@ -82,9 +82,10 @@ package() {
     # Use the extensionless path as IconName in Omarchy. Quickshell opens the
     # art directly, and the path ends in "-symbolic" so the bar can tint it.
     install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic"
-    # One symbolic resource per tray reading (open lock, one tunnel, stacked
-    # pair, warning): the tray publishes the one that matches the snapshot.
-    for art in "vpnt-one:vpnt-one-symbolic" "vpnt-stack:vpnt-stack-symbolic" "vpnt-warn:vpnt-warn-symbolic"; do
+    # One symbolic resource per tray reading (open lock, closed lock for one
+    # or more tunnels, warning): the tray publishes the one that matches the
+    # snapshot.
+    for art in "vpnt-one:vpnt-one-symbolic" "vpnt-warn:vpnt-warn-symbolic"; do
         install -Dm644 "packaging/linux/${art%%:*}.svg" "$pkgdir/usr/share/icons/hicolor/symbolic/apps/${art##*:}.svg"
         install -Dm644 "packaging/linux/${art%%:*}.svg" "$pkgdir/usr/share/icons/hicolor/symbolic/apps/${art##*:}"
     done

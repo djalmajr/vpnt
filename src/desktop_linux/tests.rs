@@ -584,8 +584,8 @@ fn every_reading_is_a_white_rgba_mask_with_transparent_corners() {
         assert!(state.icon().is_ok());
     }
     assert!(icon::open_lock().is_ok());
-    // The four readings are four distinct shapes: a count change or a new
-    // warning always moves the picture.
+    // The three readings are three distinct shapes: a tunnel appearing or
+    // attention arising always moves the picture.
     for (i, a) in icon::TrayState::ALL.iter().enumerate() {
         for b in icon::TrayState::ALL[i + 1..].iter() {
             assert_ne!(a.rgba(), b.rgba(), "{a:?} and {b:?} read apart");
@@ -631,8 +631,7 @@ fn symbolic_name_is_the_packaged_file_and_the_published_icon_name() {
         // other readings install through the per-reading loop.
         let base = match state {
             icon::TrayState::Open => "vpnt",
-            icon::TrayState::Single => "vpnt-one",
-            icon::TrayState::Stack => "vpnt-stack",
+            icon::TrayState::Connected => "vpnt-one",
             icon::TrayState::Warning => "vpnt-warn",
         };
         if state != icon::TrayState::Open {
@@ -650,7 +649,7 @@ fn symbolic_name_is_the_packaged_file_and_the_published_icon_name() {
     }
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), 4, "one symbolic resource per reading");
+    assert_eq!(names.len(), 3, "one symbolic resource per reading");
     // The open lock is the launcher file itself, kept from the first release.
     assert!(names.contains(&"vpnt-symbolic"));
     let path = "/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic";
@@ -937,7 +936,7 @@ fn dismiss(
 }
 
 #[test]
-fn the_reading_counts_verified_tunnels_per_profile() {
+fn any_number_of_verified_tunnels_reads_connected() {
     use crate::model::VpnKind::{Ipsec, Ssl};
     use crate::session::ConnectionState::Connected;
     let none = HashMap::new();
@@ -945,17 +944,17 @@ fn the_reading_counts_verified_tunnels_per_profile() {
     let single = tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]);
     assert_eq!(
         icon::tray_state(Some(&single), false, &none),
-        icon::TrayState::Single
+        icon::TrayState::Connected
     );
-    // Two profiles of the same family count as two tunnels: the count is per
-    // profile, never per kind.
+    // Two profiles of the same family read the same closed lock: no count
+    // and no kind reaches the tray reading.
     let pair = tray_snapshot(vec![
         tray_view("a", Ssl, Connected, &[1]),
         tray_view("b", Ssl, Connected, &[2]),
     ]);
     assert_eq!(
         icon::tray_state(Some(&pair), false, &none),
-        icon::TrayState::Stack
+        icon::TrayState::Connected
     );
     let mixed_kinds = tray_snapshot(vec![
         tray_view("a", Ssl, Connected, &[1]),
@@ -963,7 +962,7 @@ fn the_reading_counts_verified_tunnels_per_profile() {
     ]);
     assert_eq!(
         icon::tray_state(Some(&mixed_kinds), false, &none),
-        icon::TrayState::Stack
+        icon::TrayState::Connected
     );
     // Work in progress is neither a tunnel nor a problem: it reads like Off.
     use crate::session::ConnectionState::*;
@@ -981,7 +980,7 @@ fn the_reading_counts_verified_tunnels_per_profile() {
         ]);
         assert_eq!(
             icon::tray_state(Some(&busy), false, &none),
-            icon::TrayState::Single,
+            icon::TrayState::Connected,
             "{state:?} in progress keeps the verified reading"
         );
         let only_busy = tray_snapshot(vec![tray_view("b", Ssl, state, &[2])]);
@@ -1069,13 +1068,13 @@ fn a_closed_notice_restores_the_other_tunnels_at_once_and_a_fresh_log_returns_th
     // before any further reply.
     assert_eq!(
         routes.note_request(&tray_request("d1", dismiss("b", Dropped, 1, Some(7)))),
-        Route::Publish(icon::TrayState::Single)
+        Route::Publish(icon::TrayState::Connected)
     );
     // Closing it again (the same identity) changes nothing new: the same
     // reading is what the snapshot proves.
     assert_eq!(
         routes.note_request(&tray_request("d2", dismiss("b", Dropped, 1, Some(7)))),
-        Route::Publish(icon::TrayState::Single)
+        Route::Publish(icon::TrayState::Connected)
     );
     // A fresh log entry is new news: the identity no longer matches and the
     // triangle returns for the reopened notice.
@@ -1090,7 +1089,7 @@ fn a_closed_notice_restores_the_other_tunnels_at_once_and_a_fresh_log_returns_th
     // Closing the fresh notice restores the reading again.
     assert_eq!(
         routes.note_request(&tray_request("d3", dismiss("b", Dropped, 2, Some(8)))),
-        Route::Publish(icon::TrayState::Single)
+        Route::Publish(icon::TrayState::Connected)
     );
 }
 
@@ -1154,7 +1153,7 @@ fn metadata_answers_and_snapshot_free_replies_never_move_the_tray() {
     let one = tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]);
     assert_eq!(
         routes.note_reply(&snapshot_reply("r1", one)),
-        Route::Publish(icon::TrayState::Single)
+        Route::Publish(icon::TrayState::Connected)
     );
     // Certificate and OpenVPN answers are metadata: their errors are not VPN
     // faults and never move the tray.
@@ -1187,7 +1186,7 @@ fn metadata_answers_and_snapshot_free_replies_never_move_the_tray() {
             "d1",
             dismiss("a", crate::session::ConnectionState::Dropped, 1, Some(1))
         )),
-        Route::Publish(icon::TrayState::Single)
+        Route::Publish(icon::TrayState::Connected)
     );
     // A request that never reached the actor: metadata proves nothing, any
     // other failed request proves no tunnel.
@@ -1302,15 +1301,15 @@ fn one_broken_variant_falls_back_to_pixmap_for_that_reading_only() {
     }
     // A corrupt copy of one variant cannot shadow the pixmap: only that
     // reading falls back, and it never publishes art the bar cannot load.
-    std::fs::write(alias_of("vpnt-stack-symbolic"), b"corrupt").unwrap();
-    let stack = icon::TrayState::Stack.symbolic();
+    std::fs::write(alias_of("vpnt-one-symbolic"), b"corrupt").unwrap();
+    let connected = icon::TrayState::Connected.symbolic();
     assert_eq!(
-        icon::symbolic_alias(&dirs, stack.name, stack.packaged),
+        icon::symbolic_alias(&dirs, connected.name, connected.packaged),
         None
     );
     assert_eq!(icon::tray_art(true, None), icon::TrayArt::Pixmap);
     for state in icon::TrayState::ALL {
-        if state == icon::TrayState::Stack {
+        if state == icon::TrayState::Connected {
             continue;
         }
         let symbolic = state.symbolic();
