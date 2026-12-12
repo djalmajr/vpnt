@@ -143,7 +143,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="copy-", dir=REPORTS) as temporary:
             copy = Path(temporary)
             for name in ["Cargo.toml", "Cargo.lock"]: shutil.copy2(ROOT / name, copy / name)
-            for name in ["src", "tests", "scripts/macos/patches", "ui/dist", "ui/src"]: shutil.copytree(ROOT / name, copy / name)
+            for name in ["src", "tests", "scripts/macos/patches", "ui/dist", "ui/src", "packaging/linux"]: shutil.copytree(ROOT / name, copy / name)
             shutil.copy2(ROOT / "ui/package.json", copy / "ui/package.json")
             build_inputs.copy_into(ROOT, copy)
             baselines = [("broker", "broker::tests", False), ("client", "helper::client", False), ("actor", actor, True)]
