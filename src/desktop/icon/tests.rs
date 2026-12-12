@@ -441,3 +441,35 @@ fn every_reading_resolves_through_appkit() {
         assert!(image.isTemplate(), "{icon:?} must use template ink");
     }
 }
+
+/// AppKit can accept an SVG and still draw nothing (a `currentColor` fill it
+/// does not resolve, say), which would leave an empty menu-bar item. Each
+/// reading is rasterized and must carry some ink, but not fill its whole box.
+#[test]
+fn every_reading_draws_visible_ink() {
+    use objc2_app_kit::NSBitmapImageRep;
+    for icon in Icon::ALL {
+        let image = super::load(icon).expect("every selector reading must resolve");
+        let tiff = image
+            .TIFFRepresentation()
+            .unwrap_or_else(|| panic!("{icon:?} does not rasterize"));
+        let bitmap = NSBitmapImageRep::imageRepWithData(&tiff)
+            .unwrap_or_else(|| panic!("{icon:?} raster is not a bitmap"));
+        let (wide, high) = (bitmap.pixelsWide(), bitmap.pixelsHigh());
+        assert!(wide > 0 && high > 0, "{icon:?} raster is empty");
+        let mut inked = 0_usize;
+        for x in 0..wide {
+            for y in 0..high {
+                if bitmap
+                    .colorAtX_y(x, y)
+                    .is_some_and(|color| color.alphaComponent() > 0.0)
+                {
+                    inked += 1;
+                }
+            }
+        }
+        let total = usize::try_from(wide * high).expect("positive raster size");
+        assert!(inked > 0, "{icon:?} draws no visible ink");
+        assert!(inked < total, "{icon:?} fills its whole box");
+    }
+}
