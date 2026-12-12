@@ -32,6 +32,12 @@ pub const MAX_REPLY_FRAME: usize = 4_194_304;
 pub const MAX_OVPN_BYTES: usize = 32 * 1024;
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 const LONG_TIMEOUT: Duration = Duration::from_secs(135);
+/// How long `ovpn inspect-route` waits for the snapshot-carried diagnostic
+/// to leave `pending`, and how often it re-reads the snapshot meanwhile.
+#[cfg(target_os = "linux")]
+const ROUTE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const ROUTE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// `sun_path` keeps one NUL terminator for itself; a longer path is refused,
 /// never truncated. macOS keeps the smaller struct member.
 const SUN_PATH_LIMIT: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
@@ -72,6 +78,18 @@ pub enum Action {
     },
     OvpnInspect {
         file: String,
+        json: bool,
+    },
+    OvpnInspectRoute {
+        profile: String,
+        destination: String,
+        json: bool,
+    },
+    HelperStatus {
+        json: bool,
+    },
+    CertificatesList {
+        module: String,
         json: bool,
     },
     DisconnectAll {
@@ -138,6 +156,8 @@ impl Invocation {
                 profile: selector(rest)?,
             },
             "log" => parse_log(rest)?,
+            "helper" => parse_helper(rest)?,
+            "certificates" => parse_certificates(rest)?,
             "ovpn" => parse_ovpn(rest)?,
             "prefs" => parse_prefs(rest)?,
             "profile" => {
@@ -220,15 +240,92 @@ fn parse_profile_save(rest: &[String]) -> Result<Action, &'static str> {
     })
 }
 
-/// `vpnt ctl ovpn inspect --file <path|-> [--json]`.
-fn parse_ovpn(rest: &[String]) -> Result<Action, &'static str> {
-    const USAGE: &str = "Expected vpnt ctl ovpn inspect --file <path|-> [--json].";
+/// `vpnt ctl helper status [--json]`.
+fn parse_helper(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl helper status [--json].";
     let Some((subcommand, rest)) = rest.split_first() else {
         return Err(USAGE);
     };
-    if subcommand != "inspect" {
+    if subcommand != "status" {
         return Err(USAGE);
     }
+    match rest {
+        [] => Ok(Action::HelperStatus { json: false }),
+        [flag] if flag == "--json" => Ok(Action::HelperStatus { json: true }),
+        _ => Err(USAGE),
+    }
+}
+
+/// `vpnt ctl certificates list --module <path> [--json]`: the module must
+/// be an absolute path (the app opens it, never this client); a relative
+/// or empty one is a usage error before any socket contact.
+fn parse_certificates(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl certificates list --module <absolute-path> [--json].";
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err(USAGE);
+    };
+    if subcommand != "list" {
+        return Err(USAGE);
+    }
+    let mut module = None;
+    let mut json = false;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--module" if module.is_none() => {
+                let value = args.next().ok_or(USAGE)?;
+                if value.is_empty() {
+                    return Err(USAGE);
+                }
+                module = Some(value.clone());
+            }
+            "--json" if !json => json = true,
+            _ => return Err(USAGE),
+        }
+    }
+    let module = module.ok_or(USAGE)?;
+    if !Path::new(&module).is_absolute() {
+        return Err(USAGE);
+    }
+    Ok(Action::CertificatesList { module, json })
+}
+
+/// `vpnt ctl ovpn inspect|inspect-route ...`.
+fn parse_ovpn(rest: &[String]) -> Result<Action, &'static str> {
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err("Expected vpnt ctl ovpn inspect --file <path|-> [--json].");
+    };
+    match subcommand.as_str() {
+        "inspect" => parse_ovpn_inspect(rest),
+        "inspect-route" => parse_ovpn_inspect_route(rest),
+        _ => Err("Expected vpnt ctl ovpn inspect --file <path|-> [--json]."),
+    }
+}
+
+/// `vpnt ctl ovpn inspect-route <profile> <ipv4> [--json]`: the IPv4
+/// literal is parsed here, before any socket contact; the broker still
+/// validates that it is a usable unicast destination.
+fn parse_ovpn_inspect_route(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl ovpn inspect-route <profile> <ipv4> [--json].";
+    let (profile, destination, json) = match rest {
+        [profile, destination] => (profile, destination, false),
+        [profile, destination, flag] if flag == "--json" => (profile, destination, true),
+        _ => return Err(USAGE),
+    };
+    let profile = selector(std::slice::from_ref(profile))?;
+    let destination = destination
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| USAGE)?;
+    Ok(Action::OvpnInspectRoute {
+        profile,
+        destination: destination.to_string(),
+        json,
+    })
+}
+
+/// `vpnt ctl ovpn inspect --file <path|-> [--json]`.
+fn parse_ovpn_inspect(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl ovpn inspect --file <path|-> [--json].";
     let mut file = None;
     let mut json = false;
     let mut args = rest.iter();
@@ -680,6 +777,18 @@ fn save_profile_with_ovpn_line(profile: &serde_json::Value, ovpn_config: Option<
 
 fn inspect_ovpn_line(content: &str) -> String {
     request_line(serde_json::json!({"type": "inspect_ovpn", "content": content}))
+}
+
+fn list_certificates_line(module: &str) -> String {
+    request_line(serde_json::json!({"type": "list_certificates", "module": module}))
+}
+
+fn inspect_ovpn_route_line(id: &str, destination: &str) -> String {
+    request_line(serde_json::json!({
+        "type": "inspect_ovpn_route",
+        "id": id,
+        "destination": destination,
+    }))
 }
 
 fn save_secrets_line(id: &str, password: &str, psk: &str) -> String {
@@ -1146,6 +1255,114 @@ fn execute_with(
             }
             Ok(format!("{id}\tstored\n"))
         }
+        Action::HelperStatus { json } => {
+            // A snapshot read, like `status`: allowed in demo mode, whose
+            // snapshot carries the same helper fields.
+            let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
+            let helper = view
+                .helper
+                .filter(|helper| !helper.is_empty())
+                .ok_or_else(Failure::invalid_response)?;
+            let operation = view
+                .component_operation
+                .filter(|operation| !operation.is_empty());
+            if json {
+                let mut document = serde_json::json!({"helper": helper});
+                if let Some(operation) = operation {
+                    document["componentOperation"] = serde_json::Value::String(operation);
+                }
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&document).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            Ok(match operation {
+                Some(operation) => {
+                    format!("{}\t{}\n", escape_field(&helper), escape_field(&operation))
+                }
+                None => format!("{}\n", escape_field(&helper)),
+            })
+        }
+        Action::CertificatesList { module, json } => {
+            // No snapshot and no demo check: the actor intercepts
+            // `ListCertificates` before the demo/broker dispatch on both
+            // OSes, so the demo app answers it too (a fake module surfaces
+            // the app's own `token_unavailable`). The long timeout covers
+            // the app's 30 s token wait; its error codes pass through.
+            let reply = call(exchange, &list_certificates_line(&module), LONG_TIMEOUT)?;
+            let certificates = reply.certificates.ok_or_else(Failure::invalid_response)?;
+            if json {
+                if !certificates.is_array() {
+                    return Err(Failure::invalid_response());
+                }
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&certificates).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let certificates: Vec<CertView> =
+                serde_json::from_value(certificates).map_err(|_| Failure::invalid_response())?;
+            let mut output = String::new();
+            for certificate in &certificates {
+                output.push_str(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    escape_field(&certificate.id),
+                    field_or_dash(certificate.subject.as_deref()),
+                    field_or_dash(certificate.issuer.as_deref()),
+                    field_or_dash(certificate.not_after.as_deref()),
+                ));
+            }
+            Ok(output)
+        }
+        #[cfg(target_os = "linux")]
+        Action::OvpnInspectRoute {
+            profile,
+            destination,
+            json,
+        } => {
+            // Resolve the selector like the other verbs. In demo mode the
+            // demo app has no route observation to consult (it refuses the
+            // command as `unsupported`), so refuse it here as `demo_mode`
+            // before sending, like the other profile verbs.
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let reply = call(
+                exchange,
+                &inspect_ovpn_route_line(&id, &destination),
+                LONG_TIMEOUT,
+            )?;
+            let first = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let diagnostic = poll_route_diagnostic(
+                exchange,
+                &id,
+                &destination,
+                first,
+                ROUTE_POLL_TIMEOUT,
+                ROUTE_POLL_INTERVAL,
+            )?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&diagnostic).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let view: RouteDiagnosticView =
+                serde_json::from_value(diagnostic).map_err(|_| Failure::invalid_response())?;
+            Ok(format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape_field(&view.profile_id),
+                escape_field(&view.destination),
+                escape_field(&view.status),
+                field_or_dash(view.interface.as_deref()),
+                field_or_dash(view.coverage.as_deref()),
+                field_or_dash(view.configuration.as_deref()),
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Action::OvpnInspectRoute { .. } => Err(Failure::code("unsupported")),
         Action::OvpnInspect { file, json } => {
             // Read-only: no snapshot and no demo check. The Linux actor and
             // the macOS host both answer an inspect before the demo/broker
@@ -1249,6 +1466,8 @@ struct ReplyBody {
     #[serde(default)]
     ovpn: Option<serde_json::Value>,
     #[serde(default)]
+    certificates: Option<serde_json::Value>,
+    #[serde(default)]
     quit: Option<QuitReply>,
 }
 
@@ -1260,6 +1479,37 @@ struct SecretsInput {
     password: Zeroizing<String>,
     #[serde(default)]
     psk: Zeroizing<String>,
+}
+
+/// One certificate as a `certificates list` text line reads it. Fields the
+/// module did not report stay absent and print as `-`; `notBefore` is
+/// accepted and ignored by the text form.
+#[derive(Deserialize)]
+struct CertView {
+    id: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default, rename = "notAfter")]
+    not_after: Option<String>,
+}
+
+/// The snapshot-carried answer to an `ovpn inspect-route` request. The enum
+/// fields arrive already serialized in snake_case and print as received.
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct RouteDiagnosticView {
+    #[serde(rename = "profileId")]
+    profile_id: String,
+    destination: String,
+    status: String,
+    #[serde(default)]
+    interface: Option<String>,
+    #[serde(default)]
+    coverage: Option<String>,
+    #[serde(default)]
+    configuration: Option<String>,
 }
 
 /// The text form of an `ovpn inspect` reply.
@@ -1318,6 +1568,10 @@ fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
 struct SnapshotView {
     #[serde(default)]
     demo: bool,
+    #[serde(default)]
+    helper: Option<String>,
+    #[serde(default, rename = "componentOperation")]
+    component_operation: Option<String>,
     #[serde(default)]
     preferences: Option<crate::preferences::Preferences>,
     #[serde(default)]
@@ -1420,6 +1674,71 @@ fn send_profile_command(
     let reply = call(exchange, &line(&id), LONG_TIMEOUT)?;
     let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
     state_line(snapshot, &id)
+}
+
+/// One text field, escaped so a tab, newline or other control character
+/// in a reported value cannot break the one-line-per-record text form:
+/// tab, newline and carriage return print as `\t`, `\n` and `\r`, any
+/// other control character as `\u00XX`.
+fn escape_field(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            character if character.is_control() => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+/// An absent optional field prints as `-`; a present one prints escaped.
+fn field_or_dash(value: Option<&str>) -> String {
+    value.map_or_else(|| "-".to_owned(), escape_field)
+}
+
+/// Re-reads the snapshot until its route diagnostic answers this request:
+/// the diagnostic whose `profile_id` and `destination` both match and
+/// whose status is no longer `pending`. `first` is the snapshot the
+/// `inspect_ovpn_route` reply already carried, checked before any poll.
+/// A diagnostic for another profile or destination (the UI asked something
+/// else meanwhile) is not an answer and never stops the poll; when the
+/// bound passes first, the failure is `timeout`.
+#[cfg(target_os = "linux")]
+fn poll_route_diagnostic(
+    exchange: &Exchange<'_>,
+    profile_id: &str,
+    destination: &str,
+    first: serde_json::Value,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<serde_json::Value, Failure> {
+    let deadline = Instant::now() + timeout;
+    let mut snapshot = first;
+    loop {
+        if let Some(diagnostic) = snapshot.get("ovpnRouteDiagnostic")
+            && !diagnostic.is_null()
+        {
+            let view: RouteDiagnosticView = serde_json::from_value(diagnostic.clone())
+                .map_err(|_| Failure::invalid_response())?;
+            if view.profile_id == profile_id
+                && view.destination == destination
+                && view.status != "pending"
+            {
+                return Ok(diagnostic.clone());
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Failure::code("timeout"));
+        }
+        std::thread::sleep(interval.min(remaining));
+        snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;
+    }
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -2733,6 +3052,482 @@ mod tests {
 
     fn ovpn_reply() -> String {
         r#"{"protocol":1,"reply":{"id":"ctl-test","ovpn":{"name":"Fixture","gateway":"vpn.example.test","port":1194}}}"#.to_owned()
+    }
+
+    /// A snapshot envelope carrying a chosen helper state and operation.
+    fn helper_snapshot(helper: Option<&str>, operation: Option<&str>) -> String {
+        let helper_field =
+            helper.map_or(String::new(), |helper| format!(r#""helper":"{helper}","#));
+        let operation_field = operation.map_or(String::new(), |operation| {
+            format!(r#""componentOperation":"{operation}","#)
+        });
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":false,{helper_field}{operation_field}"vpns":[]}}}}}}"#
+        )
+    }
+
+    fn cert_reply(certificates: serde_json::Value) -> String {
+        format!(r#"{{"protocol":1,"reply":{{"id":"ctl-test","certificates":{certificates}}}}}"#)
+    }
+
+    /// A route diagnostic object as the snapshot carries it.
+    fn route_diag(
+        profile_id: &str,
+        destination: &str,
+        status: &str,
+        interface: Option<&str>,
+        coverage: Option<&str>,
+        configuration: Option<&str>,
+    ) -> serde_json::Value {
+        let mut diagnostic = serde_json::json!({
+            "profileId": profile_id,
+            "destination": destination,
+            "status": status,
+        });
+        if let Some(interface) = interface {
+            diagnostic["interface"] = serde_json::json!(interface);
+        }
+        if let Some(coverage) = coverage {
+            diagnostic["coverage"] = serde_json::json!(coverage);
+        }
+        if let Some(configuration) = configuration {
+            diagnostic["configuration"] = serde_json::json!(configuration);
+        }
+        diagnostic
+    }
+
+    /// A snapshot envelope whose route diagnostic slot holds `diagnostic`
+    /// (or no slot at all when it is `None`).
+    fn route_snapshot(diagnostic: Option<serde_json::Value>) -> String {
+        let slot = diagnostic.map_or(String::new(), |diagnostic| {
+            format!(r#","ovpnRouteDiagnostic":{diagnostic}"#)
+        });
+        let vpns = format!("{},{}", vpn(PROFILE_ALPHA, "off"), vpn(PROFILE_BETA, "off"));
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":false,"helper":"idle","vpns":[{vpns}]{slot}}}}}}}"#
+        )
+    }
+
+    /// The snapshot value inside a `route_snapshot` envelope, for seeding
+    /// the poll's first check.
+    fn route_snapshot_value(diagnostic: Option<serde_json::Value>) -> serde_json::Value {
+        let envelope: serde_json::Value =
+            serde_json::from_str(&route_snapshot(diagnostic)).unwrap();
+        envelope["reply"]["snapshot"].clone()
+    }
+
+    #[test]
+    fn invocation_parses_the_slice_c_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let Action::HelperStatus { json } = parse(&["helper", "status"]).unwrap().action else {
+            panic!("expected helper status");
+        };
+        assert!(!json);
+        let Action::HelperStatus { json } = parse(&["helper", "status", "--json"]).unwrap().action
+        else {
+            panic!("expected helper status json");
+        };
+        assert!(json);
+        let Action::CertificatesList { module, json } =
+            parse(&["certificates", "list", "--module", "/fixture/module.so"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected certificates list");
+        };
+        assert_eq!(module, "/fixture/module.so");
+        assert!(!json);
+        let Action::CertificatesList { module, json } = parse(&[
+            "certificates",
+            "list",
+            "--json",
+            "--module",
+            "/fixture/module.so",
+        ])
+        .unwrap()
+        .action
+        else {
+            panic!("expected certificates list json");
+        };
+        assert_eq!(module, "/fixture/module.so");
+        assert!(json);
+        let Action::OvpnInspectRoute {
+            profile,
+            destination,
+            json,
+        } = parse(&["ovpn", "inspect-route", "Beta", "192.0.2.1"])
+            .unwrap()
+            .action
+        else {
+            panic!("expected ovpn inspect-route");
+        };
+        assert_eq!(profile, "Beta");
+        assert_eq!(destination, "192.0.2.1");
+        assert!(!json);
+        let Action::OvpnInspectRoute { json, .. } =
+            parse(&["ovpn", "inspect-route", "Beta", "192.0.2.1", "--json"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected ovpn inspect-route json");
+        };
+        assert!(json);
+        for args in [
+            &["helper"][..],
+            &["helper", "bogus"][..],
+            &["helper", "status", "extra"][..],
+            &["helper", "status", "--json", "--json"][..],
+            &["certificates"][..],
+            &["certificates", "bogus"][..],
+            &["certificates", "list"][..],
+            &["certificates", "list", "--json"][..],
+            &["certificates", "list", "--module"][..],
+            &["certificates", "list", "--module", ""][..],
+            &["certificates", "list", "--module", "fixture/module.so"][..],
+            &["certificates", "list", "--module", "./module.so"][..],
+            &[
+                "certificates",
+                "list",
+                "--module",
+                "/fixture/a.so",
+                "--module",
+                "/fixture/b.so",
+            ][..],
+            &[
+                "certificates",
+                "list",
+                "--module",
+                "/fixture/a.so",
+                "--json",
+                "--json",
+            ][..],
+            &["certificates", "list", "--module", "/fixture/a.so", "extra"][..],
+            &["certificates", "list", "/fixture/a.so"][..],
+            &["ovpn", "inspect-route"][..],
+            &["ovpn", "inspect-route", "Beta"][..],
+            &["ovpn", "inspect-route", "Beta", "300.1.1.1"][..],
+            &["ovpn", "inspect-route", "Beta", "::1"][..],
+            &["ovpn", "inspect-route", "Beta", ""][..],
+            &["ovpn", "inspect-route", "Beta", "192.0.2"][..],
+            &["ovpn", "inspect-route", "Beta", "example.com"][..],
+            &["ovpn", "inspect-route", "Beta", "192.0.2.1", "extra"][..],
+            &["ovpn", "inspect-route", "Beta", "192.0.2.1", "--bogus"][..],
+            &[
+                "ovpn",
+                "inspect-route",
+                "Beta",
+                "192.0.2.1",
+                "--json",
+                "--json",
+            ][..],
+            &["ovpn", "inspect-route", "192.0.2.1"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn helper_status_prints_the_helper_and_operation_as_text_and_json() {
+        let script = Scripted::new(vec![Ok(helper_snapshot(Some("installed"), None))]);
+        let output = script.run(Action::HelperStatus { json: false }).unwrap();
+        assert_eq!(output, "installed\n");
+        assert_eq!(
+            request_command(&script.lines()[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+        let script = Scripted::new(vec![Ok(helper_snapshot(
+            Some("updating"),
+            Some("installing"),
+        ))]);
+        let output = script.run(Action::HelperStatus { json: false }).unwrap();
+        assert_eq!(output, "updating\tinstalling\n");
+        let script = Scripted::new(vec![Ok(helper_snapshot(Some("installed"), None))]);
+        let output = script.run(Action::HelperStatus { json: true }).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed, serde_json::json!({"helper": "installed"}));
+        let script = Scripted::new(vec![Ok(helper_snapshot(
+            Some("updating"),
+            Some("installing"),
+        ))]);
+        let output = script.run(Action::HelperStatus { json: true }).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"helper": "updating", "componentOperation": "installing"})
+        );
+        // A snapshot without a helper cannot answer the verb.
+        let script = Scripted::new(vec![Ok(helper_snapshot(None, None))]);
+        let failure = script
+            .run(Action::HelperStatus { json: false })
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_response");
+    }
+
+    #[test]
+    fn certificates_list_prints_text_and_json_and_passes_app_errors_through() {
+        let certificates = serde_json::json!([
+            {"id": "01ab", "subject": "CN=Bad\tSubject\nLine\rX", "issuer": "Fixture Issuer", "notBefore": "2020-01-01T00:00:00Z", "notAfter": "2030-01-01T00:00:00Z"},
+            {"id": "02cd"},
+        ]);
+        let script = Scripted::new(vec![Ok(cert_reply(certificates.clone()))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        // Tabs and newlines in a subject print escaped, so the text stays
+        // one line per certificate; absent fields print as `-`.
+        assert_eq!(
+            output,
+            "01ab\tCN=Bad\\tSubject\\nLine\\rX\tFixture Issuer\t2030-01-01T00:00:00Z\n02cd\t-\t-\t-\n"
+        );
+        assert_eq!(output.lines().count(), 2);
+        let lines = script.lines();
+        assert_eq!(
+            lines.len(),
+            1,
+            "no snapshot/demo check precedes the listing"
+        );
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "list_certificates", "module": "/fixture/module.so"})
+        );
+        let script = Scripted::new(vec![Ok(cert_reply(certificates.clone()))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed, certificates);
+        // A token with no certificates prints nothing as text, `[]` as JSON.
+        let script = Scripted::new(vec![Ok(cert_reply(serde_json::json!([])))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        assert_eq!(output, "");
+        let script = Scripted::new(vec![Ok(cert_reply(serde_json::json!([])))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        assert_eq!(output, "[]\n");
+        // The app's own refusal code passes through verbatim.
+        let refusal = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"token_unavailable"}}"#;
+        let script = Scripted::new(vec![Ok(refusal.to_owned())]);
+        let failure = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "token_unavailable");
+    }
+
+    #[test]
+    fn certificates_list_module_with_control_characters_cannot_break_the_request_line() {
+        let module = "/fixture/mo\ndule\t.so";
+        let script = Scripted::new(vec![Ok(cert_reply(serde_json::json!([])))]);
+        script
+            .run(Action::CertificatesList {
+                module: module.to_owned(),
+                json: false,
+            })
+            .unwrap();
+        let lines = script.lines();
+        assert!(!lines[0].contains(['\n', '\r']), "{}", lines[0]);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "list_certificates", "module": module})
+        );
+        // An oversize module is refused by the frame check before any exchange.
+        let huge = format!("/fixture/{}", "x".repeat(MAX_FRAME));
+        let script = Scripted::new(vec![]);
+        let failure = script
+            .run(Action::CertificatesList {
+                module: huge,
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "too_large");
+        assert!(script.lines().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_polls_past_pending_and_foreign_diagnostics_until_ready() {
+        let pending = route_diag("fixture-b", "192.0.2.1", "pending", None, None, None);
+        let foreign = route_diag(
+            "fixture-b",
+            "198.51.100.9",
+            "ready",
+            Some("vpnt9"),
+            Some("covered"),
+            Some("applied"),
+        );
+        let ready = route_diag(
+            "fixture-b",
+            "192.0.2.1",
+            "ready",
+            Some("vpnt3"),
+            Some("covered"),
+            Some("applied"),
+        );
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(route_snapshot(Some(pending.clone()))),
+            Ok(route_snapshot(Some(foreign))),
+            Ok(route_snapshot(Some(pending))),
+            Ok(route_snapshot(Some(ready.clone()))),
+        ]);
+        let output = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Beta".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        assert_eq!(
+            output,
+            "fixture-b\t192.0.2.1\tready\tvpnt3\tcovered\tapplied\n"
+        );
+        let lines = script.lines();
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "inspect_ovpn_route", "id": "fixture-b", "destination": "192.0.2.1"})
+        );
+        for line in &lines[2..] {
+            assert_eq!(
+                request_command(line),
+                serde_json::json!({"type": "get_snapshot"})
+            );
+        }
+        // The JSON form prints the diagnostic object itself.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(route_snapshot(Some(ready.clone()))),
+        ]);
+        let output = script
+            .run(Action::OvpnInspectRoute {
+                profile: "fixture-b".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed, ready);
+        assert_eq!(
+            script.lines().len(),
+            2,
+            "a ready first answer needs no poll"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_unavailable_is_a_normal_answer() {
+        let unavailable = route_diag("fixture-b", "192.0.2.1", "unavailable", None, None, None);
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(route_snapshot(Some(unavailable))),
+        ]);
+        let output = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Beta".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-b\t192.0.2.1\tunavailable\t-\t-\t-\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_polling_times_out_on_pending_or_foreign_diagnostics() {
+        let pending = route_diag("fixture-b", "192.0.2.1", "pending", None, None, None);
+        let foreign = route_diag(
+            "fixture-a",
+            "198.51.100.9",
+            "ready",
+            Some("vpnt9"),
+            Some("covered"),
+            Some("applied"),
+        );
+        let mut replies = Vec::new();
+        for index in 0..64 {
+            let diagnostic = if index % 2 == 0 {
+                pending.clone()
+            } else {
+                foreign.clone()
+            };
+            replies.push(Ok(route_snapshot(Some(diagnostic))));
+        }
+        let lines = Mutex::new(Vec::new());
+        let replies = Mutex::new(replies.into_iter());
+        let exchange = |line: &str, _timeout: Duration| {
+            lines.lock().unwrap().push(line.to_owned());
+            replies
+                .lock()
+                .unwrap()
+                .next()
+                .expect("the poll must stop at its bound")
+        };
+        let failure = poll_route_diagnostic(
+            &exchange,
+            "fixture-b",
+            "192.0.2.1",
+            route_snapshot_value(Some(pending)),
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "timeout");
+        assert_eq!(exit_code(&failure), 1);
+        assert!(!lines.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_refuses_demo_mode_before_sending_the_command() {
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Alpha".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn ovpn_inspect_route_is_unsupported_before_any_socket_contact_off_linux() {
+        let script = Scripted::new(vec![]);
+        let failure = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Alpha".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "unsupported");
+        assert!(script.lines().is_empty());
     }
 
     #[test]

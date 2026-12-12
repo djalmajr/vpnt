@@ -155,13 +155,24 @@ fn allowed(command: &Command) -> bool {
             | Command::SaveProfile { .. }
             | Command::SaveSecrets { .. }
             | Command::InspectOvpn { .. }
+            | Command::ListCertificates { .. }
             | Command::DisconnectAll {}
             | Command::Reconnect { .. }
             | Command::Probe { .. }
             | Command::RemoveProfile { .. }
             | Command::SetPreferences { .. }
             | Command::RequestQuit { .. }
-    )
+    ) || {
+        // The route-inspect variant exists only on Linux, like its broker arm.
+        #[cfg(target_os = "linux")]
+        {
+            matches!(command, Command::InspectOvpnRoute { .. })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 fn answer(sender: SyncSender<String>, reply: &Reply) {
@@ -401,6 +412,7 @@ mod tests {
             serde_json::json!({"type": "remove_profile", "id": "fixture-a"}),
             serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": "fixture-password", "psk": ""}),
             serde_json::json!({"type": "inspect_ovpn", "content": "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n"}),
+            serde_json::json!({"type": "list_certificates", "module": "/fixture/module.so"}),
             serde_json::json!({"type": "set_preferences", "preferences": {"interval": 30, "notify": false, "reconnect": true, "startup": false}}),
         ] {
             let mut router = Router::new();
@@ -418,6 +430,32 @@ mod tests {
             );
             assert_eq!(reply_line(&replies)["error"], "not_found", "{command}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspect_ovpn_route_is_forwarded_to_the_actor() {
+        let mut router = Router::new();
+        let (pending, replies) = request(
+            "ctl-test-route",
+            serde_json::json!({"type": "inspect_ovpn_route", "id": "fixture-b", "destination": "192.0.2.1"}),
+        );
+        let requests = recorded();
+        let handle = Arc::clone(&requests);
+        router.submit(pending, move |request| {
+            handle.lock().unwrap().push(request);
+            Ok(())
+        });
+        assert_eq!(forwarded(&requests), 1);
+        assert!(matches!(
+            requests.lock().unwrap()[0].command,
+            Command::InspectOvpnRoute { .. }
+        ));
+        router.deliver(
+            Reply::error("ctl-test-route".to_owned(), "not_found"),
+            |_reply| panic!("a registered ctl reply must not reach `otherwise`"),
+        );
+        assert_eq!(reply_line(&replies)["error"], "not_found");
     }
 
     #[test]
@@ -807,5 +845,64 @@ mod integration {
         assert_eq!(value["protocol"], 1);
         assert_eq!(value["reply"]["id"], "ctl-test-status");
         assert_eq!(value["reply"]["snapshot"]["demo"], true);
+    }
+
+    #[test]
+    fn a_ctl_list_certificates_request_reaches_the_actor_intercept() {
+        // The demo actor answers `ListCertificates` itself, before its demo
+        // dispatch (which would refuse `unsupported`): a ctl request for a
+        // nonexistent fixture module therefore surfaces the listing's own
+        // `token_unavailable`, proving the socket path reaches the actor
+        // intercept at `desktop_actor.rs` on this host. The forwarding half
+        // of the same contract is `the_new_ctl_commands_are_forwarded...`.
+        let root = TempRoot::new("certificates");
+        let (submit, submitted) = mpsc::channel::<Pending>();
+        let listener = Listener::spawn(&root.socket(), move |pending| {
+            let _ = submit.send(pending);
+        })
+        .expect("the control listener must bind");
+
+        let (replies, answered) = mpsc::channel::<Reply>();
+        let backend = Backend::new(true, move |reply| {
+            let _ = replies.send(reply);
+        })
+        .expect("the demo actor must start");
+        let mut router = Router::new();
+
+        let path = listener.path().to_path_buf();
+        let client = std::thread::spawn(move || {
+            crate::ctl::client::exchange(
+                &path,
+                r#"{"protocol":1,"request":{"id":"ctl-test-certs","command":{"type":"list_certificates","module":"/fixture/module.so"}}}"#,
+                Duration::from_secs(5),
+            )
+        });
+
+        let pending = submitted
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the listener must hand the request to the host");
+        assert_eq!(pending.id, "ctl-test-certs");
+        router.submit(pending, |request| backend.send(request, Instant::now()));
+        let reply = answered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the actor must answer");
+        router.deliver(reply, |_reply| {
+            panic!("a registered ctl reply must not reach `otherwise`")
+        });
+
+        let line = match client.join().unwrap() {
+            Ok(line) => line,
+            Err(error) => panic!(
+                "the ctl client must read the reply line: {}",
+                error.message()
+            ),
+        };
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["protocol"], 1);
+        assert_eq!(value["reply"]["id"], "ctl-test-certs");
+        assert_eq!(
+            value["reply"]["error"], "token_unavailable",
+            "the actor intercept, not the demo `unsupported`, answered: {value}"
+        );
     }
 }

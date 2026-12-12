@@ -508,6 +508,355 @@ fn set_secrets_errors_name_no_secret_and_demo_refuses_before_storing() {
     drop(listener);
 }
 
+/// A slice-C snapshot: Alpha and Beta, a chosen helper state/operation,
+/// and an optional route-diagnostic slot.
+fn slice_c_snapshot(
+    demo: bool,
+    helper: &str,
+    operation: Option<&str>,
+    diagnostic: Option<serde_json::Value>,
+) -> String {
+    let operation_field = operation.map_or(String::new(), |operation| {
+        format!(r#","componentOperation":"{operation}""#)
+    });
+    let diagnostic_field = diagnostic.map_or(String::new(), |diagnostic| {
+        format!(r#","ovpnRouteDiagnostic":{diagnostic}"#)
+    });
+    format!(
+        r#"{{"demo":{demo},"helper":"{helper}"{operation_field},"preferences":{BASE_PREFS},"vpns":[{},{}]{diagnostic_field}}}"#,
+        alpha_vpn("off"),
+        beta_vpn("off")
+    )
+}
+
+fn route_diagnostic(
+    profile_id: &str,
+    destination: &str,
+    status: &str,
+    interface: Option<&str>,
+) -> serde_json::Value {
+    let mut diagnostic = serde_json::json!({
+        "profileId": profile_id,
+        "destination": destination,
+        "status": status,
+    });
+    if let Some(interface) = interface {
+        diagnostic["interface"] = serde_json::json!(interface);
+        diagnostic["coverage"] = serde_json::json!("covered");
+        diagnostic["configuration"] = serde_json::json!("applied");
+    }
+    diagnostic
+}
+
+/// A fixture for the slice-C verbs. Snapshot calls advance a route script:
+/// the resolving snapshot carries no diagnostic, the first poll a ready
+/// one for a foreign destination, the second the matching `pending`, and
+/// later polls the matching `ready`. `list_certificates` for the module
+/// `/fixture/refused.so` answers the app's `token_unavailable`.
+fn spawn_slice_c_fixture(
+    path: &Path,
+    recorded: Arc<Mutex<Vec<String>>>,
+    demo: bool,
+    helper: &'static str,
+    operation: Option<&'static str>,
+) -> Listener {
+    let snapshots = Arc::new(Mutex::new(0usize));
+    Listener::spawn(path, move |pending: Pending| {
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
+        let command = &body["command"];
+        let reply_for =
+            |snapshot: String| format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        let reply = match command["type"].as_str().unwrap_or_default() {
+            "get_snapshot" => {
+                let count = {
+                    let mut snapshots = snapshots.lock().unwrap();
+                    *snapshots += 1;
+                    *snapshots
+                };
+                let diagnostic = match count {
+                    2 => Some(route_diagnostic(
+                        "fixture-b",
+                        "198.51.100.9",
+                        "ready",
+                        Some("vpnt9"),
+                    )),
+                    3 => Some(route_diagnostic(
+                        "fixture-b",
+                        "192.0.2.1",
+                        "pending",
+                        None,
+                    )),
+                    4.. => Some(route_diagnostic(
+                        "fixture-b",
+                        "192.0.2.1",
+                        "ready",
+                        Some("vpnt3"),
+                    )),
+                    _ => None,
+                };
+                reply_for(slice_c_snapshot(demo, helper, operation, diagnostic))
+            }
+            "list_certificates" => {
+                if command["module"] == "/fixture/refused.so" {
+                    format!(r#"{{"id":"{}","error":"token_unavailable"}}"#, pending.id)
+                } else {
+                    let certificates = serde_json::json!([
+                        {"id": "01ab", "subject": "CN=Bad\tSubject\nLine", "issuer": "Fixture Issuer", "notAfter": "2030-01-01T00:00:00Z"},
+                        {"id": "02cd"},
+                    ]);
+                    format!(
+                        r#"{{"id":"{}","certificates":{certificates}}}"#,
+                        pending.id
+                    )
+                }
+            }
+            "inspect_ovpn_route" => reply_for(slice_c_snapshot(
+                false,
+                helper,
+                operation,
+                Some(route_diagnostic(
+                    "fixture-b",
+                    "192.0.2.1",
+                    "pending",
+                    None,
+                )),
+            )),
+            _ => reply_for(slice_c_snapshot(demo, helper, operation, None)),
+        };
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap()
+}
+
+#[test]
+fn helper_status_prints_the_helper_state_as_text_and_json() {
+    let fixture = Fixture::new("helper-status");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "updating",
+        Some("installing"),
+    );
+    let output = fixture.run(&["helper", "status"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "updating\tinstalling\n"
+    );
+    let output = fixture.run(&["helper", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::json!({"helper": "updating", "componentOperation": "installing"})
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(
+        commands
+            .iter()
+            .all(|command| command["type"] == "get_snapshot")
+    );
+    drop(listener);
+
+    let fixture = Fixture::new("helper-status-idle");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "installed",
+        None,
+    );
+    let output = fixture.run(&["helper", "status"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "installed\n");
+    let output = fixture.run(&["helper", "status", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(printed, serde_json::json!({"helper": "installed"}));
+    drop(listener);
+}
+
+#[test]
+fn certificates_list_prints_text_and_json_and_surfaces_the_app_error() {
+    let fixture = Fixture::new("certificates-list");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "installed",
+        None,
+    );
+    let output = fixture.run(&["certificates", "list", "--module", "/fixture/module.so"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "01ab\tCN=Bad\\tSubject\\nLine\tFixture Issuer\t2030-01-01T00:00:00Z\n02cd\t-\t-\t-\n"
+    );
+    let output = fixture.run(&[
+        "certificates",
+        "list",
+        "--module",
+        "/fixture/module.so",
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(printed[0]["subject"], "CN=Bad\tSubject\nLine");
+    assert_eq!(printed[1]["id"], "02cd");
+    let commands = recorded_commands(&recorded);
+    assert_eq!(
+        commands[0],
+        serde_json::json!({"type": "list_certificates", "module": "/fixture/module.so"})
+    );
+    let output = fixture.run(&["certificates", "list", "--module", "/fixture/refused.so"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: token_unavailable\n"
+    );
+    drop(listener);
+}
+
+#[test]
+fn certificates_list_is_answered_in_demo_mode_without_a_snapshot_check() {
+    // The actor intercepts the listing before the demo dispatch, so ctl
+    // sends it directly: only the listing itself crosses the socket.
+    let fixture = Fixture::new("certificates-demo");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        true,
+        "installed",
+        None,
+    );
+    let output = fixture.run(&["certificates", "list", "--module", "/fixture/module.so"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0]["type"], "list_certificates");
+    drop(listener);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ovpn_inspect_route_polls_past_pending_and_foreign_until_ready() {
+    let fixture = Fixture::new("inspect-route");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "installed",
+        None,
+    );
+    let output = fixture.run(&["ovpn", "inspect-route", "Beta", "192.0.2.1"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-b\t192.0.2.1\tready\tvpnt3\tcovered\tapplied\n"
+    );
+    let commands = recorded_commands(&recorded);
+    let types: Vec<&str> = commands
+        .iter()
+        .map(|command| command["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "get_snapshot",
+            "inspect_ovpn_route",
+            "get_snapshot",
+            "get_snapshot",
+            "get_snapshot"
+        ]
+    );
+    assert_eq!(
+        commands[1],
+        serde_json::json!({"type": "inspect_ovpn_route", "id": "fixture-b", "destination": "192.0.2.1"})
+    );
+    drop(listener);
+
+    let fixture = Fixture::new("inspect-route-json");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "installed",
+        None,
+    );
+    let output = fixture.run(&["ovpn", "inspect-route", "Beta", "192.0.2.1", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let printed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::json!({"profileId": "fixture-b", "destination": "192.0.2.1", "status": "ready", "interface": "vpnt3", "coverage": "covered", "configuration": "applied"})
+    );
+    drop(listener);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ovpn_inspect_route_refuses_demo_mode_before_sending_the_command() {
+    let fixture = Fixture::new("inspect-route-demo");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        true,
+        "installed",
+        None,
+    );
+    let output = fixture.run(&["ovpn", "inspect-route", "Alpha", "192.0.2.1"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: demo_mode\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0], serde_json::json!({"type": "get_snapshot"}));
+    drop(listener);
+}
+
+#[test]
+fn slice_c_usage_errors_never_touch_the_socket() {
+    let fixture = Fixture::new("slice-c-usage");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_c_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "installed",
+        None,
+    );
+    for args in [
+        &["certificates", "list", "--module", "relative.so"][..],
+        &["certificates", "list", "--module", ""][..],
+        &["ovpn", "inspect-route", "Beta", "300.1.1.1"][..],
+        &["ovpn", "inspect-route", "Beta", "::1"][..],
+        &["ovpn", "inspect-route", "Beta", "192.0.2.1", "extra"][..],
+        &["helper", "status", "extra"][..],
+    ] {
+        let output = fixture.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    assert!(recorded.lock().unwrap().is_empty());
+    drop(listener);
+}
+
 fn recorded_commands(recorded: &Arc<Mutex<Vec<String>>>) -> Vec<serde_json::Value> {
     recorded
         .lock()

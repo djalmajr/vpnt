@@ -435,13 +435,24 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::SaveProfile { .. }
             | crate::bridge::Command::SaveSecrets { .. }
             | crate::bridge::Command::InspectOvpn { .. }
+            | crate::bridge::Command::ListCertificates { .. }
             | crate::bridge::Command::DisconnectAll {}
             | crate::bridge::Command::Reconnect { .. }
             | crate::bridge::Command::Probe { .. }
             | crate::bridge::Command::RemoveProfile { .. }
             | crate::bridge::Command::SetPreferences { .. }
             | crate::bridge::Command::RequestQuit { .. }
-    )
+    ) || {
+        // The route-inspect variant exists only on Linux, like its broker arm.
+        #[cfg(target_os = "linux")]
+        {
+            matches!(command, crate::bridge::Command::InspectOvpnRoute { .. })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -746,6 +757,7 @@ mod tests {
             r#"{"type":"remove_profile","id":"fixture-a"}"#,
             r#"{"type":"save_secrets","id":"fixture-a","password":"fixture-password","psk":""}"#,
             r#"{"type":"inspect_ovpn","content":"remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n"}"#,
+            r#"{"type":"list_certificates","module":"/fixture/module.so"}"#,
             r#"{"type":"set_preferences","preferences":{"interval":30,"notify":false,"reconnect":true,"startup":false}}"#,
         ]
         .iter()
@@ -759,7 +771,37 @@ mod tests {
             );
             assert_eq!(receive(&stream), expected, "{command}");
         }
-        assert_eq!(submitted.load(Ordering::SeqCst), 7);
+        assert_eq!(submitted.load(Ordering::SeqCst), 8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inspect_ovpn_route_is_allowed_and_reaches_the_host() {
+        let root = TempRoot::new("inspect-route");
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&submitted);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = format!(
+                r#"{{"id":"{}","snapshot":{{"demo":false,"vpns":[]}}}}"#,
+                pending.id
+            );
+            let _ = pending.reply.send(reply);
+        })
+        .unwrap();
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            &request(
+                "ctl-test-route",
+                r#"{"type":"inspect_ovpn_route","id":"fixture-b","destination":"192.0.2.1"}"#,
+            ),
+        );
+        assert_eq!(
+            receive(&stream),
+            r#"{"protocol":1,"reply":{"id":"ctl-test-route","snapshot":{"demo":false,"vpns":[]}}}"#
+        );
+        assert_eq!(submitted.load(Ordering::SeqCst), 1);
     }
 
     #[test]

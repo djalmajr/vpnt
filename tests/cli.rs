@@ -166,6 +166,42 @@ fn ctl_arguments_are_rejected_before_the_app_or_the_socket_is_touched() {
         &["ctl", "ovpn", "inspect"][..],
         &["ctl", "ovpn", "inspect", "--json"][..],
         &["ctl", "ovpn", "inspect", "--file"][..],
+        &["ctl", "helper"][..],
+        &["ctl", "helper", "bogus"][..],
+        &["ctl", "helper", "status", "extra"][..],
+        &["ctl", "helper", "status", "--json", "--json"][..],
+        &["ctl", "certificates"][..],
+        &["ctl", "certificates", "list"][..],
+        &["ctl", "certificates", "list", "--module"][..],
+        &["ctl", "certificates", "list", "--module", ""][..],
+        &[
+            "ctl",
+            "certificates",
+            "list",
+            "--module",
+            "fixture/module.so",
+        ][..],
+        &[
+            "ctl",
+            "certificates",
+            "list",
+            "--module",
+            "/fixture/module.so",
+            "extra",
+        ][..],
+        &["ctl", "ovpn", "inspect-route"][..],
+        &["ctl", "ovpn", "inspect-route", "Alpha"][..],
+        &["ctl", "ovpn", "inspect-route", "Alpha", "300.1.1.1"][..],
+        &["ctl", "ovpn", "inspect-route", "Alpha", "::1"][..],
+        &["ctl", "ovpn", "inspect-route", "Alpha", ""][..],
+        &[
+            "ctl",
+            "ovpn",
+            "inspect-route",
+            "Alpha",
+            "192.0.2.1",
+            "extra",
+        ][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
             .args(args)
@@ -192,7 +228,7 @@ fn help_lists_the_ctl_usage_line() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         stdout.contains(
-            "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | disconnect-all [--json] | reconnect <profile> | probe <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | profile remove <profile> | profile save --file <path|-> [--ovpn-file <path>] | profile set-secrets <profile> | ovpn inspect --file <path|-> [--json] | log <profile> [--json] | prefs get [--json] | prefs set <key> <value> [<key> <value>...] | quit [--disconnect]"
+            "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | disconnect-all [--json] | reconnect <profile> | probe <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | profile remove <profile> | profile save --file <path|-> [--ovpn-file <path>] | profile set-secrets <profile> | ovpn inspect --file <path|-> [--json] | ovpn inspect-route <profile> <ipv4> [--json] | helper status [--json] | certificates list --module <path> [--json] | log <profile> [--json] | prefs get [--json] | prefs set <key> <value> [<key> <value>...] | quit [--disconnect]"
         ),
         "{stdout}"
     );
