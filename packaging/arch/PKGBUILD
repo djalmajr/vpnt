@@ -76,7 +76,9 @@ package() {
     install -Dm644 packaging/linux/vpnt.sysusers "$pkgdir/usr/lib/sysusers.d/vpnt.conf"
     install -Dm644 packaging/linux/vpnt.desktop "$pkgdir/usr/share/applications/vpnt.desktop"
     install -Dm644 packaging/linux/dev.djalmajr.vpnt.panel.desktop "$pkgdir/usr/share/applications/dev.djalmajr.vpnt.panel.desktop"
-    install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vpnt.svg"
+    # The colored app icon every desktop shows for Icon=vpnt; the monochrome
+    # currentColor art below stays for the symbolic resources only.
+    install -Dm644 packaging/linux/vpnt-app.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vpnt.svg"
     # Theme lookups can resolve the SVG under the generic symbolic name.
     install -Dm644 packaging/linux/vpnt.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic.svg"
     # Use the extensionless path as IconName in Omarchy. Quickshell opens the

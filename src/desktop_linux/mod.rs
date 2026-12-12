@@ -43,6 +43,7 @@ pub use backend::Backend as TestBackend;
 #[path = "../desktop/dismissed.rs"]
 mod dismissed;
 mod icon;
+mod launcher_icon;
 mod omarchy;
 mod placement;
 mod preferences;
@@ -114,6 +115,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    // The Omarchy launcher does not tint app icons, so the running app keeps
+    // its user-dir copy tinted with the menu text color (and drops a stale
+    // one off Omarchy). Cosmetic only: it never fails startup.
+    launcher_icon::sync_at_startup(&home, detected, initial_theme.as_ref());
     let proxy = event_loop.create_proxy();
     let generation = Arc::new(placement::Generation::default());
     let placement_proxy = event_loop.create_proxy();
@@ -336,6 +341,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(UserEvent::Theme(theme)) => {
                 let _ = webview.evaluate_script(&omarchy::script(&theme));
+                launcher_icon::sync_on_theme(&home, &theme);
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if show_decision(
