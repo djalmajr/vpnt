@@ -24,6 +24,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(130);
@@ -34,8 +35,11 @@ const MAX_CONNECTIONS: usize = 16;
 pub struct Pending {
     /// The request id, already validated by the bridge parser.
     pub id: String,
-    /// The inner bridge `Request` JSON exactly as it arrived.
-    pub body: String,
+    /// The inner bridge `Request` JSON exactly as it arrived. Zeroizing:
+    /// a `save_secrets` body carries the secret in plain text, and this
+    /// process is long-lived, so the buffer is wiped when it is spent —
+    /// the same rule the WebView path applies at its edge.
+    pub body: Zeroizing<String>,
     /// Where the host sends the serialized bridge `Reply` JSON.
     pub reply: SyncSender<String>,
 }
@@ -316,7 +320,7 @@ fn handle_connection<U, S>(
     if !matches!(peer_uid(&stream), Ok(uid) if uid == euid) {
         return;
     }
-    let line = match crate::ctl::read_line_deadline(
+    let line = match crate::ctl::read_line_deadline_zeroizing(
         &mut (&stream),
         crate::ctl::MAX_FRAME,
         deadline,
@@ -336,15 +340,19 @@ fn handle_connection<U, S>(
             return;
         }
     };
-    let envelope: WireRequest = match serde_json::from_str::<WireRequest>(&line) {
-        Ok(envelope) if envelope.protocol == crate::ctl::PROTOCOL => envelope,
+    let body = match serde_json::from_str::<WireRequest>(&line) {
+        Ok(envelope) if envelope.protocol == crate::ctl::PROTOCOL => {
+            Zeroizing::new(envelope.request.get().to_owned())
+        }
         _ => {
             let _ = write_error(&stream, "invalid_request");
             return;
         }
     };
-    let body = request_body(&line, &envelope.request);
-    let request = match crate::bridge::parse_request(&body) {
+    // The envelope copy is spent once the body slice is taken; the body
+    // copy is the one handed on and wiped when the router is done with it.
+    drop(line);
+    let request = match crate::bridge::parse_request(body.as_str()) {
         Ok(request) => request,
         Err(_) => {
             let _ = write_error(&stream, "invalid_request");
@@ -407,9 +415,14 @@ fn write_error(stream: &UnixStream, code: &str) -> io::Result<()> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireRequest {
+struct WireRequest<'a> {
     protocol: u32,
-    request: serde_json::Value,
+    // Borrowed from the line, never materialised: a `save_secrets` request
+    // would otherwise build a plain `serde_json::Value` tree holding the
+    // secret in ordinary strings. The raw text is exactly the value serde
+    // validated, whatever the key order or spacing.
+    #[serde(borrow)]
+    request: &'a serde_json::value::RawValue,
 }
 
 /// Only these bridge commands may cross the socket.
@@ -420,23 +433,15 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::Connect { .. }
             | crate::bridge::Command::Disconnect { .. }
             | crate::bridge::Command::SaveProfile { .. }
+            | crate::bridge::Command::SaveSecrets { .. }
+            | crate::bridge::Command::InspectOvpn { .. }
+            | crate::bridge::Command::DisconnectAll {}
+            | crate::bridge::Command::Reconnect { .. }
+            | crate::bridge::Command::Probe { .. }
+            | crate::bridge::Command::RemoveProfile { .. }
+            | crate::bridge::Command::SetPreferences { .. }
             | crate::bridge::Command::RequestQuit { .. }
     )
-}
-
-/// The inner request JSON as the client sent it; re-encoded only when the
-/// envelope was not written in the exact shape this build's client uses.
-fn request_body(line: &str, request: &serde_json::Value) -> String {
-    const TAG: &str = "\"request\":";
-    if let Some(index) = line.find(TAG)
-        && line.ends_with('}')
-    {
-        let body = &line[index + TAG.len()..line.len() - 1];
-        if serde_json::from_str::<serde_json::Value>(body).is_ok_and(|parsed| &parsed == request) {
-            return body.to_owned();
-        }
-    }
-    serde_json::to_string(request).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -524,7 +529,7 @@ mod tests {
             recorded
                 .lock()
                 .unwrap()
-                .push((pending.id.clone(), pending.body.clone()));
+                .push((pending.id.clone(), (*pending.body).clone()));
             let reply = format!(
                 r#"{{"id":"{}","snapshot":{{"demo":false,"vpns":[]}}}}"#,
                 pending.id
@@ -550,6 +555,97 @@ mod tests {
             received[0].1,
             r#"{"id":"ctl-test-1","command":{"type":"get_snapshot"}}"#
         );
+    }
+
+    #[test]
+    fn pending_body_is_a_zeroizing_string() {
+        // Compile-level pin: handing a `save_secrets` body to the host must
+        // stay in a buffer that wipes itself, never a plain `String`.
+        let (reply, _replies) = mpsc::sync_channel(1);
+        let pending = Pending {
+            id: "ctl-test-types".to_owned(),
+            body: Zeroizing::new("fixture-body".to_owned()),
+            reply,
+        };
+        let body: &Zeroizing<String> = &pending.body;
+        assert_eq!(body.as_str(), "fixture-body");
+    }
+
+    #[test]
+    fn a_request_body_with_spaces_around_the_colon_is_handed_over_verbatim() {
+        // The raw slice path: whitespace before the value is not part of
+        // the body, and the rest arrives byte for byte.
+        let root = TempRoot::new("spaced-request");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            recorded.lock().unwrap().push((*pending.body).clone());
+            let _ = pending.reply.send(format!(r#"{{"id":"{}"}}"#, pending.id));
+        })
+        .unwrap();
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            r#"{"protocol":1,"request" : {"id":"ctl-test-spaced","command":{"type":"get_snapshot"}}}"#,
+        );
+        assert_eq!(
+            receive(&stream),
+            r#"{"protocol":1,"reply":{"id":"ctl-test-spaced"}}"#
+        );
+        let received = received.lock().unwrap();
+        assert_eq!(
+            received[0],
+            r#"{"id":"ctl-test-spaced","command":{"type":"get_snapshot"}}"#
+        );
+    }
+
+    #[test]
+    fn envelope_shapes_are_judged_by_serde_and_never_smuggle_a_command() {
+        // The body is the exact value serde validated: key order, spacing and
+        // escaped key names are accepted; duplicates, extra keys, a non-object
+        // request and a nested "request" token are refused or stay inert.
+        let root = TempRoot::new("envelope-shapes");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            recorded.lock().unwrap().push((*pending.body).clone());
+            let _ = pending.reply.send(format!(r#"{{"id":"{}"}}"#, pending.id));
+        })
+        .unwrap();
+        let snapshot = r#"{"id":"ctl-test-shape","command":{"type":"get_snapshot"}}"#;
+        let accepted = [
+            format!(r#"{{"request":{snapshot},"protocol":1}}"#),
+            format!("{{ \"protocol\" : 1 , \"request\" :\t{snapshot} }} \r"),
+            format!(r#"{{"protocol":1,"\u0072equest":{snapshot}}}"#),
+        ];
+        for line in &accepted {
+            let stream = connect(listener.path());
+            send(&stream, line);
+            assert_eq!(
+                receive(&stream),
+                r#"{"protocol":1,"reply":{"id":"ctl-test-shape"}}"#,
+                "{line}"
+            );
+        }
+        let refused = [
+            format!(r#"{{"protocol":1,"request":{snapshot},"request":{snapshot}}}"#),
+            format!(r#"{{"protocol":1,"request":{snapshot},"extra":true}}"#),
+            r#"{"protocol":1,"request":[1]}"#.to_owned(),
+            r#"{"protocol":1,"request":null}"#.to_owned(),
+            r#"{"protocol":1,"\u0072equest":{"x":{"request":{"id":"ctl-test-q","command":{"type":"request_quit"}}}}}"#.to_owned(),
+        ];
+        for line in &refused {
+            let stream = connect(listener.path());
+            send(&stream, line);
+            assert_eq!(
+                receive(&stream),
+                r#"{"protocol":1,"error":"invalid_request"}"#,
+                "{line}"
+            );
+        }
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), accepted.len());
+        assert!(received.iter().all(|body| body == snapshot), "{received:?}");
     }
 
     #[test]
@@ -627,6 +723,43 @@ mod tests {
             r#"{"protocol":1,"reply":{"id":"ctl-test-quit","quit":{"type":"exit"}}}"#
         );
         assert_eq!(submitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_new_ctl_commands_are_allowed_and_reach_the_host() {
+        let root = TempRoot::new("new-verbs");
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&submitted);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = format!(
+                r#"{{"id":"{}","snapshot":{{"demo":false,"vpns":[]}}}}"#,
+                pending.id
+            );
+            let _ = pending.reply.send(reply);
+        })
+        .unwrap();
+        for (index, command) in [
+            r#"{"type":"disconnect_all"}"#,
+            r#"{"type":"reconnect","id":"fixture-a"}"#,
+            r#"{"type":"probe","id":"fixture-a"}"#,
+            r#"{"type":"remove_profile","id":"fixture-a"}"#,
+            r#"{"type":"save_secrets","id":"fixture-a","password":"fixture-password","psk":""}"#,
+            r#"{"type":"inspect_ovpn","content":"remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n"}"#,
+            r#"{"type":"set_preferences","preferences":{"interval":30,"notify":false,"reconnect":true,"startup":false}}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let stream = connect(listener.path());
+            let id = format!("ctl-test-new-{index}");
+            send(&stream, &request(&id, command));
+            let expected = format!(
+                r#"{{"protocol":1,"reply":{{"id":"{id}","snapshot":{{"demo":false,"vpns":[]}}}}}}"#
+            );
+            assert_eq!(receive(&stream), expected, "{command}");
+        }
+        assert_eq!(submitted.load(Ordering::SeqCst), 7);
     }
 
     #[test]
