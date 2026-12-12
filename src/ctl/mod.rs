@@ -1,0 +1,1513 @@
+//! `vpnt ctl`: the local control channel between the CLI and the running app.
+//!
+//! One JSON object per line each way: a request is wrapped as
+//! `{"protocol":1,"request":<bridge Request>}` and a reply as
+//! `{"protocol":1,"reply":<bridge Reply>}`, with `{"protocol":1,"error":"<code>"}`
+//! for listener-level refusals. The bridge request validator stays the single
+//! command gate; this module only adds framing, the socket rule and routing.
+
+pub mod client;
+pub mod listener;
+
+pub use listener::{Listener, Pending};
+
+use serde::Deserialize;
+use std::{
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+/// The only wire protocol version this build speaks.
+pub const PROTOCOL: u32 = 1;
+/// Largest request frame, newline included.
+pub const MAX_FRAME: usize = 65_536;
+/// Largest reply frame, newline included. A snapshot with many profiles and
+/// their logs outgrows the request limit, so replies get their own bound.
+pub const MAX_REPLY_FRAME: usize = 4_194_304;
+const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
+const LONG_TIMEOUT: Duration = Duration::from_secs(135);
+/// `sun_path` keeps one NUL terminator for itself; a longer path is refused,
+/// never truncated. macOS keeps the smaller struct member.
+const SUN_PATH_LIMIT: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
+
+/// One parsed `vpnt ctl` invocation.
+#[derive(Debug)]
+pub struct Invocation {
+    pub action: Action,
+}
+
+#[derive(Debug)]
+pub enum Action {
+    Status {
+        json: bool,
+    },
+    Connect {
+        profile: String,
+    },
+    Disconnect {
+        profile: String,
+    },
+    ProfileGet {
+        profile: String,
+    },
+    ProfileSetNetworks {
+        profile: String,
+        networks: Vec<String>,
+    },
+    Quit {
+        disconnect: bool,
+    },
+}
+
+impl Invocation {
+    /// Parses everything after `ctl`. A usage error keeps exit code 2.
+    pub fn parse(args: &[String]) -> Result<Self, &'static str> {
+        let Some((command, rest)) = args.split_first() else {
+            return Err("Provide a vpnt ctl subcommand.");
+        };
+        let action = match command.as_str() {
+            "status" => match rest {
+                [] => Action::Status { json: false },
+                [flag] if flag == "--json" => Action::Status { json: true },
+                _ => return Err("Expected vpnt ctl status [--json]."),
+            },
+            "connect" => Action::Connect {
+                profile: selector(rest)?,
+            },
+            "disconnect" => Action::Disconnect {
+                profile: selector(rest)?,
+            },
+            "profile" => {
+                let Some((subcommand, rest)) = rest.split_first() else {
+                    return Err("Expected vpnt ctl profile get|set-networks <profile>.");
+                };
+                match subcommand.as_str() {
+                    "get" => Action::ProfileGet {
+                        profile: selector(rest)?,
+                    },
+                    "set-networks" => {
+                        let Some((profile, networks)) = rest.split_first() else {
+                            return Err("Expected vpnt ctl profile set-networks <profile>.");
+                        };
+                        let profile = selector(std::slice::from_ref(profile))?;
+                        Action::ProfileSetNetworks {
+                            profile,
+                            networks: networks.to_vec(),
+                        }
+                    }
+                    _ => return Err("Expected vpnt ctl profile get|set-networks <profile>."),
+                }
+            }
+            "quit" => match rest {
+                [] => Action::Quit { disconnect: false },
+                [flag] if flag == "--disconnect" => Action::Quit { disconnect: true },
+                _ => return Err("Expected vpnt ctl quit [--disconnect]."),
+            },
+            _ => return Err("Unknown vpnt ctl subcommand."),
+        };
+        Ok(Self { action })
+    }
+}
+
+/// Exactly one non-empty profile selector.
+fn selector(args: &[String]) -> Result<String, &'static str> {
+    let [selector] = args else {
+        return Err("Provide exactly one profile selector.");
+    };
+    if selector.is_empty() || selector.chars().any(char::is_control) {
+        return Err("Provide a non-empty profile selector.");
+    }
+    Ok(selector.clone())
+}
+
+/// Resolves the socket path over the real environment.
+pub fn socket_path() -> Result<PathBuf, &'static str> {
+    resolve_socket_path(
+        &|name| std::env::var_os(name),
+        // SAFETY: geteuid has no memory preconditions and cannot fail.
+        unsafe { libc::geteuid() },
+        &directory_info,
+    )
+}
+
+/// Everything the resolver needs to trust a directory, injected so tests never
+/// read the real runtime directory. Only the Linux runtime directory is
+/// checked; macOS resolves under `$HOME` and never reads the fields.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct DirectoryInfo {
+    is_directory: bool,
+    uid: u32,
+    mode: u32,
+}
+
+fn directory_info(path: &Path) -> io::Result<DirectoryInfo> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok(DirectoryInfo {
+        is_directory: metadata.is_dir(),
+        uid: metadata.uid(),
+        mode: metadata.mode(),
+    })
+}
+
+fn resolve_socket_path(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    euid: u32,
+    metadata: &dyn Fn(&Path) -> io::Result<DirectoryInfo>,
+) -> Result<PathBuf, &'static str> {
+    #[cfg(target_os = "linux")]
+    let base = {
+        let base = match env("XDG_RUNTIME_DIR") {
+            Some(value) => PathBuf::from(value),
+            // The per-user runtime directory systemd creates for this user.
+            None => PathBuf::from("/run/user").join(euid.to_string()),
+        };
+        if !base.is_absolute() {
+            return Err("no_runtime_dir");
+        }
+        let info = metadata(&base).map_err(|_| "no_runtime_dir")?;
+        // Another user's or a group/other accessible runtime directory lets a
+        // third party replace the socket between bind and connect.
+        if !info.is_directory || info.uid != euid || info.mode & 0o077 != 0 {
+            return Err("no_runtime_dir");
+        }
+        base
+    };
+    #[cfg(target_os = "macos")]
+    let base = {
+        let _ = (euid, metadata);
+        let Some(home) = env("HOME") else {
+            return Err("no_runtime_dir");
+        };
+        let home = PathBuf::from(home);
+        if !home.is_absolute() {
+            return Err("no_runtime_dir");
+        }
+        home.join("Library").join("Application Support")
+    };
+    let path = base.join(crate::identifiers::APP).join("ctl.sock");
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().len() >= SUN_PATH_LIMIT {
+        return Err("socket_path_too_long");
+    }
+    Ok(path)
+}
+
+/// A frame that could not be read whole.
+#[derive(Debug)]
+pub(crate) enum FrameError {
+    TooLarge,
+    Timeout,
+    Io(io::Error),
+}
+
+/// Reads one newline-terminated frame under an explicit limit. Callers who
+/// must bound the whole frame by a deadline use [`read_line_deadline`];
+/// this is the same reader without one.
+#[allow(dead_code)]
+pub(crate) fn read_line_limited<R: Read>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<String, FrameError> {
+    read_frame(reader, limit, None, &mut |_| Ok(()))
+}
+
+/// Reads one frame under `limit` against one absolute deadline: before each
+/// read `prepare` receives the remaining time so the caller can bound that
+/// read by it, and a deadline already reached fails with
+/// [`FrameError::Timeout`] instead of starting another read.
+pub(crate) fn read_line_deadline<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Instant,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<String, FrameError> {
+    read_frame(reader, limit, Some(deadline), prepare)
+}
+
+fn read_frame<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Option<Instant>,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<String, FrameError> {
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(FrameError::Timeout);
+            }
+            match prepare(remaining) {
+                Ok(()) => {}
+                // macOS refuses a new socket timeout (EINVAL) once the peer
+                // has closed, even with unread data still buffered. The
+                // previous, longer timeout stays in force, and the read
+                // below returns the buffered bytes or EOF at once.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(FrameError::Io(error)),
+            }
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(read) => read,
+            // A read cut off by its own timeout at the deadline is the same
+            // absolute-deadline expiry, not a fresh per-read allowance.
+            Err(error)
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Err(FrameError::Timeout);
+            }
+            Err(error) => return Err(FrameError::Io(error)),
+        };
+        if read == 0 {
+            return Err(FrameError::Io(io::Error::from(
+                io::ErrorKind::UnexpectedEof,
+            )));
+        }
+        line.extend_from_slice(&chunk[..read]);
+        if let Some(end) = line.iter().position(|&byte| byte == b'\n') {
+            if end + 1 > limit {
+                return Err(FrameError::TooLarge);
+            }
+            line.truncate(end);
+            return String::from_utf8(line)
+                .map_err(|_| FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)));
+        }
+        if line.len() >= limit {
+            return Err(FrameError::TooLarge);
+        }
+    }
+}
+
+pub(crate) fn write_line<W: Write>(writer: &mut W, payload: &str) -> io::Result<()> {
+    writer.write_all(payload.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+/// A listener-level refusal line, already encoded.
+pub(crate) fn error_frame(code: &str) -> String {
+    let code = serde_json::to_string(code).unwrap_or_else(|_| "\"invalid_request\"".to_owned());
+    format!("{{\"protocol\":{},\"error\":{code}}}", PROTOCOL)
+}
+
+/// Wraps the host's reply JSON; refuses a frame that would exceed the limit.
+pub(crate) fn reply_frame(reply: &str) -> Result<String, ()> {
+    // One object per line: a pretty-printed reply is compacted here instead of
+    // breaking the frame.
+    let reply = if reply.contains(['\n', '\r']) {
+        let value: serde_json::Value = serde_json::from_str(reply).map_err(|_| ())?;
+        serde_json::to_string(&value).map_err(|_| ())?
+    } else {
+        reply.to_owned()
+    };
+    let frame = format!("{{\"protocol\":{},\"reply\":{reply}}}", PROTOCOL);
+    if frame.len() + 1 > MAX_REPLY_FRAME {
+        return Err(());
+    }
+    Ok(frame)
+}
+
+fn next_request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("ctl-{}-{sequence}", std::process::id())
+}
+
+fn request_line(command: serde_json::Value) -> String {
+    serde_json::json!({
+        "protocol": PROTOCOL,
+        "request": {
+            "id": next_request_id(),
+            "command": command,
+        },
+    })
+    .to_string()
+}
+
+fn get_snapshot_line() -> String {
+    request_line(serde_json::json!({"type": "get_snapshot"}))
+}
+
+fn connect_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "connect", "id": id}))
+}
+
+fn disconnect_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "disconnect", "id": id}))
+}
+
+fn request_quit_line(confirmed_ids: Option<&[String]>) -> String {
+    // The absence of `confirmed_ids` is the selection query; only a confirmed
+    // second step carries the field, with exactly the returned ids.
+    match confirmed_ids {
+        None => request_line(serde_json::json!({"type": "request_quit"})),
+        Some(ids) => {
+            request_line(serde_json::json!({"type": "request_quit", "confirmed_ids": ids}))
+        }
+    }
+}
+
+fn save_profile_line(profile: &serde_json::Value) -> String {
+    request_line(serde_json::json!({"type": "save_profile", "profile": profile}))
+}
+
+/// Runs one invocation against the resolved socket and returns the exit code.
+pub fn run(invocation: Invocation) -> i32 {
+    let path = match socket_path() {
+        Ok(path) => path,
+        Err(code) => return report(Failure::Code(code.to_owned())),
+    };
+    let exchange = |line: &str, timeout: Duration| client::exchange(&path, line, timeout);
+    match execute(invocation.action, &exchange).and_then(|output| write_stdout(&output)) {
+        Ok(()) => 0,
+        Err(failure) => report(failure),
+    }
+}
+
+fn write_stdout(output: &str) -> Result<(), Failure> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(output.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| Failure::Io(error.to_string()))
+}
+
+fn report(failure: Failure) -> i32 {
+    eprintln!("error: {}", failure.message());
+    exit_code(&failure)
+}
+
+fn exit_code(failure: &Failure) -> i32 {
+    match failure {
+        Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
+        Failure::NotRunning => 3,
+        Failure::Io(_) => 4,
+    }
+}
+
+/// The one error shape every subcommand reports through.
+#[derive(Debug)]
+enum Failure {
+    /// The app or the listener answered this code; the path rule may also
+    /// produce one (`no_runtime_dir`, `socket_path_too_long`).
+    Code(String),
+    /// No socket at all, or nobody listening on it.
+    NotRunning,
+    /// Local I/O, framing or a malformed answer.
+    Io(String),
+    /// A quit the app will not finish without confirmation (or with a
+    /// changed selection): the code plus the offered targets, printed one
+    /// per line after it.
+    QuitConfirmation {
+        code: &'static str,
+        targets: Vec<QuitTarget>,
+    },
+}
+
+impl Failure {
+    fn message(&self) -> String {
+        match self {
+            Self::Code(code) => code.clone(),
+            Self::QuitConfirmation { code, targets } => {
+                let mut message = (*code).to_owned();
+                for target in targets {
+                    message.push_str(&format!("\n{}\t{}", target.id, target.name));
+                }
+                message
+            }
+            Self::NotRunning => "VPN Tray is not running".to_owned(),
+            Self::Io(message) => message.clone(),
+        }
+    }
+
+    fn from_client(error: client::ClientError) -> Self {
+        if matches!(error, client::ClientError::NotRunning) {
+            Self::NotRunning
+        } else {
+            Self::Io(error.message())
+        }
+    }
+
+    fn invalid_response() -> Self {
+        Self::Io("invalid_response".to_owned())
+    }
+
+    fn code(code: &'static str) -> Self {
+        Self::Code(code.to_owned())
+    }
+}
+
+/// One reply line, or the local failure that replaced it.
+type Reply = Result<String, client::ClientError>;
+
+/// The socket, injected so the whole subcommand contract is testable without one.
+type Exchange<'a> = dyn Fn(&str, Duration) -> Reply + 'a;
+
+/// Runs one action against the injected exchange so the whole subcommand
+/// contract is testable without a socket.
+fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
+    match action {
+        Action::Status { json } => {
+            let snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&snapshot).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let view = SnapshotView::from_value(snapshot)?;
+            let mut output = String::new();
+            // A demo connection is never presented as a real tunnel.
+            if view.demo {
+                output.push_str("demo mode\n");
+            }
+            for vpn in &view.vpns {
+                let profile = vpn.summary()?;
+                output.push_str(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    profile.id, profile.name, profile.kind, vpn.state
+                ));
+            }
+            Ok(output)
+        }
+        Action::Connect { profile } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let reply = call(exchange, &connect_line(&id), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            state_line(snapshot, &id)
+        }
+        Action::Disconnect { profile } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let reply = call(exchange, &disconnect_line(&id), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            state_line(snapshot, &id)
+        }
+        Action::ProfileGet { profile } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
+            let id = select(&view.vpns, &profile)?;
+            let vpn = find_vpn(&view, &id)?;
+            let pretty = serde_json::to_string_pretty(&vpn.profile)
+                .map_err(|_| Failure::invalid_response())?;
+            Ok(format!("{pretty}\n"))
+        }
+        Action::ProfileSetNetworks { profile, networks } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let vpn = find_vpn(&view, &id)?;
+            let mut edited: crate::model::Profile = serde_json::from_value(vpn.profile.clone())
+                .map_err(|_| Failure::invalid_response())?;
+            // The app validates the CIDRs; the client only replaces the list.
+            edited.networks = networks;
+            let value = serde_json::to_value(&edited).map_err(|_| Failure::invalid_response())?;
+            let reply = call(exchange, &save_profile_line(&value), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let saved = SnapshotView::from_value(snapshot)?;
+            let vpn = find_vpn(&saved, &id)?;
+            let read_back: crate::model::Profile = serde_json::from_value(vpn.profile.clone())
+                .map_err(|_| Failure::invalid_response())?;
+            Ok(format!("{id}\tnetworks={}\n", read_back.networks.join(",")))
+        }
+        Action::Quit { disconnect } => {
+            // Quitting the demo app is allowed, so no snapshot/demo check.
+            let first = call(exchange, &request_quit_line(None), LONG_TIMEOUT)?;
+            match quit_outcome(&first)? {
+                QuitOutcome::Exit => Ok(String::new()),
+                QuitOutcome::Confirm(targets) if !disconnect => Err(Failure::QuitConfirmation {
+                    code: "confirmation_required",
+                    targets,
+                }),
+                QuitOutcome::Confirm(targets) => {
+                    let ids: Vec<String> = targets.iter().map(|target| target.id.clone()).collect();
+                    let second = call(exchange, &request_quit_line(Some(&ids)), LONG_TIMEOUT)?;
+                    match quit_outcome(&second)? {
+                        QuitOutcome::Exit => Ok(String::new()),
+                        QuitOutcome::Confirm(targets) => Err(Failure::QuitConfirmation {
+                            code: "confirmation_changed",
+                            targets,
+                        }),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The typed quit outcome of one reply, or a local failure when the reply
+/// carries no quit mark at all.
+fn quit_outcome(reply: &ReplyBody) -> Result<QuitOutcome, Failure> {
+    let Some(quit) = &reply.quit else {
+        return Err(Failure::invalid_response());
+    };
+    match quit.kind.as_str() {
+        "exit" => Ok(QuitOutcome::Exit),
+        "confirm" => Ok(QuitOutcome::Confirm(quit.targets.clone())),
+        _ => Err(Failure::invalid_response()),
+    }
+}
+
+enum QuitOutcome {
+    Exit,
+    Confirm(Vec<QuitTarget>),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct QuitTarget {
+    id: String,
+    name: String,
+}
+
+fn snapshot_value(
+    exchange: &Exchange<'_>,
+    timeout: Duration,
+) -> Result<serde_json::Value, Failure> {
+    let reply = call(exchange, &get_snapshot_line(), timeout)?;
+    reply.snapshot.ok_or_else(Failure::invalid_response)
+}
+
+fn call(exchange: &Exchange<'_>, line: &str, timeout: Duration) -> Result<ReplyBody, Failure> {
+    let raw = exchange(line, timeout).map_err(Failure::from_client)?;
+    parse_reply(&raw)
+}
+
+#[derive(Default, Deserialize)]
+struct ReplyBody {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    snapshot: Option<serde_json::Value>,
+    #[serde(default)]
+    quit: Option<QuitReply>,
+}
+
+#[derive(Deserialize)]
+struct QuitReply {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    targets: Vec<QuitTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplyEnvelope {
+    protocol: u32,
+    #[serde(default)]
+    reply: Option<ReplyBody>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
+    let envelope: ReplyEnvelope =
+        serde_json::from_str(raw).map_err(|_| Failure::invalid_response())?;
+    if envelope.protocol != PROTOCOL {
+        return Err(Failure::invalid_response());
+    }
+    if let Some(error) = envelope.error {
+        return Err(Failure::Code(error));
+    }
+    let reply = envelope.reply.ok_or_else(Failure::invalid_response)?;
+    if let Some(error) = reply.error {
+        return Err(Failure::Code(error));
+    }
+    Ok(reply)
+}
+
+#[derive(Deserialize)]
+struct SnapshotView {
+    #[serde(default)]
+    demo: bool,
+    #[serde(default)]
+    vpns: Vec<VpnEntry>,
+}
+
+#[derive(Deserialize)]
+struct VpnEntry {
+    /// Kept as received so `profile get` prints the app's own object.
+    profile: serde_json::Value,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct ProfileSummary {
+    id: String,
+    name: String,
+    kind: String,
+}
+
+impl SnapshotView {
+    fn from_value(value: serde_json::Value) -> Result<Self, Failure> {
+        serde_json::from_value(value).map_err(|_| Failure::invalid_response())
+    }
+}
+
+impl VpnEntry {
+    fn summary(&self) -> Result<ProfileSummary, Failure> {
+        serde_json::from_value(self.profile.clone()).map_err(|_| Failure::invalid_response())
+    }
+}
+
+/// An exact id wins; otherwise one exact (case-sensitive) name must match.
+fn select(vpns: &[VpnEntry], selector: &str) -> Result<String, Failure> {
+    for vpn in vpns {
+        if vpn.summary()?.id == selector {
+            return Ok(selector.to_owned());
+        }
+    }
+    let mut matched = None;
+    for vpn in vpns {
+        let summary = vpn.summary()?;
+        if summary.name == selector {
+            if matched.is_some() {
+                return Err(Failure::code("ambiguous_profile"));
+            }
+            matched = Some(summary.id);
+        }
+    }
+    matched.ok_or_else(|| Failure::code("not_found"))
+}
+
+fn find_vpn<'a>(view: &'a SnapshotView, id: &str) -> Result<&'a VpnEntry, Failure> {
+    for vpn in &view.vpns {
+        if vpn.summary()?.id == id {
+            return Ok(vpn);
+        }
+    }
+    Err(Failure::invalid_response())
+}
+
+fn state_line(snapshot: serde_json::Value, id: &str) -> Result<String, Failure> {
+    let view = SnapshotView::from_value(snapshot)?;
+    let vpn = find_vpn(&view, id)?;
+    Ok(format!("{id}\t{}\n", vpn.state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const PROFILE_ALPHA: &str = r#"{"id":"fixture-a","name":"Alpha","kind":"ipsec"}"#;
+    /// A whole valid `Profile`: `set-networks` round-trips it through the model.
+    const FULL_PROFILE: &str = r#"{"id":"fixture-a","name":"Alpha","kind":"ipsec","gateway":"vpn.example.com","username":"alice","networks":["10.0.0.0/8"],"port":443,"certificate":"","probeHost":"probe.example.com","probePort":443,"probeMethod":"ping_tcp"}"#;
+    const PROFILE_BETA: &str = r#"{"id":"fixture-b","name":"Beta","kind":"ovpn"}"#;
+
+    fn snapshot(vpns: &str, demo: bool) -> String {
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":{demo},"helper":"idle","preferences":{{}},"vpns":[{vpns}]}}}}}}"#
+        )
+    }
+
+    fn vpn(profile: &str, state: &str) -> String {
+        format!(r#"{{"profile":{profile},"state":"{state}"}}"#)
+    }
+
+    fn fixture_snapshot() -> String {
+        snapshot(
+            &format!(
+                "{},{}",
+                vpn(PROFILE_ALPHA, "off"),
+                vpn(PROFILE_BETA, "connected")
+            ),
+            false,
+        )
+    }
+
+    fn demo_snapshot() -> String {
+        snapshot(&vpn(PROFILE_ALPHA, "connected"), true)
+    }
+
+    fn state_reply(id: &str, state: &str) -> String {
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":false,"vpns":[{}]}}}}}}"#,
+            vpn(
+                &format!(r#"{{"id":"{id}","name":"Alpha","kind":"ipsec"}}"#),
+                state
+            )
+        )
+    }
+
+    /// A scripted exchange: one queued reply line per call, recording every
+    /// request line the action sends.
+    struct Scripted {
+        lines: Mutex<Vec<String>>,
+        replies: Mutex<std::vec::IntoIter<Reply>>,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<Reply>) -> Self {
+            Self {
+                lines: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.into_iter()),
+            }
+        }
+
+        fn run(&self, action: Action) -> Result<String, Failure> {
+            execute(action, &|line: &str, _timeout: Duration| {
+                self.lines.lock().unwrap().push(line.to_owned());
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .next()
+                    .expect("the action asked for more replies than the fixture queued")
+            })
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.lines.lock().unwrap().clone()
+        }
+    }
+
+    fn request_command(line: &str) -> serde_json::Value {
+        let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(envelope["protocol"], 1);
+        let id = envelope["request"]["id"].as_str().unwrap();
+        assert!(id.starts_with("ctl-"), "{id}");
+        assert!(id.len() <= 64, "{id}");
+        assert!(
+            id.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+            "{id}"
+        );
+        assert!(envelope["request"].get("locale").is_none(), "{line}");
+        envelope["request"]["command"].clone()
+    }
+
+    #[test]
+    fn invocation_parses_every_subcommand_and_rejects_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        assert!(matches!(
+            parse(&["status"]).unwrap().action,
+            Action::Status { json: false }
+        ));
+        assert!(matches!(
+            parse(&["status", "--json"]).unwrap().action,
+            Action::Status { json: true }
+        ));
+        let Action::Connect { profile } = parse(&["connect", "Alpha"]).unwrap().action else {
+            panic!("expected connect");
+        };
+        assert_eq!(profile, "Alpha");
+        let Action::Disconnect { profile } = parse(&["disconnect", "fixture-a"]).unwrap().action
+        else {
+            panic!("expected disconnect");
+        };
+        assert_eq!(profile, "fixture-a");
+        let Action::ProfileGet { profile } = parse(&["profile", "get", "Alpha"]).unwrap().action
+        else {
+            panic!("expected profile get");
+        };
+        assert_eq!(profile, "Alpha");
+        let Action::ProfileSetNetworks { profile, networks } =
+            parse(&["profile", "set-networks", "Alpha", "10.0.0.0/8"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected profile set-networks");
+        };
+        assert_eq!(profile, "Alpha");
+        assert_eq!(networks, ["10.0.0.0/8"]);
+        let Action::ProfileSetNetworks { networks, .. } =
+            parse(&["profile", "set-networks", "Alpha"]).unwrap().action
+        else {
+            panic!("expected profile set-networks");
+        };
+        assert!(networks.is_empty());
+        assert!(matches!(
+            parse(&["quit"]).unwrap().action,
+            Action::Quit { disconnect: false }
+        ));
+        assert!(matches!(
+            parse(&["quit", "--disconnect"]).unwrap().action,
+            Action::Quit { disconnect: true }
+        ));
+        for args in [
+            &[][..],
+            &["bogus"][..],
+            &["status", "--json", "extra"][..],
+            &["status", "--verbose"][..],
+            &["connect"][..],
+            &["connect", ""][..],
+            &["connect", "Alpha", "Beta"][..],
+            &["disconnect"][..],
+            &["profile"][..],
+            &["profile", "bogus", "Alpha"][..],
+            &["profile", "get"][..],
+            &["profile", "get", "Alpha", "Beta"][..],
+            &["profile", "set-networks"][..],
+            &["quit", "extra"][..],
+            &["quit", "--bogus"][..],
+            &["quit", "--disconnect", "extra"][..],
+            &["quit", "--disconnect", "--disconnect"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn request_lines_carry_the_bridge_command_without_a_locale() {
+        assert_eq!(
+            request_command(&get_snapshot_line()),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+        assert_eq!(
+            request_command(&connect_line("fixture-a")),
+            serde_json::json!({"type": "connect", "id": "fixture-a"})
+        );
+        assert_eq!(
+            request_command(&disconnect_line("fixture-b")),
+            serde_json::json!({"type": "disconnect", "id": "fixture-b"})
+        );
+        let profile = serde_json::json!({"id": "fixture-a", "name": "Alpha"});
+        assert_eq!(
+            request_command(&save_profile_line(&profile)),
+            serde_json::json!({"type": "save_profile", "profile": profile})
+        );
+        // The unconfirmed quit carries no `confirmed_ids` field at all; the
+        // confirmed step carries exactly the ids it was given.
+        assert_eq!(
+            request_command(&request_quit_line(None)),
+            serde_json::json!({"type": "request_quit"})
+        );
+        assert_eq!(
+            request_command(&request_quit_line(Some(&[
+                "one".to_owned(),
+                "two".to_owned()
+            ]))),
+            serde_json::json!({"type": "request_quit", "confirmed_ids": ["one", "two"]})
+        );
+        // Each request gets its own id.
+        let first = request_command(&get_snapshot_line());
+        let second = request_command(&get_snapshot_line());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn request_ids_are_distinct() {
+        let id = |line: &str| -> String {
+            let envelope: serde_json::Value = serde_json::from_str(line).unwrap();
+            envelope["request"]["id"].as_str().unwrap().to_owned()
+        };
+        let first = id(&get_snapshot_line());
+        let second = id(&get_snapshot_line());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn status_prints_demo_mode_first_and_one_line_per_profile() {
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let output = script.run(Action::Status { json: false }).unwrap();
+        assert_eq!(output, "demo mode\nfixture-a\tAlpha\tipsec\tconnected\n");
+
+        let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+        let output = script.run(Action::Status { json: false }).unwrap();
+        assert_eq!(
+            output,
+            "fixture-a\tAlpha\tipsec\toff\nfixture-b\tBeta\tovpn\tconnected\n"
+        );
+    }
+
+    #[test]
+    fn status_json_prints_the_snapshot_on_one_line() {
+        let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+        let output = script.run(Action::Status { json: true }).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({
+                "version": "test",
+                "demo": false,
+                "helper": "idle",
+                "preferences": {},
+                "vpns": [
+                    {"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": "off"},
+                    {"profile": {"id": "fixture-b", "name": "Beta", "kind": "ovpn"}, "state": "connected"},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn connect_resolves_a_unique_name_before_sending_the_command() {
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(state_reply("fixture-b", "connecting")),
+        ]);
+        let output = script
+            .run(Action::Connect {
+                profile: "Beta".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-b\tconnecting\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "connect", "id": "fixture-b"})
+        );
+    }
+
+    #[test]
+    fn disconnect_sends_the_resolved_id_and_prints_the_state() {
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(state_reply("fixture-a", "disconnecting")),
+        ]);
+        let output = script
+            .run(Action::Disconnect {
+                profile: "fixture-a".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tdisconnecting\n");
+        let lines = script.lines();
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "disconnect", "id": "fixture-a"})
+        );
+    }
+
+    #[test]
+    fn mutating_subcommands_refuse_demo_mode_before_sending_anything() {
+        for action in [
+            Action::Connect {
+                profile: "Alpha".to_owned(),
+            },
+            Action::Disconnect {
+                profile: "Alpha".to_owned(),
+            },
+            Action::ProfileSetNetworks {
+                profile: "Alpha".to_owned(),
+                networks: vec!["192.0.2.0/24".to_owned()],
+            },
+        ] {
+            let script = Scripted::new(vec![Ok(demo_snapshot())]);
+            let failure = script.run(action).unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Code(code) if code == "demo_mode"),
+                "{failure:?}"
+            );
+            // Only the snapshot that revealed demo mode was sent.
+            assert_eq!(script.lines().len(), 1);
+        }
+    }
+
+    #[test]
+    fn profile_get_prints_the_profile_as_received() {
+        let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+        let output = script
+            .run(Action::ProfileGet {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"id": "fixture-a", "name": "Alpha", "kind": "ipsec"})
+        );
+        assert!(output.contains("\n  "), "pretty JSON expected: {output}");
+    }
+
+    #[test]
+    fn set_networks_sends_the_whole_profile_and_prints_the_read_back() {
+        let before = snapshot(&vpn(FULL_PROFILE, "off"), false);
+        let read_back = FULL_PROFILE.replace(
+            r#""networks":["10.0.0.0/8"]"#,
+            r#""networks":["192.0.2.0/24","198.51.100.0/24"]"#,
+        );
+        let after = snapshot(&vpn(&read_back, "off"), false);
+        let script = Scripted::new(vec![Ok(before), Ok(after)]);
+        let output = script
+            .run(Action::ProfileSetNetworks {
+                profile: "Alpha".to_owned(),
+                networks: vec!["192.0.2.0/24".to_owned(), "198.51.100.0/24".to_owned()],
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tnetworks=192.0.2.0/24,198.51.100.0/24\n");
+        let lines = script.lines();
+        let command = request_command(&lines[1]);
+        assert_eq!(command["type"], "save_profile");
+        assert!(command.get("ovpn_config").is_none(), "{command}");
+        assert_eq!(
+            command["profile"]["networks"],
+            serde_json::json!(["192.0.2.0/24", "198.51.100.0/24"])
+        );
+        assert_eq!(command["profile"]["id"], "fixture-a");
+        assert_eq!(command["profile"]["gateway"], "vpn.example.com");
+        assert_eq!(command["profile"]["probeHost"], "probe.example.com");
+    }
+
+    #[test]
+    fn set_networks_with_no_cidr_sends_an_empty_list_and_prints_it() {
+        let before = snapshot(&vpn(FULL_PROFILE, "off"), false);
+        let cleared = FULL_PROFILE.replace(r#""networks":["10.0.0.0/8"]"#, r#""networks":[]"#);
+        let after = snapshot(&vpn(&cleared, "off"), false);
+        let script = Scripted::new(vec![Ok(before), Ok(after)]);
+        let output = script
+            .run(Action::ProfileSetNetworks {
+                profile: "fixture-a".to_owned(),
+                networks: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tnetworks=\n");
+        let lines = script.lines();
+        let command = request_command(&lines[1]);
+        assert_eq!(command["type"], "save_profile");
+        assert_eq!(command["profile"]["networks"], serde_json::json!([]));
+    }
+
+    fn quit_reply(quit: &str) -> String {
+        format!(r#"{{"protocol":1,"reply":{{"id":"ctl-test","quit":{quit}}}}}"#)
+    }
+
+    const CONFIRM_TWO: &str = r#"{"type":"confirm","targets":[{"id":"fixture-a","name":"Alpha"},{"id":"fixture-b","name":"Beta"}]}"#;
+
+    #[test]
+    fn quit_without_connections_exits_zero_and_sends_no_confirmed_ids() {
+        let script = Scripted::new(vec![Ok(quit_reply(r#"{"type":"exit"}"#))]);
+        let output = script.run(Action::Quit { disconnect: false }).unwrap();
+        assert_eq!(output, "");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "request_quit"})
+        );
+    }
+
+    #[test]
+    fn quit_with_connections_refuses_and_lists_the_targets() {
+        let script = Scripted::new(vec![Ok(quit_reply(CONFIRM_TWO))]);
+        let failure = script.run(Action::Quit { disconnect: false }).unwrap_err();
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(
+            failure.message(),
+            "confirmation_required\nfixture-a\tAlpha\nfixture-b\tBeta"
+        );
+        // Nothing else was sent: no disconnect, no confirmation.
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn quit_disconnect_confirms_with_exactly_the_returned_ids() {
+        let script = Scripted::new(vec![
+            Ok(quit_reply(CONFIRM_TWO)),
+            Ok(quit_reply(r#"{"type":"exit"}"#)),
+        ]);
+        let output = script.run(Action::Quit { disconnect: true }).unwrap();
+        assert_eq!(output, "");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "request_quit"})
+        );
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({
+                "type": "request_quit",
+                "confirmed_ids": ["fixture-a", "fixture-b"],
+            })
+        );
+    }
+
+    #[test]
+    fn quit_disconnect_on_an_immediate_exit_sends_no_second_request() {
+        let script = Scripted::new(vec![Ok(quit_reply(r#"{"type":"exit"}"#))]);
+        let output = script.run(Action::Quit { disconnect: true }).unwrap();
+        assert_eq!(output, "");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn quit_disconnect_reports_a_changed_selection_with_the_new_targets() {
+        let changed = r#"{"type":"confirm","targets":[{"id":"fixture-c","name":"Gamma"}]}"#;
+        let script = Scripted::new(vec![Ok(quit_reply(CONFIRM_TWO)), Ok(quit_reply(changed))]);
+        let failure = script.run(Action::Quit { disconnect: true }).unwrap_err();
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(failure.message(), "confirmation_changed\nfixture-c\tGamma");
+        assert_eq!(script.lines().len(), 2);
+    }
+
+    #[test]
+    fn a_quit_reply_without_a_quit_mark_is_a_local_failure() {
+        for reply in [
+            r#"{"protocol":1,"reply":{"id":"ctl-test","snapshot":{"demo":true,"vpns":[]}}}"#,
+            r#"{"protocol":1,"reply":{"id":"ctl-test","quit":{"type":"bogus"}}}"#,
+        ] {
+            let script = Scripted::new(vec![Ok(reply.to_owned())]);
+            let failure = script.run(Action::Quit { disconnect: false }).unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Io(message) if message == "invalid_response"),
+                "{reply}: {failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_name_and_a_missing_profile_are_distinct_codes() {
+        let view = SnapshotView::from_value(serde_json::json!({
+            "demo": false,
+            "vpns": [
+                {"profile": {"id": "fixture-a", "name": "Same", "kind": "ipsec"}, "state": "off"},
+                {"profile": {"id": "fixture-b", "name": "Same", "kind": "ipsec"}, "state": "off"},
+                {"profile": {"id": "fixture-c", "name": "Solo", "kind": "ipsec"}, "state": "off"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(select(&view.vpns, "fixture-a").unwrap(), "fixture-a");
+        assert_eq!(select(&view.vpns, "Solo").unwrap(), "fixture-c");
+        assert!(matches!(
+            select(&view.vpns, "Same").unwrap_err(),
+            Failure::Code(code) if code == "ambiguous_profile"
+        ));
+        assert!(matches!(
+            select(&view.vpns, "Missing").unwrap_err(),
+            Failure::Code(code) if code == "not_found"
+        ));
+        // Case-sensitive, like the exact-name rule.
+        assert!(matches!(
+            select(&view.vpns, "solo").unwrap_err(),
+            Failure::Code(code) if code == "not_found"
+        ));
+    }
+
+    #[test]
+    fn an_answered_error_code_maps_to_exit_one() {
+        for reply in [
+            r#"{"protocol":1,"reply":{"id":"ctl-test","error":"not_found"}}"#,
+            r#"{"protocol":1,"error":"command_not_allowed"}"#,
+        ] {
+            let script = Scripted::new(vec![Ok(reply.to_owned())]);
+            let failure = script.run(Action::Status { json: false }).unwrap_err();
+            assert!(matches!(&failure, Failure::Code(_)), "{failure:?}");
+        }
+        let script = Scripted::new(vec![Ok(
+            r#"{"protocol":1,"reply":{"id":"ctl-test","error":"admin_busy"}}"#.to_owned(),
+        )]);
+        let failure = script.run(Action::Status { json: false }).unwrap_err();
+        assert!(matches!(&failure, Failure::Code(code) if code == "admin_busy"));
+    }
+
+    #[test]
+    fn exit_codes_follow_the_contract() {
+        assert_eq!(exit_code(&Failure::Code("not_found".to_owned())), 1);
+        assert_eq!(exit_code(&Failure::NotRunning), 3);
+        assert_eq!(exit_code(&Failure::Io("timed out".to_owned())), 4);
+        assert_eq!(Failure::NotRunning.message(), "VPN Tray is not running");
+        assert_eq!(Failure::Code("demo_mode".to_owned()).message(), "demo_mode");
+        assert_eq!(Failure::Io("timed out".to_owned()).message(), "timed out");
+        assert!(matches!(
+            Failure::from_client(client::ClientError::NotRunning),
+            Failure::NotRunning
+        ));
+        assert!(matches!(
+            Failure::from_client(client::ClientError::Io(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof
+            ))),
+            Failure::Io(_)
+        ));
+    }
+
+    #[test]
+    fn a_malformed_reply_is_a_local_failure() {
+        for reply in [
+            "not json",
+            r#"{"protocol":2,"reply":{"id":"ctl-test"}}"#,
+            r#"{"reply":{"id":"ctl-test"}}"#,
+            r#"{"protocol":1}"#,
+            r#"{"protocol":1,"reply":{"id":"ctl-test"},"extra":1}"#,
+        ] {
+            let script = Scripted::new(vec![Ok(reply.to_owned())]);
+            let failure = script.run(Action::Status { json: true }).unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Io(message) if message == "invalid_response"),
+                "{reply}: {failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_without_a_snapshot_is_a_local_failure() {
+        let script = Scripted::new(vec![Ok(
+            r#"{"protocol":1,"reply":{"id":"ctl-test"}}"#.to_owned()
+        )]);
+        let failure = script.run(Action::Status { json: false }).unwrap_err();
+        assert!(matches!(&failure, Failure::Io(message) if message == "invalid_response"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dir_info(uid: u32, mode: u32) -> DirectoryInfo {
+        DirectoryInfo {
+            is_directory: true,
+            uid,
+            mode,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_with(
+        xdg: Option<&str>,
+        euid: u32,
+        info: Option<DirectoryInfo>,
+    ) -> Result<PathBuf, &'static str> {
+        let xdg = xdg.map(std::ffi::OsString::from);
+        let metadata = |_: &Path| -> std::io::Result<DirectoryInfo> {
+            info.as_ref()
+                .map(|info| DirectoryInfo {
+                    is_directory: info.is_directory,
+                    uid: info.uid,
+                    mode: info.mode,
+                })
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        resolve_socket_path(
+            &|name| {
+                if name == "XDG_RUNTIME_DIR" {
+                    xdg.clone()
+                } else {
+                    None
+                }
+            },
+            euid,
+            &metadata,
+        )
+    }
+
+    #[test]
+    fn the_linux_resolver_uses_the_private_runtime_directory() {
+        #[cfg(target_os = "linux")]
+        {
+            let expected = PathBuf::from("/run/user/1000")
+                .join(crate::identifiers::APP)
+                .join("ctl.sock");
+            assert_eq!(
+                resolve_with(Some("/run/user/1000"), 1000, Some(dir_info(1000, 0o40700))).unwrap(),
+                expected
+            );
+            // Unset falls back to the systemd per-user directory, same checks.
+            assert_eq!(
+                resolve_with(None, 1000, Some(dir_info(1000, 0o40000))).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn the_linux_resolver_refuses_an_untrusted_runtime_directory() {
+        #[cfg(target_os = "linux")]
+        for (xdg, info) in [
+            // Relative is never a runtime directory.
+            (Some("run/user/1000"), Some(dir_info(1000, 0o40700))),
+            // Owned by another user.
+            (Some("/run/user/1000"), Some(dir_info(1001, 0o40700))),
+            // Group or other can reach it: the socket could be replaced.
+            (Some("/run/user/1000"), Some(dir_info(1000, 0o40770))),
+            (Some("/run/user/1000"), Some(dir_info(1000, 0o40701))),
+            // Not a directory at all.
+            (
+                Some("/run/user/1000"),
+                Some(DirectoryInfo {
+                    is_directory: false,
+                    uid: 1000,
+                    mode: 0o100600,
+                }),
+            ),
+            // Missing.
+            (Some("/run/user/1000"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                resolve_with(xdg, 1000, info).unwrap_err(),
+                "no_runtime_dir",
+                "{xdg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_resolver_refuses_a_path_at_the_sun_path_limit() {
+        #[cfg(target_os = "linux")]
+        {
+            let suffix = format!("/{}/ctl.sock", crate::identifiers::APP);
+            // One byte under the limit resolves; at it, refuse instead of truncating.
+            let longest = format!("/{}", "a".repeat(SUN_PATH_LIMIT - suffix.len() - 2));
+            let resolved = resolve_with(Some(&longest), 1000, Some(dir_info(1000, 0o40700)))
+                .expect("a path one byte under the limit must resolve");
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(resolved.as_os_str().as_bytes().len(), SUN_PATH_LIMIT - 1);
+            let too_long = format!("{longest}a");
+            assert_eq!(
+                resolve_with(Some(&too_long), 1000, Some(dir_info(1000, 0o40700))).unwrap_err(),
+                "socket_path_too_long"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_resolver_uses_the_application_support_directory() {
+        let resolve = |home: &str| {
+            let home = std::ffi::OsString::from(home);
+            resolve_socket_path(&|name| (name == "HOME").then(|| home.clone()), 0, &|_| {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+        };
+        assert_eq!(
+            resolve("/Users/fixture").unwrap(),
+            PathBuf::from("/Users/fixture")
+                .join("Library/Application Support")
+                .join(crate::identifiers::APP)
+                .join("ctl.sock")
+        );
+        assert_eq!(resolve("relative").unwrap_err(), "no_runtime_dir");
+        assert_eq!(resolve("").unwrap_err(), "no_runtime_dir");
+    }
+
+    #[test]
+    fn a_frame_at_the_limit_is_read_and_one_byte_over_is_refused() {
+        let mut exact = vec![b'a'; MAX_FRAME - 1];
+        exact.push(b'\n');
+        assert_eq!(
+            read_line_limited(&mut exact.as_slice(), MAX_FRAME)
+                .unwrap()
+                .len(),
+            MAX_FRAME - 1
+        );
+        let mut over = vec![b'a'; MAX_FRAME];
+        over.push(b'\n');
+        assert!(matches!(
+            read_line_limited(&mut over.as_slice(), MAX_FRAME),
+            Err(FrameError::TooLarge)
+        ));
+        // Streaming the same bytes chunks the same answer.
+        assert!(matches!(
+            read_line_limited(&mut std::io::Cursor::new(vec![b'a'; MAX_FRAME]), MAX_FRAME),
+            Err(FrameError::TooLarge)
+        ));
+        assert!(matches!(
+            read_line_limited(&mut std::io::Cursor::new(Vec::new()), MAX_FRAME),
+            Err(FrameError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn reply_frames_respect_the_limit() {
+        // A pretty-printed reply is compacted to keep one object per line.
+        assert_eq!(
+            reply_frame("{\"id\":\"x\",\n  \"snapshot\":{\"vpns\":[]}}").unwrap(),
+            r#"{"protocol":1,"reply":{"id":"x","snapshot":{"vpns":[]}}}"#
+        );
+        let exact_payload = "x".repeat(MAX_REPLY_FRAME - 1 - "{\"protocol\":1,\"reply\":}".len());
+        assert!(reply_frame(&exact_payload).is_ok());
+        let over = "x".repeat(MAX_REPLY_FRAME - "{\"protocol\":1,\"reply\":}".len());
+        assert!(reply_frame(&over).is_err());
+        assert_eq!(
+            error_frame("timeout"),
+            r#"{"protocol":1,"error":"timeout"}"#
+        );
+    }
+
+    #[test]
+    fn a_reply_read_uses_the_reply_limit_not_the_request_limit() {
+        // About 100 KiB: over MAX_FRAME, well under MAX_REPLY_FRAME.
+        let mut reply = vec![b'x'; 100_000];
+        reply.push(b'\n');
+        assert_eq!(
+            read_line_limited(&mut reply.as_slice(), MAX_REPLY_FRAME)
+                .unwrap()
+                .len(),
+            100_000
+        );
+        // One frame byte over the reply limit is still refused.
+        let mut over = vec![b'x'; MAX_REPLY_FRAME];
+        over.push(b'\n');
+        assert!(matches!(
+            read_line_limited(&mut over.as_slice(), MAX_REPLY_FRAME),
+            Err(FrameError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn a_refused_timeout_after_the_peer_closed_still_reads_the_buffered_frame() {
+        // Two chunks of buffered reply; the second prepare fails the way
+        // macOS does after the peer closed (EINVAL -> InvalidInput).
+        let payload = format!("{}\n", "x".repeat(6000));
+        let mut data = payload.as_bytes();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut calls = 0;
+        let line = read_line_deadline(&mut data, MAX_REPLY_FRAME, deadline, &mut |_| {
+            calls += 1;
+            if calls > 1 {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(line.len(), 6000);
+        assert!(calls > 1, "the frame must span more than one read");
+        // Any other prepare failure still aborts the read.
+        let mut data = payload.as_bytes();
+        assert!(matches!(
+            read_line_deadline(&mut data, MAX_REPLY_FRAME, deadline, &mut |_| {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }),
+            Err(FrameError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn a_deadline_already_reached_is_a_timeout_before_any_read() {
+        let mut data: &[u8] = b" buffered\n";
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(matches!(
+            read_line_deadline(&mut data, MAX_FRAME, past, &mut |_| Ok(())),
+            Err(FrameError::Timeout)
+        ));
+        // With time left, the prepare hook sees a positive remaining time.
+        let seen = std::sync::Mutex::new(Vec::new());
+        let mut data: &[u8] = b"ok\n";
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let line = read_line_deadline(&mut data, MAX_FRAME, deadline, &mut |remaining| {
+            seen.lock().unwrap().push(remaining);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(line, "ok");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0] > Duration::ZERO && seen[0] <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn short_and_long_deadlines_match_the_contract() {
+        assert_eq!(SHORT_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(LONG_TIMEOUT, Duration::from_secs(135));
+    }
+}
