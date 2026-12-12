@@ -17,6 +17,8 @@ pub enum Options {
     Help,
     Version,
     InspectComponent,
+    #[cfg(unix)]
+    Ctl(crate::ctl::Invocation),
     App {
         demo: bool,
         show: bool,
@@ -27,6 +29,7 @@ pub enum Options {
 }
 
 pub const USAGE: &str = "vpnt [--demo] [--show]\nvpnt --demo-server <port>\nvpnt --inspect-component\nvpnt --help\nvpnt --version";
+pub const CTL_USAGE: &str = "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | quit [--disconnect]";
 #[cfg(target_os = "linux")]
 pub const TUNNEL_POLICY_USAGE: &str =
     "vpnt tunnel-policy <profile-id> [--dns-server <ipv4>]... [--fortinet-local-cidr <ipv4-cidr>]";
@@ -41,6 +44,12 @@ pub fn parse(args: &[String]) -> Result<Options, &'static str> {
         return crate::helper::server::Mode::parse(&args)
             .map(Options::Helper)
             .ok_or("Unknown argument.");
+    }
+    #[cfg(unix)]
+    if let [command, rest @ ..] = args
+        && command == "ctl"
+    {
+        return crate::ctl::Invocation::parse(rest).map(Options::Ctl);
     }
     #[cfg(target_os = "linux")]
     if let [command, rest @ ..] = args
