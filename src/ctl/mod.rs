@@ -316,12 +316,12 @@ fn parse_certificates(rest: &[String]) -> Result<Action, &'static str> {
 /// `vpnt ctl ovpn inspect|inspect-route ...`.
 fn parse_ovpn(rest: &[String]) -> Result<Action, &'static str> {
     let Some((subcommand, rest)) = rest.split_first() else {
-        return Err("Expected vpnt ctl ovpn inspect --file <path|-> [--json].");
+        return Err("Expected vpnt ctl ovpn inspect|inspect-route ... .");
     };
     match subcommand.as_str() {
         "inspect" => parse_ovpn_inspect(rest),
         "inspect-route" => parse_ovpn_inspect_route(rest),
-        _ => Err("Expected vpnt ctl ovpn inspect --file <path|-> [--json]."),
+        _ => Err("Expected vpnt ctl ovpn inspect|inspect-route ... ."),
     }
 }
 
@@ -824,6 +824,7 @@ fn list_certificates_line(module: &str) -> String {
     request_line(serde_json::json!({"type": "list_certificates", "module": module}))
 }
 
+#[cfg(target_os = "linux")]
 fn inspect_ovpn_route_line(id: &str, destination: &str) -> String {
     request_line(serde_json::json!({
         "type": "inspect_ovpn_route",
@@ -1900,7 +1901,21 @@ fn poll_route_diagnostic(
             return Err(Failure::code("timeout"));
         }
         std::thread::sleep(interval.min(remaining));
-        snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;
+        // No read when nothing remains, and no read may run past the
+        // bound: the exchange gets only what is left of it, so a stalled
+        // snapshot read ends at the deadline as `timeout` (exit 1), not
+        // as a transport error after a full fresh read timeout.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Failure::code("timeout"));
+        }
+        snapshot = match snapshot_value(exchange, SHORT_TIMEOUT.min(remaining)) {
+            Ok(snapshot) => snapshot,
+            Err(_) if Instant::now() >= deadline => {
+                return Err(Failure::code("timeout"));
+            }
+            Err(failure) => return Err(failure),
+        };
     }
 }
 
@@ -3234,6 +3249,7 @@ mod tests {
     }
 
     /// A route diagnostic object as the snapshot carries it.
+    #[cfg(target_os = "linux")]
     fn route_diag(
         profile_id: &str,
         destination: &str,
@@ -3261,6 +3277,7 @@ mod tests {
 
     /// A snapshot envelope whose route diagnostic slot holds `diagnostic`
     /// (or no slot at all when it is `None`).
+    #[cfg(target_os = "linux")]
     fn route_snapshot(diagnostic: Option<serde_json::Value>) -> String {
         let slot = diagnostic.map_or(String::new(), |diagnostic| {
             format!(r#","ovpnRouteDiagnostic":{diagnostic}"#)
@@ -3273,6 +3290,7 @@ mod tests {
 
     /// The snapshot value inside a `route_snapshot` envelope, for seeding
     /// the poll's first check.
+    #[cfg(target_os = "linux")]
     fn route_snapshot_value(diagnostic: Option<serde_json::Value>) -> serde_json::Value {
         let envelope: serde_json::Value =
             serde_json::from_str(&route_snapshot(diagnostic)).unwrap();
@@ -3431,7 +3449,7 @@ mod tests {
     #[test]
     fn certificates_list_prints_text_and_json_and_passes_app_errors_through() {
         let certificates = serde_json::json!([
-            {"id": "01ab", "subject": "CN=Bad\tSubject\nLine\rX", "issuer": "Fixture Issuer", "notBefore": "2020-01-01T00:00:00Z", "notAfter": "2030-01-01T00:00:00Z"},
+            {"id": "01ab", "subject": "CN=Bad\u{1b}Subject\tSubject\nLine\rX", "issuer": "Fixture Issuer", "notBefore": "2020-01-01T00:00:00Z", "notAfter": "2030-01-01T00:00:00Z"},
             {"id": "02cd"},
         ]);
         let script = Scripted::new(vec![Ok(cert_reply(certificates.clone()))]);
@@ -3445,7 +3463,7 @@ mod tests {
         // one line per certificate; absent fields print as `-`.
         assert_eq!(
             output,
-            "01ab\tCN=Bad\\tSubject\\nLine\\rX\tFixture Issuer\t2030-01-01T00:00:00Z\n02cd\t-\t-\t-\n"
+            "01ab\tCN=Bad\\u001bSubject\\tSubject\\nLine\\rX\tFixture Issuer\t2030-01-01T00:00:00Z\n02cd\t-\t-\t-\n"
         );
         assert_eq!(output.lines().count(), 2);
         let lines = script.lines();
@@ -3497,6 +3515,33 @@ mod tests {
     }
 
     #[test]
+    fn certificates_list_holds_the_long_exchange_timeout() {
+        use std::sync::Arc;
+        let timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_timeouts = Arc::clone(&timeouts);
+        let mut replies = vec![Ok(cert_reply(serde_json::json!([])))].into_iter();
+        let replies = Mutex::new(&mut replies);
+        let inputs = Inputs::real();
+        let output = execute_with(
+            Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            },
+            &|_line: &str, timeout: Duration| {
+                seen_timeouts.lock().unwrap().push(timeout);
+                replies.lock().unwrap().next().unwrap()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(output, "");
+        // The listing may wait on a token prompt (the app waits 30 s), so
+        // the exchange must carry the long timeout, not the short one.
+        assert_eq!(timeouts.lock().unwrap().as_slice(), [LONG_TIMEOUT]);
+        assert_eq!(LONG_TIMEOUT, Duration::from_secs(135));
+    }
+
+    #[test]
     fn certificates_list_module_with_control_characters_cannot_break_the_request_line() {
         let module = "/fixture/mo\ndule\t.so";
         let script = Scripted::new(vec![Ok(cert_reply(serde_json::json!([])))]);
@@ -3537,6 +3582,16 @@ mod tests {
             Some("covered"),
             Some("applied"),
         );
+        // Same destination, another profile: still not this request's
+        // answer, however ready it looks.
+        let foreign_same_destination = route_diag(
+            "fixture-a",
+            "192.0.2.1",
+            "ready",
+            Some("vpnt9"),
+            Some("covered"),
+            Some("applied"),
+        );
         let ready = route_diag(
             "fixture-b",
             "192.0.2.1",
@@ -3549,9 +3604,14 @@ mod tests {
             Ok(fixture_snapshot()),
             Ok(route_snapshot(Some(pending.clone()))),
             Ok(route_snapshot(Some(foreign))),
+            Ok(route_snapshot(Some(foreign_same_destination))),
             Ok(route_snapshot(Some(pending))),
             Ok(route_snapshot(Some(ready.clone()))),
         ]);
+        // The verb's own bound and interval are the constants the polish
+        // loop runs on; a changed constant fails here, through the verb.
+        assert_eq!(ROUTE_POLL_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(ROUTE_POLL_INTERVAL, Duration::from_millis(250));
         let output = script
             .run(Action::OvpnInspectRoute {
                 profile: "Beta".to_owned(),
@@ -3564,7 +3624,7 @@ mod tests {
             "fixture-b\t192.0.2.1\tready\tvpnt3\tcovered\tapplied\n"
         );
         let lines = script.lines();
-        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert_eq!(lines.len(), 6, "{lines:?}");
         assert_eq!(
             request_command(&lines[0]),
             serde_json::json!({"type": "get_snapshot"})
@@ -3622,9 +3682,11 @@ mod tests {
     #[test]
     fn ovpn_inspect_route_polling_times_out_on_pending_or_foreign_diagnostics() {
         let pending = route_diag("fixture-b", "192.0.2.1", "pending", None, None, None);
+        // Another profile, this very destination: foreign twice over the
+        // identity the poll matches on, so the bound is what ends it.
         let foreign = route_diag(
             "fixture-a",
-            "198.51.100.9",
+            "192.0.2.1",
             "ready",
             Some("vpnt9"),
             Some("covered"),
@@ -3661,6 +3723,41 @@ mod tests {
         assert_eq!(failure.message(), "timeout");
         assert_eq!(exit_code(&failure), 1);
         assert!(!lines.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_stalled_poll_read_ends_at_the_bound_as_timeout() {
+        let pending = route_diag("fixture-b", "192.0.2.1", "pending", None, None, None);
+        // A stalled peer: every read consumes exactly the timeout it was
+        // handed and then fails timed out, like the real client exchange
+        // against a socket nobody answers.
+        let exchange = |_line: &str, timeout: Duration| {
+            std::thread::sleep(timeout);
+            Err(client::ClientError::Io(io::Error::from(
+                io::ErrorKind::TimedOut,
+            )))
+        };
+        let started = Instant::now();
+        let failure = poll_route_diagnostic(
+            &exchange,
+            "fixture-b",
+            "192.0.2.1",
+            route_snapshot_value(Some(pending)),
+            Duration::from_millis(300),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(failure.message(), "timeout");
+        assert_eq!(exit_code(&failure), 1);
+        // The bound, not a fresh 15 s read timeout: the scaled bound is
+        // 300 ms, so anything near it proves the read was capped by the
+        // remaining time and converted at the deadline.
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]

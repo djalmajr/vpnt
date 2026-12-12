@@ -830,6 +830,72 @@ fn ovpn_inspect_route_refuses_demo_mode_before_sending_the_command() {
     drop(listener);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ovpn_inspect_route_stalled_poll_ends_at_the_bound_as_timeout() {
+    // The fixture answers the resolving snapshot and the inspect command
+    // (pending), then never answers a poll read again. The verb must end
+    // at its 10 s bound with `error: timeout` (exit 1), not after a
+    // fresh full read timeout as a transport error.
+    let fixture = Fixture::new("inspect-route-stalled");
+    let snapshots = Arc::new(Mutex::new(0usize));
+    let held: Arc<Mutex<Vec<Pending>>> = Arc::new(Mutex::new(Vec::new()));
+    let held_by_listener = Arc::clone(&held);
+    let listener = Listener::spawn(&fixture.socket(), move |pending: Pending| {
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
+        let reply_for =
+            |snapshot: String| format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        match body["command"]["type"].as_str().unwrap_or_default() {
+            "get_snapshot" => {
+                let count = {
+                    let mut snapshots = snapshots.lock().unwrap();
+                    *snapshots += 1;
+                    *snapshots
+                };
+                if count == 1 {
+                    let _ = pending.reply.send(reply_for(slice_c_snapshot(
+                        false,
+                        "installed",
+                        None,
+                        None,
+                    )));
+                } else {
+                    // Stall: hold the request without ever replying.
+                    held_by_listener.lock().unwrap().push(pending);
+                }
+            }
+            "inspect_ovpn_route" => {
+                let _ = pending.reply.send(reply_for(slice_c_snapshot(
+                    false,
+                    "installed",
+                    None,
+                    Some(route_diagnostic("fixture-b", "192.0.2.1", "pending", None)),
+                )));
+            }
+            _ => {
+                let _ =
+                    pending
+                        .reply
+                        .send(reply_for(slice_c_snapshot(false, "installed", None, None)));
+            }
+        }
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let output = fixture.run(&["ovpn", "inspect-route", "Beta", "192.0.2.1"]);
+    let elapsed = started.elapsed();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty(), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "error: timeout\n");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(9)
+            && elapsed < std::time::Duration::from_secs(13),
+        "{elapsed:?}"
+    );
+    drop(listener);
+    drop(held);
+}
+
 #[test]
 fn slice_c_usage_errors_never_touch_the_socket() {
     let fixture = Fixture::new("slice-c-usage");
