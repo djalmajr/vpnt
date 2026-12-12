@@ -32,6 +32,11 @@ pub const MAX_REPLY_FRAME: usize = 4_194_304;
 pub const MAX_OVPN_BYTES: usize = 32 * 1024;
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 const LONG_TIMEOUT: Duration = Duration::from_secs(135);
+/// One helper install/remove exchange: the app's reply is deferred until
+/// the operation finishes (its own actor expiry is 599 s), so the client
+/// holds this single exchange — mirroring the UI's 610 s budget — and
+/// never retries. The listener applies the matching per-command bound.
+const COMPONENT_TIMEOUT: Duration = Duration::from_secs(610);
 /// How long `ovpn inspect-route` waits for the snapshot-carried diagnostic
 /// to leave `pending`, and how often it re-reads the snapshot meanwhile.
 #[cfg(target_os = "linux")]
@@ -87,6 +92,11 @@ pub enum Action {
     },
     HelperStatus {
         json: bool,
+    },
+    HelperInstall,
+    HelperRemove,
+    Dismiss {
+        profile: String,
     },
     CertificatesList {
         module: String,
@@ -156,6 +166,9 @@ impl Invocation {
                 profile: selector(rest)?,
             },
             "log" => parse_log(rest)?,
+            "dismiss" => Action::Dismiss {
+                profile: selector(rest)?,
+            },
             "helper" => parse_helper(rest)?,
             "certificates" => parse_certificates(rest)?,
             "ovpn" => parse_ovpn(rest)?,
@@ -240,19 +253,29 @@ fn parse_profile_save(rest: &[String]) -> Result<Action, &'static str> {
     })
 }
 
-/// `vpnt ctl helper status [--json]`.
+/// `vpnt ctl helper status [--json]`, `helper install`, or
+/// `helper remove --yes` (the flag is the intent carrier an agent
+/// supplies in place of the panel's confirmation dialog; without it the
+/// invocation is a usage error before any socket contact).
 fn parse_helper(rest: &[String]) -> Result<Action, &'static str> {
-    const USAGE: &str = "Expected vpnt ctl helper status [--json].";
     let Some((subcommand, rest)) = rest.split_first() else {
-        return Err(USAGE);
+        return Err("Expected vpnt ctl helper status [--json].");
     };
-    if subcommand != "status" {
-        return Err(USAGE);
-    }
-    match rest {
-        [] => Ok(Action::HelperStatus { json: false }),
-        [flag] if flag == "--json" => Ok(Action::HelperStatus { json: true }),
-        _ => Err(USAGE),
+    match subcommand.as_str() {
+        "status" => match rest {
+            [] => Ok(Action::HelperStatus { json: false }),
+            [flag] if flag == "--json" => Ok(Action::HelperStatus { json: true }),
+            _ => Err("Expected vpnt ctl helper status [--json]."),
+        },
+        "install" => match rest {
+            [] => Ok(Action::HelperInstall),
+            _ => Err("Expected vpnt ctl helper install."),
+        },
+        "remove" => match rest {
+            [flag] if flag == "--yes" => Ok(Action::HelperRemove),
+            _ => Err("Expected vpnt ctl helper remove --yes."),
+        },
+        _ => Err("Expected vpnt ctl helper status [--json]."),
     }
 }
 
@@ -779,6 +802,24 @@ fn inspect_ovpn_line(content: &str) -> String {
     request_line(serde_json::json!({"type": "inspect_ovpn", "content": content}))
 }
 
+fn dismiss_line(id: &str, state: &str, log_len: u32, last_timestamp: Option<u64>) -> String {
+    request_line(serde_json::json!({
+        "type": "dismiss",
+        "id": id,
+        "state": state,
+        "log_len": log_len,
+        "last_timestamp": last_timestamp,
+    }))
+}
+
+fn install_helper_line() -> String {
+    request_line(serde_json::json!({"type": "install_helper"}))
+}
+
+fn remove_helper_line() -> String {
+    request_line(serde_json::json!({"type": "remove_helper"}))
+}
+
 fn list_certificates_line(module: &str) -> String {
     request_line(serde_json::json!({"type": "list_certificates", "module": module}))
 }
@@ -1255,6 +1296,57 @@ fn execute_with(
             }
             Ok(format!("{id}\tstored\n"))
         }
+        Action::Dismiss { profile } => {
+            // The identity is built from the same snapshot that resolved
+            // the selector, exactly as the panel builds it, and the reply
+            // is only a success when its snapshot still carries that exact
+            // identity for the profile (and the state is dismissible at
+            // all): a raced change means the dismissal did not take.
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let vpn = find_vpn(&view, &id)?;
+            let (state, log_len, last_timestamp) = notice_identity(vpn)?;
+            let line = dismiss_line(&id, &state, log_len, last_timestamp);
+            let reply = call(exchange, &line, LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            let reply_vpn = find_vpn(&view, &id)?;
+            let reply_identity = notice_identity(reply_vpn)?;
+            if reply_identity != (state.clone(), log_len, last_timestamp)
+                || !is_dismissible_state(&state)
+            {
+                return Err(Failure::code("notice_changed"));
+            }
+            Ok(format!("{id}\t{state}\n"))
+        }
+        Action::HelperInstall => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            // One held exchange, never retried: the deferred reply (or the
+            // app's verbatim refusal code) is the outcome.
+            let reply = call(exchange, &install_helper_line(), COMPONENT_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            helper_text(&view)
+        }
+        Action::HelperRemove => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            if component_blocked(&view) {
+                return Err(Failure::code("component_busy"));
+            }
+            let reply = call(exchange, &remove_helper_line(), COMPONENT_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            helper_text(&view)
+        }
         Action::HelperStatus { json } => {
             // A snapshot read, like `status`: allowed in demo mode, whose
             // snapshot carries the same helper fields.
@@ -1583,6 +1675,11 @@ struct VpnEntry {
     /// Kept as received so `profile get` prints the app's own object.
     profile: serde_json::Value,
     state: String,
+    /// Whether the app currently has this profile in a cleanup phase, as
+    /// the snapshot's `cleaning` reports it; part of the set that blocks a
+    /// helper removal (the UI's `componentBlocked`).
+    #[serde(default)]
+    cleaning: bool,
     /// Whether the app holds a password / PSK for this profile, as the
     /// snapshot's `hasPassword` / `hasPsk` report. Absent in older or
     /// fixture snapshots, where they read as not stored.
@@ -1694,6 +1791,72 @@ fn escape_field(value: &str) -> String {
         }
     }
     escaped
+}
+
+/// The helper text line from a snapshot view: `<helper>` plus the
+/// component operation when one is in flight. A snapshot without a
+/// helper cannot answer a helper verb.
+fn helper_text(view: &SnapshotView) -> Result<String, Failure> {
+    let helper = view
+        .helper
+        .as_deref()
+        .filter(|helper| !helper.is_empty())
+        .ok_or_else(Failure::invalid_response)?;
+    match view
+        .component_operation
+        .as_deref()
+        .filter(|operation| !operation.is_empty())
+    {
+        Some(operation) => Ok(format!(
+            "{}\t{}\n",
+            escape_field(helper),
+            escape_field(operation)
+        )),
+        None => Ok(format!("{}\n", escape_field(helper))),
+    }
+}
+
+/// The dismiss identity of one profile as the panel builds it
+/// (`ui/src/App.tsx`): its state, its log length and the last log entry's
+/// timestamp (or none for an empty log).
+fn notice_identity(vpn: &VpnEntry) -> Result<(String, u32, Option<u64>), Failure> {
+    let entries: Vec<LogEntryView> =
+        serde_json::from_value(vpn.log.clone()).map_err(|_| Failure::invalid_response())?;
+    let log_len = u32::try_from(entries.len()).map_err(|_| Failure::invalid_response())?;
+    let last_timestamp = entries.last().map(|entry| entry.timestamp);
+    Ok((vpn.state.clone(), log_len, last_timestamp))
+}
+
+/// The states whose notice can be closed, mirrored from the host's
+/// `dismissed::is_dismissible` contract (the ctl client is portable code
+/// and does not link the host module): a dismiss in any other state
+/// records nothing, so it cannot report success.
+fn is_dismissible_state(state: &str) -> bool {
+    matches!(
+        state,
+        "dropped" | "credentials_rejected" | "gateway_timeout" | "missing_program"
+    )
+}
+
+/// Whether any profile is in the set the UI's `componentBlocked`
+/// (`ui/src/useAppState.ts`) refuses a component change for: an active
+/// state, disconnecting, or a cleanup phase. Removing the helper while
+/// one of these holds would drop tunnels, so `helper remove` refuses it
+/// client-side with `component_busy` before sending anything.
+fn component_blocked(view: &SnapshotView) -> bool {
+    view.vpns.iter().any(|vpn| {
+        vpn.cleaning
+            || matches!(
+                vpn.state.as_str(),
+                "connecting"
+                    | "awaiting_approval"
+                    | "verifying"
+                    | "connected"
+                    | "unresponsive"
+                    | "reconnecting"
+                    | "disconnecting"
+            )
+    })
 }
 
 /// An absent optional field prints as `-`; a present one prints escaped.
@@ -3513,6 +3676,227 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.message(), "demo_mode");
         assert_eq!(script.lines().len(), 1);
+    }
+
+    /// One vpn entry carrying a raw log array, for dismiss identities.
+    fn vpn_with_log(profile: &str, state: &str, log: &str) -> String {
+        format!(r#"{{"profile":{profile},"state":"{state}","log":{log}}}"#)
+    }
+
+    fn dropped_snapshot(log: &str) -> String {
+        snapshot(&vpn_with_log(PROFILE_ALPHA, "dropped", log), false)
+    }
+
+    #[test]
+    fn invocation_parses_the_slice_d_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let Action::Dismiss { profile } = parse(&["dismiss", "Alpha"]).unwrap().action else {
+            panic!("expected dismiss");
+        };
+        assert_eq!(profile, "Alpha");
+        assert!(matches!(
+            parse(&["helper", "install"]).unwrap().action,
+            Action::HelperInstall
+        ));
+        assert!(matches!(
+            parse(&["helper", "remove", "--yes"]).unwrap().action,
+            Action::HelperRemove
+        ));
+        for args in [
+            &["dismiss"][..],
+            &["dismiss", "Alpha", "extra"][..],
+            &["dismiss", ""][..],
+            &["helper", "install", "extra"][..],
+            &["helper", "install", "--yes"][..],
+            &["helper", "remove"][..],
+            &["helper", "remove", "--bogus"][..],
+            &["helper", "remove", "--yes", "extra"][..],
+            &["helper", "remove", "--yes", "--yes"][..],
+            &["helper", "bogus"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn dismiss_sends_the_snapshot_identity_and_prints_the_reply_state() {
+        let log = r#"[{"timestamp":7,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![Ok(dropped_snapshot(log)), Ok(dropped_snapshot(log))]);
+        let output = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tdropped\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 1, "last_timestamp": 7})
+        );
+        // An empty log dismisses with a null last timestamp.
+        let script = Scripted::new(vec![Ok(dropped_snapshot("[]")), Ok(dropped_snapshot("[]"))]);
+        let output = script
+            .run(Action::Dismiss {
+                profile: "fixture-a".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tdropped\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 0, "last_timestamp": null})
+        );
+    }
+
+    #[test]
+    fn dismiss_reports_notice_changed_when_the_identity_moved_or_is_not_dismissible() {
+        let before = r#"[{"timestamp":7,"state":"dropped"}]"#;
+        let after = r#"[{"timestamp":7,"state":"dropped"},{"timestamp":8,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![
+            Ok(dropped_snapshot(before)),
+            Ok(dropped_snapshot(after)),
+        ]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed");
+        assert_eq!(exit_code(&failure), 1);
+        // A matching identity in a state that cannot be dismissed still
+        // records nothing, so it is not a success either.
+        let connected = snapshot(&vpn_with_log(PROFILE_ALPHA, "connected", before), false);
+        let script = Scripted::new(vec![Ok(connected.clone()), Ok(connected)]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed");
+        // Demo refuses before any dismiss is sent.
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+        // An unknown selector is the usual not_found, with no command sent.
+        let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Missing".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "not_found");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn helper_install_prints_the_reply_helper_and_passes_codes_through_once() {
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("installed"), None)),
+        ]);
+        let output = script.run(Action::HelperInstall).unwrap();
+        assert_eq!(output, "installed\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "install_helper"})
+        );
+        // An operation still shown in the reply snapshot prints with it.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("updating"), Some("settling"))),
+        ]);
+        assert_eq!(
+            script.run(Action::HelperInstall).unwrap(),
+            "updating\tsettling\n"
+        );
+        // The app's refusal passes through verbatim and is never retried:
+        // exactly the snapshot and the one command cross the exchange.
+        let refusal = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"unsupported"}}"#;
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(refusal.to_owned())]);
+        let failure = script.run(Action::HelperInstall).unwrap_err();
+        assert_eq!(failure.message(), "unsupported");
+        assert_eq!(script.lines().len(), 2);
+        // Demo refuses before the command.
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script.run(Action::HelperInstall).unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn helper_remove_refuses_connected_and_cleaning_profiles_before_sending() {
+        // Control: every profile off, the removal goes out and prints the
+        // reply helper.
+        let all_off = snapshot(
+            &format!("{},{}", vpn(PROFILE_ALPHA, "off"), vpn(PROFILE_BETA, "off")),
+            false,
+        );
+        let script = Scripted::new(vec![
+            Ok(all_off.clone()),
+            Ok(helper_snapshot(Some("missing"), None)),
+        ]);
+        assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "remove_helper"})
+        );
+        // Beta is connected in the shared fixture: refused, nothing sent.
+        let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+        let failure = script.run(Action::HelperRemove).unwrap_err();
+        assert_eq!(failure.message(), "component_busy");
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(script.lines().len(), 1);
+        // A cleaning profile blocks even when its state reads off.
+        let cleaning = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","cleaning":true}}"#);
+        let script = Scripted::new(vec![Ok(snapshot(&cleaning, false))]);
+        let failure = script.run(Action::HelperRemove).unwrap_err();
+        assert_eq!(failure.message(), "component_busy");
+        assert_eq!(script.lines().len(), 1);
+        // Demo refuses first, even though the demo profile is connected.
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script.run(Action::HelperRemove).unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn helper_install_holds_one_component_exchange() {
+        use std::sync::Arc;
+        let lines = Mutex::new(Vec::new());
+        let timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_timeouts = Arc::clone(&timeouts);
+        let mut replies = vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("installed"), None)),
+        ]
+        .into_iter();
+        let replies = Mutex::new(&mut replies);
+        let inputs = Inputs::real();
+        let output = execute_with(
+            Action::HelperInstall,
+            &|line: &str, timeout: Duration| {
+                lines.lock().unwrap().push(line.to_owned());
+                seen_timeouts.lock().unwrap().push(timeout);
+                replies.lock().unwrap().next().unwrap()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(output, "installed\n");
+        assert_eq!(
+            timeouts.lock().unwrap().as_slice(),
+            [LONG_TIMEOUT, COMPONENT_TIMEOUT]
+        );
+        assert_eq!(COMPONENT_TIMEOUT, Duration::from_secs(610));
     }
 
     #[cfg(not(target_os = "linux"))]

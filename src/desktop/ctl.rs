@@ -161,6 +161,9 @@ fn allowed(command: &Command) -> bool {
             | Command::Probe { .. }
             | Command::RemoveProfile { .. }
             | Command::SetPreferences { .. }
+            | Command::Dismiss { .. }
+            | Command::InstallHelper {}
+            | Command::RemoveHelper {}
             | Command::RequestQuit { .. }
     ) || {
         // The route-inspect variant exists only on Linux, like its broker arm.
@@ -373,7 +376,6 @@ mod tests {
         let mut router = Router::new();
         for command in [
             serde_json::json!({"type": "quit"}),
-            serde_json::json!({"type": "install_helper"}),
             serde_json::json!({"type": "hide"}),
             serde_json::json!({"type": "set_demo_state", "id": "fixture-a", "state": "off"}),
             serde_json::json!({"type": "resize", "height": 480}),
@@ -413,6 +415,9 @@ mod tests {
             serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": "fixture-password", "psk": ""}),
             serde_json::json!({"type": "inspect_ovpn", "content": "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n"}),
             serde_json::json!({"type": "list_certificates", "module": "/fixture/module.so"}),
+            serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 1, "last_timestamp": 7}),
+            serde_json::json!({"type": "install_helper"}),
+            serde_json::json!({"type": "remove_helper"}),
             serde_json::json!({"type": "set_preferences", "preferences": {"interval": 30, "notify": false, "reconnect": true, "startup": false}}),
         ] {
             let mut router = Router::new();

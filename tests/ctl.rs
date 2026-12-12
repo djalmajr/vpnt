@@ -857,6 +857,264 @@ fn slice_c_usage_errors_never_touch_the_socket() {
     drop(listener);
 }
 
+const SLICE_D_LOG: &str = r#"[{"timestamp":7,"state":"dropped"}]"#;
+const SLICE_D_LOG_GROWN: &str =
+    r#"[{"timestamp":7,"state":"dropped"},{"timestamp":8,"state":"dropped"}]"#;
+
+/// A slice-D snapshot: Alpha and Beta in chosen states, each with a
+/// one-entry dropped log unless `beta_log` says otherwise.
+fn slice_d_snapshot(
+    demo: bool,
+    helper: &str,
+    alpha_state: &str,
+    beta_state: &str,
+    beta_log: &str,
+) -> String {
+    format!(
+        r#"{{"demo":{demo},"helper":"{helper}","preferences":{BASE_PREFS},"vpns":[{{"profile":{PROFILE},"state":"{alpha_state}","log":{SLICE_D_LOG}}},{{"profile":{BETA_PROFILE},"state":"{beta_state}","log":{beta_log}}}]}}"#
+    )
+}
+
+/// A fixture for the slice-D verbs: a dismiss of Beta is answered with a
+/// grown log (the notice moved), a dismiss of any other profile with the
+/// same identity it was sent; install reports `installed`, remove
+/// `missing`.
+fn spawn_slice_d_fixture(
+    path: &Path,
+    recorded: Arc<Mutex<Vec<String>>>,
+    demo: bool,
+    alpha_state: &'static str,
+    beta_state: &'static str,
+) -> Listener {
+    Listener::spawn(path, move |pending: Pending| {
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
+        let command = &body["command"];
+        let reply_for =
+            |snapshot: String| format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        let reply = match command["type"].as_str().unwrap_or_default() {
+            "get_snapshot" => reply_for(slice_d_snapshot(
+                demo,
+                "installed",
+                alpha_state,
+                beta_state,
+                SLICE_D_LOG,
+            )),
+            "dismiss" => {
+                let beta_log = if command["id"] == "fixture-b" {
+                    SLICE_D_LOG_GROWN
+                } else {
+                    SLICE_D_LOG
+                };
+                reply_for(slice_d_snapshot(
+                    false,
+                    "installed",
+                    alpha_state,
+                    beta_state,
+                    beta_log,
+                ))
+            }
+            "install_helper" => reply_for(slice_d_snapshot(
+                false,
+                "installed",
+                alpha_state,
+                beta_state,
+                SLICE_D_LOG,
+            )),
+            "remove_helper" => reply_for(slice_d_snapshot(
+                false,
+                "missing",
+                alpha_state,
+                beta_state,
+                SLICE_D_LOG,
+            )),
+            _ => reply_for(slice_d_snapshot(
+                demo,
+                "installed",
+                alpha_state,
+                beta_state,
+                SLICE_D_LOG,
+            )),
+        };
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap()
+}
+
+#[test]
+fn dismiss_sends_the_identity_and_prints_the_state_when_unchanged() {
+    let fixture = Fixture::new("dismiss");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "dropped",
+        "dropped",
+    );
+    let output = fixture.run(&["dismiss", "Alpha"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "fixture-a\tdropped\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(
+        commands[1],
+        serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 1, "last_timestamp": 7})
+    );
+    drop(listener);
+}
+
+#[test]
+fn dismiss_a_moved_notice_or_demo_mode_never_prints_success() {
+    let fixture = Fixture::new("dismiss-changed");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "dropped",
+        "dropped",
+    );
+    let output = fixture.run(&["dismiss", "Beta"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: notice_changed\n"
+    );
+    drop(listener);
+
+    let fixture = Fixture::new("dismiss-demo");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        true,
+        "dropped",
+        "dropped",
+    );
+    let output = fixture.run(&["dismiss", "Alpha"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: demo_mode\n"
+    );
+    assert_eq!(recorded_commands(&recorded).len(), 1);
+    drop(listener);
+}
+
+#[test]
+fn helper_install_and_remove_print_the_reply_helper_once() {
+    let fixture = Fixture::new("helper-install");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "off",
+        "off",
+    );
+    let output = fixture.run(&["helper", "install"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "installed\n");
+    let output = fixture.run(&["helper", "remove", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "missing\n");
+    let commands = recorded_commands(&recorded);
+    let types: Vec<&str> = commands
+        .iter()
+        .map(|command| command["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "get_snapshot",
+            "install_helper",
+            "get_snapshot",
+            "remove_helper"
+        ]
+    );
+    drop(listener);
+}
+
+#[test]
+fn helper_remove_refuses_a_profile_that_is_not_off_before_sending() {
+    let fixture = Fixture::new("helper-remove-connected");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "connected",
+        "off",
+    );
+    let output = fixture.run(&["helper", "remove", "--yes"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: component_busy\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0], serde_json::json!({"type": "get_snapshot"}));
+    drop(listener);
+}
+
+#[test]
+fn slice_d_usage_and_demo_refusals_never_send_the_command() {
+    let fixture = Fixture::new("slice-d-usage");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "off",
+        "off",
+    );
+    for args in [
+        &["helper", "remove"][..],
+        &["helper", "remove", "--bogus"][..],
+        &["dismiss"][..],
+        &["dismiss", "Alpha", "extra"][..],
+        &["helper", "install", "extra"][..],
+    ] {
+        let output = fixture.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    assert!(recorded.lock().unwrap().is_empty());
+    drop(listener);
+
+    let fixture = Fixture::new("slice-d-demo");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener =
+        spawn_slice_d_fixture(&fixture.socket(), Arc::clone(&recorded), true, "off", "off");
+    for args in [
+        &["helper", "install"][..],
+        &["helper", "remove", "--yes"][..],
+    ] {
+        let output = fixture.run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: demo_mode\n",
+            "{args:?}"
+        );
+    }
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(
+        commands
+            .iter()
+            .all(|command| command["type"] == "get_snapshot")
+    );
+    drop(listener);
+}
+
 fn recorded_commands(recorded: &Arc<Mutex<Vec<String>>>) -> Vec<serde_json::Value> {
     recorded
         .lock()

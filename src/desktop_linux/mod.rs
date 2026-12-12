@@ -339,8 +339,18 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::Ctl(pending)) => {
                 // The listener allowlist has already refused everything the UI
                 // may do that a client may not; the router re-checks it, keeps
-                // the reply on its own socket and feeds the same actor.
-                ctl_router.submit(pending, |request| backend.send(request, Instant::now()));
+                // the reply on its own socket and feeds the same actor. A
+                // dismiss crossing the socket records and republishes the
+                // tray before it is forwarded, exactly like a WebView
+                // dismiss (`note_ctl_request`).
+                ctl_router.submit(pending, |request| {
+                    if let Some(tray) = &mut tray
+                        && let Route::Publish(state) = note_ctl_request(&mut tray.routes, &request)
+                    {
+                        tray.publish(state);
+                    }
+                    backend.send(request, Instant::now())
+                });
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // A ctl answer belongs to the socket that asked: `deliver`
@@ -653,6 +663,16 @@ struct TrayRoutes {
     pending_metadata: HashSet<String>,
 }
 
+/// The tray note a ctl request makes before it reaches the actor: the
+/// same `TrayRoutes::note_request` the WebView arm calls, so a dismiss
+/// arriving over the control socket records the closed notice and
+/// republishes the tray exactly like a panel dismiss. Extracted from the
+/// ctl arm so the host-level contract is testable without a tray item or
+/// an event loop (`ctl_request_note...` test below).
+fn note_ctl_request(routes: &mut TrayRoutes, request: &Request) -> Route {
+    routes.note_request(request)
+}
+
 impl TrayRoutes {
     /// The reading the newest snapshot proves right now.
     fn reading(&self) -> icon::TrayState {
@@ -723,6 +743,73 @@ impl TrayRoutes {
         }
         Route::Keep
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
+    use crate::session::ConnectionState::Dropped;
+    let profile: crate::model::Profile = serde_json::from_str(
+        r#"{"id":"b","name":"profile b","kind":"ssl","gateway":"vpn.example.com","username":"user.name","networks":[],"port":443,"certificate":"","probeHost":"10.20.0.15","probePort":8443,"probeMethod":"tcp"}"#,
+    )
+    .unwrap();
+    let snapshot = Snapshot {
+        version: "0.0.0-test",
+        demo: false,
+        helper: "installed",
+        component_operation: None,
+        preferences: crate::preferences::Preferences::default(),
+        vpns: vec![crate::model::VpnView {
+            cleaning: false,
+            cleanup_verifying: false,
+            profile,
+            state: Dropped,
+            failure: None,
+            has_password: true,
+            has_psk: true,
+            log: vec![crate::model::LogEntry {
+                timestamp: 7,
+                state: Dropped,
+                failure: None,
+            }],
+        }],
+        ovpn_route_diagnostics_available: None,
+        ovpn_route_diagnostic: None,
+    };
+    let mut routes = TrayRoutes::default();
+    let reply = Reply {
+        id: "r1".to_owned(),
+        snapshot: Some(snapshot),
+        ..Reply::default()
+    };
+    assert_eq!(
+        routes.note_reply(&reply),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    let request = Request {
+        id: "ctl-d1".to_owned(),
+        command: Command::Dismiss {
+            id: "b".to_owned(),
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        },
+        locale: None,
+    };
+    // The ctl pre-send note alone closes the notice: the reading drops the
+    // warning before any reply, and the recorded identity is the sent one.
+    assert_eq!(
+        note_ctl_request(&mut routes, &request),
+        Route::Publish(icon::TrayState::Open)
+    );
+    assert_eq!(
+        routes.dismissed_notices.get("b"),
+        Some(&dismissed::Dismissed {
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        })
+    );
 }
 
 impl Tray {

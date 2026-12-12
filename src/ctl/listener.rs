@@ -28,6 +28,11 @@ use zeroize::Zeroizing;
 
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(130);
+/// How long a helper install/remove reply may take: the app defers that
+/// reply until the operation finishes (its actor expiry is 599 s), so
+/// those two commands get this bound instead of the flat one above. One
+/// connection thread waits at most this long for such a reply.
+const COMPONENT_REPLY_TIMEOUT: Duration = Duration::from_secs(610);
 /// Threads serving connections at once; the next peer is told `busy`.
 const MAX_CONNECTIONS: usize = 16;
 
@@ -391,7 +396,7 @@ fn handle_connection<U, S>(
             reply,
         });
     }
-    match replies.recv_timeout(REPLY_TIMEOUT) {
+    match replies.recv_timeout(reply_timeout(&request.command)) {
         Ok(reply) => match crate::ctl::reply_frame(&reply) {
             Ok(frame) => {
                 let _ = crate::ctl::write_line(&mut (&stream), &frame);
@@ -425,6 +430,19 @@ struct WireRequest<'a> {
     request: &'a serde_json::value::RawValue,
 }
 
+/// The reply wait for one parsed command: helper install/remove replies
+/// are deferred until the operation completes, everything else answers
+/// within the flat bound. Chosen from the command already parsed above;
+/// the wire carries no timeout.
+fn reply_timeout(command: &crate::bridge::Command) -> Duration {
+    match command {
+        crate::bridge::Command::InstallHelper {} | crate::bridge::Command::RemoveHelper {} => {
+            COMPONENT_REPLY_TIMEOUT
+        }
+        _ => REPLY_TIMEOUT,
+    }
+}
+
 /// Only these bridge commands may cross the socket.
 fn allowed(command: &crate::bridge::Command) -> bool {
     matches!(
@@ -441,6 +459,9 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::Probe { .. }
             | crate::bridge::Command::RemoveProfile { .. }
             | crate::bridge::Command::SetPreferences { .. }
+            | crate::bridge::Command::Dismiss { .. }
+            | crate::bridge::Command::InstallHelper {}
+            | crate::bridge::Command::RemoveHelper {}
             | crate::bridge::Command::RequestQuit { .. }
     ) || {
         // The route-inspect variant exists only on Linux, like its broker arm.
@@ -758,6 +779,9 @@ mod tests {
             r#"{"type":"save_secrets","id":"fixture-a","password":"fixture-password","psk":""}"#,
             r#"{"type":"inspect_ovpn","content":"remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n"}"#,
             r#"{"type":"list_certificates","module":"/fixture/module.so"}"#,
+            r#"{"type":"dismiss","id":"fixture-a","state":"dropped","log_len":1,"last_timestamp":7}"#,
+            r#"{"type":"install_helper"}"#,
+            r#"{"type":"remove_helper"}"#,
             r#"{"type":"set_preferences","preferences":{"interval":30,"notify":false,"reconnect":true,"startup":false}}"#,
         ]
         .iter()
@@ -771,7 +795,27 @@ mod tests {
             );
             assert_eq!(receive(&stream), expected, "{command}");
         }
-        assert_eq!(submitted.load(Ordering::SeqCst), 8);
+        assert_eq!(submitted.load(Ordering::SeqCst), 11);
+    }
+
+    #[test]
+    fn helper_component_commands_get_the_long_reply_timeout() {
+        assert_eq!(
+            reply_timeout(&crate::bridge::Command::InstallHelper {}),
+            Duration::from_secs(610)
+        );
+        assert_eq!(
+            reply_timeout(&crate::bridge::Command::RemoveHelper {}),
+            Duration::from_secs(610)
+        );
+        assert_eq!(
+            reply_timeout(&crate::bridge::Command::GetSnapshot {}),
+            Duration::from_secs(130)
+        );
+        assert_eq!(
+            reply_timeout(&crate::bridge::Command::DisconnectAll {}),
+            REPLY_TIMEOUT
+        );
     }
 
     #[cfg(target_os = "linux")]
