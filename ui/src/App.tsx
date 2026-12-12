@@ -212,8 +212,8 @@ export function App() {
                             ]),
                           },
                         }));
-                        // The app keeps the close so the tray stops alerting;
-                        // the panel card follows the local state either way.
+                        // The app keeps the close for the tray and the card;
+                        // the local state hides the card at once.
                         void invoke({
                           type: "dismiss",
                           id: vpn.profile.id,

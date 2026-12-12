@@ -1148,6 +1148,33 @@ fn dismissal_identity_is_the_notice_that_was_closed() {
 }
 
 #[test]
+fn reply_stamps_the_dismissal_of_its_own_profile_only() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Dropped;
+    // Two profiles that dropped in the same second share the identity
+    // triple; the dismissal is still keyed by profile.
+    let two = || {
+        tray_snapshot(vec![
+            tray_view("a", Ssl, Dropped, &[7]),
+            tray_view("b", Ssl, Dropped, &[7]),
+        ])
+    };
+    let mut routes = TrayRoutes::default();
+    routes.note_reply(&mut snapshot_reply("r1", two()));
+    routes.note_request(&tray_request("d1", dismiss("b", Dropped, 1, Some(7))));
+    let mut reply = snapshot_reply("r2", two());
+    routes.note_reply(&mut reply);
+    let stamped: Vec<bool> = reply
+        .snapshot
+        .unwrap()
+        .vpns
+        .iter()
+        .map(|view| view.notice_dismissed)
+        .collect();
+    assert_eq!(stamped, [false, true]);
+}
+
+#[test]
 fn reply_stamps_the_shared_dismissal_after_prune() {
     use crate::model::VpnKind::Ssl;
     use crate::session::ConnectionState::Dropped;

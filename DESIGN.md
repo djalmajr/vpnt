@@ -307,7 +307,7 @@ O estado do interruptor vem do snapshot autoritativo, sem atualização otimista
 
 Os avisos de `dropped`, `credentials_rejected`, `gateway_timeout` e
 `missing_program`, e o erro de comando no topo, têm botão X. O fechamento
-é um só, guardado no host: fechar o aviso no card e `vpnt ctl dismiss
+do aviso do card é um só, guardado no host: fechar o aviso no card e `vpnt ctl dismiss
 <perfil>` têm o mesmo efeito no card e no ícone da bandeja, com o painel
 aberto ou fechado. Após fechar, o card lê como desligado (`state.off`,
 ponto `muted`) e deixa de contar como alerta no ícone da bandeja, até o

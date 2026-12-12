@@ -305,6 +305,17 @@ test("en-US: a host dismissal hides the notice with no dismiss command and a new
   ).toBeUndefined();
 });
 
+test("en-US: a host dismissal hides only its own card", async () => {
+  await mount("en-US", [
+    { ...dropped, noticeDismissed: true },
+    {
+      ...dropped,
+      profile: { ...dropped.profile, id: "second", name: "Second VPN" },
+    },
+  ]);
+  expect(document.querySelectorAll(".vpn-card .notice").length).toBe(1);
+});
+
 test("en-US: the dismissed typed notice reappears when the failure identity changes", async () => {
   await mount("en-US", [
     { ...dropped, log: [{ state: "dropped", timestamp: 1 }] },
