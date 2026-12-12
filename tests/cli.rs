@@ -117,3 +117,53 @@ mod ovpn_route_check {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn ctl_arguments_are_rejected_before_the_app_or_the_socket_is_touched() {
+    for args in [
+        &["ctl"][..],
+        &["ctl", "bogus"][..],
+        &["ctl", "connect"][..],
+        &["ctl", "connect", "alpha", "extra"][..],
+        &["ctl", "disconnect"][..],
+        &["ctl", "status", "--json", "extra"][..],
+        &["ctl", "status", "--verbose"][..],
+        &["ctl", "profile"][..],
+        &["ctl", "profile", "bogus", "alpha"][..],
+        &["ctl", "profile", "get"][..],
+        &["ctl", "profile", "set-networks"][..],
+        &["ctl", "quit", "extra"][..],
+        &["ctl", "quit", "--bogus"][..],
+        &["ctl", "quit", "--disconnect", "extra"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("vpnt ctl status [--json]"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn help_lists_the_ctl_usage_line() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains(
+            "vpnt ctl status [--json] | connect <profile> | disconnect <profile> | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | quit [--disconnect]"
+        ),
+        "{stdout}"
+    );
+}
