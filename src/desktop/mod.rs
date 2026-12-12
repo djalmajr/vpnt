@@ -486,7 +486,7 @@ mod tests {
         snapshot.vpns[0].profile.kind = VpnKind::Ssl;
         snapshot.vpns[0].state = ConnectionState::Connected;
         let prior = icon::icon_for(Some(&snapshot), false, &std::collections::HashMap::new());
-        assert_eq!(prior, icon::Icon::Ssl);
+        assert_eq!(prior, icon::Icon::Connected);
 
         // The real actor answers a listing the webview asks for.
         let (tx, rx) = mpsc::channel();

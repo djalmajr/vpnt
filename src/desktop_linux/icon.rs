@@ -20,27 +20,24 @@ use std::{
 /// special artwork.
 const SYMBOLIC_SVG: &[u8] = include_bytes!("../../packaging/linux/vpnt.svg");
 const SYMBOLIC_ONE_SVG: &[u8] = include_bytes!("../../packaging/linux/vpnt-one.svg");
-const SYMBOLIC_STACK_SVG: &[u8] = include_bytes!("../../packaging/linux/vpnt-stack.svg");
 const SYMBOLIC_WARN_SVG: &[u8] = include_bytes!("../../packaging/linux/vpnt-warn.svg");
 
 /// The only helper marker that proves an authoritative snapshot came from an
 /// installed helper (`src/broker/snapshot.rs`). Anything else is unverified.
 const INSTALLED: &str = "installed";
 
-/// One tray reading, chosen from the authoritative snapshot. The shapes mirror
-/// the macOS vocabulary by weight rather than by kind: an open lock claims no
-/// verified tunnel, one closed lock proves exactly one, the stacked pair proves
-/// two or more (two profiles of the same kind count twice), and the triangle
-/// marks attention. Every variant is drawn in white on a transparent field, as
-/// an alpha mask the bar can tint.
+/// One tray reading, chosen from the authoritative snapshot. The same three
+/// readings and the same three packaged SVGs serve macOS (decision of
+/// 2026-12-12, VPT-81): an open lock claims no verified tunnel, one closed
+/// lock proves one or more verified tunnels (no count, no kind), and the
+/// triangle marks attention. Every variant is drawn in white on a transparent
+/// field, as an alpha mask the bar can tint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum TrayState {
     /// Nothing verified connected, or no authoritative snapshot yet.
     Open,
-    /// Exactly one verified tunnel.
-    Single,
-    /// Two or more verified tunnels.
-    Stack,
+    /// One or more verified tunnels.
+    Connected,
     /// Attention: unresponsive, cleanup, error or unverified helper.
     Warning,
 }
@@ -58,20 +55,18 @@ impl TrayState {
     /// production path always publishes one concrete state, so this enumeration
     /// only drives the fixtures and the parity test.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 4] = [Self::Open, Self::Single, Self::Stack, Self::Warning];
+    pub(super) const ALL: [Self; 3] = [Self::Open, Self::Connected, Self::Warning];
 
     pub(super) fn symbolic(self) -> Symbolic {
         Symbolic {
             name: match self {
                 Self::Open => "vpnt-symbolic",
-                Self::Single => "vpnt-one-symbolic",
-                Self::Stack => "vpnt-stack-symbolic",
+                Self::Connected => "vpnt-one-symbolic",
                 Self::Warning => "vpnt-warn-symbolic",
             },
             packaged: match self {
                 Self::Open => SYMBOLIC_SVG,
-                Self::Single => SYMBOLIC_ONE_SVG,
-                Self::Stack => SYMBOLIC_STACK_SVG,
+                Self::Connected => SYMBOLIC_ONE_SVG,
                 Self::Warning => SYMBOLIC_WARN_SVG,
             },
         }
@@ -80,8 +75,7 @@ impl TrayState {
     pub(super) fn rgba(self) -> Vec<u8> {
         match self {
             Self::Open => open_lock_rgba(),
-            Self::Single => closed_lock_rgba(),
-            Self::Stack => stack_rgba(),
+            Self::Connected => closed_lock_rgba(),
             Self::Warning => warning_rgba(),
         }
     }
@@ -129,8 +123,9 @@ pub(super) fn tray_state(
             continue;
         }
         match view.state {
-            // Only a connected state is a verified tunnel; the count is per
-            // profile, so two profiles of the same kind still count as two.
+            // Only a connected state is a verified tunnel. The reading does
+            // not carry the count or the kind: one or several verified
+            // tunnels read the same closed lock.
             ConnectionState::Connected => verified += 1,
             // Work in progress proves no tunnel and is not a problem either: it
             // reads like Off, so the triangle is kept for what needs attention.
@@ -147,8 +142,7 @@ pub(super) fn tray_state(
     }
     match verified {
         0 => TrayState::Open,
-        1 => TrayState::Single,
-        _ => TrayState::Stack,
+        _ => TrayState::Connected,
     }
 }
 
@@ -195,8 +189,8 @@ pub(super) fn open_lock() -> Result<tray_icon::Icon, tray_icon::BadIcon> {
 
 /// One closed padlock: the upper half of the ring around `(cx, cy)` between
 /// the squared radii, its two legs dropped to the body, and the body itself.
-/// The single-lock art reuses the open lock's body and arch geometry with both
-/// legs closed; the stack reuses the same language at a smaller scale.
+/// The closed-lock art reuses the open lock's body and arch geometry with both
+/// legs closed.
 fn paint_lock(
     rgba: &mut [u8],
     cx: i32,
@@ -231,15 +225,6 @@ fn paint_lock(
 fn closed_lock_rgba() -> Vec<u8> {
     let mut rgba = blank();
     paint_lock(&mut rgba, 15, 11, 36..=81, (6, 25, 15, 27));
-    rgba
-}
-
-/// Two or more verified tunnels: two smaller closed padlocks stepped up-left
-/// and down-right, the stacked reading the macOS tray gives the same news.
-fn stack_rgba() -> Vec<u8> {
-    let mut rgba = blank();
-    paint_lock(&mut rgba, 10, 6, 16..=36, (4, 16, 11, 21));
-    paint_lock(&mut rgba, 19, 12, 16..=36, (13, 25, 17, 27));
     rgba
 }
 
