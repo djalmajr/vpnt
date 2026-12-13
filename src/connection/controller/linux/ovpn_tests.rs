@@ -683,6 +683,100 @@ fn an_extra_that_covers_the_peer_refuses_before_configure() {
 }
 
 #[test]
+fn routes_refusal_reasons_name_each_precheck() {
+    assert_eq!(
+        routes_precheck_reason(RoutesPrecheck::TunNameMissing),
+        "tun_name_missing"
+    );
+    assert_eq!(
+        routes_precheck_reason(RoutesPrecheck::TunNameInvalid),
+        "tun_name_invalid"
+    );
+    assert_eq!(
+        routes_precheck_reason(RoutesPrecheck::NetworkMissing),
+        "network_missing"
+    );
+}
+
+#[test]
+fn routes_refusal_reasons_name_each_extra_routes_check() {
+    assert_eq!(ExtraRoutesRefusal::PeerMissing.reason(), "peer_missing");
+    assert_eq!(
+        ExtraRoutesRefusal::PeerNotUnicast("127.0.0.1".parse().unwrap()).reason(),
+        "peer_not_unicast peer=127.0.0.1"
+    );
+    assert_eq!(
+        ExtraRoutesRefusal::ExtraInvalid("203.0.113.0/99".into()).reason(),
+        "extra_invalid 203.0.113.0/99"
+    );
+    assert_eq!(
+        ExtraRoutesRefusal::ExtraCoversPeer {
+            cidr: "203.0.113.0/24".into(),
+            peer: "203.0.113.7".parse().unwrap(),
+        }
+        .reason(),
+        "extra_covers_peer 203.0.113.0/24 peer 203.0.113.7"
+    );
+    assert_eq!(
+        ExtraRoutesRefusal::RouteLimit(256).reason(),
+        "route_limit 256"
+    );
+}
+
+#[test]
+fn routes_refusal_reasons_name_net_failures_and_bad_network() {
+    assert_eq!(net_failure_reason(&NetFailure::Backend), "backend");
+    assert_eq!(
+        net_failure_reason(&NetFailure::RouteConflict),
+        "route_conflict"
+    );
+    assert_eq!(net_failure_reason(&NetFailure::Dns), "dns");
+    assert_eq!(net_failure_reason(&NetFailure::Transport), "transport");
+    assert_eq!(net_failure_reason(&NetFailure::Other), "other");
+    assert_eq!(
+        net_failure_reason(&NetFailure::Validation(NetCode::InvalidDns)),
+        "validation code=invalid_dns"
+    );
+    assert_eq!(
+        net_failure_reason(&NetFailure::Validation(NetCode::RouteConflict)),
+        "validation code=route_conflict"
+    );
+    assert_eq!(
+        bad_network_reason(NetworkError::RouteCoversServer),
+        "bad_network variant=RouteCoversServer"
+    );
+    assert_eq!(
+        bad_network_reason(NetworkError::Malformed),
+        "bad_network variant=Malformed"
+    );
+}
+
+#[test]
+fn routes_refusal_reasons_name_connected_reapply_peer() {
+    let peer: Ipv4Addr = "203.0.113.7".parse().unwrap();
+    assert_eq!(
+        connected_reapply_reason(None, Some(peer)),
+        "connected_peer_missing"
+    );
+    assert_eq!(
+        connected_reapply_reason(Some("127.0.0.1".parse().unwrap()), Some(peer)),
+        "connected_peer_not_unicast remote=127.0.0.1"
+    );
+    assert_eq!(
+        connected_reapply_reason(Some(peer), None),
+        "connected_transport_missing"
+    );
+    assert_eq!(
+        connected_reapply_reason(Some(peer), Some("198.51.100.9".parse().unwrap())),
+        "connected_peer_mismatch remote=203.0.113.7 transport=198.51.100.9"
+    );
+    assert_eq!(
+        connected_reapply_reason(Some(peer), Some(peer)),
+        "connected_peer_eligible"
+    );
+}
+
+#[test]
 fn restart_restores_extras_only_on_a_new_up() {
     let (mut a, observed) = attempt(
         extras_profile(),

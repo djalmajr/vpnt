@@ -7,7 +7,7 @@ use super::super::{Attempt, Failure};
 use crate::{
     connection::ovpn::{
         management::{Phase, Reason},
-        network::NetworkConfig,
+        network::{NetworkConfig, NetworkError},
         pkcs11::TokenKey,
         session::{ConfigSource, Launch, Progress, RestartPolicy, Session, SignError, Signatures},
     },
@@ -62,6 +62,87 @@ trait Tunnel {
     }
 }
 pub(super) struct RealNetwork(Client);
+fn net_code_reason(code: NetCode) -> &'static str {
+    match code {
+        NetCode::BadRequest => "bad_request",
+        NetCode::UnsupportedVersion => "unsupported_version",
+        NetCode::NotOwned => "not_owned",
+        NetCode::Limit => "limit",
+        NetCode::InvalidAddress => "invalid_address",
+        NetCode::InvalidRoute => "invalid_route",
+        NetCode::RouteConflict => "route_conflict",
+        NetCode::InvalidDns => "invalid_dns",
+        NetCode::Backend => "backend",
+    }
+}
+fn net_failure_reason(error: &NetFailure) -> String {
+    match error {
+        NetFailure::Backend => "backend".to_owned(),
+        NetFailure::RouteConflict => "route_conflict".to_owned(),
+        NetFailure::Dns => "dns".to_owned(),
+        NetFailure::Transport => "transport".to_owned(),
+        NetFailure::Other => "other".to_owned(),
+        NetFailure::Validation(code) => format!("validation code={}", net_code_reason(*code)),
+    }
+}
+fn log_routes_refused(reason: &str) {
+    eprintln!("vpnt: ovpn routes refused: {reason}");
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutesPrecheck {
+    TunNameMissing,
+    TunNameInvalid,
+    NetworkMissing,
+}
+fn routes_precheck_reason(precheck: RoutesPrecheck) -> &'static str {
+    match precheck {
+        RoutesPrecheck::TunNameMissing => "tun_name_missing",
+        RoutesPrecheck::TunNameInvalid => "tun_name_invalid",
+        RoutesPrecheck::NetworkMissing => "network_missing",
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExtraRoutesRefusal {
+    PeerMissing,
+    PeerNotUnicast(Ipv4Addr),
+    ExtraInvalid(String),
+    ExtraCoversPeer { cidr: String, peer: Ipv4Addr },
+    RouteLimit(usize),
+}
+impl ExtraRoutesRefusal {
+    fn reason(&self) -> String {
+        match self {
+            Self::PeerMissing => "peer_missing".to_owned(),
+            Self::PeerNotUnicast(peer) => format!("peer_not_unicast peer={peer}"),
+            Self::ExtraInvalid(cidr) => format!("extra_invalid {cidr}"),
+            Self::ExtraCoversPeer { cidr, peer } => {
+                format!("extra_covers_peer {cidr} peer {peer}")
+            }
+            Self::RouteLimit(limit) => format!("route_limit {limit}"),
+        }
+    }
+    fn log(&self) {
+        log_routes_refused(&self.reason());
+    }
+}
+fn bad_network_reason(error: NetworkError) -> String {
+    format!("bad_network variant={error:?}")
+}
+fn connected_reapply_reason(remote: Option<Ipv4Addr>, transport: Option<Ipv4Addr>) -> String {
+    match remote {
+        None => "connected_peer_missing".to_owned(),
+        Some(raw) if !supported_transport(raw) => {
+            format!("connected_peer_not_unicast remote={raw}")
+        }
+        Some(raw) => match transport {
+            None => "connected_transport_missing".to_owned(),
+            Some(transport) if transport != raw => {
+                format!("connected_peer_mismatch remote={raw} transport={transport}")
+            }
+            Some(_) => "connected_peer_eligible".to_owned(),
+        },
+    }
+}
 fn net_error(e: ClientError) -> NetFailure {
     match e {
         ClientError::Io(_) | ClientError::Protocol => NetFailure::Transport,
@@ -445,17 +526,20 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
     }
     fn configure(&mut self, net: NetworkConfig) -> Result<(), Failure> {
         let Some(raw_name) = self.name.as_deref() else {
+            log_routes_refused(routes_precheck_reason(RoutesPrecheck::TunNameMissing));
             self.record_local_rejection();
             return Err(Failure::at(Step::Routes));
         };
         let name = match TunName::parse(raw_name) {
             Ok(name) => name,
             Err(_) => {
+                log_routes_refused(routes_precheck_reason(RoutesPrecheck::TunNameInvalid));
                 self.record_local_rejection();
                 return Err(Failure::at(Step::Routes));
             }
         };
         if self.network.is_none() {
+            log_routes_refused(routes_precheck_reason(RoutesPrecheck::NetworkMissing));
             self.record_local_rejection();
             return Err(Failure::at(Step::Routes));
         }
@@ -482,7 +566,7 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
             // prepare this configuration (no usable peer, an extra covering
             // the peer, a malformed extra or the route limit), so it is
             // recorded as a local rejection before the helper is called.
-            match self.extra_routes(net.routes, transport) {
+            match self.extra_routes(net.routes, net.server) {
                 Ok(routes) => routes,
                 Err(error) => {
                     self.record_local_rejection();
@@ -520,6 +604,12 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
     /// is the attempt's own rejection, while a wire refusal is the helper's.
     /// The DNS step keeps its classification for both origins.
     fn configuration_failure(&self, error: NetFailure) -> Failure {
+        // Not every NetFailure is a routes refusal (DNS, an unreachable
+        // helper), so this line names the configuration call instead.
+        eprintln!(
+            "vpnt: ovpn net configure failed: {}",
+            net_failure_reason(&error)
+        );
         match error {
             NetFailure::Validation(NetCode::InvalidDns) => {
                 self.record_local_rejection();
@@ -558,7 +648,17 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
         routes: Vec<crate::connection::ovpn::network::Route>,
         server: Option<Ipv4Addr>,
     ) -> Result<Vec<Route>, Failure> {
-        let server = server.ok_or_else(|| Failure::at(Step::Routes))?;
+        let server = match server {
+            None => {
+                ExtraRoutesRefusal::PeerMissing.log();
+                return Err(Failure::at(Step::Routes));
+            }
+            Some(peer) if !supported_transport(peer) => {
+                ExtraRoutesRefusal::PeerNotUnicast(peer).log();
+                return Err(Failure::at(Step::Routes));
+            }
+            Some(peer) => peer,
+        };
         let mut routes: Vec<Route> = routes
             .into_iter()
             .map(|r| Route {
@@ -567,27 +667,45 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
             })
             .collect();
         for network in &self.profile.networks {
+            macro_rules! refuse_extra_invalid {
+                () => {{
+                    ExtraRoutesRefusal::ExtraInvalid(network.clone()).log();
+                    return Err(Failure::at(Step::Routes));
+                }};
+            }
             let Some((address, prefix)) = network.split_once('/') else {
-                return Err(Failure::at(Step::Routes));
+                refuse_extra_invalid!()
+            };
+            let Ok(network_address) = address.parse() else {
+                refuse_extra_invalid!()
+            };
+            let Ok(parsed_prefix) = prefix.parse() else {
+                refuse_extra_invalid!()
             };
             let route = Route {
-                network: address.parse().map_err(|_| Failure::at(Step::Routes))?,
-                prefix: prefix.parse().map_err(|_| Failure::at(Step::Routes))?,
+                network: network_address,
+                prefix: parsed_prefix,
             };
             // The profile validator already holds extras to /8–/32 with a
             // canonical network address; the range is rechecked so this
             // guard never trusts a profile that skipped validation.
             if !(8..=32).contains(&route.prefix) {
-                return Err(Failure::at(Step::Routes));
+                refuse_extra_invalid!()
             }
             let mask = u32::MAX
                 .checked_shl(32 - u32::from(route.prefix))
                 .unwrap_or(0);
             if u32::from(server) & mask == u32::from(route.network) {
+                ExtraRoutesRefusal::ExtraCoversPeer {
+                    cidr: network.clone(),
+                    peer: server,
+                }
+                .log();
                 return Err(Failure::at(Step::Routes));
             }
             if !routes.contains(&route) {
                 if routes.len() == 256 {
+                    ExtraRoutesRefusal::RouteLimit(routes.len()).log();
                     return Err(Failure::at(Step::Routes));
                 }
                 routes.push(route);
@@ -632,7 +750,10 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
             // what follow-on checks protect with.
             transport: config.transport,
         };
-        Self::apply_config(&mut self.network, &withdrawn).map_err(|_| Failure::at(Step::Routes))?;
+        Self::apply_config(&mut self.network, &withdrawn).map_err(|error| {
+            log_routes_refused(&format!("withdraw {}", net_failure_reason(&error)));
+            Failure::at(Step::Routes)
+        })?;
         self.config_withdrawn = true;
         self.record(|observation| {
             observation.configuration = Configuration::Withdrawn;
@@ -660,7 +781,8 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                     }
                 }
                 Progress::Down => self.down = true,
-                Progress::BadNetwork(_) => {
+                Progress::BadNetwork(error) => {
+                    log_routes_refused(&bad_network_reason(error));
                     // The parser rejection eliminates the old coverage too.
                     self.record(|observation| {
                         observation.configuration = Configuration::ParserRejected;
@@ -716,6 +838,10 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                             )
                         };
                         if !eligible {
+                            log_routes_refused(&format!(
+                                "connected_reapply {}",
+                                connected_reapply_reason(s.remote_ipv4, config.transport)
+                            ));
                             self.record_local_rejection();
                             return Err(Failure::at(Step::Routes));
                         }
