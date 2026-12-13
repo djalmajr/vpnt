@@ -37,6 +37,8 @@ function compose(
  * - Nothing is sent before the first snapshot exists and the user changes
  *   something; the queued intent flushes on that first snapshot instead of
  *   being stranded.
+ * - A component operation can suspend sends. Any previously queued intent
+ *   waits for the next authoritative snapshot once sends are allowed again.
  * - While not live (the screen is unmounted), queued - not yet started -
  *   changes are discarded, no new send or pending publication happens, and an
  *   in-flight host effect is left alone. `setLive` is driven by the hook's
@@ -48,11 +50,13 @@ export function createPreferencesFlow({
   send,
   refresh,
   onPendingChange,
+  canSend = () => true,
 }: {
   authoritative: () => NativePreferences | undefined;
   send: (preferences: NativePreferences) => Promise<RunResult>;
   refresh: () => Promise<boolean>;
   onPendingChange?: (pending: boolean) => void;
+  canSend?: () => boolean;
 }) {
   let queued: PreferencesPatch = {};
   let sending = false;
@@ -75,7 +79,7 @@ export function createPreferencesFlow({
     sending = true;
     publish();
     try {
-      while (live && hasQueued()) {
+      while (live && hasQueued() && canSend()) {
         const base = authoritative();
         // No snapshot yet: keep the intent for the first received one.
         if (!base) return;

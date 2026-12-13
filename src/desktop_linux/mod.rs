@@ -829,6 +829,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
         demo: false,
         helper: "installed",
         component_operation: None,
+        enrollment: None,
         preferences: crate::preferences::Preferences::default(),
         vpns: vec![crate::model::VpnView {
             cleaning: false,

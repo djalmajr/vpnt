@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Prepare a private VPN runtime in target/, without installing or connecting."""
-from identifiers import tool
+from identifiers import tool, CHANNEL
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import ssl
 import subprocess
@@ -142,6 +143,44 @@ def minimum_macos(path):
     return max(versions)
 
 
+IDENTITY_PATTERN = re.compile(r"^Developer ID Application.*\(([A-Z0-9]{10})\)$")
+
+
+def developer_id_team(identity):
+    """Extract the team from a full Developer ID Application selector.
+
+    Partial selectors (no team parentheses, short/lowercase teams, another
+    certificate class) are refused: the team goes into the designated
+    requirement that must match every Mach-O of the same publisher."""
+    match = IDENTITY_PATTERN.match(identity or "")
+    if not match:
+        raise RuntimeError("--app-identity must be a Developer ID Application selector ending with a 10-character uppercase team identifier")
+    return match.group(1)
+
+
+def verify_developer_id(binary, team):
+    """One Mach-O against the Developer ID Application designated requirement.
+
+    codesign treats a bare -R argument as a path, so the literal requirement
+    is passed attached with '='."""
+    requirement = ("anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+                   "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
+                   f'and certificate leaf[subject.OU] = "{team}"')
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--all-architectures", f"-R={requirement}", str(binary)], check=True, capture_output=True)
+
+
+def sign_runtime_binary(path, identity):
+    """Sign one Mach-O in place before any manifest digest sees it.
+
+    Without a distribution identity this keeps the current development ad-hoc
+    signature. With one, the public Developer ID Application selector signs the
+    binary in distribution mode: hardened runtime plus secure timestamp."""
+    command = ["/usr/bin/codesign", "--force", "--sign", identity if identity else "-"]
+    if identity:
+        command += ["--options", "runtime", "--timestamp"]
+    subprocess.run(command + [str(path)], check=True, capture_output=True)
+
+
 def private_libraries(payload):
     """Relocate every non-system dylib to the final root-owned runtime prefix."""
     queue = [path for path in payload.rglob("*") if is_macho(path)]
@@ -182,16 +221,24 @@ def private_libraries(payload):
         # All dependency install names are now absolute, so no mutable fallback
         # search path is needed by these C executables/libraries.
         remove_rpaths(path)
-        # The development package is not hardened; signatures must be refreshed
-        # after rewriting Mach-O load commands on Apple Silicon.
-        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(path)], check=True, capture_output=True)
+        # Signatures must be refreshed after rewriting Mach-O load commands
+        # on Apple Silicon. Always ad hoc here: the staging --version probe
+        # needs DYLD_LIBRARY_PATH, which hardened signatures drop. Distribution
+        # mode re-signs hardened later, before the final manifest rewrite.
+        sign_runtime_binary(path, None)
         path.chmod(0o555)
         for dependency in dependencies(path):
             if not dependency.startswith(("/usr/lib/", "/System/Library/", str(PREFIX) + "/")):
                 raise RuntimeError("Runtime still references a mutable library prefix")
 
 
-def verify_runtime(root):
+def verify_runtime(root, run_probes=True, team=None):
+    """Check inventory, hashes and signatures; execute clients only when probed.
+
+    run_probes=False is the signed-distribution pass: hardened clients drop
+    DYLD_LIBRARY_PATH, so their behavioral check already ran in staging while
+    signatures were ad hoc. team additionally requires every Mach-O to satisfy
+    the Developer ID Application designated requirement."""
     if root.is_symlink():
         raise RuntimeError("Runtime directory must not be a symlink")
     manifest = json.loads((root / "manifest.json").read_text())
@@ -234,6 +281,8 @@ def verify_runtime(root):
             if dependency.startswith(str(PREFIX) + "/") and str(Path(dependency).relative_to(PREFIX)) not in manifest["files"]:
                 raise RuntimeError("Private dependency is not included in the manifest")
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(path)], check=True, capture_output=True)
+        if team:
+            verify_developer_id(path, team)
     if str(PREFIX / "run/charon.pid").encode() not in (root / "bin/charon").read_bytes():
         raise RuntimeError("charon does not use its private PID directory")
     if b"charon.vpnt_pid_file" not in (root / "bin/charon").read_bytes():
@@ -246,6 +295,12 @@ def verify_runtime(root):
         raise RuntimeError("charon does not support private TUN retention")
     verify_backend(root / "bin/charon")
     ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(root / "certs/ca-bundle.pem")
+    if not run_probes:
+        # The signed pass re-checked inventory, hashes and the Developer ID
+        # chain above; running the hardened clients here would need
+        # DYLD_LIBRARY_PATH, which the hardened runtime strips.
+        print(f"Verified {len(manifest['files'])} runtime files; minimum macOS {minimum}; Developer ID signatures re-verified without execution", flush=True)
+        return
     # Test actual loading in the staging directory. These overrides are for this
     # unprivileged --version check; installed clients use their fixed private paths.
     temporary_parent = ROOT / "target/runtime-build"
@@ -276,6 +331,77 @@ def verify_runtime(root):
                 if result.returncode != 1 or diagnostic not in result.stdout + result.stderr:
                     raise RuntimeError(f"Private openfortivpn did not reject invalid {option} during parsing")
     print(f"Verified {len(manifest['files'])} runtime files; minimum macOS {minimum}; versions OK", flush=True)
+
+
+def runtime_manifest(payload, minimum):
+    """Hash every payload file exactly as it sits after signing and patching.
+
+    This runs after private_libraries has signed each Mach-O, so no binary can
+    be signed later without breaking the recorded digest in verify_runtime."""
+    files = {str(path.relative_to(payload)): digest(path) for path in sorted(payload.rglob("*")) if path.is_file()}
+    return {
+        "format": 1,
+        "appVersion": VERSION,
+        "prefix": str(PREFIX),
+        "minimumMacOS": ".".join(map(str, minimum)),
+        "strongswan": {
+            "version": SWAN_VERSION,
+            "source": SWAN_URL,
+            "sha256": SWAN_SHA,
+            "backend": SWAN_BACKEND,
+            "pidDirectory": str(PREFIX / "run"),
+            "patches": expected_swan_patches(),
+        },
+        "openfortivpn": {
+            "version": FORTI_VERSION,
+            "source": FORTI_URL,
+            "sha256": FORTI_SHA,
+            "patches": {patch.name: digest(patch) for patch in [FORTI_PATCH, TRANSPORT_PATCH, SUPERVISOR_PATCH, SPLIT_PATCH, DNS_PATCH]},
+        },
+        "openvpn": {"version": OVPN_VERSION, "source": OVPN_URL, "sha256": OVPN_SHA},
+        "files": files,
+    }
+
+
+def finalize_signed_runtime(payload, identity):
+    """Distribution staging order: probe first, harden second, rehash third.
+
+    The behavioral --version probe needs the ad-hoc staging signature because
+    the hardened runtime strips DYLD_LIBRARY_PATH. After the probe every
+    Mach-O is signed for distribution with a secure timestamp, the manifest is
+    recomputed over the final bytes (never including manifest.json itself) and
+    the result is re-verified without executing the hardened clients. The
+    caller publishes only after this returns, so a failed signature or digest
+    never replaces the previous version."""
+    team = developer_id_team(identity)
+    verify_runtime(payload, run_probes=True)
+    for path in sorted(payload.rglob("*")):
+        if is_macho(path):
+            sign_runtime_binary(path, identity)
+    manifest_path = payload / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"] = {str(path.relative_to(payload)): digest(path) for path in sorted(payload.rglob("*")) if path.is_file() and path != manifest_path}
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    verify_runtime(payload, run_probes=False, team=team)
+
+
+def publish_runtime(payload):
+    destination = ROOT / "target/vpnt-runtime"
+    if destination.exists():
+        old = destination / "manifest.json"
+        if not old.is_file() or json.loads(old.read_text()).get("format") != 1:
+            raise RuntimeError("Refusing to replace an unrecognized runtime directory")
+        shutil.rmtree(destination)
+    shutil.move(str(payload), destination)
+    return destination
+
+
+def publish_signed_runtime(payload, minimum, identity):
+    manifest = runtime_manifest(payload, minimum)
+    (payload / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    if identity:
+        finalize_signed_runtime(payload, identity)
+    return publish_runtime(payload)
 
 
 CONFIGURE_STARTED = ".vpnt-configure-started.json"
@@ -335,13 +461,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--app-identity", help="Public Developer ID Application selector (never a secret) ending with a 10-character uppercase team; distribution mode requires VPNT_CHANNEL=prd. A build signs hardened only after the staging --version probe ran against the ad-hoc runtime, then rehashes the manifest over the signed bytes. With --verify-only the identity only supplies the team: the signed runtime is re-verified by hash, inventory and Developer ID requirement WITHOUT running the hardened clients (they strip DYLD_LIBRARY_PATH); --verify-only without the flag keeps the development pipeline, which runs the ad-hoc staging probes.")
     args = parser.parse_args()
     if not 1 <= args.jobs <= 32:
         parser.error("jobs must be between 1 and 32")
     if os.uname().sysname != "Darwin":
         parser.error("This runtime is built on macOS.")
+    if args.app_identity is not None:
+        if CHANNEL != "prd":
+            parser.error("--app-identity is only valid with VPNT_CHANNEL=prd")
+        if not IDENTITY_PATTERN.match(args.app_identity):
+            parser.error("--app-identity must be a Developer ID Application selector ending with a 10-character uppercase team identifier")
     if args.verify_only:
-        verify_runtime(ROOT / "target/vpnt-runtime")
+        if args.app_identity:
+            verify_runtime(ROOT / "target/vpnt-runtime", run_probes=False, team=developer_id_team(args.app_identity))
+        else:
+            verify_runtime(ROOT / "target/vpnt-runtime")
         return
     openssl = Path(capture(["brew", "--prefix", "openssl@4"]))
     cache = ROOT / "target/runtime-sources"
@@ -462,39 +597,13 @@ def main():
         if not openssl_license.is_file():
             raise RuntimeError("OpenSSL license missing")
         shutil.copy2(openssl_license, licenses / "openssl.txt")
-        files = {str(path.relative_to(payload)): digest(path) for path in sorted(payload.rglob("*")) if path.is_file()}
-        manifest = {
-            "format": 1,
-            "appVersion": VERSION,
-            "prefix": str(PREFIX),
-            "minimumMacOS": ".".join(map(str, minimum)),
-            "strongswan": {
-                "version": SWAN_VERSION,
-                "source": SWAN_URL,
-                "sha256": SWAN_SHA,
-                "backend": SWAN_BACKEND,
-                "pidDirectory": str(PREFIX / "run"),
-                "patches": expected_swan_patches(),
-            },
-            "openfortivpn": {
-                "version": FORTI_VERSION,
-                "source": FORTI_URL,
-                "sha256": FORTI_SHA,
-                "patches": {patch.name: digest(patch) for patch in [FORTI_PATCH, TRANSPORT_PATCH, SUPERVISOR_PATCH, SPLIT_PATCH, DNS_PATCH]},
-            },
-            "openvpn": {"version": OVPN_VERSION, "source": OVPN_URL, "sha256": OVPN_SHA},
-            "files": files,
-        }
-        (payload / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        destination = ROOT / "target/vpnt-runtime"
-        if destination.exists():
-            old = destination / "manifest.json"
-            if not old.is_file() or json.loads(old.read_text()).get("format") != 1:
-                raise RuntimeError("Refusing to replace an unrecognized runtime directory")
-            shutil.rmtree(destination)
-        shutil.move(str(payload), destination)
+        destination = publish_signed_runtime(payload, minimum, args.app_identity)
     print(f"Prepared {destination.relative_to(ROOT)}; no installation performed", flush=True)
-    verify_runtime(destination)
+    if not args.app_identity:
+        # Development flow keeps the original final verification, including
+        # the --version probes; the signed flow probed in staging before
+        # hardening and cannot re-run the hardened clients here.
+        verify_runtime(destination)
 
 
 if __name__ == "__main__":

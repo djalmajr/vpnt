@@ -27,6 +27,15 @@ impl Harness {
         fs::write(&script, source).unwrap();
         let directory = root.clone();
         broker.component.connect = Box::new(move |kind, id, locale, expires| {
+            if kind == Kind::Enroll {
+                return Operation::fixture(
+                    kind,
+                    enrollment_peer(&directory, "enrolled", false),
+                    id,
+                    locale,
+                    expires,
+                );
+            }
             let mut command = Process::new("/usr/bin/python3");
             command
                 .arg(&script)
@@ -203,7 +212,7 @@ fn an_incompatible_new_session_cannot_turn_installer_exit_into_installation_succ
     h.begin(Command::InstallHelper {}, 1);
     h.release();
     let (_, result) = h.result();
-    assert_eq!(result.unwrap_err(), "component_expired");
+    assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
     assert_ne!(h.broker.snapshot().helper, "installed");
     assert!(h.root.join("finished").exists());
 }
@@ -214,7 +223,7 @@ fn successful_installer_is_not_confirmed_if_reconnected_build_differs() {
     h.begin(Command::InstallHelper {}, 2);
     h.release();
     let (_, result) = h.result();
-    assert_eq!(result.unwrap_err(), "component_expired");
+    assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
     assert_eq!(h.broker.snapshot().helper, "outdated");
     assert!(h.root.join("finished").exists());
 }

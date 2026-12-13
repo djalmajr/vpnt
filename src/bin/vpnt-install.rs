@@ -23,6 +23,13 @@ fn main() {
             Payload::inspect(&path, unsafe { libc::getuid() })
                 .map(|p| serde_json::to_string(p.summary()).unwrap())
         }
+        [command, helper] if command == "policy-enroll" => {
+            user();
+            helper
+                .to_str()
+                .ok_or(vpnt::install::Error::InvalidManifest)
+                .and_then(policy::sudoers_enroll)
+        }
         [command, uid, helper, installer] if command == "policy" => {
             user();
             uid.to_str()

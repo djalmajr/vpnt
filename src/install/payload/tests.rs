@@ -34,15 +34,15 @@ impl Fixture {
         }
         let hash = hash(&fs::read(root.join("adapters/helper")).unwrap());
         fs::write(
-            root.join("policy/sudoers"),
-            policy::sudoers(601, &hash, &hash).unwrap(),
+            root.join("policy/enroll"),
+            policy::sudoers_enroll(&hash).unwrap(),
         )
         .unwrap();
         let result = Self { root, runtime };
-        result.manifest(601);
+        result.manifest();
         result
     }
-    pub(crate) fn manifest(&self, uid: u32) {
+    pub(crate) fn manifest(&self) {
         let mut files = BTreeMap::new();
         fn inventory(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) {
             for entry in fs::read_dir(dir).unwrap() {
@@ -58,7 +58,7 @@ impl Fixture {
             }
         }
         inventory(&self.root, &self.root, &mut files);
-        fs::write(self.root.join("payload.json"), serde_json::to_vec(&serde_json::json!({"format":1,"appVersion":env!("CARGO_PKG_VERSION"),"uid":uid,"files":files})).unwrap()).unwrap();
+        fs::write(self.root.join("payload.json"), serde_json::to_vec(&serde_json::json!({"format":1,"appVersion":env!("CARGO_PKG_VERSION"),"files":files})).unwrap()).unwrap();
     }
     pub(crate) fn inspect(&self) -> Result<Payload, Error> {
         Payload::inspect(&self.root, self.runtime.uid)
@@ -74,13 +74,13 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn admitted_payload_identifies_the_recipient_and_the_entire_verified_build() {
+fn admitted_payload_identifies_the_entire_verified_build_without_a_user() {
     let f = Fixture::new();
     let payload = f
         .inspect()
         .expect("a complete private payload must be inspectable without writing to the machine");
     let summary = payload.summary();
-    assert_eq!(summary.uid, 601);
+    assert!(serde_json::to_value(summary).unwrap().get("uid").is_none());
     assert_eq!(summary.app_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(summary.minimum_macos, "13.0");
     assert_eq!(summary.files, 11);
@@ -92,7 +92,7 @@ fn admitted_payload_identifies_the_recipient_and_the_entire_verified_build() {
 }
 
 #[test]
-fn recipient_schema_and_file_set_cannot_be_broadened_by_a_new_manifest() {
+fn payload_schema_and_file_set_cannot_be_broadened_by_a_new_manifest() {
     for field in [
         "uid",
         "appVersion",
@@ -109,7 +109,7 @@ fn recipient_schema_and_file_set_cannot_be_broadened_by_a_new_manifest() {
         let bytes = fs::read(&path).unwrap();
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         match field {
-            "uid" => value["uid"] = 0.into(),
+            "uid" => value["uid"] = 601.into(),
             "appVersion" => value["appVersion"] = "other".into(),
             "format" => value["format"] = 2.into(),
             "unknown" => value["path"] = "/etc/sudoers".into(),
@@ -155,11 +155,26 @@ fn recipient_schema_and_file_set_cannot_be_broadened_by_a_new_manifest() {
     let extra = f.root.join("adapters/shell");
     fs::write(&extra, macho("/usr/lib/libSystem.B.dylib")).unwrap();
     fs::set_permissions(&extra, fs::Permissions::from_mode(0o555)).unwrap();
-    f.manifest(601);
+    f.manifest();
     assert!(
         matches!(f.inspect(), Err(Error::InvalidManifest)),
         "a declared extra file cannot expand an installation"
     );
+}
+
+#[test]
+fn enrollment_policy_is_the_only_accepted_policy_file() {
+    for missing in [true, false] {
+        let f = Fixture::new();
+        f.inspect().unwrap();
+        if missing {
+            fs::remove_file(f.root.join("policy/enroll")).unwrap();
+        } else {
+            fs::write(f.root.join("policy/unexpected"), b"# extra fixture policy").unwrap();
+        }
+        f.manifest();
+        assert!(matches!(f.inspect(), Err(Error::InvalidManifest)));
+    }
 }
 
 #[test]
@@ -217,7 +232,7 @@ fn linking_exposure_special_files_and_untrusted_dependencies_cannot_be_packaged(
     ] {
         let f = Fixture::new();
         let path = f.root.join(if matches!(case, "hardlink" | "mode") {
-            "policy/sudoers"
+            "policy/enroll"
         } else {
             "adapters/askpass"
         });
@@ -246,7 +261,7 @@ fn linking_exposure_special_files_and_untrusted_dependencies_cannot_be_packaged(
             "dependency" => {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
                 fs::write(&path, macho("/tmp/untrusted.dylib")).unwrap();
-                f.manifest(601);
+                f.manifest();
             }
             _ => unreachable!(),
         }
@@ -260,7 +275,7 @@ fn linking_exposure_special_files_and_untrusted_dependencies_cannot_be_packaged(
 
 #[test]
 fn changing_the_policy_or_a_declared_runtime_patch_is_not_authorized_by_rehashing() {
-    for case in ["recipient", "authentication", "runtime", "runtime-content"] {
+    for case in ["group", "authentication", "runtime", "runtime-content"] {
         let f = Fixture::new();
         if case == "runtime-content" {
             let path = f.root.join("runtime/bin/charon");
@@ -274,19 +289,19 @@ fn changing_the_policy_or_a_declared_runtime_patch_is_not_authorized_by_rehashin
                 "0".repeat(64).into();
             fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
         } else {
-            let path = f.root.join("policy/sudoers");
+            let path = f.root.join("policy/enroll");
             let original = fs::read_to_string(&path).unwrap();
             fs::write(
                 path,
-                if case == "recipient" {
-                    original.replace("#601 ALL", "#602 ALL")
+                if case == "group" {
+                    original.replace("%admin ALL", "%staff ALL")
                 } else {
                     original.replace(" PASSWD:", " NOPASSWD:")
                 },
             )
             .unwrap();
         }
-        f.manifest(601);
+        f.manifest();
         assert!(
             f.inspect().is_err(),
             "{case} cannot be authorized by a new checksum"
@@ -297,7 +312,7 @@ fn changing_the_policy_or_a_declared_runtime_patch_is_not_authorized_by_rehashin
 #[cfg(target_os = "macos")]
 #[test]
 fn extended_acl_write_grants_are_rejected_before_any_payload_is_trusted() {
-    for suffix in ["policy", "policy/sudoers"] {
+    for suffix in ["policy", "policy/enroll"] {
         let f = Fixture::new();
         assert!(
             std::process::Command::new("/bin/chmod")

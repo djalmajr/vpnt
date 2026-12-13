@@ -141,6 +141,7 @@ mod tests {
             demo: false,
             helper: "installed",
             component_operation: None,
+            enrollment: None,
             preferences: Preferences::default(),
             vpns,
             ovpn_route_diagnostics_available: None,

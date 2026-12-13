@@ -37,10 +37,9 @@ impl Fixture {
         let metadata = Metadata {
             format: 1,
             app_version: env!("CARGO_PKG_VERSION").into(),
-            uid: unsafe { libc::getuid() },
             build: "a".repeat(64),
             minimum_macos: "26.0".into(),
-            host_sha256: digest(b"fictional host bytes"),
+            host_sha256: Some(digest(b"fictional host bytes")),
             package_sha256: digest(b"fictional package bytes"),
             helper_sha256: "b".repeat(64),
             installer_sha256: "c".repeat(64),
@@ -73,7 +72,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn packaged_component_is_bound_to_the_running_host_recipient_and_unchanged_bytes() {
+fn packaged_component_is_bound_to_the_running_host_and_unchanged_bytes() {
     let f = Fixture::new();
     let component = f
         .admit()
@@ -91,7 +90,7 @@ fn packaged_component_is_bound_to_the_running_host_recipient_and_unchanged_bytes
 }
 
 #[test]
-fn recipient_version_schema_and_digest_fields_cannot_select_another_component() {
+fn version_schema_and_digest_fields_cannot_select_another_component() {
     for case in [
         "uid",
         "version",
@@ -103,7 +102,6 @@ fn recipient_version_schema_and_digest_fields_cannot_select_another_component() 
     ] {
         let mut f = Fixture::new();
         match case {
-            "uid" => f.metadata.uid += 1,
             "version" => f.metadata.app_version = "0.0.0".into(),
             "format" => f.metadata.format = 2,
             "digest" => f.metadata.installer_sha256 = "f".repeat(63),
@@ -113,13 +111,19 @@ fn recipient_version_schema_and_digest_fields_cannot_select_another_component() 
         f.write();
         let path = f.component.join("component.json");
         let mut bytes = fs::read(&path).unwrap();
-        if case == "unknown" {
+        if case == "uid" {
+            bytes.splice(1..1, b"\"uid\":601,".iter().copied());
+        } else if case == "unknown" {
             bytes.splice(1..1, b"\"package\":\"/tmp/other.pkg\",".iter().copied());
         } else if case == "duplicate" {
             bytes.splice(1..1, b"\"format\":1,".iter().copied());
         }
         fs::write(&path, &bytes).unwrap();
-        assert!(f.admit().is_err(), "{case}");
+        if case == "uid" {
+            assert!(matches!(f.admit(), Err(Error::InvalidManifest)));
+        } else {
+            assert!(f.admit().is_err(), "{case}");
+        }
         assert_eq!(
             fs::read(path).unwrap(),
             bytes,
@@ -205,7 +209,7 @@ fn executable_layout_cannot_redirect_to_a_debug_binary_or_linked_bundle() {
         f.root.join("vpnt.app/Contents/MacOS/../MacOS/vpnt"),
     ] {
         assert!(
-            Component::at_executable(&path, f.metadata.uid).is_err(),
+            Component::at_executable(&path, unsafe { libc::getuid() }).is_err(),
             "{}",
             path.display()
         );
@@ -213,7 +217,9 @@ fn executable_layout_cannot_redirect_to_a_debug_binary_or_linked_bundle() {
     let linked = f.root.join("linked.app");
     std::os::unix::fs::symlink(f.root.join("vpnt.app"), &linked).unwrap();
     assert!(matches!(
-        Component::at_executable(&linked.join("Contents/MacOS/vpnt"), f.metadata.uid),
+        Component::at_executable(&linked.join("Contents/MacOS/vpnt"), unsafe {
+            libc::getuid()
+        }),
         Err(Error::UntrustedPath)
     ));
 }
@@ -247,7 +253,193 @@ fn native_applications_parent_is_admitted_without_weakening_bundle_directory_per
     let f = Fixture::new();
     fs::set_permissions(&f.component, fs::Permissions::from_mode(0o775)).unwrap();
     assert_eq!(
-        directory(&f.component, f.metadata.uid),
+        directory(&f.component, unsafe { libc::getuid() }),
         Err(Error::UntrustedPath)
+    );
+}
+
+const TEST_TEAM: &str = "TESTTEAM01";
+const INFO_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key><string>vpnt</string>
+	<key>CFBundleIdentifier</key><string>dev.vpnt.test.admission</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>vpnt</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleVersion</key><string>1</string>
+</dict>
+</plist>
+"#;
+
+fn codesign(args: &[&str]) {
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args(args)
+        .status()
+        .expect("codesign is part of every macOS host");
+    assert!(status.success(), "codesign {args:?}");
+}
+
+fn admit_under(f: &Fixture, team: Option<&'static str>) -> Result<(), Error> {
+    Component::admit(&f.executable, unsafe { libc::getuid() }, team).map(|_| ())
+}
+
+fn as_v2(f: &mut Fixture) {
+    f.metadata.format = 2;
+    f.metadata.host_sha256 = None;
+    f.write();
+}
+
+#[test]
+fn compiled_policy_selects_the_mode_and_neither_mode_accepts_the_other_format() {
+    // Control: the unchanged format 1 manifest still admits locally.
+    let f = Fixture::new();
+    assert!(admit_under(&f, None).is_ok());
+    // The local mode keeps rejecting every host-less or format 2 shape.
+    let mut f = Fixture::new();
+    as_v2(&mut f);
+    assert_eq!(admit_under(&f, None), Err(Error::Incompatible));
+    let mut f = Fixture::new();
+    f.metadata.host_sha256 = None;
+    f.write();
+    assert_eq!(admit_under(&f, None), Err(Error::Incompatible));
+    // format 2 carrying hostSha256 is not a format 2 manifest in either mode.
+    let mut f = Fixture::new();
+    f.metadata.format = 2;
+    f.write();
+    assert_eq!(admit_under(&f, None), Err(Error::Incompatible));
+    assert_eq!(
+        admit_under(&f, Some(TEST_TEAM)),
+        Err(Error::Incompatible),
+        "signed mode with a format 1 host digest must not fall back"
+    );
+    // An explicit null host digest is malformed, not absent.
+    let mut f = Fixture::new();
+    f.metadata.host_sha256 = None;
+    f.write();
+    let path = f.component.join("component.json");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.splice(1..1, b"\"hostSha256\":null,".iter().copied());
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(admit_under(&f, None), Err(Error::InvalidManifest));
+    // A Team ID in the manifest is unknown data: the compiled constant rules.
+    let mut f = Fixture::new();
+    as_v2(&mut f);
+    let path = f.component.join("component.json");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.splice(1..1, b"\"teamId\":\"TESTTEAM01\",".iter().copied());
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(
+        admit_under(&f, Some(TEST_TEAM)),
+        Err(Error::InvalidManifest)
+    );
+    // A legacy uid and any unknown field are rejected in the signed shape.
+    for field in [
+        b"\"uid\":601,".as_slice(),
+        b"\"package\":\"/tmp/other.pkg\",",
+    ] {
+        let mut f = Fixture::new();
+        as_v2(&mut f);
+        let path = f.component.join("component.json");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.splice(1..1, field.iter().copied());
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            admit_under(&f, Some(TEST_TEAM)),
+            Err(Error::InvalidManifest)
+        );
+    }
+    // Signed mode on an unsigned bundle: integrity, never a fallback to the
+    // local mode (which would demand a host digest this manifest lacks).
+    let mut f = Fixture::new();
+    as_v2(&mut f);
+    assert_eq!(admit_under(&f, Some(TEST_TEAM)), Err(Error::Integrity));
+}
+
+#[test]
+fn signed_bundle_validation_rejects_unsigned_foreign_and_ad_hoc_code() {
+    let mut f = Fixture::new();
+    as_v2(&mut f);
+    fs::write(f.root.join("vpnt.app/Contents/Info.plist"), INFO_PLIST).unwrap();
+    let bundle = f.root.join("vpnt.app");
+    // A real Mach-O signed by Apple: a foreign identity for the compiled rule.
+    fs::copy("/bin/ls", &f.executable).unwrap();
+    assert_eq!(
+        super::signed::verify_bundle(&bundle, TEST_TEAM),
+        Err(Error::Integrity)
+    );
+    // The same binary with its signature stripped is rejected too.
+    codesign(&["--remove-signature", f.executable.to_str().unwrap()]);
+    assert_eq!(
+        super::signed::verify_bundle(&bundle, TEST_TEAM),
+        Err(Error::Integrity)
+    );
+    // Required by the brief: a v2 admission whose bundle is only ad-hoc signed
+    // is rejected, and the rejection arrives through the admission entry point.
+    codesign(&[
+        "--force",
+        "--sign",
+        "-",
+        "--timestamp=none",
+        bundle.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        super::signed::verify_bundle(&bundle, TEST_TEAM),
+        Err(Error::Integrity)
+    );
+    assert_eq!(admit_under(&f, Some(TEST_TEAM)), Err(Error::Integrity));
+    // The compiled TN3127 rule itself parses as an Apple requirement.
+    assert!(super::signed::requirement_parses(TEST_TEAM));
+}
+
+#[test]
+fn signed_self_binding_rejects_the_running_test_process() {
+    // Negative proofs for the process binding: this process is the cargo test
+    // harness, not a Developer ID .app of the compiled team, so both the path
+    // mismatch (foreign executable) and the real running path must fail closed.
+    let f = Fixture::new();
+    assert_eq!(
+        super::signed::verify_self(&f.executable, TEST_TEAM),
+        Err(Error::Integrity)
+    );
+    let running = std::env::current_exe().unwrap();
+    assert_eq!(
+        super::signed::verify_self(&running, TEST_TEAM),
+        Err(Error::Integrity)
+    );
+}
+
+#[test]
+fn the_enforced_requirement_pins_the_compiled_team_and_no_other() {
+    // Without a Developer ID identity no native positive can run here, so the
+    // proof reads back the requirement Security compiled from the policy text
+    // and that both validity checks receive, and compares all of it: every
+    // clause is a conjunction and the team is the exact last token.
+    let expected = |team: &str| {
+        format!(
+            "identifier \"{}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = {team}",
+            crate::identifiers::APP
+        )
+    };
+    for team in [TEST_TEAM, "OTHERTEAM2"] {
+        assert_eq!(
+            super::signed::compiled_requirement(team).as_deref(),
+            Some(expected(team).as_str())
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs a release-signed app in VPNT_TEST_SIGNED_APP and its team in VPNT_TEST_DEVELOPER_ID_TEAM"]
+fn an_externally_signed_developer_id_app_proves_the_bundle_positive_when_supplied() {
+    // Positive Developer ID proof needs the project's official signing
+    // identity. Run with --ignored and both variables set; a missing variable
+    // fails instead of passing without a check.
+    let app = std::env::var("VPNT_TEST_SIGNED_APP").expect("VPNT_TEST_SIGNED_APP");
+    let team = std::env::var("VPNT_TEST_DEVELOPER_ID_TEAM").expect("VPNT_TEST_DEVELOPER_ID_TEAM");
+    assert!(
+        super::signed::verify_bundle(Path::new(&app), &team).is_ok(),
+        "an official Developer ID app must verify"
     );
 }

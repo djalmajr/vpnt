@@ -12,5 +12,6 @@ pub struct Request {
 pub enum Reply {
     Ready { format: u32, version: String },
     Removed { id: String, component_present: bool },
+    Enrolled { id: String, uid: u32 },
     Failed { id: Option<String>, error: Error },
 }

@@ -62,6 +62,7 @@ mod tests {
                     policies: state.join("policies"),
                     owner,
                     group,
+                    account: |_| Ok(true),
                 };
                 let result = clear(&tree, controller);
                 calls += 1;
