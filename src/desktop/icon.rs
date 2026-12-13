@@ -1,20 +1,22 @@
 //! Menu-bar icon: the pure selection from a [`Snapshot`] and the native AppKit
-//! adapter that loads the SF Symbol it names.
+//! adapter that loads the packaged SVG it names.
 //!
-//! The symbols mirror the SwiftBar menu-bar mapping the owner already reads, so
-//! the tray keeps the same vocabulary: shield = IPsec, lock = SSL (Fortinet SSL
-//! and OpenVPN, both TLS tunnels), stacked locks = both, open lock = nothing
-//! verified, warning triangle = attention.
+//! Since the decision of 2026-12-12 (VPT-81) both operating systems read the
+//! same three states with the same art, the Linux SVGs in `packaging/linux`:
+//! the open lock (`vpnt.svg`) means nothing verified connected, the closed
+//! lock (`vpnt-one.svg`) means one or more verified tunnels of any kind, and
+//! the warning triangle (`vpnt-warn.svg`) means attention. There is no count
+//! and no kind in the reading.
 //! Selection is pure and exhaustively tested; only [`Controller`] touches
 //! AppKit.
 
 use super::dismissed::{self, Dismissed};
-use crate::model::{Snapshot, VpnKind};
+use crate::model::Snapshot;
 use crate::session::ConnectionState;
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{NSCellImagePosition, NSImage, NSStatusBarButton, NSStatusItem};
-use objc2_foundation::{NSSize, NSString};
+use objc2_foundation::{NSData, NSSize};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use tray_icon::TrayIcon as Tray;
@@ -24,8 +26,15 @@ use tray_icon::TrayIcon as Tray;
 mod tests;
 
 /// Menu-bar items are smaller than the tray library's 22 pt custom-icon cap, so
-/// a symbol is fitted to 18 pt of height with its own aspect ratio.
+/// an icon is fitted to 18 pt of height with its own aspect ratio.
 const SYMBOL_HEIGHT: f64 = 18.0;
+
+/// The packaged art both operating systems share (the same files the Linux
+/// side embeds): open lock, closed lock and warning triangle. They are white
+/// with alpha; a template image uses only the alpha.
+const OPEN_SVG: &[u8] = include_bytes!("../../packaging/linux/vpnt.svg");
+const CONNECTED_SVG: &[u8] = include_bytes!("../../packaging/linux/vpnt-one.svg");
+const WARNING_SVG: &[u8] = include_bytes!("../../packaging/linux/vpnt-warn.svg");
 
 /// The status item's tooltip, and the one string re-applied to make the tray
 /// library refresh its click target after the image changes.
@@ -39,48 +48,31 @@ const PLACEHOLDER: u32 = 18;
 /// installed helper (`src/broker/snapshot.rs:123`). Anything else is unverified.
 const INSTALLED: &str = "installed";
 
-/// One menu-bar reading. Every variant names a real SF Symbol; there is no
-/// invented fallback, because a missing symbol must surface as an error.
+/// One menu-bar reading. Every variant names one of the packaged SVGs; there
+/// is no invented fallback, because a failed load must surface as an error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Icon {
     /// Nothing verified connected, or no authoritative snapshot yet.
     Open,
-    /// IPsec connected.
-    Ipsec,
-    /// A TLS tunnel connected: Fortinet SSL or OpenVPN.
-    Ssl,
-    /// Both kinds connected.
-    Both,
+    /// One or more verified tunnels, of any kind.
+    Connected,
     /// Attention: unresponsive, error or unverified helper.
     Warning,
 }
 
 impl Icon {
     /// Every reading the selector can produce. Creation resolves all of them, so
-    /// a new variant cannot ship without a symbol.
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Open,
-        Self::Ipsec,
-        Self::Ssl,
-        Self::Both,
-        Self::Warning,
-    ];
+    /// a new variant cannot ship without art.
+    pub(crate) const ALL: [Self; 3] = [Self::Open, Self::Connected, Self::Warning];
 
-    pub(crate) fn symbol(self) -> &'static str {
+    pub(crate) fn svg(self) -> &'static [u8] {
         match self {
-            Self::Open => "lock.open",
-            Self::Ipsec => "lock.shield.fill",
-            Self::Ssl => "lock.fill",
-            Self::Both => "lock.square.stack.fill",
-            Self::Warning => "exclamationmark.triangle.fill",
+            Self::Open => OPEN_SVG,
+            Self::Connected => CONNECTED_SVG,
+            Self::Warning => WARNING_SVG,
         }
     }
 }
-
-/// Which kinds are verified connected: one bit each, so "both" is a plain union.
-const IPSEC: u8 = 0b01;
-const SSL: u8 = 0b10;
-const BOTH: u8 = IPSEC | SSL;
 
 /// Chooses the menu-bar icon for one reply.
 ///
@@ -114,20 +106,17 @@ pub(crate) fn icon_for(
     if snapshot.component_operation.is_some() || snapshot.helper != INSTALLED {
         return Icon::Warning;
     }
-    let mut kinds = 0_u8;
+    let mut verified = false;
     for view in &snapshot.vpns {
         if dismissed::closed(dismissed, view) {
             continue;
         }
         match view.state {
-            // Only a connected state is a verified tunnel.
-            ConnectionState::Connected => {
-                kinds |= match view.profile.kind {
-                    VpnKind::Ipsec => IPSEC,
-                    // OpenVPN is a TLS tunnel too, so it joins the lock family.
-                    VpnKind::Ssl | VpnKind::Ovpn => SSL,
-                };
-            }
+            // Only a connected state is a verified tunnel. The reading does
+            // not carry the kind (IPsec, Fortinet SSL and OpenVPN all count)
+            // nor a count: one or several verified tunnels read the same
+            // closed lock.
+            ConnectionState::Connected => verified = true,
             // Work in progress proves no tunnel and is not a problem either: it
             // reads like Off, so the triangle is kept for what needs attention.
             ConnectionState::Off
@@ -141,11 +130,10 @@ pub(crate) fn icon_for(
             _ => return Icon::Warning,
         }
     }
-    match kinds {
-        IPSEC => Icon::Ipsec,
-        SSL => Icon::Ssl,
-        BOTH => Icon::Both,
-        _ => Icon::Open,
+    if verified {
+        Icon::Connected
+    } else {
+        Icon::Open
     }
 }
 
@@ -163,7 +151,7 @@ pub(crate) fn placeholder() -> Result<tray_icon::Icon, Error> {
 /// Owns the status item's image.
 ///
 /// Every reading is resolved during [`Controller::new`], before a verified closed
-/// lock can be shown, so an unavailable symbol fails creation instead of leaving
+/// lock can be shown, so art AppKit cannot load fails creation instead of leaving
 /// a stale icon at runtime. After that, applying an icon only touches the cached
 /// image and the typed button.
 pub(crate) struct Controller {
@@ -174,8 +162,8 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
-    /// Resolves all five symbols, then puts the open lock on the status item
-    /// before it first draws. A symbol AppKit cannot resolve fails here.
+    /// Resolves all three readings, then puts the open lock on the status item
+    /// before it first draws. Art AppKit cannot load fails here.
     pub(crate) fn new(tray: Tray) -> Result<Self, Error> {
         let marker = MainThreadMarker::new().ok_or(Error::NotMainThread)?;
         let item: Retained<NSStatusItem> = tray.ns_status_item().ok_or(Error::NoStatusItem)?;
@@ -212,7 +200,7 @@ impl Controller {
         let image = self
             .images
             .get(&next)
-            .ok_or(Error::MissingSymbol(next))?
+            .ok_or(Error::MissingImage(next))?
             .clone();
         self.button.setImage(Some(&image));
         // The tray library uses the same position when it sets an image itself.
@@ -227,8 +215,8 @@ impl Controller {
     }
 }
 
-/// Fits a symbol to the menu bar height without changing its aspect ratio.
-/// A symbol that reports no height is left alone rather than divided by zero.
+/// Fits an icon to the menu bar height without changing its aspect ratio.
+/// An icon that reports no height is left alone rather than divided by zero.
 fn fitted(size: NSSize) -> NSSize {
     if size.height <= 0.0 {
         return size;
@@ -237,14 +225,14 @@ fn fitted(size: NSSize) -> NSSize {
     NSSize::new(size.width * scale, SYMBOL_HEIGHT)
 }
 
-/// Resolves one SF Symbol through AppKit as a template image, scaled to the
+/// Loads one packaged SVG through AppKit as a template image, scaled to the
 /// menu bar with its aspect ratio preserved.
 fn load(icon: Icon) -> Result<Retained<NSImage>, Error> {
-    let name = NSString::from_str(icon.symbol());
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None)
-        .ok_or(Error::MissingSymbol(icon))?;
+    let data = NSData::with_bytes(icon.svg());
+    let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or(Error::MissingImage(icon))?;
     image.setSize(fitted(image.size()));
-    // Template ink follows the menu-bar appearance.
+    // Template ink follows the menu-bar appearance; the SVG is white with
+    // alpha, and a template image uses only the alpha.
     image.setTemplate(true);
     Ok(image)
 }
@@ -256,7 +244,7 @@ pub(crate) enum Error {
     NoButton,
     Resync,
     Placeholder,
-    MissingSymbol(Icon),
+    MissingImage(Icon),
 }
 
 impl std::fmt::Display for Error {
@@ -267,8 +255,8 @@ impl std::fmt::Display for Error {
             Self::NoButton => f.write_str("tray status item has no button"),
             Self::Resync => f.write_str("tray click target could not be refreshed"),
             Self::Placeholder => f.write_str("tray placeholder icon was rejected"),
-            Self::MissingSymbol(icon) => {
-                write!(f, "SF Symbol {} is unavailable", icon.symbol())
+            Self::MissingImage(icon) => {
+                write!(f, "bundled tray SVG for {icon:?} is unavailable")
             }
         }
     }
