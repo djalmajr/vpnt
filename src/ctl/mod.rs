@@ -13,11 +13,12 @@ pub use listener::{Listener, Pending};
 
 use serde::Deserialize;
 use std::{
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// The only wire protocol version this build speaks.
 pub const PROTOCOL: u32 = 1;
@@ -26,6 +27,9 @@ pub const MAX_FRAME: usize = 65_536;
 /// Largest reply frame, newline included. A snapshot with many profiles and
 /// their logs outgrows the request limit, so replies get their own bound.
 pub const MAX_REPLY_FRAME: usize = 4_194_304;
+/// Largest `.ovpn` document the UI accepts (`ui/src/bridge.ts`); the ctl
+/// client applies the same cap before the content crosses the socket.
+pub const MAX_OVPN_BYTES: usize = 32 * 1024;
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 const LONG_TIMEOUT: Duration = Duration::from_secs(135);
 /// `sun_path` keeps one NUL terminator for itself; a longer path is refused,
@@ -56,9 +60,52 @@ pub enum Action {
         profile: String,
         networks: Vec<String>,
     },
+    ProfileRemove {
+        profile: String,
+    },
+    ProfileSave {
+        file: String,
+        ovpn_file: Option<String>,
+    },
+    ProfileSetSecrets {
+        profile: String,
+    },
+    OvpnInspect {
+        file: String,
+        json: bool,
+    },
+    DisconnectAll {
+        json: bool,
+    },
+    Reconnect {
+        profile: String,
+    },
+    Probe {
+        profile: String,
+    },
+    Log {
+        profile: String,
+        json: bool,
+    },
+    PrefsGet {
+        json: bool,
+    },
+    PrefsSet {
+        patch: PrefsPatch,
+    },
     Quit {
         disconnect: bool,
     },
+}
+
+/// The named preferences a `prefs set` changes; every other field is kept
+/// from the snapshot fetched in the same invocation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PrefsPatch {
+    pub interval: Option<u16>,
+    pub notify: Option<bool>,
+    pub reconnect: Option<bool>,
+    pub startup: Option<bool>,
 }
 
 impl Invocation {
@@ -79,12 +126,35 @@ impl Invocation {
             "disconnect" => Action::Disconnect {
                 profile: selector(rest)?,
             },
+            "disconnect-all" => match rest {
+                [] => Action::DisconnectAll { json: false },
+                [flag] if flag == "--json" => Action::DisconnectAll { json: true },
+                _ => return Err("Expected vpnt ctl disconnect-all [--json]."),
+            },
+            "reconnect" => Action::Reconnect {
+                profile: selector(rest)?,
+            },
+            "probe" => Action::Probe {
+                profile: selector(rest)?,
+            },
+            "log" => parse_log(rest)?,
+            "ovpn" => parse_ovpn(rest)?,
+            "prefs" => parse_prefs(rest)?,
             "profile" => {
                 let Some((subcommand, rest)) = rest.split_first() else {
-                    return Err("Expected vpnt ctl profile get|set-networks <profile>.");
+                    return Err(
+                        "Expected vpnt ctl profile get|set-networks|remove|save|set-secrets ... .",
+                    );
                 };
                 match subcommand.as_str() {
                     "get" => Action::ProfileGet {
+                        profile: selector(rest)?,
+                    },
+                    "save" => parse_profile_save(rest)?,
+                    "set-secrets" => Action::ProfileSetSecrets {
+                        profile: selector(rest)?,
+                    },
+                    "remove" => Action::ProfileRemove {
                         profile: selector(rest)?,
                     },
                     "set-networks" => {
@@ -97,7 +167,11 @@ impl Invocation {
                             networks: networks.to_vec(),
                         }
                     }
-                    _ => return Err("Expected vpnt ctl profile get|set-networks <profile>."),
+                    _ => {
+                        return Err(
+                            "Expected vpnt ctl profile get|set-networks|remove|save|set-secrets ... .",
+                        );
+                    }
                 }
             }
             "quit" => match rest {
@@ -120,6 +194,153 @@ fn selector(args: &[String]) -> Result<String, &'static str> {
         return Err("Provide a non-empty profile selector.");
     }
     Ok(selector.clone())
+}
+
+/// `vpnt ctl profile save --file <path|-> [--ovpn-file <path>]`: each flag
+/// once, with a non-empty value; `-` reads stdin.
+fn parse_profile_save(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl profile save --file <path|-> [--ovpn-file <path>].";
+    let mut file = None;
+    let mut ovpn_file = None;
+    let mut args = rest.iter();
+    while let Some(flag) = args.next() {
+        let value = args.next().ok_or(USAGE)?;
+        if value.is_empty() {
+            return Err(USAGE);
+        }
+        match flag.as_str() {
+            "--file" if file.is_none() => file = Some(value.clone()),
+            "--ovpn-file" if ovpn_file.is_none() => ovpn_file = Some(value.clone()),
+            _ => return Err(USAGE),
+        }
+    }
+    Ok(Action::ProfileSave {
+        file: file.ok_or(USAGE)?,
+        ovpn_file,
+    })
+}
+
+/// `vpnt ctl ovpn inspect --file <path|-> [--json]`.
+fn parse_ovpn(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl ovpn inspect --file <path|-> [--json].";
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err(USAGE);
+    };
+    if subcommand != "inspect" {
+        return Err(USAGE);
+    }
+    let mut file = None;
+    let mut json = false;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--file" if file.is_none() => {
+                let value = args.next().ok_or(USAGE)?;
+                if value.is_empty() {
+                    return Err(USAGE);
+                }
+                file = Some(value.clone());
+            }
+            "--json" if !json => json = true,
+            _ => return Err(USAGE),
+        }
+    }
+    Ok(Action::OvpnInspect {
+        file: file.ok_or(USAGE)?,
+        json,
+    })
+}
+
+/// `vpnt ctl log <profile> [--json]`.
+fn parse_log(rest: &[String]) -> Result<Action, &'static str> {
+    match rest {
+        [profile] => Ok(Action::Log {
+            profile: selector(std::slice::from_ref(profile))?,
+            json: false,
+        }),
+        [profile, flag] if flag == "--json" => Ok(Action::Log {
+            profile: selector(std::slice::from_ref(profile))?,
+            json: true,
+        }),
+        _ => Err("Expected vpnt ctl log <profile> [--json]."),
+    }
+}
+
+/// `vpnt ctl prefs get [--json]` or `vpnt ctl prefs set <key> <value>...`.
+fn parse_prefs(rest: &[String]) -> Result<Action, &'static str> {
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err("Expected vpnt ctl prefs get|set ... .");
+    };
+    match subcommand.as_str() {
+        "get" => match rest {
+            [] => Ok(Action::PrefsGet { json: false }),
+            [flag] if flag == "--json" => Ok(Action::PrefsGet { json: true }),
+            _ => Err("Expected vpnt ctl prefs get [--json]."),
+        },
+        "set" => Ok(Action::PrefsSet {
+            patch: parse_prefs_patch(rest)?,
+        }),
+        _ => Err("Expected vpnt ctl prefs get|set ... ."),
+    }
+}
+
+/// The `<key> <value>` pairs of `prefs set`: an unknown key, a bad value, a
+/// duplicate key or a dangling pair is a usage error.
+fn parse_prefs_patch(rest: &[String]) -> Result<PrefsPatch, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl prefs set <key> <value> [<key> <value>...].";
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
+        return Err(USAGE);
+    }
+    let mut patch = PrefsPatch::default();
+    for pair in rest.chunks(2) {
+        let (key, value) = (&pair[0], &pair[1]);
+        match key.as_str() {
+            "interval" => {
+                if patch.interval.is_some() {
+                    return Err("Duplicate prefs key: interval.");
+                }
+                // The domain is the one the app accepts: a value it does not
+                // know is a usage error, never silently replaced.
+                patch.interval = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|seconds| {
+                            crate::preferences::ProbeInterval::from_seconds(*seconds).is_some()
+                        })
+                        .ok_or("Invalid interval value; expected 10, 30 or 60.")?,
+                );
+            }
+            "notify" => {
+                if patch.notify.is_some() {
+                    return Err("Duplicate prefs key: notify.");
+                }
+                patch.notify = Some(parse_on_off(value)?);
+            }
+            "reconnect" => {
+                if patch.reconnect.is_some() {
+                    return Err("Duplicate prefs key: reconnect.");
+                }
+                patch.reconnect = Some(parse_on_off(value)?);
+            }
+            "startup" => {
+                if patch.startup.is_some() {
+                    return Err("Duplicate prefs key: startup.");
+                }
+                patch.startup = Some(parse_on_off(value)?);
+            }
+            _ => return Err("Unknown prefs key."),
+        }
+    }
+    Ok(patch)
+}
+
+fn parse_on_off(value: &str) -> Result<bool, &'static str> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("Expected on or off."),
+    }
 }
 
 /// Resolves the socket path over the real environment.
@@ -211,7 +432,7 @@ pub(crate) fn read_line_limited<R: Read>(
     reader: &mut R,
     limit: usize,
 ) -> Result<String, FrameError> {
-    read_frame(reader, limit, None, &mut |_| Ok(()))
+    read_frame_string(reader, limit, None, &mut |_| Ok(()))
 }
 
 /// Reads one frame under `limit` against one absolute deadline: before each
@@ -224,17 +445,68 @@ pub(crate) fn read_line_deadline<R: Read>(
     deadline: Instant,
     prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
 ) -> Result<String, FrameError> {
-    read_frame(reader, limit, Some(deadline), prepare)
+    read_frame_string(reader, limit, Some(deadline), prepare)
 }
 
-fn read_frame<R: Read>(
+/// [`read_line_deadline`] for the long-lived app side, where a request frame
+/// may carry a secret: the decoded line stays in a `Zeroizing<String>` until
+/// its owner drops it, instead of a plain `String` copy. The short-lived CLI
+/// keeps the plain-string reader above.
+pub(crate) fn read_line_deadline_zeroizing<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Instant,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<Zeroizing<String>, FrameError> {
+    read_frame_string_zeroizing(reader, limit, Some(deadline), prepare)
+}
+
+fn read_frame_string<R: Read>(
     reader: &mut R,
     limit: usize,
     deadline: Option<Instant>,
     prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
 ) -> Result<String, FrameError> {
-    let mut line = Vec::new();
-    let mut chunk = [0u8; 4096];
+    let mut line = read_frame_string_zeroizing(reader, limit, deadline, prepare)?;
+    // Move the buffer out without copying it; the emptied wrapper that stays
+    // behind zeroizes nothing.
+    Ok(std::mem::take(&mut *line))
+}
+
+fn read_frame_string_zeroizing<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Option<Instant>,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<Zeroizing<String>, FrameError> {
+    let bytes = read_frame(reader, limit, deadline, prepare)?;
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)));
+    }
+    // Move the validated buffer into the `String` without copying it.
+    let mut bytes = bytes;
+    let vec = std::mem::take(&mut *bytes);
+    // Already validated above; `from_utf8` takes the buffer without copying.
+    String::from_utf8(vec)
+        .map(Zeroizing::new)
+        .map_err(|_| FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)))
+}
+
+/// Reads one frame (without its newline) into a buffer reserved up front
+/// for the whole limit, so the bytes never move through a reallocation:
+/// a frame may carry a secret, and every reallocation would leave an
+/// unzeroized copy behind in freed heap. A chunk is only appended when it
+/// still fits under the limit, which the reserved capacity already covers.
+fn read_frame<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    deadline: Option<Instant>,
+    prepare: &mut dyn FnMut(Duration) -> io::Result<()>,
+) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+    // Zeroizing from the first byte: an error return mid-frame (timeout, EOF,
+    // too large) drops a partial frame that may hold a secret.
+    let mut line = Zeroizing::new(Vec::with_capacity(limit));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
     loop {
         if let Some(deadline) = deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -251,7 +523,7 @@ fn read_frame<R: Read>(
                 Err(error) => return Err(FrameError::Io(error)),
             }
         }
-        let read = match reader.read(&mut chunk) {
+        let read = match reader.read(&mut chunk[..]) {
             Ok(read) => read,
             // A read cut off by its own timeout at the deadline is the same
             // absolute-deadline expiry, not a fresh per-read allowance.
@@ -271,17 +543,30 @@ fn read_frame<R: Read>(
                 io::ErrorKind::UnexpectedEof,
             )));
         }
-        line.extend_from_slice(&chunk[..read]);
-        if let Some(end) = line.iter().position(|&byte| byte == b'\n') {
-            if end + 1 > limit {
-                return Err(FrameError::TooLarge);
+        // The newline, when this chunk carries one, ends the frame; bytes
+        // past it belong to no frame and are discarded.
+        let newline = chunk[..read].iter().position(|&byte| byte == b'\n');
+        match newline {
+            Some(end) => {
+                if line.len() + end + 1 > limit {
+                    chunk[..read].zeroize();
+                    return Err(FrameError::TooLarge);
+                }
+                line.extend_from_slice(&chunk[..end]);
             }
-            line.truncate(end);
-            return String::from_utf8(line)
-                .map_err(|_| FrameError::Io(io::Error::from(io::ErrorKind::InvalidData)));
+            None => {
+                if line.len() + read >= limit {
+                    chunk[..read].zeroize();
+                    return Err(FrameError::TooLarge);
+                }
+                line.extend_from_slice(&chunk[..read]);
+            }
         }
-        if line.len() >= limit {
-            return Err(FrameError::TooLarge);
+        // The stack chunk held frame bytes too; wipe what was read so no
+        // plain copy survives in it past the append.
+        chunk[..read].zeroize();
+        if newline.is_some() {
+            return Ok(line);
         }
     }
 }
@@ -344,6 +629,29 @@ fn disconnect_line(id: &str) -> String {
     request_line(serde_json::json!({"type": "disconnect", "id": id}))
 }
 
+fn disconnect_all_line() -> String {
+    request_line(serde_json::json!({"type": "disconnect_all"}))
+}
+
+fn reconnect_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "reconnect", "id": id}))
+}
+
+fn probe_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "probe", "id": id}))
+}
+
+fn remove_profile_line(id: &str) -> String {
+    request_line(serde_json::json!({"type": "remove_profile", "id": id}))
+}
+
+fn set_preferences_line(preferences: &serde_json::Value) -> String {
+    request_line(serde_json::json!({
+        "type": "set_preferences",
+        "preferences": preferences,
+    }))
+}
+
 fn request_quit_line(confirmed_ids: Option<&[String]>) -> String {
     // The absence of `confirmed_ids` is the selection query; only a confirmed
     // second step carries the field, with exactly the returned ids.
@@ -357,6 +665,40 @@ fn request_quit_line(confirmed_ids: Option<&[String]>) -> String {
 
 fn save_profile_line(profile: &serde_json::Value) -> String {
     request_line(serde_json::json!({"type": "save_profile", "profile": profile}))
+}
+
+fn save_profile_with_ovpn_line(profile: &serde_json::Value, ovpn_config: Option<&str>) -> String {
+    match ovpn_config {
+        Some(content) => request_line(serde_json::json!({
+            "type": "save_profile",
+            "profile": profile,
+            "ovpn_config": content,
+        })),
+        None => save_profile_line(profile),
+    }
+}
+
+fn inspect_ovpn_line(content: &str) -> String {
+    request_line(serde_json::json!({"type": "inspect_ovpn", "content": content}))
+}
+
+fn save_secrets_line(id: &str, password: &str, psk: &str) -> String {
+    request_line(serde_json::json!({
+        "type": "save_secrets",
+        "id": id,
+        "password": password,
+        "psk": psk,
+    }))
+}
+
+/// Refuses an encoded request one byte over the frame limit, before it is
+/// sent anywhere.
+fn check_frame(line: &str) -> Result<(), Failure> {
+    if line.len() + 1 > MAX_FRAME {
+        Err(Failure::code("too_large"))
+    } else {
+        Ok(())
+    }
 }
 
 /// Runs one invocation against the resolved socket and returns the exit code.
@@ -387,6 +729,7 @@ fn report(failure: Failure) -> i32 {
 
 fn exit_code(failure: &Failure) -> i32 {
     match failure {
+        Failure::Usage(_) => 2,
         Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
         Failure::NotRunning => 3,
         Failure::Io(_) => 4,
@@ -403,6 +746,9 @@ enum Failure {
     NotRunning,
     /// Local I/O, framing or a malformed answer.
     Io(String),
+    /// The invocation cannot be honoured as given (a secret read from a
+    /// terminal): the usage-error exit code, with the sentence to print.
+    Usage(&'static str),
     /// A quit the app will not finish without confirmation (or with a
     /// changed selection): the code plus the offered targets, printed one
     /// per line after it.
@@ -425,6 +771,7 @@ impl Failure {
             }
             Self::NotRunning => "VPN Tray is not running".to_owned(),
             Self::Io(message) => message.clone(),
+            Self::Usage(text) => (*text).to_owned(),
         }
     }
 
@@ -451,9 +798,92 @@ type Reply = Result<String, client::ClientError>;
 /// The socket, injected so the whole subcommand contract is testable without one.
 type Exchange<'a> = dyn Fn(&str, Duration) -> Reply + 'a;
 
+/// The file and stdin reads an action needs, injected so the whole
+/// subcommand contract is testable without touching the real filesystem or
+/// the terminal. Buffers are `Zeroizing` so secrets and imported `.ovpn`
+/// content are wiped when the read is spent.
+type PathRead<'a> = Box<dyn Fn(&str, usize) -> Result<Zeroizing<Vec<u8>>, Failure> + 'a>;
+type StdinRead<'a> = Box<dyn Fn(usize) -> Result<Zeroizing<Vec<u8>>, Failure> + 'a>;
+
+struct Inputs<'a> {
+    read_path: PathRead<'a>,
+    read_stdin: StdinRead<'a>,
+    stdin_is_tty: bool,
+}
+
+impl Inputs<'_> {
+    fn real() -> Self {
+        Self {
+            read_path: Box::new(read_path_bytes),
+            read_stdin: Box::new(read_stdin_bytes),
+            stdin_is_tty: io::stdin().is_terminal(),
+        }
+    }
+}
+
+/// Reads one input document: `-` is stdin, anything else must name a
+/// regular file. The cap is enforced while reading, so an oversize input
+/// is refused without ever being held whole.
+fn input_bytes(inputs: &Inputs<'_>, file: &str, cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    if file == "-" {
+        (inputs.read_stdin)(cap)
+    } else {
+        (inputs.read_path)(file, cap)
+    }
+}
+
+fn read_path_bytes(path: &str, cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    // Open once, nonblocking, then judge the descriptor that was actually
+    // opened: a stat-then-open pair resolves the path twice, and a FIFO
+    // swapped in between would block the open forever. `O_NONBLOCK` makes
+    // that open return at once; the metadata check then refuses anything
+    // that is not a regular file. No `O_NOFOLLOW`: a symlink to the user's
+    // own regular file stays valid. The path is the user's own; nothing
+    // expands it.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .map_err(|_| Failure::code("input_unavailable"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| Failure::code("input_unavailable"))?;
+    if !metadata.is_file() {
+        return Err(Failure::code("not_regular_file"));
+    }
+    read_capped(&mut &file, cap)
+}
+
+fn read_stdin_bytes(cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let mut stdin = io::stdin().lock();
+    read_capped(&mut stdin, cap)
+}
+
+fn read_capped<R: Read>(reader: &mut R, cap: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let mut bytes = Vec::new();
+    reader
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::code("input_unavailable"))?;
+    if bytes.len() > cap {
+        return Err(Failure::code("too_large"));
+    }
+    Ok(Zeroizing::new(bytes))
+}
+
 /// Runs one action against the injected exchange so the whole subcommand
 /// contract is testable without a socket.
 fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
+    let inputs = Inputs::real();
+    execute_with(action, exchange, &inputs)
+}
+
+fn execute_with(
+    action: Action,
+    exchange: &Exchange<'_>,
+    inputs: &Inputs<'_>,
+) -> Result<String, Failure> {
     match action {
         Action::Status { json } => {
             let snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;
@@ -498,6 +928,116 @@ fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
             let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
             state_line(snapshot, &id)
         }
+        Action::DisconnectAll { json } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let reply = call(exchange, &disconnect_all_line(), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&snapshot).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let view = SnapshotView::from_value(snapshot)?;
+            let mut output = String::new();
+            for vpn in &view.vpns {
+                let profile = vpn.summary()?;
+                output.push_str(&format!("{}\t{}\n", profile.id, vpn.state));
+            }
+            Ok(output)
+        }
+        Action::Reconnect { profile } => send_profile_command(exchange, &profile, reconnect_line),
+        Action::Probe { profile } => send_profile_command(exchange, &profile, probe_line),
+        Action::ProfileRemove { profile } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let reply = call(exchange, &remove_profile_line(&id), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            // The reply snapshot no longer carries the profile; validate its
+            // shape, then report the removal by the resolved id.
+            let _ = SnapshotView::from_value(snapshot)?;
+            Ok(format!("{id}\tremoved\n"))
+        }
+        Action::Log { profile, json } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
+            let id = select(&view.vpns, &profile)?;
+            let vpn = find_vpn(&view, &id)?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&vpn.log).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let entries: Vec<LogEntryView> =
+                serde_json::from_value(vpn.log.clone()).map_err(|_| Failure::invalid_response())?;
+            let mut output = String::new();
+            // A demo history is never presented as a real tunnel's.
+            if view.demo {
+                output.push_str("demo mode\n");
+            }
+            for entry in &entries {
+                let timestamp =
+                    format_log_timestamp(entry.timestamp).ok_or_else(Failure::invalid_response)?;
+                match &entry.failure {
+                    Some(failure) => output.push_str(&format!(
+                        "{timestamp}\t{}\t{}:{}\n",
+                        entry.state, failure.step, failure.code
+                    )),
+                    None => output.push_str(&format!("{timestamp}\t{}\n", entry.state)),
+                }
+            }
+            Ok(output)
+        }
+        Action::PrefsGet { json } => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
+            let preferences = view.preferences.ok_or_else(Failure::invalid_response)?;
+            if json {
+                let value =
+                    serde_json::to_value(preferences).map_err(|_| Failure::invalid_response())?;
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&value).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let text = format_prefs(&preferences);
+            Ok(if view.demo {
+                format!("demo mode\n{text}")
+            } else {
+                text
+            })
+        }
+        Action::PrefsSet { patch } => {
+            use crate::preferences::{Preferences, ProbeInterval};
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let base = view.preferences.ok_or_else(Failure::invalid_response)?;
+            // The complete document, like the panel composes it: the snapshot
+            // values with only the named keys changed.
+            let composed = Preferences {
+                interval: patch
+                    .interval
+                    .and_then(ProbeInterval::from_seconds)
+                    .unwrap_or(base.interval),
+                notify: patch.notify.unwrap_or(base.notify),
+                reconnect: patch.reconnect.unwrap_or(base.reconnect),
+                startup: patch.startup.unwrap_or(base.startup),
+            };
+            let document =
+                serde_json::to_value(composed).map_err(|_| Failure::invalid_response())?;
+            let reply = call(exchange, &set_preferences_line(&document), LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            let preferences = view.preferences.ok_or_else(Failure::invalid_response)?;
+            Ok(format_prefs(&preferences))
+        }
         Action::ProfileGet { profile } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
             let id = select(&view.vpns, &profile)?;
@@ -525,6 +1065,115 @@ fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
             let read_back: crate::model::Profile = serde_json::from_value(vpn.profile.clone())
                 .map_err(|_| Failure::invalid_response())?;
             Ok(format!("{id}\tnetworks={}\n", read_back.networks.join(",")))
+        }
+        Action::ProfileSave { file, ovpn_file } => {
+            // The documents are read and the encoded request sized before
+            // any socket contact: an oversize or unparsable input never
+            // reaches the app. Create vs edit is the broker's call, decided
+            // by whether the document's id already exists there; the CLI
+            // mints no id (the panel mints one for a blank profile, but a
+            // document an agent writes carries its own).
+            let profile_bytes = input_bytes(inputs, &file, MAX_FRAME)?;
+            let profile_text = std::str::from_utf8(&profile_bytes)
+                .map_err(|_| Failure::code("invalid_profile"))?;
+            let profile: serde_json::Value =
+                serde_json::from_str(profile_text).map_err(|_| Failure::code("invalid_profile"))?;
+            let id = profile
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| Failure::code("invalid_profile"))?
+                .to_owned();
+            let ovpn_config = match &ovpn_file {
+                Some(path) => {
+                    let bytes = input_bytes(inputs, path, MAX_OVPN_BYTES)?;
+                    if bytes.len() > MAX_OVPN_BYTES {
+                        return Err(Failure::code("too_large"));
+                    }
+                    Some(
+                        std::str::from_utf8(&bytes)
+                            .map_err(|_| Failure::code("invalid_ovpn"))?
+                            .to_owned(),
+                    )
+                }
+                None => None,
+            };
+            let line = save_profile_with_ovpn_line(&profile, ovpn_config.as_deref());
+            check_frame(&line)?;
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let reply = call(exchange, &line, LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let saved = SnapshotView::from_value(snapshot)?;
+            let vpn = find_vpn(&saved, &id)?;
+            let summary = vpn.summary()?;
+            Ok(format!("{}\t{}\n", summary.id, summary.name))
+        }
+        Action::ProfileSetSecrets { profile } => {
+            // Secrets arrive as JSON on stdin only, never argv: a terminal
+            // would echo them into scrollback and logs, so it is refused as
+            // a usage error before anything is read or sent.
+            if inputs.stdin_is_tty {
+                return Err(Failure::Usage(
+                    "Expected secrets as JSON on stdin (pipe them; a terminal is refused).",
+                ));
+            }
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let bytes = (inputs.read_stdin)(MAX_FRAME)?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| Failure::code("invalid_secret"))?;
+            let secrets: SecretsInput =
+                serde_json::from_str(text).map_err(|_| Failure::code("invalid_secret"))?;
+            // The parsed copy is the only one left; the raw buffer is wiped
+            // here, and the line and the parsed secrets on scope exit.
+            drop(bytes);
+            let line = Zeroizing::new(save_secrets_line(&id, &secrets.password, &secrets.psk));
+            check_frame(&line)?;
+            let reply = call(exchange, &line, LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            let vpn = find_vpn(&view, &id)?;
+            // The broker stores nothing for a kind that needs no credentials
+            // (today OVPN for empty secrets) yet still answers a snapshot:
+            // only claim `stored` when the reply snapshot shows a secret.
+            if !vpn.has_password && !vpn.has_psk {
+                return Err(Failure::code("no_secret_stored"));
+            }
+            Ok(format!("{id}\tstored\n"))
+        }
+        Action::OvpnInspect { file, json } => {
+            // Read-only: no snapshot and no demo check. The Linux actor and
+            // the macOS host both answer an inspect before the demo/broker
+            // dispatch, so the demo app answers it too; where neither does,
+            // the app's own code (today `unsupported`) passes through.
+            let bytes = input_bytes(inputs, &file, MAX_OVPN_BYTES)?;
+            if bytes.len() > MAX_OVPN_BYTES {
+                return Err(Failure::code("too_large"));
+            }
+            let content = std::str::from_utf8(&bytes).map_err(|_| Failure::code("invalid_ovpn"))?;
+            let line = inspect_ovpn_line(content);
+            check_frame(&line)?;
+            let reply = call(exchange, &line, SHORT_TIMEOUT)?;
+            let ovpn = reply.ovpn.ok_or_else(Failure::invalid_response)?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&ovpn).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let view: OvpnView =
+                serde_json::from_value(ovpn).map_err(|_| Failure::invalid_response())?;
+            Ok(format!(
+                "{}\t{}\t{}\n",
+                view.name.as_deref().unwrap_or_default(),
+                view.gateway,
+                view.port
+            ))
         }
         Action::Quit { disconnect } => {
             // Quitting the demo app is allowed, so no snapshot/demo check.
@@ -584,6 +1233,7 @@ fn snapshot_value(
 }
 
 fn call(exchange: &Exchange<'_>, line: &str, timeout: Duration) -> Result<ReplyBody, Failure> {
+    check_frame(line)?;
     let raw = exchange(line, timeout).map_err(Failure::from_client)?;
     parse_reply(&raw)
 }
@@ -593,9 +1243,32 @@ struct ReplyBody {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
     snapshot: Option<serde_json::Value>,
     #[serde(default)]
+    ovpn: Option<serde_json::Value>,
+    #[serde(default)]
     quit: Option<QuitReply>,
+}
+
+/// The secrets document `profile set-secrets` reads from stdin. `psk` may be
+/// absent or empty (an SSL profile needs a password only); the broker
+/// validates the pair against the profile kind.
+#[derive(Deserialize)]
+struct SecretsInput {
+    password: Zeroizing<String>,
+    #[serde(default)]
+    psk: Zeroizing<String>,
+}
+
+/// The text form of an `ovpn inspect` reply.
+#[derive(Deserialize)]
+struct OvpnView {
+    #[serde(default)]
+    name: Option<String>,
+    gateway: String,
+    port: u16,
 }
 
 #[derive(Deserialize)]
@@ -627,7 +1300,16 @@ fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
     }
     let reply = envelope.reply.ok_or_else(Failure::invalid_response)?;
     if let Some(error) = reply.error {
-        return Err(Failure::Code(error));
+        // An `invalid_ovpn` answer carries the inspector's reason in
+        // `detail` (malformed, no_remote, a forbidden directive, ...);
+        // keep it so the verb diagnosing a file can print why. Every other
+        // code keeps its bare form, as before.
+        return Err(match (error.as_str(), &reply.detail) {
+            ("invalid_ovpn", Some(detail)) if !detail.is_empty() => {
+                Failure::Code(format!("invalid_ovpn: {detail}"))
+            }
+            _ => Failure::Code(error),
+        });
     }
     Ok(reply)
 }
@@ -637,6 +1319,8 @@ struct SnapshotView {
     #[serde(default)]
     demo: bool,
     #[serde(default)]
+    preferences: Option<crate::preferences::Preferences>,
+    #[serde(default)]
     vpns: Vec<VpnEntry>,
 }
 
@@ -645,6 +1329,31 @@ struct VpnEntry {
     /// Kept as received so `profile get` prints the app's own object.
     profile: serde_json::Value,
     state: String,
+    /// Whether the app holds a password / PSK for this profile, as the
+    /// snapshot's `hasPassword` / `hasPsk` report. Absent in older or
+    /// fixture snapshots, where they read as not stored.
+    #[serde(default, rename = "hasPassword")]
+    has_password: bool,
+    #[serde(default, rename = "hasPsk")]
+    has_psk: bool,
+    /// Kept as received so `log --json` prints the app's own array; the text
+    /// form parses it into [`LogEntryView`]s.
+    #[serde(default)]
+    log: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct LogEntryView {
+    timestamp: u64,
+    state: String,
+    #[serde(default)]
+    failure: Option<LogFailureView>,
+}
+
+#[derive(Deserialize)]
+struct LogFailureView {
+    step: String,
+    code: String,
 }
 
 #[derive(Deserialize)]
@@ -695,6 +1404,78 @@ fn find_vpn<'a>(view: &'a SnapshotView, id: &str) -> Result<&'a VpnEntry, Failur
     Err(Failure::invalid_response())
 }
 
+/// The shared shape of `reconnect`/`probe`: resolve the selector against a
+/// snapshot (refusing demo mode there), send the one-profile command and
+/// print its state from the reply snapshot.
+fn send_profile_command(
+    exchange: &Exchange<'_>,
+    profile: &str,
+    line: fn(&str) -> String,
+) -> Result<String, Failure> {
+    let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+    if view.demo {
+        return Err(Failure::code("demo_mode"));
+    }
+    let id = select(&view.vpns, profile)?;
+    let reply = call(exchange, &line(&id), LONG_TIMEOUT)?;
+    let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+    state_line(snapshot, &id)
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+fn format_prefs(preferences: &crate::preferences::Preferences) -> String {
+    format!(
+        "interval\t{}\nnotify\t{}\nreconnect\t{}\nstartup\t{}\n",
+        preferences.interval.seconds(),
+        on_off(preferences.notify),
+        on_off(preferences.reconnect),
+        on_off(preferences.startup),
+    )
+}
+
+/// A log timestamp (epoch seconds) as a local ISO-8601 instant.
+fn format_log_timestamp(timestamp: u64) -> Option<String> {
+    let seconds = libc::time_t::try_from(timestamp).ok()?;
+    // SAFETY: `localtime_r` writes only the initialized stack-owned `tm` and
+    // reads the process timezone (set from `TZ` before this process starts).
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut tm).is_null() {
+            return None;
+        }
+        Some(format_iso8601(
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            tm.tm_gmtoff,
+        ))
+    }
+}
+
+fn format_iso8601(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    offset_seconds: i64,
+) -> String {
+    let sign = if offset_seconds < 0 { '-' } else { '+' };
+    let offset = offset_seconds.unsigned_abs();
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{sign}{:02}:{:02}",
+        offset / 3600,
+        (offset % 3600) / 60,
+    )
+}
+
 fn state_line(snapshot: serde_json::Value, id: &str) -> Result<String, Failure> {
     let view = SnapshotView::from_value(snapshot)?;
     let vpn = find_vpn(&view, id)?;
@@ -713,12 +1494,30 @@ mod tests {
 
     fn snapshot(vpns: &str, demo: bool) -> String {
         format!(
-            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":{demo},"helper":"idle","preferences":{{}},"vpns":[{vpns}]}}}}}}"#
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":{demo},"helper":"idle","preferences":{{"interval":10,"notify":true,"reconnect":false,"startup":false}},"vpns":[{vpns}]}}}}}}"#
         )
     }
 
     fn vpn(profile: &str, state: &str) -> String {
         format!(r#"{{"profile":{profile},"state":"{state}"}}"#)
+    }
+
+    fn vpn_with_secrets(profile: &str, state: &str, has_password: bool, has_psk: bool) -> String {
+        format!(
+            r#"{{"profile":{profile},"state":"{state}","hasPassword":{has_password},"hasPsk":{has_psk}}}"#
+        )
+    }
+
+    /// The snapshot after the app stored a password for Alpha.
+    fn stored_snapshot() -> String {
+        snapshot(
+            &format!(
+                "{}, {}",
+                vpn_with_secrets(PROFILE_ALPHA, "off", true, false),
+                vpn(PROFILE_BETA, "connected")
+            ),
+            false,
+        )
     }
 
     fn fixture_snapshot() -> String {
@@ -762,14 +1561,23 @@ mod tests {
         }
 
         fn run(&self, action: Action) -> Result<String, Failure> {
-            execute(action, &|line: &str, _timeout: Duration| {
-                self.lines.lock().unwrap().push(line.to_owned());
-                self.replies
-                    .lock()
-                    .unwrap()
-                    .next()
-                    .expect("the action asked for more replies than the fixture queued")
-            })
+            let inputs = Inputs::real();
+            self.run_with(action, &inputs)
+        }
+
+        fn run_with(&self, action: Action, inputs: &Inputs<'_>) -> Result<String, Failure> {
+            execute_with(
+                action,
+                &|line: &str, _timeout: Duration| {
+                    self.lines.lock().unwrap().push(line.to_owned());
+                    self.replies
+                        .lock()
+                        .unwrap()
+                        .next()
+                        .expect("the action asked for more replies than the fixture queued")
+                },
+                inputs,
+            )
         }
 
         fn lines(&self) -> Vec<String> {
@@ -866,6 +1674,353 @@ mod tests {
     }
 
     #[test]
+    fn invocation_parses_the_new_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        assert!(matches!(
+            parse(&["disconnect-all"]).unwrap().action,
+            Action::DisconnectAll { json: false }
+        ));
+        assert!(matches!(
+            parse(&["disconnect-all", "--json"]).unwrap().action,
+            Action::DisconnectAll { json: true }
+        ));
+        let Action::Reconnect { profile } = parse(&["reconnect", "Beta"]).unwrap().action else {
+            panic!("expected reconnect");
+        };
+        assert_eq!(profile, "Beta");
+        let Action::Probe { profile } = parse(&["probe", "fixture-a"]).unwrap().action else {
+            panic!("expected probe");
+        };
+        assert_eq!(profile, "fixture-a");
+        let Action::ProfileRemove { profile } =
+            parse(&["profile", "remove", "Alpha"]).unwrap().action
+        else {
+            panic!("expected profile remove");
+        };
+        assert_eq!(profile, "Alpha");
+        assert!(matches!(
+            parse(&["log", "Alpha"]).unwrap().action,
+            Action::Log { json: false, .. }
+        ));
+        assert!(matches!(
+            parse(&["log", "Alpha", "--json"]).unwrap().action,
+            Action::Log { json: true, .. }
+        ));
+        assert!(matches!(
+            parse(&["prefs", "get"]).unwrap().action,
+            Action::PrefsGet { json: false }
+        ));
+        assert!(matches!(
+            parse(&["prefs", "get", "--json"]).unwrap().action,
+            Action::PrefsGet { json: true }
+        ));
+        let Action::PrefsSet { patch } = parse(&[
+            "prefs", "set", "interval", "60", "notify", "off", "startup", "on",
+        ])
+        .unwrap()
+        .action
+        else {
+            panic!("expected prefs set");
+        };
+        assert_eq!(
+            patch,
+            PrefsPatch {
+                interval: Some(60),
+                notify: Some(false),
+                reconnect: None,
+                startup: Some(true),
+            }
+        );
+        for args in [
+            &["disconnect-all", "extra"][..],
+            &["disconnect-all", "--bogus"][..],
+            &["disconnect-all", "--json", "--json"][..],
+            &["reconnect"][..],
+            &["reconnect", "Alpha", "Beta"][..],
+            &["probe"][..],
+            &["probe", "Alpha", "--active"][..],
+            &["profile", "remove"][..],
+            &["profile", "remove", "Alpha", "Beta"][..],
+            &["log"][..],
+            &["log", ""][..],
+            &["log", "Alpha", "--bogus"][..],
+            &["log", "Alpha", "--json", "extra"][..],
+            &["log", "--json", "Alpha"][..],
+            &["prefs"][..],
+            &["prefs", "bogus"][..],
+            &["prefs", "get", "extra"][..],
+            &["prefs", "get", "--bogus"][..],
+            &["prefs", "set"][..],
+            &["prefs", "set", "interval"][..],
+            &["prefs", "set", "interval", "60", "notify"][..],
+            &["prefs", "set", "bogus", "on"][..],
+            &["prefs", "set", "interval", "15"][..],
+            &["prefs", "set", "interval", "fast"][..],
+            &["prefs", "set", "notify", "yes"][..],
+            &["prefs", "set", "notify", "on", "notify", "off"][..],
+            &["prefs", "set", "interval", "30", "interval", "60"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn disconnect_all_prints_one_state_line_per_profile_from_the_reply() {
+        let reply = snapshot(
+            &format!(
+                "{}, {}",
+                vpn(PROFILE_ALPHA, "disconnecting"),
+                vpn(PROFILE_BETA, "off")
+            ),
+            false,
+        );
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(reply)]);
+        let output = script.run(Action::DisconnectAll { json: false }).unwrap();
+        assert_eq!(output, "fixture-a\tdisconnecting\nfixture-b\toff\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "disconnect_all"})
+        );
+    }
+
+    #[test]
+    fn disconnect_all_json_prints_the_reply_snapshot() {
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(fixture_snapshot())]);
+        let output = script.run(Action::DisconnectAll { json: true }).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed["vpns"][0]["profile"]["id"], "fixture-a");
+        assert_eq!(printed["vpns"][1]["state"], "connected");
+    }
+
+    #[test]
+    fn reconnect_and_probe_send_the_resolved_id_and_print_the_state() {
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(state_reply("fixture-b", "connecting")),
+        ]);
+        let output = script
+            .run(Action::Reconnect {
+                profile: "Beta".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-b\tconnecting\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "reconnect", "id": "fixture-b"})
+        );
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(state_reply("fixture-a", "connected")),
+        ]);
+        let output = script
+            .run(Action::Probe {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tconnected\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "probe", "id": "fixture-a"})
+        );
+    }
+
+    #[test]
+    fn profile_remove_prints_removed_after_the_reply() {
+        // The reply snapshot no longer carries the removed profile.
+        let after = snapshot(&vpn(PROFILE_BETA, "off"), false);
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(after)]);
+        let output = script
+            .run(Action::ProfileRemove {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tremoved\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "remove_profile", "id": "fixture-a"})
+        );
+    }
+
+    #[test]
+    fn log_prints_timestamp_state_and_failure_step_code() {
+        let entry_vpn = r#"{"profile":{"id":"fixture-a","name":"Alpha","kind":"ipsec"},"state":"off","log":[{"timestamp":0,"state":"off"},{"timestamp":1700000000,"state":"failed","failure":{"code":"backend_failure","step":"routes"}}]}"#;
+        let script = Scripted::new(vec![Ok(snapshot(entry_vpn, false))]);
+        let output = script
+            .run(Action::Log {
+                profile: "Alpha".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        let first: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(first.len(), 2, "{output}");
+        assert_eq!(first[1], "off");
+        // ISO-8601 with a numeric local offset: 25 chars, `T` separator.
+        assert_eq!(first[0].len(), 25, "{}", first[0]);
+        assert_eq!(first[0].chars().nth(10), Some('T'));
+        let second: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(second.len(), 3, "{output}");
+        assert_eq!(second[1], "failed");
+        assert_eq!(second[2], "routes:backend_failure");
+    }
+
+    #[test]
+    fn log_json_prints_the_raw_log_array() {
+        let raw_log = r#"[{"timestamp":0,"state":"off"},{"timestamp":1700000000,"state":"failed","failure":{"code":"backend_failure","step":"routes"}}]"#;
+        let entry_vpn = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","log":{raw_log}}}"#);
+        let script = Scripted::new(vec![Ok(snapshot(&entry_vpn, false))]);
+        let output = script
+            .run(Action::Log {
+                profile: "Alpha".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::from_str::<serde_json::Value>(raw_log).unwrap()
+        );
+    }
+
+    #[test]
+    fn log_timestamp_formats_the_local_offset() {
+        assert_eq!(
+            format_iso8601(2026, 12, 11, 10, 50, 37, -3 * 3600),
+            "2026-12-11T10:50:37-03:00"
+        );
+        assert_eq!(
+            format_iso8601(2026, 1, 2, 3, 4, 5, 0),
+            "2026-01-02T03:04:05+00:00"
+        );
+        assert_eq!(
+            format_iso8601(2026, 1, 2, 3, 4, 5, 5 * 3600 + 30 * 60),
+            "2026-01-02T03:04:05+05:30"
+        );
+    }
+
+    fn prefs_snapshot(preferences: &str) -> String {
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":false,"preferences":{preferences},"vpns":[]}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn prefs_get_prints_the_four_fields_and_json_the_document() {
+        let prefs = r#"{"interval":30,"notify":false,"reconnect":true,"startup":true}"#;
+        let script = Scripted::new(vec![Ok(prefs_snapshot(prefs))]);
+        let output = script.run(Action::PrefsGet { json: false }).unwrap();
+        assert_eq!(
+            output,
+            "interval\t30\nnotify\toff\nreconnect\ton\nstartup\ton\n"
+        );
+        let script = Scripted::new(vec![Ok(prefs_snapshot(prefs))]);
+        let output = script.run(Action::PrefsGet { json: true }).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"interval": 30, "notify": false, "reconnect": true, "startup": true})
+        );
+        assert_eq!(
+            request_command(&script.lines()[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+    }
+
+    #[test]
+    fn prefs_set_sends_the_full_document_with_only_the_named_keys_changed() {
+        let base = r#"{"interval":30,"notify":false,"reconnect":true,"startup":false}"#;
+        let applied = r#"{"interval":60,"notify":true,"reconnect":true,"startup":false}"#;
+        let script = Scripted::new(vec![Ok(prefs_snapshot(base)), Ok(prefs_snapshot(applied))]);
+        let output = script
+            .run(Action::PrefsSet {
+                patch: PrefsPatch {
+                    interval: Some(60),
+                    notify: Some(true),
+                    reconnect: None,
+                    startup: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            output,
+            "interval\t60\nnotify\ton\nreconnect\ton\nstartup\toff\n"
+        );
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({
+                "type": "set_preferences",
+                "preferences": {"interval": 60, "notify": true, "reconnect": true, "startup": false},
+            })
+        );
+    }
+
+    #[test]
+    fn read_verbs_mark_demo_data_in_their_text_output() {
+        let prefs = r#"{"interval":30,"notify":false,"reconnect":true,"startup":false}"#;
+        let demo = format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":true,"preferences":{prefs},"vpns":[]}}}}}}"#
+        );
+        let output = Scripted::new(vec![Ok(demo.clone())])
+            .run(Action::PrefsGet { json: false })
+            .unwrap();
+        assert!(output.starts_with("demo mode\ninterval\t30\n"), "{output}");
+        let real = Scripted::new(vec![Ok(prefs_snapshot(prefs))])
+            .run(Action::PrefsGet { json: false })
+            .unwrap();
+        assert!(!real.contains("demo mode"), "{real}");
+    }
+
+    #[test]
+    fn prefs_set_keeps_an_unchanged_interval_and_startup() {
+        let base = r#"{"interval":60,"notify":true,"reconnect":false,"startup":true}"#;
+        let applied = r#"{"interval":60,"notify":false,"reconnect":false,"startup":true}"#;
+        let script = Scripted::new(vec![Ok(prefs_snapshot(base)), Ok(prefs_snapshot(applied))]);
+        script
+            .run(Action::PrefsSet {
+                patch: PrefsPatch {
+                    notify: Some(false),
+                    ..PrefsPatch::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({
+                "type": "set_preferences",
+                "preferences": {"interval": 60, "notify": false, "reconnect": false, "startup": true},
+            })
+        );
+    }
+
+    #[test]
+    fn prefs_set_reports_startup_failure_codes_verbatim() {
+        for code in ["startup_requires_approval", "startup_unavailable"] {
+            let base = r#"{"interval":10,"notify":true,"reconnect":false,"startup":false}"#;
+            let error_reply =
+                format!(r#"{{"protocol":1,"reply":{{"id":"ctl-test","error":"{code}"}}}}"#);
+            let script = Scripted::new(vec![Ok(prefs_snapshot(base)), Ok(error_reply)]);
+            let failure = script
+                .run(Action::PrefsSet {
+                    patch: PrefsPatch {
+                        startup: Some(true),
+                        ..PrefsPatch::default()
+                    },
+                })
+                .unwrap_err();
+            assert_eq!(exit_code(&failure), 1);
+            assert_eq!(failure.message(), code);
+        }
+    }
+
+    #[test]
     fn request_lines_carry_the_bridge_command_without_a_locale() {
         assert_eq!(
             request_command(&get_snapshot_line()),
@@ -878,6 +2033,29 @@ mod tests {
         assert_eq!(
             request_command(&disconnect_line("fixture-b")),
             serde_json::json!({"type": "disconnect", "id": "fixture-b"})
+        );
+        assert_eq!(
+            request_command(&disconnect_all_line()),
+            serde_json::json!({"type": "disconnect_all"})
+        );
+        assert_eq!(
+            request_command(&reconnect_line("fixture-a")),
+            serde_json::json!({"type": "reconnect", "id": "fixture-a"})
+        );
+        assert_eq!(
+            request_command(&probe_line("fixture-a")),
+            serde_json::json!({"type": "probe", "id": "fixture-a"})
+        );
+        assert_eq!(
+            request_command(&remove_profile_line("fixture-a")),
+            serde_json::json!({"type": "remove_profile", "id": "fixture-a"})
+        );
+        let preferences = serde_json::json!({
+            "interval": 30, "notify": false, "reconnect": true, "startup": false
+        });
+        assert_eq!(
+            request_command(&set_preferences_line(&preferences)),
+            serde_json::json!({"type": "set_preferences", "preferences": preferences})
         );
         let profile = serde_json::json!({"id": "fixture-a", "name": "Alpha"});
         assert_eq!(
@@ -940,7 +2118,7 @@ mod tests {
                 "version": "test",
                 "demo": false,
                 "helper": "idle",
-                "preferences": {},
+                "preferences": {"interval": 10, "notify": true, "reconnect": false, "startup": false},
                 "vpns": [
                     {"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": "off"},
                     {"profile": {"id": "fixture-b", "name": "Beta", "kind": "ovpn"}, "state": "connected"},
@@ -1004,6 +2182,22 @@ mod tests {
             Action::ProfileSetNetworks {
                 profile: "Alpha".to_owned(),
                 networks: vec!["192.0.2.0/24".to_owned()],
+            },
+            Action::DisconnectAll { json: false },
+            Action::Reconnect {
+                profile: "Alpha".to_owned(),
+            },
+            Action::Probe {
+                profile: "Alpha".to_owned(),
+            },
+            Action::ProfileRemove {
+                profile: "Alpha".to_owned(),
+            },
+            Action::PrefsSet {
+                patch: PrefsPatch {
+                    interval: Some(30),
+                    ..PrefsPatch::default()
+                },
             },
         ] {
             let script = Scripted::new(vec![Ok(demo_snapshot())]);
@@ -1503,6 +2697,874 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0] > Duration::ZERO && seen[0] <= Duration::from_secs(30));
+    }
+
+    const OVPN_FIXTURE: &str = "remote vpn.example.test 1194\n<ca>\nFAKE-CA\n</ca>\n";
+    const FIXTURE_PASSWORD: &str = "fixture-password";
+    const GAMMA_PROFILE: &str = r#"{"id":"fixture-c","name":"Gamma","kind":"ovpn"}"#;
+
+    fn fake_files(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, Vec<u8>> {
+        pairs
+            .iter()
+            .map(|(path, content)| ((*path).to_owned(), content.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// In-memory inputs: named files and stdin, never the real filesystem.
+    /// `read_path` reports a missing name the way the real reader reports an
+    /// unreadable path; size caps stay the action's job (checked again after
+    /// the read), exactly so a removed cap is caught here.
+    fn fake_inputs<'a>(
+        files: &'a std::collections::HashMap<String, Vec<u8>>,
+        stdin: &'a [u8],
+        stdin_is_tty: bool,
+    ) -> Inputs<'a> {
+        Inputs {
+            read_path: Box::new(move |path: &str, _cap: usize| {
+                files
+                    .get(path)
+                    .map(|bytes| Zeroizing::new(bytes.clone()))
+                    .ok_or_else(|| Failure::code("input_unavailable"))
+            }),
+            read_stdin: Box::new(move |_cap: usize| Ok(Zeroizing::new(stdin.to_vec()))),
+            stdin_is_tty,
+        }
+    }
+
+    fn ovpn_reply() -> String {
+        r#"{"protocol":1,"reply":{"id":"ctl-test","ovpn":{"name":"Fixture","gateway":"vpn.example.test","port":1194}}}"#.to_owned()
+    }
+
+    #[test]
+    fn invocation_parses_the_slice_b_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let Action::ProfileSave { file, ovpn_file } =
+            parse(&["profile", "save", "--file", "profile.json"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected profile save");
+        };
+        assert_eq!(file, "profile.json");
+        assert_eq!(ovpn_file, None);
+        let Action::ProfileSave { file, ovpn_file } =
+            parse(&["profile", "save", "--ovpn-file", "vpn.ovpn", "--file", "-"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected profile save with ovpn file");
+        };
+        assert_eq!(file, "-");
+        assert_eq!(ovpn_file.as_deref(), Some("vpn.ovpn"));
+        let Action::ProfileSetSecrets { profile } =
+            parse(&["profile", "set-secrets", "Alpha"]).unwrap().action
+        else {
+            panic!("expected profile set-secrets");
+        };
+        assert_eq!(profile, "Alpha");
+        let Action::OvpnInspect { file, json } = parse(&["ovpn", "inspect", "--file", "vpn.ovpn"])
+            .unwrap()
+            .action
+        else {
+            panic!("expected ovpn inspect");
+        };
+        assert_eq!(file, "vpn.ovpn");
+        assert!(!json);
+        let Action::OvpnInspect { file, json } =
+            parse(&["ovpn", "inspect", "--json", "--file", "-"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected ovpn inspect json from stdin");
+        };
+        assert_eq!(file, "-");
+        assert!(json);
+        for args in [
+            &["profile", "save"][..],
+            &["profile", "save", "--file"][..],
+            &["profile", "save", "--file", "a.json", "--file", "b.json"][..],
+            &["profile", "save", "--ovpn-file"][..],
+            &["profile", "save", "--ovpn-file", "v.ovpn"][..],
+            &["profile", "save", "--file", "a.json", "--ovpn-file"][..],
+            &["profile", "save", "--file", "a.json", "extra"][..],
+            &["profile", "save", "--bogus", "x"][..],
+            &["profile", "save", "--file", ""][..],
+            &["profile", "set-secrets"][..],
+            &["profile", "set-secrets", "Alpha", "extra"][..],
+            &["profile", "set-secrets", "Alpha", "--password", "x"][..],
+            &["ovpn"][..],
+            &["ovpn", "bogus"][..],
+            &["ovpn", "inspect"][..],
+            &["ovpn", "inspect", "--json"][..],
+            &["ovpn", "inspect", "--file"][..],
+            &["ovpn", "inspect", "--file", "a.ovpn", "--file", "b.ovpn"][..],
+            &["ovpn", "inspect", "--file", "a.ovpn", "--json", "--json"][..],
+            &["ovpn", "inspect", "--file", "a.ovpn", "extra"][..],
+            &["ovpn", "inspect", "a.ovpn"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn new_request_lines_carry_the_bridge_commands() {
+        let profile: serde_json::Value = serde_json::from_str(GAMMA_PROFILE).unwrap();
+        assert_eq!(
+            request_command(&save_profile_with_ovpn_line(&profile, Some(OVPN_FIXTURE))),
+            serde_json::json!({"type": "save_profile", "profile": profile, "ovpn_config": OVPN_FIXTURE})
+        );
+        assert_eq!(
+            request_command(&save_profile_with_ovpn_line(&profile, None)),
+            serde_json::json!({"type": "save_profile", "profile": profile})
+        );
+        assert_eq!(
+            request_command(&inspect_ovpn_line(OVPN_FIXTURE)),
+            serde_json::json!({"type": "inspect_ovpn", "content": OVPN_FIXTURE})
+        );
+        assert_eq!(
+            request_command(&save_secrets_line(
+                "fixture-a",
+                FIXTURE_PASSWORD,
+                "fixture-psk"
+            )),
+            serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": FIXTURE_PASSWORD, "psk": "fixture-psk"})
+        );
+    }
+
+    #[test]
+    fn profile_save_sends_the_document_and_ovpn_config_and_prints_id_and_name() {
+        let files = fake_files(&[("gamma.json", GAMMA_PROFILE), ("vpn.ovpn", OVPN_FIXTURE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let after = snapshot(&vpn(GAMMA_PROFILE, "off"), false);
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(after)]);
+        let output = script
+            .run_with(
+                Action::ProfileSave {
+                    file: "gamma.json".to_owned(),
+                    ovpn_file: Some("vpn.ovpn".to_owned()),
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-c\tGamma\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({
+                "type": "save_profile",
+                "profile": serde_json::from_str::<serde_json::Value>(GAMMA_PROFILE).unwrap(),
+                "ovpn_config": OVPN_FIXTURE,
+            })
+        );
+        // Without --ovpn-file the command carries no ovpn_config at all.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(snapshot(&vpn(GAMMA_PROFILE, "off"), false)),
+        ]);
+        let output = script
+            .run_with(
+                Action::ProfileSave {
+                    file: "gamma.json".to_owned(),
+                    ovpn_file: None,
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-c\tGamma\n");
+        let command = request_command(&script.lines()[1]);
+        assert!(command.get("ovpn_config").is_none(), "{command}");
+    }
+
+    #[test]
+    fn profile_save_refuses_demo_mode_before_sending_the_save() {
+        let files = fake_files(&[("gamma.json", GAMMA_PROFILE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run_with(
+                Action::ProfileSave {
+                    file: "gamma.json".to_owned(),
+                    ovpn_file: None,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "demo_mode"),
+            "{failure:?}"
+        );
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn profile_save_refuses_oversize_and_unparsable_documents_before_any_socket_contact() {
+        let oversize = format!(
+            r#"{{"id":"fixture-c","name":"{}","kind":"ovpn"}}"#,
+            "x".repeat(66_000)
+        );
+        for (content, code) in [
+            (oversize.as_str(), "too_large"),
+            ("not json", "invalid_profile"),
+            (r#"{"name":"Gamma"}"#, "invalid_profile"),
+            (r#"{"id":""}"#, "invalid_profile"),
+        ] {
+            let files = fake_files(&[("gamma.json", content)]);
+            let inputs = fake_inputs(&files, b"", false);
+            let script = Scripted::new(vec![]);
+            let failure = script
+                .run_with(
+                    Action::ProfileSave {
+                        file: "gamma.json".to_owned(),
+                        ovpn_file: None,
+                    },
+                    &inputs,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Code(got) if got == code),
+                "{content:.40}: {failure:?}"
+            );
+            assert!(script.lines().is_empty(), "{content:.40}");
+        }
+    }
+
+    #[test]
+    fn ovpn_inspect_prints_name_gateway_port_and_the_object_as_json() {
+        let files = fake_files(&[("vpn.ovpn", OVPN_FIXTURE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let output = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "Fixture\tvpn.example.test\t1194\n");
+        // One request only: a read-only verb makes no snapshot/demo check.
+        let lines = script.lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "inspect_ovpn", "content": OVPN_FIXTURE})
+        );
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let output = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: true,
+                },
+                &inputs,
+            )
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"name": "Fixture", "gateway": "vpn.example.test", "port": 1194})
+        );
+        // `-` reads the same document from stdin.
+        let stdin_files = fake_files(&[]);
+        let stdin_inputs = fake_inputs(&stdin_files, OVPN_FIXTURE.as_bytes(), false);
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let output = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "-".to_owned(),
+                    json: false,
+                },
+                &stdin_inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "Fixture\tvpn.example.test\t1194\n");
+    }
+
+    #[test]
+    fn ovpn_inspect_refuses_an_oversize_document_before_any_socket_contact() {
+        let oversize = "x".repeat(MAX_OVPN_BYTES + 1);
+        let files = fake_files(&[("vpn.ovpn", &oversize)]);
+        let inputs = fake_inputs(&files, b"", false);
+        // A reply is queued so a missing cap shows up as a wrong success,
+        // not as a drained fixture.
+        let script = Scripted::new(vec![Ok(ovpn_reply())]);
+        let failure = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "too_large"),
+            "{failure:?}"
+        );
+        assert!(script.lines().is_empty());
+    }
+
+    #[test]
+    fn set_secrets_stores_without_ever_printing_the_values() {
+        let stdin = br#"{"password":"fixture-password","psk":"fixture-psk"}"#;
+        let files = fake_files(&[]);
+        let inputs = fake_inputs(&files, stdin, false);
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(stored_snapshot())]);
+        let output = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-a\tstored\n");
+        assert!(!output.contains(FIXTURE_PASSWORD), "{output}");
+        assert!(!output.contains("fixture-psk"), "{output}");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "save_secrets", "id": "fixture-a", "password": FIXTURE_PASSWORD, "psk": "fixture-psk"})
+        );
+        // An app-side refusal reports the code only, never the secret.
+        let error_reply = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"invalid_secret"}}"#;
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(error_reply.to_owned())]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_secret");
+        assert!(!failure.message().contains(FIXTURE_PASSWORD));
+    }
+
+    #[test]
+    fn set_secrets_psk_may_be_absent_and_bad_documents_name_no_secret() {
+        let files = fake_files(&[]);
+        for (stdin, stored_psk) in [
+            (&br#"{"password":"fixture-password"}"#[..], ""),
+            (&br#"{"password":"fixture-password","psk":""}"#[..], ""),
+        ] {
+            let inputs = fake_inputs(&files, stdin, false);
+            let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(stored_snapshot())]);
+            let output = script
+                .run_with(
+                    Action::ProfileSetSecrets {
+                        profile: "fixture-a".to_owned(),
+                    },
+                    &inputs,
+                )
+                .unwrap();
+            assert_eq!(output, "fixture-a\tstored\n");
+            assert_eq!(request_command(&script.lines()[1])["psk"], stored_psk);
+        }
+        for stdin in [
+            &br#"{"password":"fixture-password""#[..],
+            &br#"{"password":42}"#[..],
+            &br#"{}}"#[..],
+            &b"fixture-password"[..],
+        ] {
+            let inputs = fake_inputs(&files, stdin, false);
+            let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+            let failure = script
+                .run_with(
+                    Action::ProfileSetSecrets {
+                        profile: "Alpha".to_owned(),
+                    },
+                    &inputs,
+                )
+                .unwrap_err();
+            assert_eq!(
+                failure.message(),
+                "invalid_secret",
+                "{:.40}",
+                String::from_utf8_lossy(stdin)
+            );
+            assert!(!failure.message().contains(FIXTURE_PASSWORD));
+            // Only the snapshot that resolved the profile was sent.
+            assert_eq!(script.lines().len(), 1);
+        }
+    }
+
+    #[test]
+    fn set_secrets_refuses_a_tty_as_a_usage_error_before_any_socket_contact() {
+        let stdin = br#"{"password":"fixture-password"}"#;
+        let files = fake_files(&[]);
+        let inputs = fake_inputs(&files, stdin, true);
+        let script = Scripted::new(vec![]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(matches!(&failure, Failure::Usage(_)), "{failure:?}");
+        assert_eq!(exit_code(&failure), 2);
+        assert!(failure.message().contains("stdin"), "{}", failure.message());
+        assert!(!failure.message().contains(FIXTURE_PASSWORD));
+        assert!(script.lines().is_empty());
+    }
+
+    #[test]
+    fn set_secrets_refuses_demo_mode_before_reading_stdin() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let read = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&read);
+        let inputs = Inputs {
+            read_path: Box::new(|_path: &str, _cap: usize| Err(Failure::code("input_unavailable"))),
+            read_stdin: Box::new(move |_cap: usize| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(Zeroizing::new(
+                    br#"{"password":"fixture-password"}"#.to_vec(),
+                ))
+            }),
+            stdin_is_tty: false,
+        };
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Alpha".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "demo_mode"),
+            "{failure:?}"
+        );
+        assert!(
+            !read.load(Ordering::SeqCst),
+            "stdin must not be read in demo mode"
+        );
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn the_real_reader_refuses_directories_fifos_missing_and_oversize_paths() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000;
+        let root = PathBuf::from("/tmp").join(format!("vcr{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let file = root.join("doc.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        assert_eq!(
+            read_path_bytes(file.to_str().unwrap(), 16)
+                .unwrap()
+                .as_slice(),
+            b"fixture"
+        );
+        for (path, code) in [
+            (root.to_str().unwrap(), "not_regular_file"),
+            ("/dev/null", "not_regular_file"),
+            (root.join("missing").to_str().unwrap(), "input_unavailable"),
+        ] {
+            let failure = read_path_bytes(path, 16).unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Code(got) if got == code),
+                "{path}: {failure:?}"
+            );
+        }
+        // A FIFO is refused on the opened descriptor, without blocking.
+        let fifo = root.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let failure = read_path_bytes(fifo.to_str().unwrap(), 16).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "not_regular_file"),
+            "{failure:?}"
+        );
+        let failure = read_path_bytes(file.to_str().unwrap(), 4).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "too_large"),
+            "{failure:?}"
+        );
+    }
+
+    /// Builds the document whose encoded request line is exactly `target`
+    /// bytes, by growing or shrinking a filler run until the measured
+    /// line lands on the byte. The request id carries a global sequence
+    /// whose digit count grows at powers of ten, shifting every later
+    /// line by one byte, so the result is only accepted once sixteen
+    /// further builds measure the same length: the action under test
+    /// builds its line within the next two builds, inside that stable
+    /// window.
+    fn framed_at<F, M>(build: F, measure: M, target: usize) -> String
+    where
+        F: Fn(usize) -> String,
+        M: Fn(&str) -> usize,
+    {
+        let mut filler = 0usize;
+        'sizing: for _ in 0..32 {
+            let document = loop {
+                let document = build(filler);
+                let len = measure(&document);
+                if len == target {
+                    break document;
+                }
+                filler = if len < target {
+                    filler + (target - len)
+                } else {
+                    filler.saturating_sub(len - target)
+                };
+            };
+            for _ in 0..16 {
+                let len = measure(&document);
+                if len != target {
+                    filler = if len < target {
+                        filler + (target - len)
+                    } else {
+                        filler.saturating_sub(len - target)
+                    };
+                    continue 'sizing;
+                }
+            }
+            return document;
+        }
+        panic!("could not size a document to a {target}-byte line");
+    }
+
+    #[test]
+    fn frame_reads_return_zeroizing_buffers() {
+        // Compile-level pin: the frame reader hands back zeroizing buffers
+        // (the app side of the socket must not hold a plain secret copy),
+        // reserved up front for the limit so growth never reallocates.
+        let mut data: &[u8] = b"fixture-secret\n";
+        let bytes: Zeroizing<Vec<u8>> =
+            read_frame(&mut data, MAX_FRAME, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(&bytes[..], b"fixture-secret");
+        assert!(bytes.capacity() >= MAX_FRAME, "{}", bytes.capacity());
+        let mut data: &[u8] = b"fixture-secret\n";
+        let line: Zeroizing<String> = read_line_deadline_zeroizing(
+            &mut data,
+            MAX_FRAME,
+            Instant::now() + Duration::from_secs(5),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(line.as_str(), "fixture-secret");
+    }
+
+    #[test]
+    fn profile_save_frame_bound_is_checked_against_the_encoded_line() {
+        let document = |filler: usize| {
+            format!(
+                r#"{{"id":"fixture-c","name":"{}","kind":"ovpn"}}"#,
+                "x".repeat(filler)
+            )
+        };
+        let measure = |doc: &str| {
+            let profile: serde_json::Value = serde_json::from_str(doc).unwrap();
+            save_profile_line(&profile).len()
+        };
+        for target in [MAX_FRAME - 1, MAX_FRAME] {
+            let doc = framed_at(document, measure, target);
+            assert!(doc.len() <= MAX_FRAME, "raw document over its read cap");
+            let files = fake_files(&[("gamma.json", &doc)]);
+            let inputs = fake_inputs(&files, b"", false);
+            if target < MAX_FRAME {
+                let script = Scripted::new(vec![
+                    Ok(snapshot(&vpn(GAMMA_PROFILE, "off"), false)),
+                    Ok(snapshot(&vpn(GAMMA_PROFILE, "off"), false)),
+                ]);
+                let output = script
+                    .run_with(
+                        Action::ProfileSave {
+                            file: "gamma.json".to_owned(),
+                            ovpn_file: None,
+                        },
+                        &inputs,
+                    )
+                    .unwrap();
+                assert!(output.starts_with("fixture-c\t"), "{output:.40}");
+                let lines = script.lines();
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[1].len(), target);
+            } else {
+                let script = Scripted::new(vec![]);
+                let failure = script
+                    .run_with(
+                        Action::ProfileSave {
+                            file: "gamma.json".to_owned(),
+                            ovpn_file: None,
+                        },
+                        &inputs,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&failure, Failure::Code(code) if code == "too_large"),
+                    "{failure:?}"
+                );
+                assert!(script.lines().is_empty(), "no line may be exchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn set_secrets_frame_bound_is_checked_against_the_encoded_line() {
+        let document =
+            |filler: usize| format!(r#"{{"password":"{}","psk":""}}"#, "x".repeat(filler));
+        let measure = |doc: &str| {
+            let secrets: SecretsInput = serde_json::from_str(doc).unwrap();
+            save_secrets_line("fixture-a", secrets.password.as_str(), secrets.psk.as_str()).len()
+        };
+        for target in [MAX_FRAME - 1, MAX_FRAME] {
+            let doc = framed_at(document, measure, target);
+            assert!(doc.len() <= MAX_FRAME, "raw document over its read cap");
+            let files = fake_files(&[]);
+            let inputs = fake_inputs(&files, doc.as_bytes(), false);
+            if target < MAX_FRAME {
+                let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(stored_snapshot())]);
+                let output = script
+                    .run_with(
+                        Action::ProfileSetSecrets {
+                            profile: "Alpha".to_owned(),
+                        },
+                        &inputs,
+                    )
+                    .unwrap();
+                assert_eq!(output, "fixture-a\tstored\n");
+                let lines = script.lines();
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[1].len(), target);
+            } else {
+                let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+                let failure = script
+                    .run_with(
+                        Action::ProfileSetSecrets {
+                            profile: "Alpha".to_owned(),
+                        },
+                        &inputs,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&failure, Failure::Code(code) if code == "too_large"),
+                    "{failure:?}"
+                );
+                // Only the resolving snapshot went out; the oversize
+                // secrets line was never exchanged.
+                let lines = script.lines();
+                assert_eq!(lines.len(), 1);
+                assert_eq!(
+                    request_command(&lines[0]),
+                    serde_json::json!({"type": "get_snapshot"})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ovpn_inspect_frame_bound_is_checked_against_the_encoded_line() {
+        // Each control byte costs one raw byte but six encoded bytes
+        // (`\u0001`), so the encoded line can reach the frame bound while
+        // the document stays far under the `.ovpn` read cap. The filler
+        // count is the encoded size: control bytes contribute six each
+        // and the trailing `x` run the remainder, so every length is
+        // reachable exactly.
+        let document =
+            |filler: usize| format!("{}{}", "\u{1}".repeat(filler / 6), "x".repeat(filler % 6));
+        let measure = |doc: &str| inspect_ovpn_line(doc).len();
+        for target in [MAX_FRAME - 1, MAX_FRAME] {
+            let doc = framed_at(document, measure, target);
+            assert!(doc.len() <= MAX_OVPN_BYTES, "raw document over its cap");
+            let files = fake_files(&[("vpn.ovpn", &doc)]);
+            let inputs = fake_inputs(&files, b"", false);
+            if target < MAX_FRAME {
+                let script = Scripted::new(vec![Ok(ovpn_reply())]);
+                script
+                    .run_with(
+                        Action::OvpnInspect {
+                            file: "vpn.ovpn".to_owned(),
+                            json: false,
+                        },
+                        &inputs,
+                    )
+                    .unwrap();
+                let lines = script.lines();
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].len(), target);
+            } else {
+                let script = Scripted::new(vec![]);
+                let failure = script
+                    .run_with(
+                        Action::OvpnInspect {
+                            file: "vpn.ovpn".to_owned(),
+                            json: false,
+                        },
+                        &inputs,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&failure, Failure::Code(code) if code == "too_large"),
+                    "{failure:?}"
+                );
+                assert!(script.lines().is_empty(), "no line may be exchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn call_refuses_an_oversize_line_from_a_slice_a_action() {
+        // `connect` is a slice A verb: it resolves the selector, then sends
+        // through `call`, whose frame check must refuse an oversize line
+        // before the exchange carries it.
+        let huge_id = "x".repeat(MAX_FRAME);
+        let profile = format!(r#"{{"id":"{huge_id}","name":"Huge","kind":"ipsec"}}"#);
+        let script = Scripted::new(vec![Ok(snapshot(&vpn(&profile, "off"), false))]);
+        let failure = script
+            .run(Action::Connect { profile: huge_id })
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "too_large"),
+            "{failure:?}"
+        );
+        let lines = script.lines();
+        assert_eq!(lines.len(), 1, "only the resolving snapshot may go out");
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+    }
+
+    #[test]
+    fn set_secrets_for_an_ovpn_profile_with_empty_secrets_reports_no_secret_stored() {
+        let files = fake_files(&[]);
+        let inputs = fake_inputs(&files, br#"{"password":"","psk":""}"#, false);
+        let before = snapshot(&vpn(GAMMA_PROFILE, "off"), false);
+        let after = snapshot(&vpn_with_secrets(GAMMA_PROFILE, "off", false, false), false);
+        let script = Scripted::new(vec![Ok(before.clone()), Ok(after)]);
+        let failure = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Gamma".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        // Nothing was stored for this OVPN profile, so `stored` would lie.
+        assert_eq!(failure.message(), "no_secret_stored");
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(script.lines().len(), 2);
+        // Control: a reply snapshot that does hold a secret says `stored`.
+        let stored = snapshot(&vpn_with_secrets(GAMMA_PROFILE, "off", false, true), false);
+        let script = Scripted::new(vec![Ok(before), Ok(stored)]);
+        let output = script
+            .run_with(
+                Action::ProfileSetSecrets {
+                    profile: "Gamma".to_owned(),
+                },
+                &inputs,
+            )
+            .unwrap();
+        assert_eq!(output, "fixture-c\tstored\n");
+    }
+
+    #[test]
+    fn ovpn_inspect_carries_the_reply_detail_for_invalid_ovpn() {
+        let files = fake_files(&[("vpn.ovpn", OVPN_FIXTURE)]);
+        let inputs = fake_inputs(&files, b"", false);
+        let detailed = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"invalid_ovpn","detail":"no_remote"}}"#;
+        let script = Scripted::new(vec![Ok(detailed.to_owned())]);
+        let failure = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_ovpn: no_remote");
+        assert_eq!(exit_code(&failure), 1);
+        // Without a detail the code stays bare, as before.
+        let bare = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"invalid_ovpn"}}"#;
+        let script = Scripted::new(vec![Ok(bare.to_owned())]);
+        let failure = script
+            .run_with(
+                Action::OvpnInspect {
+                    file: "vpn.ovpn".to_owned(),
+                    json: false,
+                },
+                &inputs,
+            )
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_ovpn");
+    }
+
+    #[test]
+    fn a_fifo_path_is_refused_without_blocking_on_open() {
+        // The single nonblocking open returns at once even with no writer;
+        // the descriptor check then refuses the FIFO. (If the open blocked,
+        // this test would hang rather than fail.)
+        use std::os::unix::fs::DirBuilderExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000;
+        let root = PathBuf::from("/tmp").join(format!("vcf{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let fifo = root.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let failure = read_path_bytes(fifo.to_str().unwrap(), 16).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "not_regular_file"),
+            "{failure:?}"
+        );
+        // A symlink to a regular file stays valid; a symlink to the FIFO
+        // is refused the same way.
+        let file = root.join("doc.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(
+            read_path_bytes(link.to_str().unwrap(), 16)
+                .unwrap()
+                .as_slice(),
+            b"fixture"
+        );
+        let fifo_link = root.join("fifo-link");
+        std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+        let failure = read_path_bytes(fifo_link.to_str().unwrap(), 16).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Code(code) if code == "not_regular_file"),
+            "{failure:?}"
+        );
     }
 
     #[test]
