@@ -352,7 +352,34 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // the actor exactly as a WebView save does.
                 ctl_router.submit_with_metadata(
                     pending,
-                    |request| application.send(request, std::time::Instant::now()),
+                    |request| {
+                        // A dismiss over the socket records and re-applies
+                        // the icon before it is forwarded, exactly like the
+                        // WebView dismiss arm above; the request then
+                        // follows to the actor as a no-op there.
+                        if let Command::Dismiss {
+                            id,
+                            state,
+                            log_len,
+                            last_timestamp,
+                        } = &request.command
+                        {
+                            dismissed::record(
+                                &mut dismissed_notices,
+                                id,
+                                *state,
+                                *log_len,
+                                *last_timestamp,
+                            );
+                            show_icon(
+                                &mut icons,
+                                last_snapshot.as_ref(),
+                                false,
+                                &dismissed_notices,
+                            );
+                        }
+                        application.send(request, std::time::Instant::now())
+                    },
                     |request| {
                         if synchronous_metadata(&request.command) {
                             crate::bridge::ovpn::reply(&request.id, &request.command)

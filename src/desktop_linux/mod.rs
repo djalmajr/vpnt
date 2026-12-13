@@ -344,8 +344,29 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::Ctl(pending)) => {
                 // The listener allowlist has already refused everything the UI
                 // may do that a client may not; the router re-checks it, keeps
-                // the reply on its own socket and feeds the same actor.
-                ctl_router.submit(pending, |request| backend.send(request, Instant::now()));
+                // the reply on its own socket and feeds the same actor. A
+                // dismiss crossing the socket records and republishes the
+                // tray before it is forwarded, exactly like a WebView
+                // dismiss (`note_ctl_request`).
+                ctl_router.submit(pending, |request| {
+                    if let Some(tray) = &mut tray {
+                        let Tray {
+                            item,
+                            omarchy,
+                            home,
+                            published,
+                            routes,
+                        } = tray;
+                        dispatch_ctl_request(
+                            routes,
+                            |state| publish_tray_state(item, *omarchy, home, published, state),
+                            request,
+                            |request| backend.send(request, Instant::now()),
+                        )
+                    } else {
+                        backend.send(request, Instant::now())
+                    }
+                });
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // A ctl answer belongs to the socket that asked: `deliver`
@@ -659,6 +680,70 @@ struct TrayRoutes {
     pending_metadata: HashSet<String>,
 }
 
+/// The tray note a ctl request makes before it reaches the actor: only a
+/// `Dismiss` is forwarded to `TrayRoutes::note_request` — the same note
+/// the WebView arm makes — so a socket dismiss records the closed notice
+/// and republishes the tray exactly like a panel dismiss. Every other
+/// ctl command keeps its route untouched: a metadata command noted here
+/// would park its id in `pending_metadata`, and a ctl reply never passes
+/// `note_reply`, the one place that removes it. Extracted from the ctl
+/// arm so the host-level contract is testable without a tray item or an
+/// event loop (tests below).
+fn note_ctl_request(routes: &mut TrayRoutes, request: &Request) -> Route {
+    match request.command {
+        Command::Dismiss { .. } => routes.note_request(request),
+        _ => Route::Keep,
+    }
+}
+
+/// The ctl arm's dispatch, extracted so the publish step is testable with
+/// a recording publisher instead of a real tray item: note the request,
+/// publish whatever reading that proves, then hand the request to the
+/// actor through `send`. Dropping the publish call fails the dispatch
+/// test below.
+fn dispatch_ctl_request(
+    routes: &mut TrayRoutes,
+    mut publish: impl FnMut(icon::TrayState),
+    request: Request,
+    send: impl FnOnce(Request) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if let Route::Publish(state) = note_ctl_request(routes, &request) {
+        publish(state);
+    }
+    send(request)
+}
+
+/// One tray publish against borrowed fields, so the ctl arm can lend the
+/// publisher disjoint fields of `Tray` while `routes` is borrowed
+/// separately. `Tray::publish` is this same body over `&mut self`.
+fn publish_tray_state(
+    item: &mut tray_icon::TrayIcon,
+    omarchy: bool,
+    home: &Path,
+    published: &mut Option<(icon::TrayState, icon::TrayArt)>,
+    state: icon::TrayState,
+) {
+    let art = Tray::art_for(omarchy, home, state);
+    if *published == Some((state, art.clone())) {
+        return;
+    }
+    let result = match &art {
+        icon::TrayArt::SymbolicPath(path) => item
+            .set_native_icon(Some(tray_icon::NativeIcon::from_name(
+                path.display().to_string(),
+            )))
+            .map_err(|error| error.to_string()),
+        icon::TrayArt::Pixmap => state
+            .icon()
+            .map_err(|error| error.to_string())
+            .and_then(|icon| item.set_icon(Some(icon)).map_err(|e| e.to_string())),
+    };
+    match result {
+        Ok(()) => *published = Some((state, art)),
+        Err(error) => eprintln!("Could not update tray icon: {error}"),
+    }
+}
+
 impl TrayRoutes {
     /// The reading the newest snapshot proves right now.
     fn reading(&self) -> icon::TrayState {
@@ -731,6 +816,142 @@ impl TrayRoutes {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
+    use crate::session::ConnectionState::Dropped;
+    let profile: crate::model::Profile = serde_json::from_str(
+        r#"{"id":"b","name":"profile b","kind":"ssl","gateway":"vpn.example.com","username":"user.name","networks":[],"port":443,"certificate":"","probeHost":"10.20.0.15","probePort":8443,"probeMethod":"tcp"}"#,
+    )
+    .unwrap();
+    let snapshot = Snapshot {
+        version: "0.0.0-test",
+        demo: false,
+        helper: "installed",
+        component_operation: None,
+        preferences: crate::preferences::Preferences::default(),
+        vpns: vec![crate::model::VpnView {
+            cleaning: false,
+            cleanup_verifying: false,
+            profile,
+            state: Dropped,
+            failure: None,
+            has_password: true,
+            has_psk: true,
+            log: vec![crate::model::LogEntry {
+                timestamp: 7,
+                state: Dropped,
+                failure: None,
+            }],
+        }],
+        ovpn_route_diagnostics_available: None,
+        ovpn_route_diagnostic: None,
+    };
+    let mut routes = TrayRoutes::default();
+    let reply = Reply {
+        id: "r1".to_owned(),
+        snapshot: Some(snapshot),
+        ..Reply::default()
+    };
+    assert_eq!(
+        routes.note_reply(&reply),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    let request = Request {
+        id: "ctl-d1".to_owned(),
+        command: Command::Dismiss {
+            id: "b".to_owned(),
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        },
+        locale: None,
+    };
+    // The ctl pre-send note alone closes the notice: the reading drops the
+    // warning before any reply, and the recorded identity is the sent one.
+    assert_eq!(
+        note_ctl_request(&mut routes, &request),
+        Route::Publish(icon::TrayState::Open)
+    );
+    assert_eq!(
+        routes.dismissed_notices.get("b"),
+        Some(&dismissed::Dismissed {
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_dispatch_publishes_a_dismiss_and_forwards_every_request() {
+    use crate::session::ConnectionState::Dropped;
+    let mut routes = TrayRoutes::default();
+    let mut published: Vec<icon::TrayState> = Vec::new();
+    let mut sent: Vec<String> = Vec::new();
+    let dismiss = Request {
+        id: "ctl-1".to_owned(),
+        command: Command::Dismiss {
+            id: "b".to_owned(),
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        },
+        locale: None,
+    };
+    let result = dispatch_ctl_request(
+        &mut routes,
+        |state| published.push(state),
+        dismiss,
+        |request| {
+            sent.push(request.id.clone());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(()));
+    // The publish the ctl arm makes through the publisher, then the
+    // forward to the actor — dropping either half fails here.
+    assert_eq!(published, [icon::TrayState::Open]);
+    assert_eq!(sent, ["ctl-1"]);
+    assert!(routes.dismissed_notices.contains_key("b"));
+    // Metadata commands through ctl publish nothing and leave nothing
+    // pending: their replies never pass `note_reply`, so a pending id
+    // recorded here would leak for the life of the app.
+    for command in [
+        Command::ListCertificates {
+            module: "/fixture/module.so".to_owned(),
+        },
+        Command::InspectOvpn {
+            content: "remote vpn.example.test 1194".to_owned(),
+        },
+    ] {
+        published.clear();
+        sent.clear();
+        let request = Request {
+            id: "ctl-meta".to_owned(),
+            command,
+            locale: None,
+        };
+        let result = dispatch_ctl_request(
+            &mut routes,
+            |state| published.push(state),
+            request,
+            |request| {
+                sent.push(request.id.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert!(published.is_empty(), "metadata must not move the tray");
+        assert_eq!(sent, ["ctl-meta"]);
+        assert!(
+            routes.pending_metadata.is_empty(),
+            "a ctl metadata request must leave nothing pending"
+        );
+    }
+}
+
 impl Tray {
     fn new(omarchy: bool, home: PathBuf) -> Result<Self, String> {
         let published = Self::art_for(omarchy, &home, icon::TrayState::Open);
@@ -775,26 +996,13 @@ impl Tray {
     /// item. An unchanged payload is skipped; a rejected publish keeps the
     /// previous payload recorded, so the next event retries it.
     fn publish(&mut self, state: icon::TrayState) {
-        let art = Self::art_for(self.omarchy, &self.home, state);
-        if self.published == Some((state, art.clone())) {
-            return;
-        }
-        let result = match &art {
-            icon::TrayArt::SymbolicPath(path) => self
-                .item
-                .set_native_icon(Some(tray_icon::NativeIcon::from_name(
-                    path.display().to_string(),
-                )))
-                .map_err(|error| error.to_string()),
-            icon::TrayArt::Pixmap => state
-                .icon()
-                .map_err(|error| error.to_string())
-                .and_then(|icon| self.item.set_icon(Some(icon)).map_err(|e| e.to_string())),
-        };
-        match result {
-            Ok(()) => self.published = Some((state, art)),
-            Err(error) => eprintln!("Could not update tray icon: {error}"),
-        }
+        publish_tray_state(
+            &mut self.item,
+            self.omarchy,
+            &self.home,
+            &mut self.published,
+            state,
+        );
     }
 }
 
