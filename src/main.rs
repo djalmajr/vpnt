@@ -12,6 +12,7 @@ fn main() {
         Ok(options) => options,
         Err(error) => {
             eprintln!("{error}\n{USAGE}");
+            eprintln!("{}", vpnt::cli::CTL_USAGE);
             #[cfg(target_os = "linux")]
             eprintln!("{}", vpnt::cli::TUNNEL_POLICY_USAGE);
             #[cfg(target_os = "linux")]
@@ -82,11 +83,14 @@ fn main() {
         }
         Options::Help => {
             println!("{USAGE}");
+            println!("{}", vpnt::cli::CTL_USAGE);
             #[cfg(target_os = "linux")]
             println!("{}", vpnt::cli::TUNNEL_POLICY_USAGE);
             #[cfg(target_os = "linux")]
             println!("{}", vpnt::cli::OVPN_ROUTE_CHECK_USAGE);
         }
+        #[cfg(unix)]
+        Options::Ctl(invocation) => std::process::exit(vpnt::ctl::run(invocation)),
         Options::Version => println!("vpnt {}", env!("CARGO_PKG_VERSION")),
         Options::InspectComponent => {
             #[cfg(target_os = "macos")]

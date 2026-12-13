@@ -34,16 +34,18 @@ bandeja do Omarchy: o mesmo ícone do produto e a aparência determinada pelo te
 O mecanismo é o do próprio shell, sem paleta nem arte especial do Omarchy.
 
 - O recurso de cada leitura é a arte do vpnt daquela leitura: `vpnt.svg` (cadeado
-  aberto), `vpnt-one.svg` (um túnel), `vpnt-stack.svg` (dois ou mais) e
-  `vpnt-warn.svg` (alerta), todas em `packaging/linux`. Rasterizadas em 32×32, suas
+  aberto), `vpnt-one.svg` (um ou mais túneis verificados, sem contagem nem
+  família) e `vpnt-warn.svg` (alerta), todas em `packaging/linux`. Por decisão do
+  Djalma em 2026-12-12 (VPT-81), o macOS usa os mesmos três SVGs como imagens
+  template na barra de menus: a mesma arte nos dois sistemas. Rasterizadas em 32×32, suas
   máscaras alpha coincidem pixel a pixel com as máscaras de 1.024 pixels que
   `icon::TrayState::rgba` desenha (o cadeado aberto são os mesmos 347 opacos de
   sempre, sem semi-transparência), então o desenho preservado é o mesmo nos dois
   caminhos, por leitura.
 - O PKGBUILD instala cada arte duas vezes em `usr/share/icons/hicolor/symbolic/apps`:
   como `<nome>.svg`, o recurso temático de sempre, e como `<nome>`, o mesmo arquivo
-  sem extensão (`vpnt-symbolic`, `vpnt-one-symbolic`, `vpnt-stack-symbolic`,
-  `vpnt-warn-symbolic`). Hicolor é o tema de reserva de toda busca por nome,
+  sem extensão (`vpnt-symbolic`, `vpnt-one-symbolic`, `vpnt-warn-symbolic`).
+  Hicolor é o tema de reserva de toda busca por nome,
   inclusive a do provedor de imagens da barra.
 - Quando `omarchy::detect` reconhece o Omarchy, o tray procura, **para a leitura
   atual**, o arquivo sem extensão nos diretórios do caminho de ícones
@@ -105,14 +107,25 @@ idêntica pixel a pixel aos 347 de 1.024 pixels da arte. O controle anterior à
 checagem de conteúdo reproduziu o quadrado com um aviso de carga para o caminho
 do alias. O aviso da barra real identificava o nome temático.
 
-Aceite das quatro leituras (host Omarchy do Djalma, 2026-12-01, no candidato
-desta fatia): as quatro transições e a dispensa com reapresentação rodaram no
+Aceite das quatro leituras então vigentes (host Omarchy do Djalma, 2026-12-01,
+no candidato desta fatia; desde a decisão de 2026-12-12, VPT-81, as leituras são
+três — aberto, fechado para um ou mais túneis e alerta — com os mesmos três SVGs
+no Linux e no macOS): as quatro transições e a dispensa com reapresentação rodaram no
 pipeline GTK/Tray real com D-Bus privado e snapshots sintéticos — zero, um, dois
 perfis da mesma família, alerta, alias inválido → pixmap e volta ao simbólico,
 painel oculto incluído; o pixmap ARGB publicado no D-Bus coincidiu nos 1.024
 pixels com a máscara empilhada e o ID do item SNI não mudou em nenhuma troca. A
 receita Arch com o PKGBUILD das oito entradas simbólicas foi construída e o
 pacote conferido contra os SVGs de `packaging/linux`.
+
+## Ícone do lançador
+
+O lançador do Omarchy (Quickshell, `AppLibrary.qml`) desenha o arquivo do `Icon=` como uma imagem comum, sem tingir ícones de aplicativo pelo tema; com a arte monocromática `fill="currentColor"` do pacote, o cadeado aparecia preto sobre qualquer fundo. Duas peças resolvem cada ambiente:
+
+- **Todo desktop:** o pacote instala também um ícone colorido do aplicativo, `packaging/linux/vpnt-app.svg` (quadrado azul com escudo branco e cadeado, derivado de `assets/macos/AppIcon.svg`), em `usr/share/icons/hicolor/scalable/apps/vpnt.svg`. As instalações simbólicas continuam, byte a byte, da arte monocromática `packaging/linux/vpnt.svg`, e os dois `.desktop` mantêm `Icon=vpnt`.
+- **Omarchy:** o índice do lançador procura primeiro `~/.local/share/icons` e só depois o diretório do sistema. Quando `omarchy::detect` reconhece o Omarchy, o app em execução mantém ali uma cópia monocromática tingida em `$HOME/.local/share/icons/hicolor/scalable/apps/vpnt.svg`, sem depender de `XDG_DATA_HOME`: o índice do lançador lê `$HOME/.icons`, `$HOME/.local/share/icons` e `$XDG_DATA_DIRS`, nunca `XDG_DATA_HOME`. Na cópia, o `fill="currentColor"` é substituído pela cor do texto do menu do tema (`[menu] text` do `shell.toml` mesclado, resolvido como `[popups]`; sem ela, o `foreground` do `colors.toml`). Sem um `HOME` absoluto, nada é escrito. A escrita acontece no arranque com o tema inicial e a cada `UserEvent::Theme`, de forma atômica (temporário no mesmo diretório e rename), e é pulada quando o conteúdo já é idêntico, para não tocar o índice do lançador à toa. Sem cor resolúvel, nada é escrito e o arquivo existente fica como está.
+
+A cópia traz o comentário `<!-- vpnt:omarchy-launcher-icon -->` logo após a tag raiz, que a identifica como nossa. Nunca seguimos nem substituímos um symlink no destino, e um arquivo sem o marcador — um ícone do próprio usuário — nunca é sobrescrito: a escrita é pulada e registrada no log a cada tentativa (arranque e troca de tema). Fora do Omarchy, no arranque, a cópia só é removida se for um arquivo regular com o marcador; symlink, diretório ou arquivo alheio permanecem intactos. Erros dessa manutenção cosmética são registrados e nunca derrubam o arranque. A lógica vive em `src/desktop_linux/launcher_icon.rs`, com a cor exposta por `Theme::launcher_icon_color` em `omarchy.rs`, sem alterar as variáveis CSS do painel.
 
 ## Mapa de cores
 
