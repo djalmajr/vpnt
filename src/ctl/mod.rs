@@ -32,6 +32,17 @@ pub const MAX_REPLY_FRAME: usize = 4_194_304;
 pub const MAX_OVPN_BYTES: usize = 32 * 1024;
 const SHORT_TIMEOUT: Duration = Duration::from_secs(15);
 const LONG_TIMEOUT: Duration = Duration::from_secs(135);
+/// One helper install/remove exchange: the app's reply is deferred until
+/// the operation finishes (its own actor expiry is 599 s), so the client
+/// holds this single exchange — mirroring the UI's 610 s budget — and
+/// never retries. The listener applies the matching per-command bound.
+const COMPONENT_TIMEOUT: Duration = Duration::from_secs(610);
+/// How long `ovpn inspect-route` waits for the snapshot-carried diagnostic
+/// to leave `pending`, and how often it re-reads the snapshot meanwhile.
+#[cfg(target_os = "linux")]
+const ROUTE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const ROUTE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// `sun_path` keeps one NUL terminator for itself; a longer path is refused,
 /// never truncated. macOS keeps the smaller struct member.
 const SUN_PATH_LIMIT: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
@@ -72,6 +83,23 @@ pub enum Action {
     },
     OvpnInspect {
         file: String,
+        json: bool,
+    },
+    OvpnInspectRoute {
+        profile: String,
+        destination: String,
+        json: bool,
+    },
+    HelperStatus {
+        json: bool,
+    },
+    HelperInstall,
+    HelperRemove,
+    Dismiss {
+        profile: String,
+    },
+    CertificatesList {
+        module: String,
         json: bool,
     },
     DisconnectAll {
@@ -138,6 +166,11 @@ impl Invocation {
                 profile: selector(rest)?,
             },
             "log" => parse_log(rest)?,
+            "dismiss" => Action::Dismiss {
+                profile: selector(rest)?,
+            },
+            "helper" => parse_helper(rest)?,
+            "certificates" => parse_certificates(rest)?,
             "ovpn" => parse_ovpn(rest)?,
             "prefs" => parse_prefs(rest)?,
             "profile" => {
@@ -220,15 +253,102 @@ fn parse_profile_save(rest: &[String]) -> Result<Action, &'static str> {
     })
 }
 
-/// `vpnt ctl ovpn inspect --file <path|-> [--json]`.
-fn parse_ovpn(rest: &[String]) -> Result<Action, &'static str> {
-    const USAGE: &str = "Expected vpnt ctl ovpn inspect --file <path|-> [--json].";
+/// `vpnt ctl helper status [--json]`, `helper install`, or
+/// `helper remove --yes` (the flag is the intent carrier an agent
+/// supplies in place of the panel's confirmation dialog; without it the
+/// invocation is a usage error before any socket contact).
+fn parse_helper(rest: &[String]) -> Result<Action, &'static str> {
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err("Expected vpnt ctl helper status|install|remove --yes.");
+    };
+    match subcommand.as_str() {
+        "status" => match rest {
+            [] => Ok(Action::HelperStatus { json: false }),
+            [flag] if flag == "--json" => Ok(Action::HelperStatus { json: true }),
+            _ => Err("Expected vpnt ctl helper status [--json]."),
+        },
+        "install" => match rest {
+            [] => Ok(Action::HelperInstall),
+            _ => Err("Expected vpnt ctl helper install."),
+        },
+        "remove" => match rest {
+            [flag] if flag == "--yes" => Ok(Action::HelperRemove),
+            _ => Err("Expected vpnt ctl helper remove --yes."),
+        },
+        _ => Err("Expected vpnt ctl helper status|install|remove --yes."),
+    }
+}
+
+/// `vpnt ctl certificates list --module <path> [--json]`: the module must
+/// be an absolute path (the app opens it, never this client); a relative
+/// or empty one is a usage error before any socket contact.
+fn parse_certificates(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl certificates list --module <absolute-path> [--json].";
     let Some((subcommand, rest)) = rest.split_first() else {
         return Err(USAGE);
     };
-    if subcommand != "inspect" {
+    if subcommand != "list" {
         return Err(USAGE);
     }
+    let mut module = None;
+    let mut json = false;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--module" if module.is_none() => {
+                let value = args.next().ok_or(USAGE)?;
+                if value.is_empty() {
+                    return Err(USAGE);
+                }
+                module = Some(value.clone());
+            }
+            "--json" if !json => json = true,
+            _ => return Err(USAGE),
+        }
+    }
+    let module = module.ok_or(USAGE)?;
+    if !Path::new(&module).is_absolute() {
+        return Err(USAGE);
+    }
+    Ok(Action::CertificatesList { module, json })
+}
+
+/// `vpnt ctl ovpn inspect|inspect-route ...`.
+fn parse_ovpn(rest: &[String]) -> Result<Action, &'static str> {
+    let Some((subcommand, rest)) = rest.split_first() else {
+        return Err("Expected vpnt ctl ovpn inspect|inspect-route ... .");
+    };
+    match subcommand.as_str() {
+        "inspect" => parse_ovpn_inspect(rest),
+        "inspect-route" => parse_ovpn_inspect_route(rest),
+        _ => Err("Expected vpnt ctl ovpn inspect|inspect-route ... ."),
+    }
+}
+
+/// `vpnt ctl ovpn inspect-route <profile> <ipv4> [--json]`: the IPv4
+/// literal is parsed here, before any socket contact; the broker still
+/// validates that it is a usable unicast destination.
+fn parse_ovpn_inspect_route(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl ovpn inspect-route <profile> <ipv4> [--json].";
+    let (profile, destination, json) = match rest {
+        [profile, destination] => (profile, destination, false),
+        [profile, destination, flag] if flag == "--json" => (profile, destination, true),
+        _ => return Err(USAGE),
+    };
+    let profile = selector(std::slice::from_ref(profile))?;
+    let destination = destination
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| USAGE)?;
+    Ok(Action::OvpnInspectRoute {
+        profile,
+        destination: destination.to_string(),
+        json,
+    })
+}
+
+/// `vpnt ctl ovpn inspect --file <path|-> [--json]`.
+fn parse_ovpn_inspect(rest: &[String]) -> Result<Action, &'static str> {
+    const USAGE: &str = "Expected vpnt ctl ovpn inspect --file <path|-> [--json].";
     let mut file = None;
     let mut json = false;
     let mut args = rest.iter();
@@ -680,6 +800,37 @@ fn save_profile_with_ovpn_line(profile: &serde_json::Value, ovpn_config: Option<
 
 fn inspect_ovpn_line(content: &str) -> String {
     request_line(serde_json::json!({"type": "inspect_ovpn", "content": content}))
+}
+
+fn dismiss_line(id: &str, state: &str, log_len: u32, last_timestamp: Option<u64>) -> String {
+    request_line(serde_json::json!({
+        "type": "dismiss",
+        "id": id,
+        "state": state,
+        "log_len": log_len,
+        "last_timestamp": last_timestamp,
+    }))
+}
+
+fn install_helper_line() -> String {
+    request_line(serde_json::json!({"type": "install_helper"}))
+}
+
+fn remove_helper_line() -> String {
+    request_line(serde_json::json!({"type": "remove_helper"}))
+}
+
+fn list_certificates_line(module: &str) -> String {
+    request_line(serde_json::json!({"type": "list_certificates", "module": module}))
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_ovpn_route_line(id: &str, destination: &str) -> String {
+    request_line(serde_json::json!({
+        "type": "inspect_ovpn_route",
+        "id": id,
+        "destination": destination,
+    }))
 }
 
 fn save_secrets_line(id: &str, password: &str, psk: &str) -> String {
@@ -1146,6 +1297,174 @@ fn execute_with(
             }
             Ok(format!("{id}\tstored\n"))
         }
+        Action::Dismiss { profile } => {
+            // The identity is built from the same snapshot that resolved
+            // the selector, exactly as the panel builds it, and the reply
+            // is only a success when its snapshot still carries that exact
+            // identity for the profile (and the state is dismissible at
+            // all): a raced change means the dismissal did not take.
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let vpn = find_vpn(&view, &id)?;
+            let (state, log_len, last_timestamp) = notice_identity(vpn)?;
+            let line = dismiss_line(&id, &state, log_len, last_timestamp);
+            let reply = call(exchange, &line, LONG_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            let reply_vpn = find_vpn(&view, &id)?;
+            let reply_identity = notice_identity(reply_vpn)?;
+            if reply_identity != (state.clone(), log_len, last_timestamp)
+                || !is_dismissible_state(&state)
+            {
+                return Err(Failure::code("notice_changed"));
+            }
+            Ok(format!("{id}\t{state}\n"))
+        }
+        Action::HelperInstall => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            // One held exchange, never retried: the deferred reply (or the
+            // app's verbatim refusal code) is the outcome.
+            let reply = call(exchange, &install_helper_line(), COMPONENT_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            helper_text(&view)
+        }
+        Action::HelperRemove => {
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            // The connected refusal is a macOS pre-flight: on Linux there
+            // is no component flow to protect, so the request goes
+            // straight to the app, which answers `unsupported` — an agent
+            // must not disconnect its VPNs only to learn that. The set is
+            // still evaluated on Linux (and table-tested there); only its
+            // effect is macOS-only.
+            #[cfg(not(target_os = "linux"))]
+            if component_blocked(&view) {
+                return Err(Failure::code("component_busy"));
+            }
+            #[cfg(target_os = "linux")]
+            let _blocked = component_blocked(&view);
+            let reply = call(exchange, &remove_helper_line(), COMPONENT_TIMEOUT)?;
+            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let view = SnapshotView::from_value(snapshot)?;
+            helper_text(&view)
+        }
+        Action::HelperStatus { json } => {
+            // A snapshot read, like `status`: allowed in demo mode, whose
+            // snapshot carries the same helper fields.
+            let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
+            let helper = view
+                .helper
+                .filter(|helper| !helper.is_empty())
+                .ok_or_else(Failure::invalid_response)?;
+            let operation = view
+                .component_operation
+                .filter(|operation| !operation.is_empty());
+            if json {
+                let mut document = serde_json::json!({"helper": helper});
+                if let Some(operation) = operation {
+                    document["componentOperation"] = serde_json::Value::String(operation);
+                }
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&document).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            Ok(match operation {
+                Some(operation) => {
+                    format!("{}\t{}\n", escape_field(&helper), escape_field(&operation))
+                }
+                None => format!("{}\n", escape_field(&helper)),
+            })
+        }
+        Action::CertificatesList { module, json } => {
+            // No snapshot and no demo check: the actor intercepts
+            // `ListCertificates` before the demo/broker dispatch on both
+            // OSes, so the demo app answers it too (a fake module surfaces
+            // the app's own `token_unavailable`). The long timeout covers
+            // the app's 30 s token wait; its error codes pass through.
+            let reply = call(exchange, &list_certificates_line(&module), LONG_TIMEOUT)?;
+            let certificates = reply.certificates.ok_or_else(Failure::invalid_response)?;
+            if json {
+                if !certificates.is_array() {
+                    return Err(Failure::invalid_response());
+                }
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&certificates).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let certificates: Vec<CertView> =
+                serde_json::from_value(certificates).map_err(|_| Failure::invalid_response())?;
+            let mut output = String::new();
+            for certificate in &certificates {
+                output.push_str(&format!(
+                    "{}\t{}\t{}\t{}\n",
+                    escape_field(&certificate.id),
+                    field_or_dash(certificate.subject.as_deref()),
+                    field_or_dash(certificate.issuer.as_deref()),
+                    field_or_dash(certificate.not_after.as_deref()),
+                ));
+            }
+            Ok(output)
+        }
+        #[cfg(target_os = "linux")]
+        Action::OvpnInspectRoute {
+            profile,
+            destination,
+            json,
+        } => {
+            // Resolve the selector like the other verbs. In demo mode the
+            // demo app has no route observation to consult (it refuses the
+            // command as `unsupported`), so refuse it here as `demo_mode`
+            // before sending, like the other profile verbs.
+            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
+            if view.demo {
+                return Err(Failure::code("demo_mode"));
+            }
+            let id = select(&view.vpns, &profile)?;
+            let reply = call(
+                exchange,
+                &inspect_ovpn_route_line(&id, &destination),
+                LONG_TIMEOUT,
+            )?;
+            let first = reply.snapshot.ok_or_else(Failure::invalid_response)?;
+            let diagnostic = poll_route_diagnostic(
+                exchange,
+                &id,
+                &destination,
+                first,
+                ROUTE_POLL_TIMEOUT,
+                ROUTE_POLL_INTERVAL,
+            )?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string(&diagnostic).map_err(|_| Failure::invalid_response())?
+                ));
+            }
+            let view: RouteDiagnosticView =
+                serde_json::from_value(diagnostic).map_err(|_| Failure::invalid_response())?;
+            Ok(format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape_field(&view.profile_id),
+                escape_field(&view.destination),
+                escape_field(&view.status),
+                field_or_dash(view.interface.as_deref()),
+                field_or_dash(view.coverage.as_deref()),
+                field_or_dash(view.configuration.as_deref()),
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Action::OvpnInspectRoute { .. } => Err(Failure::code("unsupported")),
         Action::OvpnInspect { file, json } => {
             // Read-only: no snapshot and no demo check. The Linux actor and
             // the macOS host both answer an inspect before the demo/broker
@@ -1249,6 +1568,8 @@ struct ReplyBody {
     #[serde(default)]
     ovpn: Option<serde_json::Value>,
     #[serde(default)]
+    certificates: Option<serde_json::Value>,
+    #[serde(default)]
     quit: Option<QuitReply>,
 }
 
@@ -1260,6 +1581,37 @@ struct SecretsInput {
     password: Zeroizing<String>,
     #[serde(default)]
     psk: Zeroizing<String>,
+}
+
+/// One certificate as a `certificates list` text line reads it. Fields the
+/// module did not report stay absent and print as `-`; `notBefore` is
+/// accepted and ignored by the text form.
+#[derive(Deserialize)]
+struct CertView {
+    id: String,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default, rename = "notAfter")]
+    not_after: Option<String>,
+}
+
+/// The snapshot-carried answer to an `ovpn inspect-route` request. The enum
+/// fields arrive already serialized in snake_case and print as received.
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct RouteDiagnosticView {
+    #[serde(rename = "profileId")]
+    profile_id: String,
+    destination: String,
+    status: String,
+    #[serde(default)]
+    interface: Option<String>,
+    #[serde(default)]
+    coverage: Option<String>,
+    #[serde(default)]
+    configuration: Option<String>,
 }
 
 /// The text form of an `ovpn inspect` reply.
@@ -1319,6 +1671,10 @@ struct SnapshotView {
     #[serde(default)]
     demo: bool,
     #[serde(default)]
+    helper: Option<String>,
+    #[serde(default, rename = "componentOperation")]
+    component_operation: Option<String>,
+    #[serde(default)]
     preferences: Option<crate::preferences::Preferences>,
     #[serde(default)]
     vpns: Vec<VpnEntry>,
@@ -1329,6 +1685,11 @@ struct VpnEntry {
     /// Kept as received so `profile get` prints the app's own object.
     profile: serde_json::Value,
     state: String,
+    /// Whether the app currently has this profile in a cleanup phase, as
+    /// the snapshot's `cleaning` reports it; part of the set that blocks a
+    /// helper removal (the UI's `componentBlocked`).
+    #[serde(default)]
+    cleaning: bool,
     /// Whether the app holds a password / PSK for this profile, as the
     /// snapshot's `hasPassword` / `hasPsk` report. Absent in older or
     /// fixture snapshots, where they read as not stored.
@@ -1420,6 +1781,153 @@ fn send_profile_command(
     let reply = call(exchange, &line(&id), LONG_TIMEOUT)?;
     let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
     state_line(snapshot, &id)
+}
+
+/// One text field, escaped so a tab, newline or other control character
+/// in a reported value cannot break the one-line-per-record text form:
+/// tab, newline and carriage return print as `\t`, `\n` and `\r`, any
+/// other control character as `\u00XX`.
+fn escape_field(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\t' => escaped.push_str("\\t"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            character if character.is_control() => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+/// The helper text line from a snapshot view: `<helper>` plus the
+/// component operation when one is in flight. A snapshot without a
+/// helper cannot answer a helper verb.
+fn helper_text(view: &SnapshotView) -> Result<String, Failure> {
+    let helper = view
+        .helper
+        .as_deref()
+        .filter(|helper| !helper.is_empty())
+        .ok_or_else(Failure::invalid_response)?;
+    match view
+        .component_operation
+        .as_deref()
+        .filter(|operation| !operation.is_empty())
+    {
+        Some(operation) => Ok(format!(
+            "{}\t{}\n",
+            escape_field(helper),
+            escape_field(operation)
+        )),
+        None => Ok(format!("{}\n", escape_field(helper))),
+    }
+}
+
+/// The dismiss identity of one profile as the panel builds it
+/// (`ui/src/App.tsx`): its state, its log length and the last log entry's
+/// timestamp (or none for an empty log).
+fn notice_identity(vpn: &VpnEntry) -> Result<(String, u32, Option<u64>), Failure> {
+    let entries: Vec<LogEntryView> =
+        serde_json::from_value(vpn.log.clone()).map_err(|_| Failure::invalid_response())?;
+    let log_len = u32::try_from(entries.len()).map_err(|_| Failure::invalid_response())?;
+    let last_timestamp = entries.last().map(|entry| entry.timestamp);
+    Ok((vpn.state.clone(), log_len, last_timestamp))
+}
+
+/// The states whose notice can be closed, mirrored from the host's
+/// `dismissed::is_dismissible` contract (the ctl client is portable code
+/// and does not link the host module): a dismiss in any other state
+/// records nothing, so it cannot report success.
+fn is_dismissible_state(state: &str) -> bool {
+    matches!(
+        state,
+        "dropped" | "credentials_rejected" | "gateway_timeout" | "missing_program"
+    )
+}
+
+/// Whether any profile is in the set the UI's `componentBlocked`
+/// (`ui/src/useAppState.ts`) refuses a component change for: an active
+/// state, disconnecting, or a cleanup phase. Removing the helper while
+/// one of these holds would drop tunnels, so on macOS `helper remove`
+/// refuses it client-side with `component_busy` before sending anything;
+/// on Linux the set is evaluated but not enforced (the app answers
+/// `unsupported` to the forwarded request).
+fn component_blocked(view: &SnapshotView) -> bool {
+    view.vpns.iter().any(|vpn| {
+        vpn.cleaning
+            || matches!(
+                vpn.state.as_str(),
+                "connecting"
+                    | "awaiting_approval"
+                    | "verifying"
+                    | "connected"
+                    | "unresponsive"
+                    | "reconnecting"
+                    | "disconnecting"
+            )
+    })
+}
+
+/// An absent optional field prints as `-`; a present one prints escaped.
+fn field_or_dash(value: Option<&str>) -> String {
+    value.map_or_else(|| "-".to_owned(), escape_field)
+}
+
+/// Re-reads the snapshot until its route diagnostic answers this request:
+/// the diagnostic whose `profile_id` and `destination` both match and
+/// whose status is no longer `pending`. `first` is the snapshot the
+/// `inspect_ovpn_route` reply already carried, checked before any poll.
+/// A diagnostic for another profile or destination (the UI asked something
+/// else meanwhile) is not an answer and never stops the poll; when the
+/// bound passes first, the failure is `timeout`.
+#[cfg(target_os = "linux")]
+fn poll_route_diagnostic(
+    exchange: &Exchange<'_>,
+    profile_id: &str,
+    destination: &str,
+    first: serde_json::Value,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<serde_json::Value, Failure> {
+    let deadline = Instant::now() + timeout;
+    let mut snapshot = first;
+    loop {
+        if let Some(diagnostic) = snapshot.get("ovpnRouteDiagnostic")
+            && !diagnostic.is_null()
+        {
+            let view: RouteDiagnosticView = serde_json::from_value(diagnostic.clone())
+                .map_err(|_| Failure::invalid_response())?;
+            if view.profile_id == profile_id
+                && view.destination == destination
+                && view.status != "pending"
+            {
+                return Ok(diagnostic.clone());
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Failure::code("timeout"));
+        }
+        std::thread::sleep(interval.min(remaining));
+        // No read when nothing remains, and no read may run past the
+        // bound: the exchange gets only what is left of it, so a stalled
+        // snapshot read ends at the deadline as `timeout` (exit 1), not
+        // as a transport error after a full fresh read timeout.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Failure::code("timeout"));
+        }
+        snapshot = match snapshot_value(exchange, SHORT_TIMEOUT.min(remaining)) {
+            Ok(snapshot) => snapshot,
+            Err(_) if Instant::now() >= deadline => {
+                return Err(Failure::code("timeout"));
+            }
+            Err(failure) => return Err(failure),
+        };
+    }
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -2733,6 +3241,961 @@ mod tests {
 
     fn ovpn_reply() -> String {
         r#"{"protocol":1,"reply":{"id":"ctl-test","ovpn":{"name":"Fixture","gateway":"vpn.example.test","port":1194}}}"#.to_owned()
+    }
+
+    /// A snapshot envelope carrying a chosen helper state and operation.
+    fn helper_snapshot(helper: Option<&str>, operation: Option<&str>) -> String {
+        let helper_field =
+            helper.map_or(String::new(), |helper| format!(r#""helper":"{helper}","#));
+        let operation_field = operation.map_or(String::new(), |operation| {
+            format!(r#""componentOperation":"{operation}","#)
+        });
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":false,{helper_field}{operation_field}"vpns":[]}}}}}}"#
+        )
+    }
+
+    fn cert_reply(certificates: serde_json::Value) -> String {
+        format!(r#"{{"protocol":1,"reply":{{"id":"ctl-test","certificates":{certificates}}}}}"#)
+    }
+
+    /// A route diagnostic object as the snapshot carries it.
+    #[cfg(target_os = "linux")]
+    fn route_diag(
+        profile_id: &str,
+        destination: &str,
+        status: &str,
+        interface: Option<&str>,
+        coverage: Option<&str>,
+        configuration: Option<&str>,
+    ) -> serde_json::Value {
+        let mut diagnostic = serde_json::json!({
+            "profileId": profile_id,
+            "destination": destination,
+            "status": status,
+        });
+        if let Some(interface) = interface {
+            diagnostic["interface"] = serde_json::json!(interface);
+        }
+        if let Some(coverage) = coverage {
+            diagnostic["coverage"] = serde_json::json!(coverage);
+        }
+        if let Some(configuration) = configuration {
+            diagnostic["configuration"] = serde_json::json!(configuration);
+        }
+        diagnostic
+    }
+
+    /// A snapshot envelope whose route diagnostic slot holds `diagnostic`
+    /// (or no slot at all when it is `None`).
+    #[cfg(target_os = "linux")]
+    fn route_snapshot(diagnostic: Option<serde_json::Value>) -> String {
+        let slot = diagnostic.map_or(String::new(), |diagnostic| {
+            format!(r#","ovpnRouteDiagnostic":{diagnostic}"#)
+        });
+        let vpns = format!("{},{}", vpn(PROFILE_ALPHA, "off"), vpn(PROFILE_BETA, "off"));
+        format!(
+            r#"{{"protocol":1,"reply":{{"id":"ctl-test","snapshot":{{"version":"test","demo":false,"helper":"idle","vpns":[{vpns}]{slot}}}}}}}"#
+        )
+    }
+
+    /// The snapshot value inside a `route_snapshot` envelope, for seeding
+    /// the poll's first check.
+    #[cfg(target_os = "linux")]
+    fn route_snapshot_value(diagnostic: Option<serde_json::Value>) -> serde_json::Value {
+        let envelope: serde_json::Value =
+            serde_json::from_str(&route_snapshot(diagnostic)).unwrap();
+        envelope["reply"]["snapshot"].clone()
+    }
+
+    #[test]
+    fn invocation_parses_the_slice_c_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let Action::HelperStatus { json } = parse(&["helper", "status"]).unwrap().action else {
+            panic!("expected helper status");
+        };
+        assert!(!json);
+        let Action::HelperStatus { json } = parse(&["helper", "status", "--json"]).unwrap().action
+        else {
+            panic!("expected helper status json");
+        };
+        assert!(json);
+        let Action::CertificatesList { module, json } =
+            parse(&["certificates", "list", "--module", "/fixture/module.so"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected certificates list");
+        };
+        assert_eq!(module, "/fixture/module.so");
+        assert!(!json);
+        let Action::CertificatesList { module, json } = parse(&[
+            "certificates",
+            "list",
+            "--json",
+            "--module",
+            "/fixture/module.so",
+        ])
+        .unwrap()
+        .action
+        else {
+            panic!("expected certificates list json");
+        };
+        assert_eq!(module, "/fixture/module.so");
+        assert!(json);
+        let Action::OvpnInspectRoute {
+            profile,
+            destination,
+            json,
+        } = parse(&["ovpn", "inspect-route", "Beta", "192.0.2.1"])
+            .unwrap()
+            .action
+        else {
+            panic!("expected ovpn inspect-route");
+        };
+        assert_eq!(profile, "Beta");
+        assert_eq!(destination, "192.0.2.1");
+        assert!(!json);
+        let Action::OvpnInspectRoute { json, .. } =
+            parse(&["ovpn", "inspect-route", "Beta", "192.0.2.1", "--json"])
+                .unwrap()
+                .action
+        else {
+            panic!("expected ovpn inspect-route json");
+        };
+        assert!(json);
+        for args in [
+            &["helper"][..],
+            &["helper", "bogus"][..],
+            &["helper", "status", "extra"][..],
+            &["helper", "status", "--json", "--json"][..],
+            &["certificates"][..],
+            &["certificates", "bogus"][..],
+            &["certificates", "list"][..],
+            &["certificates", "list", "--json"][..],
+            &["certificates", "list", "--module"][..],
+            &["certificates", "list", "--module", ""][..],
+            &["certificates", "list", "--module", "fixture/module.so"][..],
+            &["certificates", "list", "--module", "./module.so"][..],
+            &[
+                "certificates",
+                "list",
+                "--module",
+                "/fixture/a.so",
+                "--module",
+                "/fixture/b.so",
+            ][..],
+            &[
+                "certificates",
+                "list",
+                "--module",
+                "/fixture/a.so",
+                "--json",
+                "--json",
+            ][..],
+            &["certificates", "list", "--module", "/fixture/a.so", "extra"][..],
+            &["certificates", "list", "/fixture/a.so"][..],
+            &["ovpn", "inspect-route"][..],
+            &["ovpn", "inspect-route", "Beta"][..],
+            &["ovpn", "inspect-route", "Beta", "300.1.1.1"][..],
+            &["ovpn", "inspect-route", "Beta", "::1"][..],
+            &["ovpn", "inspect-route", "Beta", ""][..],
+            &["ovpn", "inspect-route", "Beta", "192.0.2"][..],
+            &["ovpn", "inspect-route", "Beta", "example.com"][..],
+            &["ovpn", "inspect-route", "Beta", "192.0.2.1", "extra"][..],
+            &["ovpn", "inspect-route", "Beta", "192.0.2.1", "--bogus"][..],
+            &[
+                "ovpn",
+                "inspect-route",
+                "Beta",
+                "192.0.2.1",
+                "--json",
+                "--json",
+            ][..],
+            &["ovpn", "inspect-route", "192.0.2.1"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn helper_status_prints_the_helper_and_operation_as_text_and_json() {
+        let script = Scripted::new(vec![Ok(helper_snapshot(Some("installed"), None))]);
+        let output = script.run(Action::HelperStatus { json: false }).unwrap();
+        assert_eq!(output, "installed\n");
+        assert_eq!(
+            request_command(&script.lines()[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+        let script = Scripted::new(vec![Ok(helper_snapshot(
+            Some("updating"),
+            Some("installing"),
+        ))]);
+        let output = script.run(Action::HelperStatus { json: false }).unwrap();
+        assert_eq!(output, "updating\tinstalling\n");
+        let script = Scripted::new(vec![Ok(helper_snapshot(Some("installed"), None))]);
+        let output = script.run(Action::HelperStatus { json: true }).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed, serde_json::json!({"helper": "installed"}));
+        let script = Scripted::new(vec![Ok(helper_snapshot(
+            Some("updating"),
+            Some("installing"),
+        ))]);
+        let output = script.run(Action::HelperStatus { json: true }).unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(
+            printed,
+            serde_json::json!({"helper": "updating", "componentOperation": "installing"})
+        );
+        // A snapshot without a helper cannot answer the verb.
+        let script = Scripted::new(vec![Ok(helper_snapshot(None, None))]);
+        let failure = script
+            .run(Action::HelperStatus { json: false })
+            .unwrap_err();
+        assert_eq!(failure.message(), "invalid_response");
+    }
+
+    #[test]
+    fn certificates_list_prints_text_and_json_and_passes_app_errors_through() {
+        let certificates = serde_json::json!([
+            {"id": "01ab", "subject": "CN=Bad\u{1b}Subject\tSubject\nLine\rX", "issuer": "Fixture Issuer", "notBefore": "2020-01-01T00:00:00Z", "notAfter": "2030-01-01T00:00:00Z"},
+            {"id": "02cd"},
+        ]);
+        let script = Scripted::new(vec![Ok(cert_reply(certificates.clone()))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        // Tabs and newlines in a subject print escaped, so the text stays
+        // one line per certificate; absent fields print as `-`.
+        assert_eq!(
+            output,
+            "01ab\tCN=Bad\\u001bSubject\\tSubject\\nLine\\rX\tFixture Issuer\t2030-01-01T00:00:00Z\n02cd\t-\t-\t-\n"
+        );
+        assert_eq!(output.lines().count(), 2);
+        let lines = script.lines();
+        assert_eq!(
+            lines.len(),
+            1,
+            "no snapshot/demo check precedes the listing"
+        );
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "list_certificates", "module": "/fixture/module.so"})
+        );
+        let script = Scripted::new(vec![Ok(cert_reply(certificates.clone()))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed, certificates);
+        // A token with no certificates prints nothing as text, `[]` as JSON.
+        let script = Scripted::new(vec![Ok(cert_reply(serde_json::json!([])))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        assert_eq!(output, "");
+        let script = Scripted::new(vec![Ok(cert_reply(serde_json::json!([])))]);
+        let output = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        assert_eq!(output, "[]\n");
+        // The app's own refusal code passes through verbatim.
+        let refusal = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"token_unavailable"}}"#;
+        let script = Scripted::new(vec![Ok(refusal.to_owned())]);
+        let failure = script
+            .run(Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "token_unavailable");
+    }
+
+    #[test]
+    fn certificates_list_holds_the_long_exchange_timeout() {
+        use std::sync::Arc;
+        let timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_timeouts = Arc::clone(&timeouts);
+        let mut replies = vec![Ok(cert_reply(serde_json::json!([])))].into_iter();
+        let replies = Mutex::new(&mut replies);
+        let inputs = Inputs::real();
+        let output = execute_with(
+            Action::CertificatesList {
+                module: "/fixture/module.so".to_owned(),
+                json: false,
+            },
+            &|_line: &str, timeout: Duration| {
+                seen_timeouts.lock().unwrap().push(timeout);
+                replies.lock().unwrap().next().unwrap()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(output, "");
+        // The listing may wait on a token prompt (the app waits 30 s), so
+        // the exchange must carry the long timeout, not the short one.
+        assert_eq!(timeouts.lock().unwrap().as_slice(), [LONG_TIMEOUT]);
+        assert_eq!(LONG_TIMEOUT, Duration::from_secs(135));
+    }
+
+    #[test]
+    fn certificates_list_module_with_control_characters_cannot_break_the_request_line() {
+        let module = "/fixture/mo\ndule\t.so";
+        let script = Scripted::new(vec![Ok(cert_reply(serde_json::json!([])))]);
+        script
+            .run(Action::CertificatesList {
+                module: module.to_owned(),
+                json: false,
+            })
+            .unwrap();
+        let lines = script.lines();
+        assert!(!lines[0].contains(['\n', '\r']), "{}", lines[0]);
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "list_certificates", "module": module})
+        );
+        // An oversize module is refused by the frame check before any exchange.
+        let huge = format!("/fixture/{}", "x".repeat(MAX_FRAME));
+        let script = Scripted::new(vec![]);
+        let failure = script
+            .run(Action::CertificatesList {
+                module: huge,
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "too_large");
+        assert!(script.lines().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_polls_past_pending_and_foreign_diagnostics_until_ready() {
+        let pending = route_diag("fixture-b", "192.0.2.1", "pending", None, None, None);
+        let foreign = route_diag(
+            "fixture-b",
+            "198.51.100.9",
+            "ready",
+            Some("vpnt9"),
+            Some("covered"),
+            Some("applied"),
+        );
+        // Same destination, another profile: still not this request's
+        // answer, however ready it looks.
+        let foreign_same_destination = route_diag(
+            "fixture-a",
+            "192.0.2.1",
+            "ready",
+            Some("vpnt9"),
+            Some("covered"),
+            Some("applied"),
+        );
+        let ready = route_diag(
+            "fixture-b",
+            "192.0.2.1",
+            "ready",
+            Some("vpnt3"),
+            Some("covered"),
+            Some("applied"),
+        );
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(route_snapshot(Some(pending.clone()))),
+            Ok(route_snapshot(Some(foreign))),
+            Ok(route_snapshot(Some(foreign_same_destination))),
+            Ok(route_snapshot(Some(pending))),
+            Ok(route_snapshot(Some(ready.clone()))),
+        ]);
+        // The verb's own bound and interval are the constants the polish
+        // loop runs on; a changed constant fails here, through the verb.
+        assert_eq!(ROUTE_POLL_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(ROUTE_POLL_INTERVAL, Duration::from_millis(250));
+        let output = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Beta".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        assert_eq!(
+            output,
+            "fixture-b\t192.0.2.1\tready\tvpnt3\tcovered\tapplied\n"
+        );
+        let lines = script.lines();
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(
+            request_command(&lines[0]),
+            serde_json::json!({"type": "get_snapshot"})
+        );
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "inspect_ovpn_route", "id": "fixture-b", "destination": "192.0.2.1"})
+        );
+        for line in &lines[2..] {
+            assert_eq!(
+                request_command(line),
+                serde_json::json!({"type": "get_snapshot"})
+            );
+        }
+        // The JSON form prints the diagnostic object itself.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(route_snapshot(Some(ready.clone()))),
+        ]);
+        let output = script
+            .run(Action::OvpnInspectRoute {
+                profile: "fixture-b".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: true,
+            })
+            .unwrap();
+        let printed: serde_json::Value = serde_json::from_str(output.trim_end()).unwrap();
+        assert_eq!(printed, ready);
+        assert_eq!(
+            script.lines().len(),
+            2,
+            "a ready first answer needs no poll"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_unavailable_is_a_normal_answer() {
+        let unavailable = route_diag("fixture-b", "192.0.2.1", "unavailable", None, None, None);
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(route_snapshot(Some(unavailable))),
+        ]);
+        let output = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Beta".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-b\t192.0.2.1\tunavailable\t-\t-\t-\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_polling_times_out_on_pending_or_foreign_diagnostics() {
+        let pending = route_diag("fixture-b", "192.0.2.1", "pending", None, None, None);
+        // Another profile, this very destination: foreign twice over the
+        // identity the poll matches on, so the bound is what ends it.
+        let foreign = route_diag(
+            "fixture-a",
+            "192.0.2.1",
+            "ready",
+            Some("vpnt9"),
+            Some("covered"),
+            Some("applied"),
+        );
+        let mut replies = Vec::new();
+        for index in 0..64 {
+            let diagnostic = if index % 2 == 0 {
+                pending.clone()
+            } else {
+                foreign.clone()
+            };
+            replies.push(Ok(route_snapshot(Some(diagnostic))));
+        }
+        let lines = Mutex::new(Vec::new());
+        let replies = Mutex::new(replies.into_iter());
+        let exchange = |line: &str, _timeout: Duration| {
+            lines.lock().unwrap().push(line.to_owned());
+            replies
+                .lock()
+                .unwrap()
+                .next()
+                .expect("the poll must stop at its bound")
+        };
+        let failure = poll_route_diagnostic(
+            &exchange,
+            "fixture-b",
+            "192.0.2.1",
+            route_snapshot_value(Some(pending)),
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "timeout");
+        assert_eq!(exit_code(&failure), 1);
+        assert!(!lines.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_stalled_poll_read_ends_at_the_bound_as_timeout() {
+        let pending = route_diag("fixture-b", "192.0.2.1", "pending", None, None, None);
+        // A stalled peer: every read consumes exactly the timeout it was
+        // handed and then fails timed out, like the real client exchange
+        // against a socket nobody answers.
+        let exchange = |_line: &str, timeout: Duration| {
+            std::thread::sleep(timeout);
+            Err(client::ClientError::Io(io::Error::from(
+                io::ErrorKind::TimedOut,
+            )))
+        };
+        let started = Instant::now();
+        let failure = poll_route_diagnostic(
+            &exchange,
+            "fixture-b",
+            "192.0.2.1",
+            route_snapshot_value(Some(pending)),
+            Duration::from_millis(300),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(failure.message(), "timeout");
+        assert_eq!(exit_code(&failure), 1);
+        // The bound, not a fresh 15 s read timeout: the scaled bound is
+        // 300 ms, so anything near it proves the read was capped by the
+        // remaining time and converted at the deadline.
+        assert!(
+            elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ovpn_inspect_route_refuses_demo_mode_before_sending_the_command() {
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Alpha".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    /// One vpn entry carrying a raw log array, for dismiss identities.
+    fn vpn_with_log(profile: &str, state: &str, log: &str) -> String {
+        format!(r#"{{"profile":{profile},"state":"{state}","log":{log}}}"#)
+    }
+
+    fn dropped_snapshot(log: &str) -> String {
+        snapshot(&vpn_with_log(PROFILE_ALPHA, "dropped", log), false)
+    }
+
+    #[test]
+    fn invocation_parses_the_slice_d_verbs_and_rejects_their_usage_errors() {
+        let parse = |args: &[&str]| {
+            Invocation::parse(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        let Action::Dismiss { profile } = parse(&["dismiss", "Alpha"]).unwrap().action else {
+            panic!("expected dismiss");
+        };
+        assert_eq!(profile, "Alpha");
+        assert!(matches!(
+            parse(&["helper", "install"]).unwrap().action,
+            Action::HelperInstall
+        ));
+        assert!(matches!(
+            parse(&["helper", "remove", "--yes"]).unwrap().action,
+            Action::HelperRemove
+        ));
+        for args in [
+            &["dismiss"][..],
+            &["dismiss", "Alpha", "extra"][..],
+            &["dismiss", ""][..],
+            &["helper", "install", "extra"][..],
+            &["helper", "install", "--yes"][..],
+            &["helper", "remove"][..],
+            &["helper", "remove", "--bogus"][..],
+            &["helper", "remove", "--yes", "extra"][..],
+            &["helper", "remove", "--yes", "--yes"][..],
+            &["helper", "bogus"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn dismiss_sends_the_snapshot_identity_and_prints_the_reply_state() {
+        let log = r#"[{"timestamp":7,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![Ok(dropped_snapshot(log)), Ok(dropped_snapshot(log))]);
+        let output = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tdropped\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 1, "last_timestamp": 7})
+        );
+        // A two-entry log sends the LAST entry's timestamp, never the
+        // first: the identity is the newest log entry's.
+        let two = r#"[{"timestamp":7,"state":"dropped"},{"timestamp":9,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![Ok(dropped_snapshot(two)), Ok(dropped_snapshot(two))]);
+        let output = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tdropped\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 2, "last_timestamp": 9})
+        );
+        // Every dismissible state dismisses successfully.
+        for state in [
+            "dropped",
+            "credentials_rejected",
+            "gateway_timeout",
+            "missing_program",
+        ] {
+            let snap = snapshot(&vpn_with_log(PROFILE_ALPHA, state, log), false);
+            let script = Scripted::new(vec![Ok(snap.clone()), Ok(snap)]);
+            let output = script
+                .run(Action::Dismiss {
+                    profile: "Alpha".to_owned(),
+                })
+                .unwrap();
+            assert_eq!(output, format!("fixture-a\t{state}\n"), "{state}");
+            let sent = request_command(&script.lines()[1]);
+            assert_eq!(sent["state"], state, "{state}");
+            assert_eq!(sent["last_timestamp"], 7, "{state}");
+        }
+        // An empty log dismisses with a null last timestamp.
+        let script = Scripted::new(vec![Ok(dropped_snapshot("[]")), Ok(dropped_snapshot("[]"))]);
+        let output = script
+            .run(Action::Dismiss {
+                profile: "fixture-a".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(output, "fixture-a\tdropped\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "dismiss", "id": "fixture-a", "state": "dropped", "log_len": 0, "last_timestamp": null})
+        );
+    }
+
+    #[test]
+    fn dismiss_reports_notice_changed_when_the_identity_moved_or_is_not_dismissible() {
+        let before = r#"[{"timestamp":7,"state":"dropped"}]"#;
+        let after = r#"[{"timestamp":7,"state":"dropped"},{"timestamp":8,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![
+            Ok(dropped_snapshot(before)),
+            Ok(dropped_snapshot(after)),
+        ]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed");
+        assert_eq!(exit_code(&failure), 1);
+        // Only the timestamp moved, same length: still a changed notice
+        // (a full log is capped, so timestamp and state are all that can
+        // move once it saturates).
+        let ts_only = r#"[{"timestamp":8,"state":"dropped"}]"#;
+        let script = Scripted::new(vec![
+            Ok(dropped_snapshot(before)),
+            Ok(dropped_snapshot(ts_only)),
+        ]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed", "timestamp only");
+        // Only the state moved, same length and timestamp.
+        let state_only = snapshot(
+            &vpn_with_log(PROFILE_ALPHA, "credentials_rejected", before),
+            false,
+        );
+        let script = Scripted::new(vec![Ok(dropped_snapshot(before)), Ok(state_only)]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed", "state only");
+        // A saturated 60-entry log whose last timestamp alone moved.
+        let entries = |last: u64| {
+            let mut all: Vec<String> = (1..60)
+                .map(|i| format!("{{\"timestamp\":{i},\"state\":\"dropped\"}}"))
+                .collect();
+            all.push(format!("{{\"timestamp\":{last},\"state\":\"dropped\"}}"));
+            format!("[{}]", all.join(","))
+        };
+        let script = Scripted::new(vec![
+            Ok(dropped_snapshot(&entries(60))),
+            Ok(dropped_snapshot(&entries(999))),
+        ]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            failure.message(),
+            "notice_changed",
+            "60-entry last timestamp"
+        );
+        // A matching identity in a state that cannot be dismissed still
+        // records nothing, so it is not a success either.
+        let connected = snapshot(&vpn_with_log(PROFILE_ALPHA, "connected", before), false);
+        let script = Scripted::new(vec![Ok(connected.clone()), Ok(connected)]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "notice_changed");
+        // Demo refuses before any dismiss is sent.
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Alpha".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+        // An unknown selector is the usual not_found, with no command sent.
+        let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+        let failure = script
+            .run(Action::Dismiss {
+                profile: "Missing".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "not_found");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[test]
+    fn helper_install_prints_the_reply_helper_and_passes_codes_through_once() {
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("installed"), None)),
+        ]);
+        let output = script.run(Action::HelperInstall).unwrap();
+        assert_eq!(output, "installed\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "install_helper"})
+        );
+        // An operation still shown in the reply snapshot prints with it.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("updating"), Some("settling"))),
+        ]);
+        assert_eq!(
+            script.run(Action::HelperInstall).unwrap(),
+            "updating\tsettling\n"
+        );
+        // The app's refusal passes through verbatim and is never retried:
+        // exactly the snapshot and the one command cross the exchange.
+        let refusal = r#"{"protocol":1,"reply":{"id":"ctl-test","error":"unsupported"}}"#;
+        let script = Scripted::new(vec![Ok(fixture_snapshot()), Ok(refusal.to_owned())]);
+        let failure = script.run(Action::HelperInstall).unwrap_err();
+        assert_eq!(failure.message(), "unsupported");
+        assert_eq!(script.lines().len(), 2);
+        // Demo refuses before the command.
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script.run(Action::HelperInstall).unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn helper_remove_refuses_connected_and_cleaning_profiles_before_sending() {
+        // Control: every profile off, the removal goes out and prints the
+        // reply helper.
+        let all_off = snapshot(
+            &format!("{},{}", vpn(PROFILE_ALPHA, "off"), vpn(PROFILE_BETA, "off")),
+            false,
+        );
+        let script = Scripted::new(vec![
+            Ok(all_off.clone()),
+            Ok(helper_snapshot(Some("missing"), None)),
+        ]);
+        assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
+        assert_eq!(
+            request_command(&script.lines()[1]),
+            serde_json::json!({"type": "remove_helper"})
+        );
+        // Beta is connected in the shared fixture: refused, nothing sent.
+        let script = Scripted::new(vec![Ok(fixture_snapshot())]);
+        let failure = script.run(Action::HelperRemove).unwrap_err();
+        assert_eq!(failure.message(), "component_busy");
+        assert_eq!(exit_code(&failure), 1);
+        assert_eq!(script.lines().len(), 1);
+        // A cleaning profile blocks even when its state reads off.
+        let cleaning = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","cleaning":true}}"#);
+        let script = Scripted::new(vec![Ok(snapshot(&cleaning, false))]);
+        let failure = script.run(Action::HelperRemove).unwrap_err();
+        assert_eq!(failure.message(), "component_busy");
+        assert_eq!(script.lines().len(), 1);
+        // Demo refuses first, even though the demo profile is connected.
+        let script = Scripted::new(vec![Ok(demo_snapshot())]);
+        let failure = script.run(Action::HelperRemove).unwrap_err();
+        assert_eq!(failure.message(), "demo_mode");
+        assert_eq!(script.lines().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_remove_on_linux_skips_the_connected_refusal_and_sends() {
+        // Beta is connected in the shared fixture: on Linux the remove
+        // goes straight to the app (which answers `unsupported` there)
+        // instead of refusing client-side with `component_busy`.
+        let script = Scripted::new(vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("missing"), None)),
+        ]);
+        assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
+        let lines = script.lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            request_command(&lines[1]),
+            serde_json::json!({"type": "remove_helper"})
+        );
+        // A cleaning profile is likewise not a Linux pre-flight refusal.
+        let cleaning = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","cleaning":true}}"#);
+        let script = Scripted::new(vec![
+            Ok(snapshot(&cleaning, false)),
+            Ok(helper_snapshot(Some("missing"), None)),
+        ]);
+        assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
+        assert_eq!(script.lines().len(), 2);
+    }
+
+    #[test]
+    fn component_blocked_covers_every_connection_state_and_cleaning() {
+        let blocked_for = |state: &str, cleaning: bool| {
+            let view = SnapshotView::from_value(serde_json::json!({
+                "vpns": [{"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": state, "cleaning": cleaning}]
+            }))
+            .unwrap();
+            component_blocked(&view)
+        };
+        for state in [
+            "connecting",
+            "awaiting_approval",
+            "verifying",
+            "connected",
+            "unresponsive",
+            "reconnecting",
+            "disconnecting",
+        ] {
+            assert!(blocked_for(state, false), "{state} must block");
+        }
+        for state in [
+            "off",
+            "dropped",
+            "credentials_rejected",
+            "gateway_timeout",
+            "missing_secret",
+            "missing_program",
+            "offline",
+            "helper_missing",
+            "cleanup_unconfirmed",
+        ] {
+            assert!(!blocked_for(state, false), "{state} must not block");
+        }
+        assert!(blocked_for("off", true), "cleaning must block");
+        assert!(!blocked_for("off", false), "off and not cleaning");
+    }
+
+    #[test]
+    fn helper_remove_holds_one_component_exchange() {
+        use std::sync::Arc;
+        let timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_timeouts = Arc::clone(&timeouts);
+        let all_off = snapshot(
+            &format!("{},{}", vpn(PROFILE_ALPHA, "off"), vpn(PROFILE_BETA, "off")),
+            false,
+        );
+        let mut replies = vec![Ok(all_off), Ok(helper_snapshot(Some("missing"), None))].into_iter();
+        let replies = Mutex::new(&mut replies);
+        let inputs = Inputs::real();
+        let output = execute_with(
+            Action::HelperRemove,
+            &|line: &str, timeout: Duration| {
+                let _ = line;
+                seen_timeouts.lock().unwrap().push(timeout);
+                replies.lock().unwrap().next().unwrap()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(output, "missing\n");
+        assert_eq!(
+            timeouts.lock().unwrap().as_slice(),
+            [LONG_TIMEOUT, COMPONENT_TIMEOUT]
+        );
+        assert_eq!(COMPONENT_TIMEOUT, Duration::from_secs(610));
+    }
+
+    #[test]
+    fn helper_install_holds_one_component_exchange() {
+        use std::sync::Arc;
+        let lines = Mutex::new(Vec::new());
+        let timeouts: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_timeouts = Arc::clone(&timeouts);
+        let mut replies = vec![
+            Ok(fixture_snapshot()),
+            Ok(helper_snapshot(Some("installed"), None)),
+        ]
+        .into_iter();
+        let replies = Mutex::new(&mut replies);
+        let inputs = Inputs::real();
+        let output = execute_with(
+            Action::HelperInstall,
+            &|line: &str, timeout: Duration| {
+                lines.lock().unwrap().push(line.to_owned());
+                seen_timeouts.lock().unwrap().push(timeout);
+                replies.lock().unwrap().next().unwrap()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(output, "installed\n");
+        assert_eq!(
+            timeouts.lock().unwrap().as_slice(),
+            [LONG_TIMEOUT, COMPONENT_TIMEOUT]
+        );
+        assert_eq!(COMPONENT_TIMEOUT, Duration::from_secs(610));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn ovpn_inspect_route_is_unsupported_before_any_socket_contact_off_linux() {
+        let script = Scripted::new(vec![]);
+        let failure = script
+            .run(Action::OvpnInspectRoute {
+                profile: "Alpha".to_owned(),
+                destination: "192.0.2.1".to_owned(),
+                json: false,
+            })
+            .unwrap_err();
+        assert_eq!(failure.message(), "unsupported");
+        assert!(script.lines().is_empty());
     }
 
     #[test]
