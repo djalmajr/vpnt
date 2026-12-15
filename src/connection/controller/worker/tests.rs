@@ -64,6 +64,42 @@ impl Attempt for Scripted {
     }
 }
 
+/// Attempt whose `ready` reports entry, then blocks until the test
+/// releases it. The test releases only after the connection deadline has
+/// passed, so `ready` returning true after expiry is an event the test
+/// orders, not a race between sleeps on the attempt and worker threads.
+struct GatedReady {
+    counters: Arc<Mutex<Counters>>,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+impl Attempt for GatedReady {
+    fn start(&mut self, _: &AtomicBool, expires: Instant) -> Result<(), Failure> {
+        self.counters.lock().unwrap().start_expires = Some(expires);
+        Ok(())
+    }
+    fn ready(&mut self) -> Result<bool, Failure> {
+        self.counters.lock().unwrap().ready += 1;
+        let _ = self.entered.send(());
+        let _ = self.release.recv();
+        Ok(true)
+    }
+    fn healthy(&mut self) -> Result<(), Failure> {
+        self.counters.lock().unwrap().healthy += 1;
+        Err(Failure::at(Step::Health))
+    }
+    fn probe(&mut self, _: &AtomicBool, _: Duration) -> Result<bool, Failure> {
+        self.counters.lock().unwrap().probe += 1;
+        Ok(true)
+    }
+    fn cleanup(&mut self) -> bool {
+        let mut counters = self.counters.lock().unwrap();
+        counters.cleanup += 1;
+        counters.cleanup_times.push(Instant::now());
+        true
+    }
+}
+
 fn signals(canceled: Arc<AtomicBool>) -> Signals {
     Signals {
         canceled,
@@ -368,12 +404,26 @@ fn connected_health_is_immediate_then_counted_by_health_cadence_not_poll() {
     let health = Duration::from_millis(400);
     let run = HealthRun::start(Duration::from_millis(5), health, 0);
     let last = run.initial_probe();
-    // Exactly two health calls (initial + post-probe), despite at least forty
-    // poll periods in this observation window. Then periodic health must resume.
-    run.quiet_for(health / 2);
+    // Exactly two health calls (initial + post-probe), despite many poll
+    // periods in each observation window. Then periodic health must resume
+    // on the health cadence, not the poll cadence. Assert on the instants
+    // the worker stamps into the events, never on silence measured by this
+    // thread's clock: a suspended test thread would otherwise find the
+    // periodic event already queued when its quiet window starts. Any
+    // extra health call between two periodic ones would arrive as an event
+    // stamped less than one health period after its predecessor.
     let next = run.healthy();
-    assert!(next.duration_since(last) >= health);
-    run.quiet_for(health / 2);
+    assert!(
+        next.duration_since(last) >= health,
+        "periodic health came {:?} after the revalidation, before one health period ({health:?})",
+        next.duration_since(last)
+    );
+    let after = run.healthy();
+    assert!(
+        after.duration_since(next) >= health,
+        "next periodic health came {:?} after the previous one, before one health period ({health:?})",
+        after.duration_since(next)
+    );
 }
 
 #[test]
@@ -743,21 +793,37 @@ fn slow_start_times_out_before_ready_and_cleans_up() {
 fn slow_ready_true_after_expiry_times_out_without_healthy_or_probe() {
     let counters = Arc::new(Mutex::new(Counters::default()));
     let canceled = Arc::new(AtomicBool::new(false));
-    let attempt = Scripted {
-        canceled: canceled.clone(),
+    let (entered, entered_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let attempt = GatedReady {
         counters: counters.clone(),
-        start_delay: Duration::from_millis(100),
-        ready_delay: Duration::from_millis(250),
-        ready: true,
-        cancel_on_start: false,
-        fail_healthy: true,
+        entered,
+        release: release_rx,
     };
-    let finished = run(
-        attempt,
-        signals(canceled),
-        timing(Duration::from_millis(300)),
-        clock(1),
-    );
+    let worker = thread::spawn(move || {
+        run(
+            attempt,
+            signals(canceled),
+            timing(Duration::from_millis(300)),
+            clock(1),
+        )
+    });
+    // Wait for the ready entry event, however long the worker thread was
+    // suspended before reaching it; then release only once the deadline
+    // recorded by `start` has passed. Sleeping past the deadline is safe
+    // in this direction: a delayed test thread only makes `ready` return
+    // later past expiry, never before it. Guard only against a hung worker.
+    entered_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("ready was never entered");
+    let expires = counters
+        .lock()
+        .unwrap()
+        .start_expires
+        .expect("start never recorded its deadline");
+    sleep_until(expires + Duration::from_millis(350));
+    release.send(()).unwrap();
+    let finished = worker.join().unwrap();
     assert_eq!(finished.state, ConnectionState::GatewayTimeout);
     assert_eq!(finished.error, Some(ErrorCode::BackendFailure));
     let counters = counters.lock().unwrap();
