@@ -338,16 +338,24 @@ impl RunOptions {
 }
 
 /// macOS sink destination: `logs/helper.log` under the validated STATE,
-/// rotated once per process. A refused directory or file (symlink, foreign
-/// owner, open mode) falls back to stderr — the pre-log behavior — and one
-/// fixed-format syslog warning carries only the error kind: no path, no
-/// line text. The helper keeps serving either way.
+/// rotated once per prepared sink. A refused directory or file (symlink,
+/// foreign owner, open mode) falls back to stderr — the pre-log behavior —
+/// and one fixed-format syslog warning carries only the error kind: no
+/// path, no line text. The helper keeps serving either way.
+///
+/// A second engine start on an already prepared sink (Active or Disabled)
+/// is a no-op: rotating or reopening here would rename the file the live
+/// drain thread owns and discard the new writer, sending later lines to
+/// `helper.previous.log`.
 #[cfg(target_os = "macos")]
 fn prepare_engine_sink(
     sink: &crate::diagnostic_sink::StderrSink,
     state: &std::path::Path,
     owner: u32,
 ) {
+    if sink.is_prepared() {
+        return;
+    }
     match crate::connection::ssl_output::open_helper_sink_writer(state, owner) {
         Ok(writer) => sink.prepare(move || writer),
         Err(error) => {

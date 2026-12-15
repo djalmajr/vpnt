@@ -2294,6 +2294,37 @@ fn helper_log_rotates_on_the_second_engine_start() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn helper_log_second_start_on_the_same_sink_does_not_rotate() {
+    let fixture = HelperLogFixture::new();
+    let sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&sink, &fixture);
+    record_engine_line(&sink, "first engine run");
+    let text = poll_log_contains(&fixture.log(), "first engine run");
+    assert!(text.contains("first engine run"), "{text}");
+    // A second engine start on the same (already prepared) sink must not
+    // rotate: the live drain still owns helper.log.
+    run_engine_with_helper_log(&sink, &fixture);
+    assert!(
+        !fixture.previous().exists(),
+        "second start on the same sink must not create helper.previous.log"
+    );
+    let text = std::fs::read_to_string(fixture.log()).unwrap();
+    assert!(
+        text.contains("first engine run"),
+        "first run content must stay in helper.log: {text}"
+    );
+    record_engine_line(&sink, "second engine run");
+    let text = poll_log_contains(&fixture.log(), "second engine run");
+    assert!(text.contains("first engine run"), "{text}");
+    assert!(text.contains("second engine run"), "{text}");
+    assert!(
+        !fixture.previous().exists(),
+        "later lines must still land in helper.log, not the rotated file"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn helper_log_symlink_falls_back_to_stderr_and_leaves_the_target() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let fixture = HelperLogFixture::new();
