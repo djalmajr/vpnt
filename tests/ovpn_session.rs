@@ -176,6 +176,7 @@ fn session_uses_the_shared_base_for_its_private_directory() {
             signatures: Signatures::Any,
             extra: Vec::new(),
             env: Vec::new(),
+            log: None,
         }
     };
     let base = TestBase::new();
@@ -252,6 +253,7 @@ fn fixture_profile_passes_inspection_and_reaches_spawn() {
             signatures: Signatures::Any,
             extra: fixture.client_extra(ports, ""),
             env: Vec::new(),
+            log: None,
         };
         let error =
             Session::start_with(launch, fixture.signer(), &session_base(), restart_policy())
@@ -294,6 +296,7 @@ fn connect_and_stop(fixture: &Fixture, signatures: Signatures, profile: &str) ->
         signatures,
         extra: fixture.client_extra(ports, profile),
         env: Vec::new(),
+        log: None,
     };
     let session = Session::start_with(launch, signer, &session_base(), restart_policy()).unwrap();
     wait_for_connected(&session, Duration::from_secs(30));
@@ -404,6 +407,7 @@ fn receives_pushed_network() {
         signatures: Signatures::Any,
         extra: fixture.client_extra(ports, &profile),
         env: Vec::new(),
+        log: None,
     };
     let session =
         Session::start_with(launch, fixture.signer(), &session_base(), restart_policy()).unwrap();
@@ -490,6 +494,7 @@ fn check_soft_restart(name: &str, profile: &str, next_address: Ipv4Addr) {
             args
         },
         env: Vec::new(),
+        log: None,
     };
     let signer = fixture.signer();
     let paddings = Arc::clone(&signer.paddings);
@@ -564,6 +569,7 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
             signatures: Signatures::Any,
             extra: Vec::new(),
             env: Vec::new(),
+            log: None,
         };
         let _session = Session::start(launch, signer).unwrap();
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
@@ -645,6 +651,7 @@ fn management_disconnect_stops_openvpn_after_starting_process_is_killed() {
             signatures: Signatures::Any,
             extra: fixture.client_extra((0, port), ""),
             env: Vec::new(),
+            log: None,
         };
         let session =
             Session::start_with(launch, fixture.signer(), &base, restart_policy()).unwrap();
@@ -856,6 +863,7 @@ fn sealed_config_connects_through_dev_fd_three() {
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         },
         fixture.signer(),
     )

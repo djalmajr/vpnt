@@ -330,6 +330,7 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
                 dev: Some(name),
                 extra: vec![],
                 env: vec![],
+                log: None,
             },
             key,
             Path::new("/tmp"),

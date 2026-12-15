@@ -7,11 +7,10 @@
 use super::fortinet_state::StateJournal;
 use super::ssl::{InterfaceName, SslFailure};
 #[cfg(test)]
+use crate::helper::paths;
+#[cfg(test)]
 use crate::helper::redaction::SECRET_KEYWORDS;
-use crate::helper::{
-    paths,
-    redaction::{REDACTED_LINE, contains_secret_keyword},
-};
+use crate::helper::redaction::{REDACTED_LINE, contains_secret_keyword};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
@@ -38,6 +37,24 @@ pub(crate) const OPENFORTIVPN_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const LONG_LINE: &str = "[linha longa descartada]";
 const CURRENT_NAME: &str = "openfortivpn.log";
 const PREVIOUS_NAME: &str = "openfortivpn.previous.log";
+
+/// File names of one diagnostic log pair inside `logs/`: the current
+/// attempt and the previous attempt it rotates into. The same writer,
+/// rotation and refusal rules serve both clients; only the names differ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LogNames {
+    pub current: &'static str,
+    pub previous: &'static str,
+}
+
+pub(crate) const OPENFORTIVPN_LOG_NAMES: LogNames = LogNames {
+    current: CURRENT_NAME,
+    previous: PREVIOUS_NAME,
+};
+pub(crate) const OPENVPN_LOG_NAMES: LogNames = LogNames {
+    current: "openvpn.log",
+    previous: "openvpn.previous.log",
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Observation {
@@ -128,7 +145,11 @@ impl Output {
     /// Enable per-attempt diagnostic logging. Never fails: any failure leaves
     /// logging disabled and the connection proceeds without it.
     pub fn open_log(&mut self, state: &Path, owner: u32) {
-        let mut log = DiagnosticLog::open(state, owner);
+        self.open_log_named(state, owner, OPENFORTIVPN_LOG_NAMES);
+    }
+    /// `open_log` for the pair of files named by `names` (openvpn).
+    pub fn open_log_named(&mut self, state: &Path, owner: u32, names: LogNames) {
+        let mut log = DiagnosticLog::open_named(state, owner, names);
         if log.file.is_some()
             && let Ok((sender, writer)) = start_writer(move |record| log.push_bytes(record))
         {
@@ -212,14 +233,22 @@ impl Drop for Output {
 /// touched. Production callers ignore the error: a missing log never fails
 /// the connection.
 pub(crate) fn prepare_log(state: &Path, owner: u32) -> io::Result<()> {
-    let path = paths::openfortivpn_log(state);
-    let directory = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state has no parent"))?;
+    prepare_named_log(state, owner, OPENFORTIVPN_LOG_NAMES)
+}
+
+/// `prepare_log` for the openvpn pair (`openvpn.log` /
+/// `openvpn.previous.log`): same directory, modes, owner and refusal rules.
+pub(crate) fn prepare_openvpn_log(state: &Path, owner: u32) -> io::Result<()> {
+    prepare_named_log(state, owner, OPENVPN_LOG_NAMES)
+}
+
+fn prepare_named_log(state: &Path, owner: u32, names: LogNames) -> io::Result<()> {
+    let directory = state.join("logs");
+    let path = directory.join(names.current);
     // `logs` may not exist yet (an SSL-only state, or a fresh fixture root).
     // mkdir never follows a final symlink; whatever already exists is
     // validated below and never repaired.
-    match fs::DirBuilder::new().mode(0o700).create(directory) {
+    match fs::DirBuilder::new().mode(0o700).create(&directory) {
         Ok(()) => {
             // A restrictive umask may have removed owner bits from the
             // directory just created: set 0700 through its descriptor, never
@@ -227,7 +256,7 @@ pub(crate) fn prepare_log(state: &Path, owner: u32) -> io::Result<()> {
             let created = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(directory)?;
+                .open(&directory)?;
             let meta = created.metadata()?;
             if !meta.is_dir() || meta.uid() != owner {
                 return Err(io::Error::new(
@@ -241,14 +270,14 @@ pub(crate) fn prepare_log(state: &Path, owner: u32) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    validate_directory(directory, owner)?;
-    present(directory, CURRENT_NAME, owner)?;
-    present(directory, PREVIOUS_NAME, owner)?;
+    validate_directory(&directory, owner)?;
+    present(&directory, names.current, owner)?;
+    present(&directory, names.previous, owner)?;
     if fs::symlink_metadata(&path)
         .map(|meta| meta.is_file())
         .unwrap_or(false)
     {
-        fs::rename(&path, directory.join(PREVIOUS_NAME))?;
+        fs::rename(&path, directory.join(names.previous))?;
     }
     // create_new uses O_EXCL | O_CREAT with O_NOFOLLOW and mode 0600.
     OpenOptions::new()
@@ -257,13 +286,13 @@ pub(crate) fn prepare_log(state: &Path, owner: u32) -> io::Result<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)?;
-    if !present(directory, CURRENT_NAME, owner)? {
+    if !present(&directory, names.current, owner)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "diagnostic changed after create",
         ));
     }
-    validate_directory(directory, owner)
+    validate_directory(&directory, owner)
 }
 
 fn validate_directory(directory: &Path, owner: u32) -> io::Result<()> {
@@ -327,8 +356,12 @@ impl DiagnosticLog {
     fn disabled() -> Self {
         Self { file: None }
     }
+    #[cfg(test)]
     fn open(state: &Path, owner: u32) -> Self {
-        match open_current(state, owner) {
+        Self::open_named(state, owner, OPENFORTIVPN_LOG_NAMES)
+    }
+    fn open_named(state: &Path, owner: u32, names: LogNames) -> Self {
+        match open_current(state, owner, names) {
             Some(file) => Self { file: Some(file) },
             None => Self::disabled(),
         }
@@ -484,11 +517,99 @@ fn start_writer(
     ))
 }
 
-fn open_current(state: &Path, owner: u32) -> Option<fs::File> {
-    let path = paths::openfortivpn_log(state);
+/// Bounded, redacted drain for a client's stdout/stderr pipes (openvpn):
+/// each complete line goes through the same whole-line redaction and
+/// 8 MiB cap as the openfortivpn log, on a bounded queue that never blocks
+/// the producer. When the log file cannot be opened the pipes are still
+/// drained and discarded, so the client never blocks on a full pipe.
+/// `finish` (and drop) joins the drain and writer threads.
+pub(crate) struct DiagnosticPipe {
+    log: Option<LogSender>,
+    writer: Option<LogWriter>,
+    canceled: Arc<AtomicBool>,
+    done: Arc<AtomicUsize>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl DiagnosticPipe {
+    pub fn open(state: &Path, owner: u32, names: LogNames) -> Self {
+        let mut log = DiagnosticLog::open_named(state, owner, names);
+        let pair = if log.file.is_some() {
+            start_writer(move |record| log.push_bytes(record)).ok()
+        } else {
+            None
+        };
+        let (log, writer) = match pair {
+            Some((sender, writer)) => (Some(sender), Some(writer)),
+            None => (None, None),
+        };
+        Self {
+            log,
+            writer,
+            canceled: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicUsize::new(0)),
+            workers: Vec::new(),
+        }
+    }
+    pub fn attach(&mut self, pipe: impl Read + AsRawFd + Send + 'static) -> io::Result<()> {
+        let fd = pipe.as_raw_fd();
+        // SAFETY: pipe owns a live descriptor and fcntl takes integer flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let canceled = Arc::clone(&self.canceled);
+        let done = Arc::clone(&self.done);
+        let log = self.log.clone();
+        self.workers.push(
+            thread::Builder::new()
+                .name("vpnt-diagnostic-pipe".into())
+                .spawn(move || {
+                    drain_lines(pipe, &canceled, |line, discarded| {
+                        if let Some(log) = &log {
+                            log.push_line(line, discarded);
+                        }
+                    });
+                    done.fetch_add(1, Ordering::Release);
+                })?,
+        );
+        Ok(())
+    }
+    pub fn finish(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while self.done.load(Ordering::Acquire) < self.workers.len() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.canceled.store(true, Ordering::Release);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        if let Some(writer) = self.writer.take() {
+            // Closing the channel lets the writer flush queued records and
+            // exit; give that flush a bounded chance beyond `LogWriter::wait`.
+            drop(self.log.take());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !writer.thread.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            writer.wait();
+        } else {
+            self.log = None;
+        }
+    }
+}
+
+impl Drop for DiagnosticPipe {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn open_current(state: &Path, owner: u32, names: LogNames) -> Option<fs::File> {
+    let path = state.join("logs").join(names.current);
     let directory = path.parent()?;
     validate_directory(directory, owner).ok()?;
-    if !present(directory, CURRENT_NAME, owner).ok()? {
+    if !present(directory, names.current, owner).ok()? {
         return None;
     }
     let file = OpenOptions::new()
@@ -548,11 +669,25 @@ fn observe(
 }
 
 fn drain(
-    mut pipe: impl Read + AsRawFd,
+    pipe: impl Read + AsRawFd,
     observed: &Mutex<Observation>,
     canceled: &AtomicBool,
     log: &Option<LogSender>,
     states: &Option<Arc<StateJournal>>,
+) {
+    drain_lines(pipe, canceled, |line, discarded| {
+        observe(line, discarded, observed, log, states)
+    });
+}
+
+/// Split a pipe into bounded lines and hand each complete one to `on_line`.
+/// The read side never stops for the consumer: lines are always consumed
+/// (redacted or observed by the callback), so a producer never blocks on a
+/// full pipe even when logging is disabled or its queue is full.
+fn drain_lines(
+    mut pipe: impl Read + AsRawFd,
+    canceled: &AtomicBool,
+    mut on_line: impl FnMut(&[u8], bool),
 ) {
     let mut line = Zeroizing::new(Vec::with_capacity(4096));
     let mut chunk = Zeroizing::new([0; 4096]);
@@ -589,7 +724,7 @@ fn drain(
         };
         for byte in &chunk[..length] {
             if *byte == b'\n' {
-                observe(&line, discarded, observed, log, states);
+                on_line(&line, discarded);
                 line.zeroize();
                 discarded = false;
             } else if !discarded {
@@ -851,6 +986,9 @@ mod tests {
         }
         fn log(&self) -> std::path::PathBuf {
             paths::openfortivpn_log(&self.directory)
+        }
+        fn openvpn_log(&self) -> std::path::PathBuf {
+            paths::openvpn_log(&self.directory)
         }
     }
     impl Drop for State {
@@ -1409,5 +1547,112 @@ mod tests {
                 assert!(fs::symlink_metadata(&log).unwrap().is_file());
             }
         }
+    }
+
+    #[test]
+    fn openvpn_prepare_rotates_with_private_modes_and_owner() {
+        let state = State::new();
+        let log = state.openvpn_log();
+        let previous = log.with_file_name(OPENVPN_LOG_NAMES.previous);
+        assert_eq!(log, state.directory.join("logs").join("openvpn.log"));
+        for content in ["first attempt", "second attempt"] {
+            prepare_openvpn_log(&state.directory, State::owner()).unwrap();
+            let meta = fs::symlink_metadata(&log).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.uid(), State::owner());
+            assert_eq!(meta.mode() & 0o7777, 0o600);
+            assert_eq!(meta.len(), 0);
+            assert_eq!(meta.nlink(), 1);
+            let directory = fs::symlink_metadata(log.parent().unwrap()).unwrap();
+            assert_eq!(directory.uid(), State::owner());
+            assert_eq!(directory.mode() & 0o7777, 0o700);
+            let expected = (content == "second attempt").then_some("first attempt");
+            assert_eq!(fs::read_to_string(&previous).ok().as_deref(), expected);
+            fs::write(&log, content).unwrap();
+        }
+        assert!(!state.log().exists());
+    }
+
+    #[test]
+    fn openvpn_prepare_refuses_symlinks_modes_and_foreign_owner_without_touching_targets() {
+        for change in [
+            "directory-link",
+            "directory-mode",
+            "owner",
+            "current-link",
+            "previous-link",
+            "file-mode",
+            "hardlink",
+        ] {
+            let state = State::new();
+            let log = state.openvpn_log();
+            let directory = log.parent().unwrap();
+            let target = state.directory.join("sentinel");
+            fs::write(&target, "unchanged").unwrap();
+            if change == "directory-link" {
+                symlink(&state.directory, directory).unwrap();
+            } else {
+                prepare_openvpn_log(&state.directory, State::owner()).unwrap();
+                match change {
+                    "directory-mode" => {
+                        fs::set_permissions(directory, fs::Permissions::from_mode(0o755)).unwrap()
+                    }
+                    "current-link" => {
+                        fs::remove_file(&log).unwrap();
+                        symlink(&target, &log).unwrap();
+                    }
+                    "previous-link" => {
+                        symlink(&target, log.with_file_name(OPENVPN_LOG_NAMES.previous)).unwrap();
+                    }
+                    "file-mode" => {
+                        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap()
+                    }
+                    "hardlink" => fs::hard_link(&log, state.directory.join("alias")).unwrap(),
+                    _ => {}
+                }
+            }
+            let owner = if change == "owner" {
+                State::owner().wrapping_add(1)
+            } else {
+                State::owner()
+            };
+            assert!(
+                prepare_openvpn_log(&state.directory, owner).is_err(),
+                "{change}"
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged");
+            if change == "previous-link" {
+                assert!(fs::symlink_metadata(&log).unwrap().is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn openvpn_redaction_and_cap_match_the_openfortivpn_writer() {
+        let state = State::new();
+        prepare_openvpn_log(&state.directory, State::owner()).unwrap();
+        let log = DiagnosticLog::open_named(&state.directory, State::owner(), OPENVPN_LOG_NAMES);
+        run_drain(b"OpenVPN plain line\npassword=hunter2\nToken abcdef\n", log);
+        let text = fs::read_to_string(state.openvpn_log()).unwrap();
+        assert!(text.contains("OpenVPN plain line"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("abcdef"), "{text}");
+        assert_eq!(text.matches(REDACTED_LINE).count(), 2, "{text}");
+        let state = State::new();
+        prepare_openvpn_log(&state.directory, State::owner()).unwrap();
+        let path = state.openvpn_log();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(OPENFORTIVPN_LOG_MAX_BYTES - 10)
+            .unwrap();
+        let log = DiagnosticLog::open_named(&state.directory, State::owner(), OPENVPN_LOG_NAMES);
+        run_drain(b"OpenVPN plain line\nsecond plain line\n", log);
+        let len = fs::metadata(&path).unwrap().len();
+        assert!(
+            len <= OPENFORTIVPN_LOG_MAX_BYTES,
+            "log grew past the ceiling: {len}"
+        );
     }
 }

@@ -70,11 +70,14 @@ pub(crate) fn collect(state: &Path, owner: u32, admit: impl FnOnce() -> bool) ->
     }
     let ssl = paths::openfortivpn_log(state);
     let charon = paths::charon_log(state);
+    let ovpn = paths::openvpn_log(state);
     let files = [
         ssl.clone(),
         ssl.with_file_name("openfortivpn.previous.log"),
         charon.clone(),
         charon.with_file_name("charon.previous.log"),
+        ovpn.clone(),
+        ovpn.with_file_name("openvpn.previous.log"),
     ];
     let state_dir = OpenOptions::new()
         .read(true)

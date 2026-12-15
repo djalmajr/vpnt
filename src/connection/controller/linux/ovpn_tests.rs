@@ -1736,6 +1736,7 @@ fn real_session_exit_waits_for_auth_failure_on_fifty_attempts() {
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         };
         let session = Session::start(launch, DelayedSigner).unwrap();
         let state = Arc::new(Mutex::new(Observed::default()));
@@ -2181,6 +2182,7 @@ fn sealed_profile_survives_rename_and_link_after_session_start() {
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         },
         NoSigner,
     )
@@ -2230,6 +2232,7 @@ fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         },
         Blocking {
             entered,
@@ -2510,6 +2513,7 @@ with socket.socket(socket.AF_UNIX) as sock:
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         },
         RecordingSigner {
             observed: observed.clone(),

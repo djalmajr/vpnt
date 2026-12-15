@@ -391,6 +391,7 @@ fn launch(openvpn: &Path) -> Launch<ConfigSource> {
         signatures: Signatures::Any,
         extra: Vec::new(),
         env: Vec::new(),
+        log: None,
     }
 }
 
@@ -426,6 +427,51 @@ fn start_scripted(openvpn: &Path, token: FakeToken) -> Session {
 fn start_scripted_with_policy(openvpn: &Path, token: FakeToken, policy: RestartPolicy) -> Session {
     for _ in 0..50 {
         match Session::start_with(launch(openvpn), token.clone(), &session_base(), policy) {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    panic!("scripted openvpn stayed busy");
+}
+
+/// Scripted openvpn that also prints on stdout/stderr and records in
+/// `marker` whether fds 1 and 2 are FIFOs (piped) or character devices
+/// (`/dev/null`), which is how a test tells `Stdio::piped()` from `null()`.
+fn scripted_openvpn_with_output(
+    directory: &Path,
+    stdout_lines: &str,
+    stderr_lines: &str,
+    marker: &Path,
+) -> PathBuf {
+    let python = std::process::Command::new("python3").arg("-V").output();
+    assert!(
+        python.is_ok_and(|output| output.status.success()),
+        "python3 is required for the scripted openvpn tests"
+    );
+    let path = directory.join("openvpn");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport os, socket, stat, sys, time\n\
+         if '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\n\
+         path = sys.argv[sys.argv.index('--management') + 1]\n\
+         s = socket.socket(socket.AF_UNIX)\ns.connect(path)\n\
+         sys.stdout.write({stdout_lines:?}); sys.stdout.flush()\n\
+         sys.stderr.write({stderr_lines:?}); sys.stderr.flush()\n\
+         with open({marker:?}, 'w') as marker_file:\n\
+         \tmarker_file.write(str(stat.S_ISFIFO(os.fstat(1).st_mode)) + ' ' + str(stat.S_ISFIFO(os.fstat(2).st_mode)))\n\
+         time.sleep(0.2)\n"
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn start_scripted_with_log(openvpn: &Path, token: FakeToken, log: Option<LogTarget>) -> Session {
+    for _ in 0..50 {
+        let mut settings = launch(openvpn);
+        settings.log = log.clone();
+        match Session::start_with(settings, token.clone(), &session_base(), test_policy()) {
             Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1664,4 +1710,115 @@ fn macos_exited_observes_the_exit_without_reaping_it() {
     assert!(session.pid().is_some(), "exited must not reap the child");
     let outcome = session.wait().unwrap();
     assert!(outcome.status.success(), "wait lost the child status");
+}
+
+#[test]
+fn openvpn_log_redacts_rotates_and_stays_private() {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::MetadataExt;
+    let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let state = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let owner = unsafe { libc::geteuid() };
+    let log_path = crate::helper::paths::openvpn_log(&state.path);
+    assert_eq!(log_path, state.path.join("logs").join("openvpn.log"));
+    let marker = scratch.path.join("marker");
+    let executable = scripted_openvpn_with_output(
+        &scratch.path,
+        "plain stdout one\npassword=hunter2\n",
+        "plain stderr one\ntoken=abcdef\n",
+        &marker,
+    );
+    let target = LogTarget {
+        state: state.path.clone(),
+        owner,
+    };
+    let session = start_scripted_with_log(&executable, FakeToken::default(), Some(target.clone()));
+    let outcome = session.wait().unwrap();
+    assert!(outcome.status.success(), "{outcome:?}");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "True True");
+    let text = fs::read_to_string(&log_path).unwrap();
+    assert!(text.contains("plain stdout one"), "{text}");
+    assert!(text.contains("plain stderr one"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(!text.contains("abcdef"), "{text}");
+    assert_eq!(text.matches("[linha redigida]").count(), 2, "{text}");
+    let meta = fs::symlink_metadata(&log_path).unwrap();
+    assert_eq!(meta.uid(), owner);
+    assert_eq!(meta.mode() & 0o7777, 0o600);
+    assert_eq!(meta.nlink(), 1);
+    let directory = fs::symlink_metadata(log_path.parent().unwrap()).unwrap();
+    assert_eq!(directory.uid(), owner);
+    assert_eq!(directory.mode() & 0o7777, 0o700);
+    // Second attempt: the first attempt's lines rotate to `.previous.log`
+    // and the current file starts empty of them.
+    let executable =
+        scripted_openvpn_with_output(&scratch.path, "second attempt plain\n", "", &marker);
+    let session = start_scripted_with_log(&executable, FakeToken::default(), Some(target));
+    let outcome = session.wait().unwrap();
+    assert!(outcome.status.success(), "{outcome:?}");
+    let current = fs::read_to_string(&log_path).unwrap();
+    assert!(current.contains("second attempt plain"), "{current}");
+    assert!(!current.contains("plain stdout one"), "{current}");
+    let previous = fs::read_to_string(log_path.with_file_name("openvpn.previous.log")).unwrap();
+    assert!(previous.contains("plain stdout one"), "{previous}");
+    assert!(previous.contains("[linha redigida]"), "{previous}");
+    assert!(!previous.contains("hunter2"), "{previous}");
+}
+
+#[test]
+fn openvpn_session_starts_without_writing_when_the_log_is_a_symlink() {
+    let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let state = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let owner = unsafe { libc::geteuid() };
+    let logs = state.path.join("logs");
+    fs::create_dir(&logs).unwrap();
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = state.path.join("sentinel");
+    fs::write(&sentinel, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&sentinel, logs.join("openvpn.log")).unwrap();
+    let marker = scratch.path.join("marker");
+    let executable = scripted_openvpn_with_output(
+        &scratch.path,
+        "plain stdout one\npassword=hunter2\n",
+        "",
+        &marker,
+    );
+    let session = start_scripted_with_log(
+        &executable,
+        FakeToken::default(),
+        Some(LogTarget {
+            state: state.path.clone(),
+            owner,
+        }),
+    );
+    let outcome = session.wait().unwrap();
+    assert!(outcome.status.success(), "{outcome:?}");
+    // Pipes were drained (FIFO) even though nothing reached the target.
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "True True");
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "unchanged");
+    assert!(
+        fs::symlink_metadata(logs.join("openvpn.log"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn openvpn_launch_without_log_keeps_stdio_null_and_creates_no_file() {
+    let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let state = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let marker = scratch.path.join("marker");
+    let executable = scripted_openvpn_with_output(
+        &scratch.path,
+        "plain stdout one\npassword=hunter2\n",
+        "plain stderr one\n",
+        &marker,
+    );
+    let session = start_scripted_with_log(&executable, FakeToken::default(), None);
+    let outcome = session.wait().unwrap();
+    assert!(outcome.status.success(), "{outcome:?}");
+    // Character devices, not pipes: stdout/stderr stayed `Stdio::null()`.
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "False False");
+    assert!(!crate::helper::paths::openvpn_log(&state.path).exists());
 }
