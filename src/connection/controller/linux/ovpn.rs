@@ -369,6 +369,16 @@ fn rejected(step: Step) -> Failure {
         step,
     }
 }
+/// The remote signature was cancelled or timed out before the tunnel ever
+/// came up: the approval on the phone never arrived. The state stays the
+/// credentials-rejected end state; only the code names the cause.
+fn approval_not_received() -> Failure {
+    Failure {
+        state: ConnectionState::CredentialsRejected,
+        error: ErrorCode::ApprovalNotReceived,
+        step: Step::Tunnel,
+    }
+}
 fn state_failure(state: ConnectionState, error: ErrorCode, step: Step) -> Failure {
     Failure { state, error, step }
 }
@@ -387,6 +397,10 @@ pub(super) struct OvpnAttempt<N, T, S = RealStart> {
     reconnect_started: Option<Instant>,
     restart_epoch: u64,
     down: bool,
+    /// True once a tunnel came up in this attempt. A cancelled signature
+    /// before that point is the approval that never arrived; after it, the
+    /// same refusal during a restart keeps the authentication refusal.
+    authenticated: bool,
     stopped: bool,
     probe_job: Arc<dyn Fn(String, u16, Instant) -> bool + Send + Sync>,
     probe_inflight: Option<(mpsc::Receiver<bool>, thread::JoinHandle<()>)>,
@@ -428,6 +442,7 @@ impl<N, T, S> OvpnAttempt<N, T, S> {
             reconnect_started: None,
             restart_epoch: 0,
             down: false,
+            authenticated: false,
             stopped: false,
             probe_job: Arc::new(probe_connection),
             probe_inflight: None,
@@ -775,6 +790,7 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                     self.phase = None;
                     if ready || self.down || self.config_withdrawn {
                         self.configure(net)?;
+                        self.authenticated = true;
                         self.down = false;
                         if ready {
                             return Ok(true);
@@ -791,7 +807,13 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                     });
                     return Err(Failure::at(Step::Routes));
                 }
-                Progress::Refused(SignError::Canceled) => return Err(rejected(Step::Tunnel)),
+                Progress::Refused(SignError::Canceled) => {
+                    return Err(if self.authenticated {
+                        rejected(Step::Tunnel)
+                    } else {
+                        approval_not_received()
+                    });
+                }
                 Progress::Refused(_) => return Err(Failure::at(Step::Tunnel)),
                 Progress::State(s) if s.reason == Some(Reason::AuthFailure) => {
                     return Err(rejected(Step::Tunnel));
@@ -890,6 +912,7 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
 }
 impl<N: Network, T: Tunnel, S: Starter<N, T>> Attempt for OvpnAttempt<N, T, S> {
     fn start(&mut self, canceled: &AtomicBool, expires: Instant) -> Result<(), Failure> {
+        self.authenticated = false;
         if canceled.load(Ordering::Acquire) || Instant::now() >= expires {
             return Err(Failure::at(Step::Tunnel));
         }
