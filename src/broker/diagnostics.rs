@@ -1,7 +1,7 @@
 //! Private user-side persistence for already-redacted helper diagnostics.
 use super::{Broker, State};
 use crate::helper::{
-    diagnostics::{LOG_NAMES, Log, Status},
+    diagnostics::{LOG_NAMES, Log, MAX_LOG_BYTES, MAX_LOG_LINES, Status},
     protocol::DiagnosticsStatus,
 };
 use crate::{
@@ -230,11 +230,10 @@ impl Drop for Temp<'_> {
     }
 }
 
-/// Per-log limits the protocol validator admits for a Ready reply
-/// (`src/helper/protocol.rs`: text ≤ 65 536 bytes, ≤ 200 lines; the
-/// collector's `LIMIT` in `src/helper/diagnostics.rs` is the same 64 KiB).
-const MAX_LOG_BYTES: usize = 64 * 1024;
-const MAX_LOG_LINES: usize = 200;
+/// Per-log limits are the collector's own (`MAX_LOG_BYTES` /
+/// `MAX_LOG_LINES` in `src/helper/diagnostics.rs`): the protocol validator
+/// admits exactly those maxima, so this ceiling derives from the same
+/// constants and moves with them — no literal is repeated here.
 /// Decimal digits of `u64::MAX`, the widest `modified` the validator admits.
 const MAX_MODIFIED_DIGITS: usize = 20;
 const fn decimal_digits(mut value: usize) -> usize {
@@ -266,7 +265,7 @@ const MAX_HEADER_BYTES: usize = HEADER_FIXED_BYTES
 /// Ceiling derived from the bundle the validator can admit: one header
 /// (worst case) plus at most `MAX_LOG_BYTES` of text, per log in
 /// `LOG_NAMES`. Anything above it is still refused.
-const MAX_DIAGNOSTICS_BYTES: usize = LOG_NAMES.len() * (MAX_LOG_BYTES + MAX_HEADER_BYTES);
+const MAX_DIAGNOSTICS_BYTES: usize = LOG_NAMES.len() * (MAX_LOG_BYTES as usize + MAX_HEADER_BYTES);
 
 pub(super) fn save_at(home: &Path, uid: u32, data: &str) -> io::Result<()> {
     match save_at_inner(home, uid, data) {
