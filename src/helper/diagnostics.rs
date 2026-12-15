@@ -15,8 +15,11 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const LIMIT: u64 = 64 * 1024;
-const LINES: usize = 200;
+/// Single source for the per-log limits: the collector reads at most this
+/// many bytes / lines, the protocol validator admits at most this much,
+/// and the broker derives its bundle ceiling from the same constants.
+pub(crate) const MAX_LOG_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_LOG_LINES: usize = 200;
 
 /// The only list of diagnostic log names, in wire order. `collect` reads the
 /// files in this order and the protocol validator requires exactly these
@@ -159,12 +162,12 @@ fn read_log(directory: &File, owner: u32, name: &str) -> Log {
     {
         return unavailable(name, Status::Unavailable);
     }
-    let start = meta.len().saturating_sub(LIMIT);
+    let start = meta.len().saturating_sub(MAX_LOG_BYTES);
     if file.seek(SeekFrom::Start(start)).is_err() {
         return unavailable(name, Status::Unavailable);
     }
     let mut data = Zeroizing::new(Vec::new());
-    if file.take(LIMIT).read_to_end(&mut data).is_err() {
+    if file.take(MAX_LOG_BYTES).read_to_end(&mut data).is_err() {
         return unavailable(name, Status::Unavailable);
     }
     // The cut can split a keyword: never publish the partial first line.
@@ -179,7 +182,7 @@ fn read_log(directory: &File, owner: u32, name: &str) -> Log {
     // An in-progress final line may not yet contain its secret keyword.
     // Publish only newline-terminated records, never an incomplete suffix.
     lines.pop();
-    let start_line = lines.len().saturating_sub(LINES);
+    let start_line = lines.len().saturating_sub(MAX_LOG_LINES);
     let mut text = String::new();
     let mut count = 0;
     for line in &lines[start_line..] {
@@ -193,7 +196,7 @@ fn read_log(directory: &File, owner: u32, name: &str) -> Log {
         };
         // A lossy conversion can grow; omit a whole line instead of exceeding
         // the ceiling or cutting a secret-bearing line into fragments.
-        if text.len().saturating_add(rendered.len()).saturating_add(1) > LIMIT as usize {
+        if text.len().saturating_add(rendered.len()).saturating_add(1) > MAX_LOG_BYTES as usize {
             continue;
         }
         text.push_str(&rendered);

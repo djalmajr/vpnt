@@ -139,8 +139,8 @@ fn eight_fixed_files_are_bounded_and_use_shared_keyword_redaction() {
     let logs = f.read();
     for log in logs {
         assert_eq!(log.status, Status::Present, "{}", log.name);
-        assert_eq!(log.lines, 200);
-        assert!(log.text.len() <= 65_536);
+        assert_eq!(log.lines, MAX_LOG_LINES);
+        assert!(log.text.len() <= MAX_LOG_BYTES as usize);
         assert!(log.text.contains(REDACTED_LINE));
         assert!(!log.text.contains("fictional-value"));
         assert!(log.text.contains("last visible"));
