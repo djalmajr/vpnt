@@ -70,7 +70,8 @@ impl Drop for Fixture {
 pub(super) struct Peer {
     channel: UnixDatagram,
     child: Option<Child>,
-    pub ready: Option<Sender<()>>,
+    /// Receives the instant the peer's reply byte landed inside `send`.
+    pub ready: Option<Sender<Instant>>,
     pub expire_after_ready: bool,
 }
 impl Peer {
@@ -138,7 +139,7 @@ impl Transport for Peer {
                 return Err(Error::Unavailable);
             }
             if let Some(sender) = &self.ready {
-                sender.send(()).unwrap();
+                sender.send(Instant::now()).unwrap();
             }
             // A fixed original Budget is intentionally retained while
             // processing consumes time; this is not a per-message timeout.
