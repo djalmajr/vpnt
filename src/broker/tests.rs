@@ -467,15 +467,16 @@ fn negotiated_v2_note_reaches_the_broker_with_approval_not_received() {
     let generation = broker.connections["one"].generation;
     write_stale(
         &peer,
-        serde_json::json!({"id":"one","generation":generation,"state":"dropped","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}})
+        serde_json::json!({"id":"one","generation":generation,"state":"credentials_rejected","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}})
             .to_string(),
     );
     wait(&mut broker, |s| {
-        s.vpns[0].failure
-            == Some(FailureView {
-                code: ErrorCode::ApprovalNotReceived,
-                step: Step::Tunnel,
-            })
+        s.vpns[0].state == State::CredentialsRejected
+            && s.vpns[0].failure
+                == Some(FailureView {
+                    code: ErrorCode::ApprovalNotReceived,
+                    step: Step::Tunnel,
+                })
     });
     drop(broker);
     drop(peer);

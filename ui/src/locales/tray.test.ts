@@ -48,8 +48,8 @@ describe("catálogo do menu da bandeja", () => {
   });
 
   test("o estado de espera de aprovação na bandeja é o título do catálogo nativo", () => {
-    // The tray catalog has no failure-code dimension: the dropped with
-    // approval_not_received reads through the warning icon (macOS) and
+    // The tray catalog has no failure-code dimension: the credentials_rejected
+    // with approval_not_received reads through that state's icon (macOS) and
     // this state label, which must not drift from the native approval
     // start title the panel and the notification share.
     for (const locale of ["en-US", "pt-BR"] as const) {
