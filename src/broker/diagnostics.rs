@@ -1,7 +1,7 @@
 //! Private user-side persistence for already-redacted helper diagnostics.
 use super::{Broker, State};
 use crate::helper::{
-    diagnostics::{Log, Status},
+    diagnostics::{LOG_NAMES, Log, Status},
     protocol::DiagnosticsStatus,
 };
 use crate::{
@@ -230,8 +230,114 @@ impl Drop for Temp<'_> {
     }
 }
 
+/// Per-log limits the protocol validator admits for a Ready reply
+/// (`src/helper/protocol.rs`: text ≤ 65 536 bytes, ≤ 200 lines; the
+/// collector's `LIMIT` in `src/helper/diagnostics.rs` is the same 64 KiB).
+const MAX_LOG_BYTES: usize = 64 * 1024;
+const MAX_LOG_LINES: usize = 200;
+/// Decimal digits of `u64::MAX`, the widest `modified` the validator admits.
+const MAX_MODIFIED_DIGITS: usize = 20;
+const fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+const fn longest_log_name_len() -> usize {
+    let mut longest = 0;
+    let mut i = 0;
+    while i < LOG_NAMES.len() {
+        if LOG_NAMES[i].len() > longest {
+            longest = LOG_NAMES[i].len();
+        }
+        i += 1;
+    }
+    longest
+}
+/// Static segments of the header `render` builds per log, concatenated:
+/// `"== "`, `" ("`, `" linhas, hora de modificação: "`, `")\n"`.
+const HEADER_FIXED_BYTES: usize = "==  ( linhas, hora de modificação: )\n".len();
+const MAX_HEADER_BYTES: usize = HEADER_FIXED_BYTES
+    + longest_log_name_len()
+    + decimal_digits(MAX_LOG_LINES)
+    + MAX_MODIFIED_DIGITS;
+/// Ceiling derived from the bundle the validator can admit: one header
+/// (worst case) plus at most `MAX_LOG_BYTES` of text, per log in
+/// `LOG_NAMES`. Anything above it is still refused.
+const MAX_DIAGNOSTICS_BYTES: usize = LOG_NAMES.len() * (MAX_LOG_BYTES + MAX_HEADER_BYTES);
+
 pub(super) fn save_at(home: &Path, uid: u32, data: &str) -> io::Result<()> {
-    if uid == 0 || !home.is_absolute() || data.len() > 400_000 {
+    match save_at_inner(home, uid, data) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // A failed save must not leave the previous bundle in place
+            // looking like this attempt's result. Removal (not a warning
+            // file) invents no new user-visible text; absence is the
+            // failure signal. Best effort: the original error wins.
+            let _ = remove_previous_diagnostics(home, uid);
+            Err(error)
+        }
+    }
+}
+/// Removal only needs owned, non-symlink directories: unlinking a fixed
+/// name discloses no content, so the exact-mode admission that guards
+/// writing (`valid_dir`) is not required here — requiring it would leave
+/// the stale file behind precisely when a mode was loosened.
+fn owned_dir(file: &File, uid: u32) -> io::Result<()> {
+    let m = file.metadata()?;
+    if !m.is_dir() || m.uid() != uid {
+        return Err(denied());
+    }
+    Ok(())
+}
+fn remove_previous_diagnostics(home: &Path, uid: u32) -> io::Result<()> {
+    if uid == 0 || !home.is_absolute() {
+        return Err(denied());
+    }
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(home)?;
+    owned_dir(&root, uid)?;
+    let library = open_at(
+        &root,
+        c"Library",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )?;
+    owned_dir(&library, uid)?;
+    let support = open_at(
+        &library,
+        c"Application Support",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )?;
+    owned_dir(&support, uid)?;
+    let name = CString::new(crate::identifiers::APP).map_err(|_| denied())?;
+    let dir = open_at(
+        &support,
+        &name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )?;
+    owned_dir(&dir, uid)?;
+    // SAFETY: fixed single name under the validated private directory FD;
+    // unlinkat removes the name itself (a symlink there loses its link,
+    // never its target).
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), c"diagnostics.txt".as_ptr(), 0) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    dir.sync_all()?;
+    Ok(())
+}
+fn save_at_inner(home: &Path, uid: u32, data: &str) -> io::Result<()> {
+    if uid == 0 || !home.is_absolute() || data.len() > MAX_DIAGNOSTICS_BYTES {
         return Err(denied());
     }
     let root = OpenOptions::new()
