@@ -135,14 +135,38 @@ fn expired_send_never_rebases_deadline_before_receive() {
     // The peer consumes 160 ms after signalling readiness, so the 150 ms
     // budget is already spent when `send` returns.
     peer.expire_after_ready = true;
+    // The ready signal fires inside `send` (fixture.rs) when the peer's
+    // reply byte lands, after the child's exec/startup. That wait is fixture
+    // overhead (its own ceiling is 5 s), so the anti-hang ceiling must be
+    // anchored to the ready event, not to a clock started before `collect`:
+    // under load the child's scheduling alone can exceed 2 s and fail the
+    // correct collector. An observer thread timestamps the event; dropping
+    // the sender after `collect` (or the peer on a panic unwind) disconnects
+    // the channel so the observer exits instead of hanging the join.
+    let (ready_signal, ready_seen) = mpsc::channel();
+    let (stamp_tx, stamp_rx) = mpsc::channel();
+    peer.ready = Some(ready_signal);
+    let observer = std::thread::spawn(move || {
+        if ready_seen.recv().is_ok() {
+            let _ = stamp_tx.send(Instant::now());
+        }
+    });
     let b = Budget::new(Duration::from_millis(150)).unwrap();
-    let started = Instant::now();
     assert_eq!(collect(&peer, Kind::Spd, &b), Err(Error::Timeout));
-    // Anti-hang ceiling only; the oracle is Timeout plus the peer's guard that
-    // receive never runs after the expired send (a re-based deadline calls it).
+    let returned = Instant::now();
+    peer.ready = None;
+    observer.join().unwrap();
+    let ready_at = stamp_rx
+        .try_recv()
+        .expect("ready event stamped before the observer exited");
+    // Anti-hang ceiling only, measured from the ready event; the oracle is
+    // Timeout plus the peer's guard that receive never runs after the
+    // expired send (a re-based deadline calls it). If the observer wakes
+    // after `collect` returned, the saturated difference reads zero: the
+    // post-ready segment the ceiling guards had already finished by then.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "collector returned without waiting for a second deadline"
+        returned.saturating_duration_since(ready_at) < Duration::from_secs(2),
+        "collector returned long after the ready event"
     );
     peer.finish();
 }
