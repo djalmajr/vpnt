@@ -181,7 +181,9 @@ def _strip_whitespace_outside_strings(data):
     adjacent to a structural character (`{ } [ ] , :`) or to the start or
     end of the file. Whitespace between two non-structural bytes (`tr ue`,
     `1 1`) is kept, so splitting a bare token no longer compares equal to
-    the un-split token and classifies broad.
+    the un-split token and classifies broad. A `/` outside a string starts
+    a JSONC comment, whose newline matters; the function returns None and
+    the change is broad.
     """
     out = bytearray()
     in_string = False
@@ -191,6 +193,8 @@ def _strip_whitespace_outside_strings(data):
     while index < len(data):
         byte = data[index]
         index += 1
+        if not in_string and byte == 0x2F:  # a JSONC comment: broad
+            return None
         if in_string:
             out.append(byte)
             if escaped:
@@ -254,9 +258,10 @@ def _narrow_cargo_value_ok(field, value):
     if value is _MISSING:
         return True  # field removed: cargo accepts its absence
     if isinstance(value, dict):
-        # Inherited form `{ workspace = true }`; `is True` keeps the
-        # integer 1 (which == True) from passing as the boolean.
-        return len(value) == 1 and value.get("workspace") is True
+        # The inherited form `{ workspace = true }` is valid only when the
+        # workspace root defines the field; this crate has no workspace, and
+        # checking another manifest is out of reach here, so it is broad.
+        return False
     if field in CARGO_NARROW_STRING_FIELDS:
         return isinstance(value, str)
     return isinstance(value, list) and all(
@@ -458,15 +463,10 @@ def _cargo_lock_narrow(base_bytes, head_bytes):
             header = index
     if header is None:
         return False
-    # The head's header line itself must be a lockfile version cargo
-    # understands: `version = <integer>` with the integer at most 4.
-    # Anything else (quoted, empty, fractional, negative, garbage, a
-    # future version) is invalid or unknown-to-this-toolchain content.
-    match = re.fullmatch(rb"version\s*=\s*([0-9]+)", head_lines[header])
-    if not match:
-        return False
-    digits = match.group(1).lstrip(b"0") or b"0"
-    if len(digits) > 1 or digits > b"4":
+    # The head's header line itself must be a lockfile version this cargo
+    # reads, spelled canonically: 3 or 4. Anything else (leading zeros,
+    # older or future versions, quoted, garbage) is broad.
+    if not re.fullmatch(rb"version\s*=\s*[34]", head_lines[header]):
         return False
     changed = [i for i, (a, b) in enumerate(zip(base_lines, head_lines)) if a != b]
     return changed == [header]
@@ -489,10 +489,11 @@ def classify_manifest(path, base_bytes, head_bytes):
     if path == "Cargo.lock":
         return "narrow" if _cargo_lock_narrow(base_bytes, head_bytes) else "broad"
     if path == "ui/bun.lock":
+        base_stripped = _strip_whitespace_outside_strings(base_bytes)
+        head_stripped = _strip_whitespace_outside_strings(head_bytes)
         return (
             "narrow"
-            if _strip_whitespace_outside_strings(base_bytes)
-            == _strip_whitespace_outside_strings(head_bytes)
+            if base_stripped is not None and base_stripped == head_stripped
             else "broad"
         )
     return "broad"
