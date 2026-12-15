@@ -3,32 +3,40 @@ name: Checks
 # Light focused checks on every pull request, plus a light macOS job when the
 # diff selects macOS-only Rust code. Pull requests from this repository into a
 # release/* branch (slice PRs) also run the heavy jobs, drafts included, so the
-# full suite runs in CI while the review happens. ready_for_review is not
-# listened to here: marking a PR ready reruns nothing on this workflow, it
-# only starts check-ready-oracles.yml (the macOS oracles, draft false), which
-# is also fired by a synchronize after the PR is ready. converted_to_draft is
+# full suite runs in CI while the review happens. ready_for_review is
+# listened to here: on a slice PR (base release/*) it runs no job here,
+# because the draft run already tested the same head, and that noop run
+# sits in its own concurrency group (checks-<PR>-ready-noop) so it cannot
+# cancel the draft run still in progress; it only starts
+# check-ready-oracles.yml (the macOS oracles, draft false), also fired by a
+# synchronize after the PR is ready. On a release PR ready_for_review runs
+# every job here, as in the baseline. converted_to_draft is
 # absent for the same reason: converting changes neither head nor base, so a
 # rerun would only repeat the same head. A ready release PR from this
 # repository (base main, head release/*) runs every heavy job here and the
 # oracles in the ready workflow and stays the last gate: a push to main and a
 # tag push run no checks. Jobs that execute repository code or scripts check
 # out the pull request merge ref and fall back to the head sha when the merge
-# ref is unavailable or does not contain the head sha, so the tested tree is
+# ref is unavailable or its parents are not the base and head shas of the
+# event (HEAD^1 == base sha and HEAD^2 == head sha), so the tested tree is
 # the merged tree whenever the merge ref is available.
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, ready_for_review, reopened]
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.event.action == 'ready_for_review' && !(github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) && format('checks-{0}-ready-noop', github.event.pull_request.number || github.ref) || format('checks-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: true
 
 jobs:
   release-scope:
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.action != 'ready_for_review' ||
+      (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -47,8 +55,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
@@ -74,7 +85,7 @@ jobs:
 
   light-checks:
     needs: release-scope
-    if: ${{ !cancelled() && needs.release-scope.result == 'success' }}
+    if: ${{ !cancelled() && needs.release-scope.result == 'success' && (github.event.action != 'ready_for_review' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -91,8 +102,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
@@ -276,7 +290,7 @@ jobs:
 
   light-macos:
     needs: release-scope
-    if: ${{ !cancelled() && needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).macos }}
+    if: ${{ !cancelled() && needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).macos && (github.event.action != 'ready_for_review' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))) }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -295,8 +309,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
@@ -348,7 +365,7 @@ jobs:
 
   linux-desktop:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -365,8 +382,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
@@ -409,7 +429,7 @@ jobs:
 
   linux-openfortivpn:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     # The Linux package ships openfortivpn built with the vpnt patches; this job
     # builds the same client and runs its behavioral checks against loopback.
     runs-on: ubuntu-24.04
@@ -431,8 +451,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
@@ -466,7 +489,7 @@ jobs:
 
   macos:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: macos-15
     timeout-minutes: 180
     env:
@@ -485,8 +508,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
@@ -575,7 +601,7 @@ jobs:
 
   runtime-handoff:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -592,8 +618,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
@@ -651,7 +680,7 @@ jobs:
 
   core:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -668,8 +697,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:

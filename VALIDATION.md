@@ -23,27 +23,34 @@ Os PRs usam lint, tipagem e testes focados nos caminhos alterados. Mudanças
 em testes executam os testes de integração afetados (apoio compartilhado roda
 todos), um módulo de teste incluído pelo pai roda o filtro do módulo pai, e
 Rust fora do mapa roda a suíte portátil da biblioteca. A CI de PR tem dois
-workflows. O `check.yml` dispara em `opened`, `synchronize` e `reopened` —
-não em `ready_for_review` nem em `converted_to_draft`, que não mudam head
-nem base e só repetiriam o mesmo SHA. Os PRs deste repositório para um
-branch `release/*` (PRs de fatia) também rodam nele a matriz completa e os
+workflows. O `check.yml` dispara em `opened`, `synchronize`,
+`ready_for_review` e `reopened` — não em `converted_to_draft`, que não muda
+head nem base. No PR de fatia (`release/*`), o `ready_for_review` não roda
+nenhum job do `check.yml`, porque o run em rascunho já testou o mesmo head;
+esse run sem jobs fica num grupo de concorrência próprio
+(`checks-<PR>-ready-noop`) para não cancelar o run em rascunho em andamento.
+No PR de release (`release/*` para `main`), aberto em rascunho, o
+`ready_for_review` roda todos os jobs do `check.yml` — os pesados inclusive,
+como na baseline — porque em rascunho eles não rodaram nesse head.
+Os PRs deste repositório para um branch `release/*` (PRs de fatia) também rodam nele a matriz completa e os
 gates de runtime, inclusive em rascunho, para que a suíte inteira rode na CI
 (sob o grupo de concorrência `checks-<PR>`) enquanto a revisão acontece. O
 workflow `check-ready-oracles.yml` roda só o job `macos-oracles` (grupos
 `installation`, `control` e `network`), só quando o PR está pronto para
 revisão (`draft == false`), é do próprio repositório e vai para um branch
 `release/*` — ou é o PR de release (`release/*` para `main`) —, sob o grupo
-próprio `checks-ready-<PR>`, para o ready não cancelar nem repetir o run do
-`check.yml`. Um `synchronize` depois do ready dispara os dois workflows no
-head novo. Não há `needs` entre os workflows: o merge exige todos os checks
+próprio `checks-ready-<PR>`, para o ready não cancelar o run do `check.yml` nem
+repetir a suíte inteira num PR de fatia. Um `synchronize` depois do ready
+dispara os dois workflows no head novo. Não há `needs` entre os workflows: o merge exige todos os checks
 verdes nos dois, lidos pelo orquestrador. O PR de release pronto para
 revisão roda tudo nos dois e é o último gate: o push na `main` e a tag não
 rodam testes. Os jobs que executam scripts ou código do repositório
 (`release-scope`, `light-checks`, `light-macos`, `linux-desktop`,
 `linux-openfortivpn`, `macos`, `runtime-handoff`, `core` e `macos-oracles`)
 fazem checkout do merge ref do PR (`refs/pull/<N>/merge`) e voltam para o
-head quando o merge ref falha ou quando `HEAD^2` não é o SHA do head do
-evento; a árvore testada é, portanto, a mesclada (base + head) quando o
+head quando o merge ref falha ou quando qualquer dos dois pais não confere
+com o evento — `HEAD^1` não é o SHA da base ou `HEAD^2` não é o SHA do head
+do evento; a árvore testada é, portanto, a mesclada (base + head) quando o
 merge ref está disponível, e o head puro no fallback. O `release-scope`
 mantém o diff `BASE...HEAD` por SHAs explícitos com `fetch-depth: 0`. O
 merge na `main` exige que o head da release contenha a `main` atual.

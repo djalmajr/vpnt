@@ -3,8 +3,9 @@ name: Checks ready oracles
 # The macOS native oracles for pull requests that are ready for review
 # (draft == false) from this repository into a release/* branch, or from a
 # release/* branch into main. This workflow is separate from check.yml so
-# ready_for_review reruns only the oracles on the already-tested head instead
-# of the whole Checks suite; a synchronize after ready fires both workflows
+# ready_for_review reruns only the oracles on a slice PR's already-tested
+# head instead of the whole Checks suite; on a release PR check.yml also
+# reruns every job on ready_for_review. A synchronize after ready fires both
 # on the new head. There is deliberately no `needs: macos` (and no cross-
 # workflow needs): the merge gate is every check green across both workflows,
 # read by the orchestrator, as there is no branch protection requiring them.
@@ -48,8 +49,11 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
