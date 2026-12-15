@@ -64,32 +64,37 @@ fn approval_start_notifies_once_per_generation() {
 #[test]
 fn approval_terminal_requires_the_approval_not_received_failure() {
     let mut notices = ApprovalNotices::default();
-    // Another failure ending the attempt is not an approval outcome.
-    assert!(
-        notices
-            .observe(
-                3,
-                State::Dropped,
-                Some(failure(ErrorCode::BackendFailure)),
-                true
-            )
-            .is_none()
-    );
-    // The approval failure without the dropped state is not terminal.
-    assert!(
-        notices
-            .observe(
-                3,
-                State::Connecting,
-                Some(failure(ErrorCode::ApprovalNotReceived)),
-                true
-            )
-            .is_none()
-    );
+    // The producer's real pair is `CredentialsRejected` +
+    // `ApprovalNotReceived` (native/ovpn.rs `approval_not_received`).
+    // A credential refusal in that same end state is not an approval
+    // outcome, and neither is any other failure there.
+    for code in [ErrorCode::InvalidSecret, ErrorCode::BackendFailure] {
+        assert!(
+            notices
+                .observe(3, State::CredentialsRejected, Some(failure(code)), true)
+                .is_none(),
+            "{code:?} on credentials_rejected must not queue the terminal notice"
+        );
+    }
+    // The approval failure on any other state (dropped, connecting) is
+    // not the terminal pair the producer emits.
+    for state in [State::Dropped, State::Connecting] {
+        assert!(
+            notices
+                .observe(
+                    3,
+                    state,
+                    Some(failure(ErrorCode::ApprovalNotReceived)),
+                    true
+                )
+                .is_none(),
+            "approval_not_received on {state:?} must not queue the terminal notice"
+        );
+    }
     let (kind, token) = notices
         .observe(
             3,
-            State::Dropped,
+            State::CredentialsRejected,
             Some(failure(ErrorCode::ApprovalNotReceived)),
             true,
         )
@@ -100,7 +105,7 @@ fn approval_terminal_requires_the_approval_not_received_failure() {
         notices
             .observe(
                 3,
-                State::Dropped,
+                State::CredentialsRejected,
                 Some(failure(ErrorCode::ApprovalNotReceived)),
                 true
             )
@@ -167,7 +172,7 @@ fn approval_clear_keeps_sent_flags_for_the_same_generation() {
     let (_, terminal_token) = notices
         .observe(
             7,
-            State::Dropped,
+            State::CredentialsRejected,
             Some(failure(ErrorCode::ApprovalNotReceived)),
             true,
         )
@@ -181,7 +186,7 @@ fn approval_clear_keeps_sent_flags_for_the_same_generation() {
         notices
             .observe(
                 7,
-                State::Dropped,
+                State::CredentialsRejected,
                 Some(failure(ErrorCode::ApprovalNotReceived)),
                 true
             )
@@ -389,11 +394,28 @@ fn approval_notifications_fire_once_per_attempt_and_terminal_only_for_approval_n
         "leaving the wait revokes the start token"
     );
 
-    // The approval failure for the same attempt queues the terminal
-    // notice once, with the terminal catalog text.
+    // A credential refusal (`credentials_rejected` + `invalid_secret`,
+    // the producer's `rejected()` pair) sends no approval terminal.
     write_stale(
         &peer,
-        serde_json::json!({"id":"one","generation":generation,"state":"dropped","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}}),
+        serde_json::json!({"id":"one","generation":generation,"state":"credentials_rejected","failures":0,"failure":{"code":"invalid_secret","step":"tunnel"}}),
+    );
+    wait_until(&mut broker, "invalid secret noted", |b| {
+        b.connections["one"].view.failure == Some(failure(ErrorCode::InvalidSecret))
+    });
+    broker.perform_automatic(|| true);
+    assert_eq!(
+        fake.count(),
+        1,
+        "no approval notice for a credential refusal"
+    );
+
+    // The approval failure for the same attempt queues the terminal
+    // notice once, with the terminal catalog text. The producer emits
+    // it as `credentials_rejected` + `approval_not_received`.
+    write_stale(
+        &peer,
+        serde_json::json!({"id":"one","generation":generation,"state":"credentials_rejected","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}}),
     );
     wait_until(&mut broker, "approval failure noted", |b| {
         b.connections["one"].view.failure == Some(failure(ErrorCode::ApprovalNotReceived))
@@ -420,7 +442,7 @@ fn approval_notifications_fire_once_per_attempt_and_terminal_only_for_approval_n
     });
     write_stale(
         &peer,
-        serde_json::json!({"id":"one","generation":generation,"state":"dropped","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}}),
+        serde_json::json!({"id":"one","generation":generation,"state":"credentials_rejected","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}}),
     );
     wait_until(&mut broker, "terminal state repeats", |b| {
         b.connections["one"].view.failure == Some(failure(ErrorCode::ApprovalNotReceived))
@@ -460,7 +482,7 @@ fn approval_notifications_respect_the_notify_preference() {
     assert_eq!(fake.count(), 0, "no start notice with the preference off");
     write_stale(
         &peer,
-        serde_json::json!({"id":"one","generation":generation,"state":"dropped","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}}),
+        serde_json::json!({"id":"one","generation":generation,"state":"credentials_rejected","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}}),
     );
     wait_until(&mut broker, "approval failure noted", |b| {
         b.connections["one"].view.failure == Some(failure(ErrorCode::ApprovalNotReceived))

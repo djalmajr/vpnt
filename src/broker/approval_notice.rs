@@ -19,7 +19,8 @@ use std::sync::{
 pub(super) enum ApprovalKind {
     /// The attempt entered `AwaitingApproval`.
     Start,
-    /// The attempt ended `Dropped` with `approval_not_received`.
+    /// The attempt ended `CredentialsRejected` with
+    /// `approval_not_received` (the pair the producer emits).
     Terminal,
 }
 impl ApprovalKind {
@@ -62,7 +63,7 @@ impl ApprovalNotices {
             self.terminal_sent = false;
         }
         let start_current = state == State::AwaitingApproval;
-        let terminal_current = state == State::Dropped
+        let terminal_current = state == State::CredentialsRejected
             && failure
                 .is_some_and(|failure| failure.code == protocol::ErrorCode::ApprovalNotReceived);
         if !start_current {

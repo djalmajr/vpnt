@@ -158,10 +158,12 @@ export function VpnCardBody({
     LINUX_DROPPED_CODES.has(vpn.failure.code)
       ? vpn.failure.code
       : undefined;
-  // The approval terminal is a dropped attempt with its own native
-  // catalog title/body, not the generic dropped reason.
+  // The approval terminal is the producer's credentials_rejected attempt
+  // with its own native catalog title/body, not the generic credential
+  // reason.
   const approvalNotReceived =
-    state === "dropped" && vpn.failure?.code === "approval_not_received";
+    state === "credentials_rejected" &&
+    vpn.failure?.code === "approval_not_received";
   const hint: MessageKey | null =
     linuxCode === "policy_reapproval_required"
       ? "reaprovalHint"

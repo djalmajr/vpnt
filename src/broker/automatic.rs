@@ -242,7 +242,7 @@ impl<S: SecretStore> Broker<S> {
                             c.view.state == State::AwaitingApproval
                         }
                         super::approval_notice::ApprovalKind::Terminal => {
-                            c.view.state == State::Dropped
+                            c.view.state == State::CredentialsRejected
                                 && c.view.failure.is_some_and(|failure| {
                                     failure.code == protocol::ErrorCode::ApprovalNotReceived
                                 })
