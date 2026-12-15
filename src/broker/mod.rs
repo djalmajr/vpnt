@@ -12,6 +12,7 @@
     )
 )]
 mod admin;
+mod approval_notice;
 mod automatic;
 mod behavior;
 mod commands;
@@ -104,6 +105,8 @@ pub struct Broker<S: SecretStore> {
     epoch: u64,
     preferences: Preferences,
     notifier: Box<dyn crate::notifications::Notifier>,
+    /// Once-per-attempt approval notices, one tracker per profile id.
+    approval_notices: BTreeMap<String, approval_notice::ApprovalNotices>,
     #[cfg(any(test, feature = "desktop"))]
     #[cfg_attr(
         target_os = "linux",
@@ -218,6 +221,7 @@ impl<S: SecretStore> Broker<S> {
             epoch: 1,
             preferences: Preferences::default(),
             notifier: Box::new(crate::notifications::Noop),
+            approval_notices: BTreeMap::new(),
             #[cfg(any(test, feature = "desktop"))]
             locale: crate::localization::Locale::default(),
             automatic: automatic::queue(),
@@ -311,6 +315,9 @@ impl<S: SecretStore> Broker<S> {
             self.quit_needs_snapshot = true;
         }
         self.clear_signing();
+        for notices in self.approval_notices.values_mut() {
+            notices.clear();
+        }
         self.dead = true;
         self.ready = false;
         self.sent_interval = None;
