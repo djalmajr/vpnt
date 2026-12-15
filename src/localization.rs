@@ -51,22 +51,28 @@ mod tests {
             (
                 Locale::EnUs,
                 "Waiting for approval",
+                "Approve the request for {profile} in your certificate app as soon as possible.",
                 "Approval not received",
+                "No approval was received for {profile}. Start another attempt in VPN Tray.",
             ),
             (
                 Locale::PtBr,
                 "Aguardando aprovação",
+                "Aprove o pedido de {profile} no app do seu certificado assim que possível.",
                 "Aprovação não recebida",
+                "Nenhuma aprovação foi recebida para {profile}. Inicie outra tentativa no VPN Tray.",
             ),
         ];
-        for (locale, start_title, terminal_title) in expected {
+        for (locale, start_title, start_body, terminal_title, terminal_body) in expected {
             let messages = locale.native();
             assert!(!messages.approval_start_title.is_empty());
             assert!(!messages.approval_start_body.is_empty());
             assert!(!messages.approval_terminal_title.is_empty());
             assert!(!messages.approval_terminal_body.is_empty());
             assert_eq!(messages.approval_start_title, start_title);
+            assert_eq!(messages.approval_start_body, start_body);
             assert_eq!(messages.approval_terminal_title, terminal_title);
+            assert_eq!(messages.approval_terminal_body, terminal_body);
         }
     }
 
