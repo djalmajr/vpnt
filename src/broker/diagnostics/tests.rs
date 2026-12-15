@@ -176,6 +176,86 @@ fn storage_refuses_symlinks_modes_hardlinks_and_wrong_owner() {
         assert_eq!(fs::read(sentinel).unwrap(), b"unchanged");
     }
 }
+fn max_log_text() -> String {
+    // 200 linhas terminadas em '\n', exatamente 65 536 bytes: o máximo que
+    // o validador do protocolo aceita por log (helper/protocol.rs).
+    let mut text = String::new();
+    for _ in 0..199 {
+        text.push_str(&"a".repeat(326));
+        text.push('\n');
+    }
+    text.push_str(&"a".repeat(462));
+    text.push('\n');
+    assert_eq!(text.len(), 65_536);
+    assert_eq!(text.lines().count(), 200);
+    text
+}
+fn header_len(name: &str, lines: usize, modified: u64) -> usize {
+    format!("== {name} ({lines} linhas, hora de modificação: {modified})\n").len()
+}
+fn derived_ceiling() -> usize {
+    use crate::helper::diagnostics::LOG_NAMES;
+    let longest_header = LOG_NAMES
+        .iter()
+        .map(|name| header_len(name, 200, u64::MAX))
+        .max()
+        .unwrap();
+    LOG_NAMES.len() * (65_536 + longest_header)
+}
+#[test]
+fn full_bundle_of_eight_max_logs_is_saved() {
+    use crate::helper::diagnostics::LOG_NAMES;
+    let f = Fixture::new();
+    let text = max_log_text();
+    let logs: Vec<Log> = LOG_NAMES
+        .iter()
+        .map(|name| Log {
+            name: (*name).into(),
+            status: Status::Present,
+            modified: Some(u64::MAX),
+            lines: 200,
+            text: text.clone(),
+        })
+        .collect();
+    let rendered = render(DiagnosticsStatus::Ready, &logs);
+    // Conta do maior bundle aceito pelo validador: 8 x (65 536 + cabeçalho).
+    let expected: usize = LOG_NAMES
+        .iter()
+        .map(|name| 65_536 + header_len(name, 200, u64::MAX))
+        .sum();
+    assert_eq!(rendered.len(), expected);
+    assert!(expected > 400_000, "bundle cheio excede o teto antigo");
+    assert!(expected <= derived_ceiling());
+    save_at(&f.home, f.uid, &rendered).unwrap();
+    assert_eq!(fs::read_to_string(f.file()).unwrap(), rendered);
+}
+#[test]
+fn save_at_refuses_text_above_the_derived_ceiling() {
+    let f = Fixture::new();
+    let too_big = "a".repeat(derived_ceiling() + 1);
+    assert!(save_at(&f.home, f.uid, &too_big).is_err());
+    assert!(!f.file().exists());
+}
+#[test]
+fn failed_save_does_not_leave_the_previous_file_in_place() {
+    let f = Fixture::new();
+    save_at(&f.home, f.uid, "previous attempt\n").unwrap();
+    assert_eq!(fs::read_to_string(f.file()).unwrap(), "previous attempt\n");
+    let too_big = "a".repeat(derived_ceiling() + 1);
+    assert!(save_at(&f.home, f.uid, &too_big).is_err());
+    assert!(
+        !f.file().exists(),
+        "arquivo anterior não pode passar pelo da tentativa nova"
+    );
+}
+#[test]
+fn failed_save_removes_previous_even_when_bundle_dir_mode_was_loosened() {
+    let f = Fixture::new();
+    save_at(&f.home, f.uid, "previous attempt\n").unwrap();
+    fs::set_permissions(f.directory(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(save_at(&f.home, f.uid, "should not write").is_err());
+    assert!(!f.file().exists());
+}
 #[test]
 fn replacing_during_read_never_exposes_partial_content() {
     let f = Fixture::new();
