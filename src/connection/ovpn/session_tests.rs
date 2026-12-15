@@ -1810,7 +1810,7 @@ fn openvpn_log_redacts_rotates_and_stays_private() {
         "plain stderr one\ntoken=abcdef\n",
         &marker,
     );
-    let target = LogTarget {
+    let target = LogTarget::File {
         state: state.path.clone(),
         owner,
     };
@@ -1867,7 +1867,7 @@ fn openvpn_log_is_flushed_before_session_wait_returns() {
     let session = start_scripted_with_log(
         &executable,
         FakeToken::default(),
-        Some(LogTarget {
+        Some(LogTarget::File {
             state: state.path.clone(),
             owner,
         }),
@@ -1903,7 +1903,7 @@ fn openvpn_session_starts_without_writing_when_the_log_is_a_symlink() {
     let session = start_scripted_with_log(
         &executable,
         FakeToken::default(),
-        Some(LogTarget {
+        Some(LogTarget::File {
             state: state.path.clone(),
             owner,
         }),

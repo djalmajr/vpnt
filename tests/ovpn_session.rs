@@ -26,6 +26,8 @@ use std::{
 };
 #[cfg(not(target_os = "linux"))]
 use vpnt::connection::ovpn::profile;
+#[cfg(target_os = "linux")]
+use vpnt::connection::ovpn::session::LogTarget;
 use vpnt::connection::ovpn::{
     management::Phase,
     session::{
@@ -871,4 +873,142 @@ fn sealed_config_connects_through_dev_fd_three() {
     wait_for_connected(&session, Duration::from_secs(30));
     session.stop().unwrap();
     assert!(session.wait().unwrap().status.success());
+}
+
+/// `log: None` keeps the scripted openvpn's stdout/stderr discarded
+/// (`Stdio::null()`): the re-executed child captures nothing of its lines.
+/// Mutation captured: opening the drain for `None` puts the `openvpn: `
+/// marker lines into the child's stderr and fails below.
+#[test]
+fn none_target_keeps_openvpn_output_discarded() {
+    const CHILD: &str = "VPNT_NONE_CHILD";
+    if let Some(program) = std::env::var_os(CHILD) {
+        #[cfg(target_os = "linux")]
+        let config = ConfigSource::Path(PathBuf::from("/dev/null"));
+        #[cfg(not(target_os = "linux"))]
+        let config = ConfigSource::private(b"");
+        let launch = Launch {
+            openvpn: PathBuf::from(program),
+            config,
+            dev: None,
+            signatures: Signatures::Any,
+            extra: Vec::new(),
+            env: Vec::new(),
+            log: None,
+        };
+        let session =
+            Session::start_with(launch, NoSign, &session_base(), restart_policy()).unwrap();
+        session.wait().unwrap();
+        println!("VPNT_NONE_DONE");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let scratch = Scratch::new();
+    let executable = scratch.path().join("openvpn");
+    fs::write(
+        &executable,
+        "#!/usr/bin/env python3\nimport socket,sys,time\n\
+         if '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\n\
+         s=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[sys.argv.index('--management')+1])\n\
+         print('fictional-none-marker-out', flush=True)\n\
+         print('fictional-none-marker-err', file=sys.stderr, flush=True)\n\
+         time.sleep(.3)\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "none_target_keeps_openvpn_output_discarded",
+            "--nocapture",
+        ])
+        .env(CHILD, &executable)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "child failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("VPNT_NONE_DONE"),
+        "child did not run: {stdout}"
+    );
+    assert!(
+        !stdout.contains("fictional-none-marker")
+            && !stderr.contains("fictional-none-marker")
+            && !stderr.contains("openvpn: "),
+        "discarded openvpn output reached the child: stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// The Linux stderr target with a real openvpn: the re-executed child owns
+/// the session, so the redacted `openvpn: ` lines land on the child's
+/// stderr, which the parent captures. Runs only under VPNT_TEST_OPENVPN.
+#[cfg(target_os = "linux")]
+#[test]
+fn stderr_target_reaches_process_stderr_with_a_real_openvpn() {
+    const CHILD: &str = "VPNT_STDERR_CHILD";
+    const PORTS: &str = "VPNT_STDERR_PORTS";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let fixture = Fixture {
+            directory: directory.into(),
+            openvpn: std::env::var_os("VPNT_TEST_OPENVPN").unwrap().into(),
+        };
+        let ports_text = std::env::var(PORTS).unwrap();
+        let (udp, tcp) = ports_text
+            .split_once(',')
+            .map(|(udp, tcp)| (udp.parse().unwrap(), tcp.parse().unwrap()))
+            .unwrap();
+        let _server = fixture.server((udp, tcp));
+        let launch = Launch {
+            openvpn: fixture.openvpn.clone(),
+            config: config_source(&fixture.client_config((udp, tcp), "")),
+            dev: None,
+            signatures: Signatures::Any,
+            extra: fixture.client_extra((udp, tcp), ""),
+            env: Vec::new(),
+            log: Some(LogTarget::Stderr),
+        };
+        let session =
+            Session::start_with(launch, fixture.signer(), &session_base(), restart_policy())
+                .unwrap();
+        wait_for_connected(&session, Duration::from_secs(30));
+        session.stop().unwrap();
+        session.wait().unwrap();
+        println!("VPNT_STDERR_DONE");
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(fixture) = Fixture::new("stderr-target") else {
+        return;
+    };
+    let ports = free_udp_ports();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stderr_target_reaches_process_stderr_with_a_real_openvpn",
+            "--nocapture",
+        ])
+        .env(CHILD, &fixture.directory)
+        .env(PORTS, format!("{},{}", ports.0, ports.1))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "child failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("VPNT_STDERR_DONE"),
+        "child did not run: {stdout}"
+    );
+    let prefixed: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("openvpn: "))
+        .collect();
+    assert!(
+        !prefixed.is_empty(),
+        "no `openvpn: ` line on the captured stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("-----BEGIN"),
+        "key material reached the captured stderr"
+    );
 }
