@@ -201,6 +201,7 @@ impl<S: SecretStore> Broker<S> {
                                 status.state
                             },
                             failure: status.failure.map(FailureView::from),
+                            notice_dismissed: false,
                             log: vec![],
                         },
                         generation: status.generation,

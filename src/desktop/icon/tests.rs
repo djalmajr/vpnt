@@ -51,6 +51,7 @@ fn view_with_log(
         profile: profile(id, kind),
         state,
         failure: None,
+        notice_dismissed: false,
         has_password: true,
         has_psk: kind == VpnKind::Ipsec,
         log: log

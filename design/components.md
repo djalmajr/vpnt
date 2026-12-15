@@ -18,7 +18,8 @@ interruptor abre o perfil, com nome traduzido “Detalhes de {name}”.
 Não há botões aninhados nem segundo foco no corpo. Quando há Notice de aviso
 ou erro, a linha de status não aparece; o nome acessível do interruptor ainda
 contém o estado. Sem Notice, a linha mostra o ponto na cor do estado, na mesma
-caixa e centro; depois que o aviso fechável é fechado, a linha usa `state.off`
+caixa e centro; depois que o aviso fechável é fechado — inclusive quando
+o host o reporta fechado (`noticeDismissed`) —, a linha usa `state.off`
 e `muted`; durante conexão e reconexão, o spinner fica dentro do botão
 Cancelar, antes do rótulo, e há um único spinner por cartão.
 Cancelar é um botão real com foco próprio, menu-hover, raio de controle e

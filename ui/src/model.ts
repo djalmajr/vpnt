@@ -67,6 +67,7 @@ export type VpnView = {
   profile: Profile;
   state: ConnectionState;
   failure?: FailureView;
+  noticeDismissed?: boolean;
   hasPassword: boolean;
   hasPsk: boolean;
   log: { timestamp: number; state: ConnectionState; failure?: FailureView }[];
