@@ -158,6 +158,10 @@ export function VpnCardBody({
     LINUX_DROPPED_CODES.has(vpn.failure.code)
       ? vpn.failure.code
       : undefined;
+  // The approval terminal is a dropped attempt with its own native
+  // catalog title/body, not the generic dropped reason.
+  const approvalNotReceived =
+    state === "dropped" && vpn.failure?.code === "approval_not_received";
   const hint: MessageKey | null =
     linuxCode === "policy_reapproval_required"
       ? "reaprovalHint"
@@ -171,24 +175,28 @@ export function VpnCardBody({
               ? "cleanupUnconfirmedHint"
               : state === "unresponsive"
                 ? "staleHint"
-                : state === "dropped"
-                  ? vpn.failure && vpn.failure.step !== "health"
-                    ? "failedAtHint"
-                    : "droppedHint"
-                  : state === "credentials_rejected"
-                    ? isOvpn
-                      ? "ovpnRejected"
-                      : "credentialsHint"
-                    : state === "gateway_timeout"
-                      ? "timeoutHint"
-                      : state === "missing_program"
-                        ? "programHint"
-                        : null;
-  const hintValues: Record<string, string | number> = linuxCode
-    ? {}
-    : vpn.failure
-      ? { step: t(`step.${vpn.failure.step}`) }
-      : {};
+                : approvalNotReceived
+                  ? "approvalTerminalBody"
+                  : state === "dropped"
+                    ? vpn.failure && vpn.failure.step !== "health"
+                      ? "failedAtHint"
+                      : "droppedHint"
+                    : state === "credentials_rejected"
+                      ? isOvpn
+                        ? "ovpnRejected"
+                        : "credentialsHint"
+                      : state === "gateway_timeout"
+                        ? "timeoutHint"
+                        : state === "missing_program"
+                          ? "programHint"
+                          : null;
+  const hintValues: Record<string, string | number> = approvalNotReceived
+    ? { profile: profile.name }
+    : linuxCode
+      ? {}
+      : vpn.failure
+        ? { step: t(`step.${vpn.failure.step}`) }
+        : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {
@@ -285,6 +293,7 @@ export function VpnCardBody({
           {state === "cleanup_unconfirmed" && (
             <strong>{t("state.cleanup_unconfirmed")}</strong>
           )}
+          {approvalNotReceived && <strong>{t("approvalTerminalTitle")}</strong>}
           <p>
             {t(hint, hintValues)}
             {linuxCode === "policy_reapproval_required" && (
@@ -332,7 +341,8 @@ export function VpnCardBody({
                 >
                   {t(
                     state === "credentials_rejected" ||
-                      state === "gateway_timeout"
+                      state === "gateway_timeout" ||
+                      approvalNotReceived
                       ? "tryAgain"
                       : "reconnect",
                   )}
