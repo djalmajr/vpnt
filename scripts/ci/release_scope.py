@@ -100,6 +100,98 @@ MANIFESTS_DIR_ENV = "VPNT_CI_MANIFESTS_DIR"
 # check.yml); changing one of their values is always broad.
 WORKFLOW_INVOKED_SCRIPTS = {"lint", "typecheck", "build"}
 
+# Lifecycle scripts `bun install` can run, plus `dependencies` (kept here so
+# a script named after the top-level field never slips through as narrow).
+# Changing one is always broad. Names starting with `pre`/`post` are broad
+# too, because they may be hooks of another script (`prebuild`, `postlint`);
+# that prefix rule also covers the `pre*`/`post*` entries below, so the set
+# is defence in depth, not the only guard for those names.
+LIFECYCLE_SCRIPTS = {
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepare",
+    "preprepare",
+    "postprepare",
+    "prepublish",
+    "prepublishOnly",
+    "prepack",
+    "postpack",
+    "dependencies",
+}
+
+
+def _script_change_is_broad(name):
+    """True when a changed script name can never be a narrow change.
+
+    Narrow only when the name is none of: a workflow-invoked script, a
+    lifecycle script, or a `pre*`/`post*` hook of another script. On any
+    doubt the change is broad.
+    """
+    return (
+        name in WORKFLOW_INVOKED_SCRIPTS
+        or name in LIFECYCLE_SCRIPTS
+        or name.startswith("pre")
+        or name.startswith("post")
+    )
+
+
+def _reject_json_constant(name):
+    raise ValueError(f"invalid JSON constant: {name}")
+
+
+def _object_without_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_loads(data):
+    """json.loads that rejects non-standard constants and duplicate keys.
+
+    Python's json accepts `NaN`/`Infinity`/`-Infinity` and last-key-wins
+    duplicates, neither of which is valid JSON for the tools that consume
+    the manifest. The caller treats ValueError as broad.
+    """
+    return json.loads(
+        data,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_object_without_duplicates,
+    )
+
+
+def _strip_whitespace_outside_strings(data):
+    """Remove whitespace outside JSON strings, preserving string contents.
+
+    A minimal tokenizer over bytes: inside a string every byte (including
+    whitespace and `"`) is kept verbatim; a backslash escapes the next byte,
+    so `\\"` does not end the string and `\\\\` does not escape the quote
+    after it. Outside strings, whitespace bytes are dropped.
+    """
+    out = bytearray()
+    in_string = False
+    escaped = False
+    for byte in data:
+        if in_string:
+            out.append(byte)
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # quote
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+            out.append(byte)
+        elif byte in b" \t\r\n\f\v":
+            continue
+        else:
+            out.append(byte)
+    return bytes(out)
+
 # package.* fields that carry no build behaviour.
 CARGO_NARROW_PACKAGE_FIELDS = {
     "description",
@@ -237,8 +329,8 @@ def _diff_paths(base, head, prefix=()):
 
 def _package_json_narrow(base_bytes, head_bytes):
     try:
-        base = json.loads(base_bytes)
-        head = json.loads(head_bytes)
+        base = _strict_json_loads(base_bytes)
+        head = _strict_json_loads(head_bytes)
     except (ValueError, UnicodeDecodeError):
         return False
     if not isinstance(base, dict) or not isinstance(head, dict):
@@ -255,8 +347,10 @@ def _package_json_narrow(base_bytes, head_bytes):
     head_scripts = head.get("scripts", {})
     if not isinstance(base_scripts, dict) or not isinstance(head_scripts, dict):
         return False
-    for name in WORKFLOW_INVOKED_SCRIPTS:
-        if base_scripts.get(name, _MISSING) != head_scripts.get(name, _MISSING):
+    for name in set(base_scripts) | set(head_scripts):
+        if base_scripts.get(name, _MISSING) == head_scripts.get(name, _MISSING):
+            continue
+        if _script_change_is_broad(name):
             return False
     return True
 
@@ -314,9 +408,12 @@ def classify_manifest(path, base_bytes, head_bytes):
     if path == "Cargo.lock":
         return "narrow" if _cargo_lock_narrow(base_bytes, head_bytes) else "broad"
     if path == "ui/bun.lock":
-        def strip(data):
-            return re.sub(rb"\s+", b"", data)
-        return "narrow" if strip(base_bytes) == strip(head_bytes) else "broad"
+        return (
+            "narrow"
+            if _strip_whitespace_outside_strings(base_bytes)
+            == _strip_whitespace_outside_strings(head_bytes)
+            else "broad"
+        )
     return "broad"
 
 
