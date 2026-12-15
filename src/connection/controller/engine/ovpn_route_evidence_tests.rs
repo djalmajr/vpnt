@@ -478,7 +478,7 @@ fn ovpn_route_evidence_rejects_invalid_queries_at_dispatch() {
             &mut output,
             &interval,
             false,
-            false,
+            crate::helper::protocol::FailureNoteLevel::None,
             true,
             &mut crate::diagnostic_sink::Memory(&mut diagnostics),
         );
