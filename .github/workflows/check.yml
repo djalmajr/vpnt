@@ -3,30 +3,65 @@ name: Checks
 # Light focused checks on every pull request, plus a light macOS job when the
 # diff selects macOS-only Rust code. Pull requests from this repository into a
 # release/* branch (slice PRs) also run the heavy jobs, drafts included, so the
-# full suite runs in CI while the review happens; the macOS oracles join when
-# the slice PR is ready (draft false). A ready release PR from this repository
-# (base main, head release/*) runs every heavy job and the oracles and stays
-# the last gate: a push to main and a tag push run no checks.
+# full suite runs in CI while the review happens. ready_for_review is
+# listened to here: on a slice PR (base release/*) it runs no job here,
+# because the draft run already tested the same head, and that noop run
+# sits in its own concurrency group (checks-<PR>-ready-noop) so it cannot
+# cancel the draft run still in progress; it only starts
+# check-ready-oracles.yml (the macOS oracles, draft false), also fired by a
+# synchronize after the PR is ready. On a release PR ready_for_review runs
+# every job here, as in the baseline. converted_to_draft is
+# absent for the same reason: converting changes neither head nor base, so a
+# rerun would only repeat the same head. A ready release PR from this
+# repository (base main, head release/*) runs every heavy job here and the
+# oracles in the ready workflow and stays the last gate: a push to main and a
+# tag push run no checks. Jobs that execute repository code or scripts check
+# out the pull request merge ref and fall back to the head sha when the merge
+# ref is unavailable or its parents are not the base and head shas of the
+# event (HEAD^1 == base sha and HEAD^2 == head sha), so the tested tree is
+# the merged tree whenever the merge ref is available.
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, converted_to_draft, reopened]
+    types: [opened, synchronize, ready_for_review, reopened]
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.event.action == 'ready_for_review' && !(github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) && format('checks-{0}-ready-noop', github.event.pull_request.number || github.ref) || format('checks-{0}', github.event.pull_request.number || github.ref) }}
   cancel-in-progress: true
 
 jobs:
   release-scope:
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.action != 'ready_for_review' ||
+      (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       selection: ${{ steps.select.outputs.selection }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -50,11 +85,30 @@ jobs:
 
   light-checks:
     needs: release-scope
-    if: ${{ !cancelled() && needs.release-scope.result == 'success' }}
+    if: ${{ !cancelled() && needs.release-scope.result == 'success' && (github.event.action != 'ready_for_review' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -236,13 +290,32 @@ jobs:
 
   light-macos:
     needs: release-scope
-    if: ${{ !cancelled() && needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).macos }}
+    if: ${{ !cancelled() && needs.release-scope.result == 'success' && fromJSON(needs.release-scope.outputs.selection).macos && (github.event.action != 'ready_for_review' || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))) }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
       RUST_TEST_THREADS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -292,11 +365,30 @@ jobs:
 
   linux-desktop:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -337,7 +429,7 @@ jobs:
 
   linux-openfortivpn:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     # The Linux package ships openfortivpn built with the vpnt patches; this job
     # builds the same client and runs its behavioral checks against loopback.
     runs-on: ubuntu-24.04
@@ -347,6 +439,25 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -378,13 +489,32 @@ jobs:
 
   macos:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: macos-15
     timeout-minutes: 180
     env:
       RUST_TEST_THREADS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -469,127 +599,32 @@ jobs:
           brew install openssl@4
           python3 scripts/macos/check-transport-consumer.py
 
-  macos-oracles:
-    needs: [macos]
-    if: >-
-      !cancelled() && needs.macos.result == 'success' &&
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))))
-    runs-on: macos-15
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        group: [installation, control, network]
-    env:
-      RUST_TEST_THREADS: 4
-      RUSTUP_TOOLCHAIN: 1.99.0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
-      - name: Fetch locked Rust dependencies for offline oracles
-        run: cargo +1.99.0 fetch --locked
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: matrix.group == 'control' || matrix.group == 'network'
-        with:
-          bun-version: 1.4.4
-      - name: Build UI for control and network oracles
-        if: matrix.group == 'control' || matrix.group == 'network'
-        working-directory: ui
-        run: |
-          bun install --frozen-lockfile
-          bun run build
-      - name: Verify installation payload and preparation oracles
-        if: matrix.group == 'installation'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-installation.py
-      - name: Verify installation transactions and crash recovery without elevation
-        if: matrix.group == 'installation'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-installation-engine.py
-      - name: Verify unsigned component packages without installation
-        if: matrix.group == 'installation'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-installation-package.py
-      - name: Verify packaged host and component binding without Installer
-        if: matrix.group == 'installation'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-app-component.py
-      - name: Verify application broker negative oracles
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-broker.py
-      - name: Verify asynchronous administration negative oracles
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-admin-client.py
-      - name: Verify component operations without Installer or elevation
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-component-client.py
-      - name: Verify helper channel negative oracles
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-helper-channel.py
-      - name: Verify profile administration isolation
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-profile-administration.py
-      - name: Verify IPsec namespace and request contracts without charon
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-ipsec.py
-      - name: Verify VICI deadlines and cancellation with independent peers
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-vici-deadlines.py
-      - name: Verify IPsec VICI lifecycle and complete candidate snapshots
-        if: matrix.group == 'control'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-ipsec-control.py
-      - name: Verify route policy negative oracles
-        if: matrix.group == 'network'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-route-policy.py
-      - name: Verify native IPsec producer admission with owned C fixtures
-        if: matrix.group == 'network'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-ipsec-producer.py
-      - name: Verify Darwin PF_KEY metadata with SDK and original NAT-T consumer
-        if: matrix.group == 'network'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-pfkey.py
-      - name: Verify PF_KEY read transport with independent datagram peers
-        if: matrix.group == 'network'
-        env:
-          RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-pfkey-reader.py
-
   runtime-handoff:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -645,11 +680,30 @@ jobs:
 
   core:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: co-merge
+        continue-on-error: true
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm merge ref contains the head sha
+        id: co-ok
+        if: steps.co-merge.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse 'HEAD^1')" = "$BASE_SHA"
+          test "$(git rev-parse 'HEAD^2')" = "$HEAD_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.co-merge.outcome != 'success' || steps.co-ok.outcome != 'success'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
