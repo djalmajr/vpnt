@@ -39,6 +39,12 @@ pub const CLEANUP_ACK_SNAPSHOT_ID: &str = "snapshot-cleanup-ack-v1";
 /// predates it echoes the probe ID and never sends a note.
 pub const FAILURE_NOTE_PROBE_SNAPSHOT_ID: &str = "failure-note-v1";
 pub const FAILURE_NOTE_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v1";
+/// Same probe/ack pattern, carrying the v2 note category: only an app that
+/// sends this snapshot ID receives failure notes that may carry the new
+/// category; the helper answers with the v2 ack ID. A helper that predates
+/// it echoes the probe ID and never sends a note.
+pub const FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID: &str = "failure-note-v2";
+pub const FAILURE_NOTE_V2_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v2";
 /// Same probe/ack pattern as cleanup, limited to the Linux runtime: only an
 /// app that sends this snapshot ID to a helper that answers with the ack ID
 /// may send the private route-evidence command. A helper that predates it
@@ -180,6 +186,7 @@ pub enum ErrorCode {
     ProfileNotFound,
     ProfileBusy,
     InvalidSecret,
+    ApprovalNotReceived,
     MissingProgram,
     PermissionDenied,
     Unavailable,
@@ -211,6 +218,44 @@ pub enum Step {
 pub struct FailureNote {
     pub code: ErrorCode,
     pub step: Step,
+}
+
+/// Internal emission level for failure notes on the wire. Not serialized; it
+/// tracks a single helper connection. A successful acknowledgement can raise
+/// the level for that connection.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum FailureNoteLevel {
+    None,
+    V1,
+    V2,
+}
+
+#[cfg(unix)]
+impl FailureNoteLevel {
+    /// At frame formation, not when the note is stored: `None` omits the note,
+    /// `V1` delivers every note with the new category translated to
+    /// `BackendFailure` (step preserved), and `V2` delivers the whole value.
+    pub(crate) fn project_note(self, note: FailureNote) -> Option<FailureNote> {
+        match self {
+            FailureNoteLevel::None => None,
+            FailureNoteLevel::V1 => Some(FailureNote {
+                code: self.project_error(note.code),
+                step: note.step,
+            }),
+            FailureNoteLevel::V2 => Some(note),
+        }
+    }
+    /// The new category never leaves a peer that has not negotiated v2,
+    /// including without any note capability at all; every other code
+    /// passes through unchanged at any level.
+    pub(crate) fn project_error(self, error: ErrorCode) -> ErrorCode {
+        if self < FailureNoteLevel::V2 && error == ErrorCode::ApprovalNotReceived {
+            ErrorCode::BackendFailure
+        } else {
+            error
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -911,6 +956,126 @@ fn write_frame(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+    #[test]
+    fn approval_not_received_serializes_as_the_closed_key() {
+        assert_eq!(
+            serde_json::to_value(ErrorCode::ApprovalNotReceived).unwrap(),
+            serde_json::json!("approval_not_received")
+        );
+        assert_eq!(
+            serde_json::from_value::<ErrorCode>(serde_json::json!("approval_not_received"))
+                .unwrap(),
+            ErrorCode::ApprovalNotReceived
+        );
+        let note = FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Tunnel,
+        };
+        assert_eq!(
+            serde_json::to_value(note).unwrap(),
+            serde_json::json!({"code":"approval_not_received","step":"tunnel"})
+        );
+        assert_eq!(
+            serde_json::from_value::<FailureNote>(serde_json::json!({
+                "code": "approval_not_received",
+                "step": "tunnel"
+            }))
+            .unwrap(),
+            note
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn failure_note_level_projects_only_the_new_category() {
+        let note = FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        };
+        assert_eq!(FailureNoteLevel::None.project_note(note), None);
+        assert_eq!(
+            FailureNoteLevel::V1.project_note(note),
+            Some(FailureNote {
+                code: ErrorCode::BackendFailure,
+                step: Step::Health,
+            })
+        );
+        assert_eq!(FailureNoteLevel::V2.project_note(note), Some(note));
+        for level in [
+            FailureNoteLevel::None,
+            FailureNoteLevel::V1,
+            FailureNoteLevel::V2,
+        ] {
+            assert_eq!(
+                level.project_error(ErrorCode::ProfileBusy),
+                ErrorCode::ProfileBusy,
+                "legacy codes pass through at {level:?}"
+            );
+        }
+        assert_eq!(
+            FailureNoteLevel::None.project_error(ErrorCode::ApprovalNotReceived),
+            ErrorCode::BackendFailure
+        );
+        assert_eq!(
+            FailureNoteLevel::V1.project_error(ErrorCode::ApprovalNotReceived),
+            ErrorCode::BackendFailure
+        );
+        assert_eq!(
+            FailureNoteLevel::V2.project_error(ErrorCode::ApprovalNotReceived),
+            ErrorCode::ApprovalNotReceived
+        );
+    }
+    #[test]
+    fn hostile_failure_note_frames_are_refused() {
+        let changed = |failure: &str| {
+            format!(
+                "{{\"type\":\"changed\",\"profile_id\":\"one\",\"generation\":1,\"state\":\"dropped\",\"failures\":0,\"failure\":{failure}}}\n"
+            )
+        };
+        // The closed key itself is accepted at the current version.
+        assert!(
+            read_message(
+                &mut changed("{\"code\":\"approval_not_received\",\"step\":\"tunnel\"}").as_bytes()
+            )
+            .is_ok()
+        );
+        for hostile in [
+            // Unknown code: the closed enum refuses it, never filters it.
+            changed("{\"code\":\"approval_pending_forever\",\"step\":\"tunnel\"}"),
+            // Invalid step (the note's level-like discriminator).
+            changed("{\"code\":\"approval_not_received\",\"step\":\"tunnel_forever\"}"),
+            // A free-text field on the closed note object.
+            changed(
+                "{\"code\":\"approval_not_received\",\"step\":\"tunnel\",\"comment\":\"see logs\"}",
+            ),
+            // The code as a non-string shape.
+            changed("{\"code\":7,\"step\":\"tunnel\"}"),
+        ] {
+            assert_eq!(
+                read_message(&mut hostile.as_bytes()).err(),
+                Some(ProtocolError::InvalidRequest),
+                "hostile frame must be refused: {hostile}"
+            );
+        }
+        // Text beyond the frame ceiling is refused before parsing.
+        let oversized = format!(
+            "{{\"type\":\"changed\",\"profile_id\":\"{}\",\"generation\":1,\"state\":\"dropped\",\"failures\":0}}\n",
+            "a".repeat(MAX_MESSAGE_BYTES)
+        );
+        assert_eq!(
+            read_message(&mut oversized.as_bytes()).err(),
+            Some(ProtocolError::TooLarge)
+        );
+        // A known-shape snapshot carrying the note but an overlong version
+        // string is refused like every other overlong identity text.
+        let long_version = format!(
+            "{{\"type\":\"snapshot\",\"id\":\"x\",\"protocol_version\":{VERSION},\"version\":\"{}\",\"profiles\":[],\"connections\":[]}}\n",
+            "v".repeat(65)
+        );
+        assert_eq!(
+            read_message(&mut long_version.as_bytes()).err(),
+            Some(ProtocolError::InvalidRequest)
+        );
+    }
     #[test]
     fn previous_session_finishing_requires_a_compatible_protocol_version() {
         let frame = format!(

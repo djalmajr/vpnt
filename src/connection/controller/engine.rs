@@ -11,7 +11,11 @@ use super::{
 #[cfg(test)]
 use crate::model::VpnKind;
 use crate::{
-    helper::protocol::{Command, FailureNote, Message, Request, TunnelStatus, VERSION},
+    helper::protocol::{
+        Command, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+        FailureNoteLevel, Message, Request, TunnelStatus, VERSION,
+    },
     model::valid_profile_id,
 };
 use dispatch::dispatch;
@@ -189,15 +193,16 @@ impl Slot<'_> {
             && self.pending.is_none();
         (current || disconnect_cleanup).then_some(progress)
     }
-    /// `notes`: the peer announced `FAILURE_NOTE_PROBE_SNAPSHOT_ID`.
-    fn changed(&self, notes: bool) -> Message {
+    /// `level`: the emission level announced by the peer's probe acks; the
+    /// stored note is projected here, never when it was stored.
+    fn changed(&self, level: FailureNoteLevel) -> Message {
         Message::Changed {
             profile_id: self.profile.id.clone(),
             generation: self.generation,
             state: self.state,
             failures: self.failures,
             cleaning: self.cleaning,
-            failure: self.failure.filter(|_| notes),
+            failure: self.failure.and_then(|note| level.project_note(note)),
         }
     }
 }
@@ -455,7 +460,7 @@ fn run_with_exit<F: Factory>(
         let mut outgoing = VecDeque::new();
         let mut closing = false;
         let mut cleanup_capable = false;
-        let mut failure_capable = false;
+        let mut note_level = FailureNoteLevel::None;
         // The route-evidence capability exists only on the Linux runtime; the
         // probe recognition below is the only way to set it.
         #[allow(unused_mut, reason = "the Linux capability gate mutates it")]
@@ -496,12 +501,21 @@ fn run_with_exit<F: Factory>(
                             request.id =
                                 crate::helper::protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID.into();
                         }
-                        let note_probe = matches!(request.command, Command::Snapshot {})
-                            && request.id
-                                == crate::helper::protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID;
-                        if note_probe {
-                            request.id =
-                                crate::helper::protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID.into();
+                        let note_probe = if matches!(request.command, Command::Snapshot {}) {
+                            match request.id.as_str() {
+                                FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID => {
+                                    Some((FailureNoteLevel::V2, FAILURE_NOTE_V2_ACK_SNAPSHOT_ID))
+                                }
+                                FAILURE_NOTE_PROBE_SNAPSHOT_ID => {
+                                    Some((FailureNoteLevel::V1, FAILURE_NOTE_ACK_SNAPSHOT_ID))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((_, ack)) = note_probe {
+                            request.id = ack.into();
                         }
                         let refreshed = if matches!(request.command, Command::Snapshot {}) {
                             factory.profiles().and_then(|profiles| {
@@ -514,16 +528,20 @@ fn run_with_exit<F: Factory>(
                             Ok(())
                         };
                         if let Err(error) = refreshed {
+                            // The failure must not raise the level: no ack was
+                            // sent, and the note capability stays at its previous
+                            // level for the rest of the connection.
                             outgoing.push_back(Message::Failed {
                                 id: request.id,
-                                error,
+                                error: note_level.project_error(error),
                             });
                         } else {
                             // The broker turns the note on only when the ack
                             // snapshot arrives; a `Failed` keeps it off on
-                            // both sides, so only a successful ack enables it.
-                            if note_probe {
-                                failure_capable = true;
+                            // both sides, so only a successful ack raises it.
+                            // The level is monotonic within the connection.
+                            if let Some((level, _)) = note_probe {
+                                note_level = note_level.max(level);
                             }
                             #[cfg(target_os = "linux")]
                             if route_evidence_probe {
@@ -536,7 +554,7 @@ fn run_with_exit<F: Factory>(
                                 &mut outgoing,
                                 &interval,
                                 cleanup_capable,
-                                failure_capable,
+                                note_level,
                                 route_evidence_capable,
                             );
                         }
@@ -568,7 +586,7 @@ fn run_with_exit<F: Factory>(
                     slot.failure = progress
                         .failure
                         .filter(|_| progress.state != ConnectionState::CleanupUnconfirmed);
-                    outgoing.push_back(slot.changed(failure_capable));
+                    outgoing.push_back(slot.changed(note_level));
                 }
                 if closing {
                     slot.pending = None; // drops queued secrets before waiting
@@ -631,7 +649,7 @@ fn run_with_exit<F: Factory>(
                             .filter(|_| current)
                             .map(|(code, step)| FailureNote { code, step });
                         if !closing {
-                            outgoing.push_back(slot.changed(failure_capable));
+                            outgoing.push_back(slot.changed(note_level));
                         }
                     }
                     if slot.generation == worker.generation
@@ -640,7 +658,7 @@ fn run_with_exit<F: Factory>(
                     {
                         outgoing.push_back(Message::Failed {
                             id: worker.request,
-                            error,
+                            error: note_level.project_error(error),
                         });
                     }
                 }
