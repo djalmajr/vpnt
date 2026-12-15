@@ -48,6 +48,8 @@ struct Openvpn {
     worker: JoinHandle<()>,
     reason: Arc<Mutex<Option<Reason>>>,
     progress: mpsc::Receiver<Progress>,
+    control: Arc<Mutex<UnixStream>>,
+    done: mpsc::Receiver<()>,
 }
 
 impl Openvpn {
@@ -56,17 +58,30 @@ impl Openvpn {
         openvpn
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        openvpn
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        driver
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let control = Arc::new(Mutex::new(driver.try_clone().unwrap()));
+        let session_control = Arc::clone(&control);
         let reason = Arc::new(Mutex::new(None));
         let (sender, progress) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
         let last_reason = Arc::clone(&reason);
-        let worker = thread::spawn(move || drive(driver, &control, token, &sender, &last_reason));
+        let worker = thread::spawn(move || {
+            drive(driver, &control, token, &sender, &last_reason);
+            let _ = done_tx.send(());
+        });
         let mut session = Self {
             writer: openvpn.try_clone().unwrap(),
             reader: BufReader::new(openvpn),
             worker,
             reason,
             progress,
+            control: session_control,
+            done,
         };
         assert_eq!(session.hear(), "version 3\n");
         assert_eq!(session.hear(), "state on\n");
@@ -79,23 +94,57 @@ impl Openvpn {
 
     fn hear(&mut self) -> String {
         let mut line = String::new();
-        self.reader.read_line(&mut line).unwrap();
+        self.reader
+            .read_line(&mut line)
+            .expect("timed out waiting for a line from drive");
         line
     }
 
     fn hear_block(&mut self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut lines = Vec::new();
         while lines.last().is_none_or(|line| line != "END\n") {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for END from drive"
+            );
             lines.push(self.hear());
         }
         lines.concat()
     }
 
     fn hang_up(self) -> (Option<Reason>, Vec<Progress>) {
-        self.writer.shutdown(Shutdown::Both).unwrap();
-        self.worker.join().unwrap();
-        let reason = *self.reason.lock().unwrap();
-        (reason, self.progress.try_iter().collect())
+        let Openvpn {
+            reader,
+            writer,
+            worker,
+            reason,
+            progress,
+            control,
+            done,
+        } = self;
+        writer.shutdown(Shutdown::Both).unwrap();
+        // A peer shutdown alone did not reliably wake a drive blocked in
+        // its read (the CI hang: join here, recvfrom in drive, forever).
+        // Shut the drive end itself down and close this end fully, so the
+        // read sees a persistent EOF, then wait with a deadline: on
+        // timeout this fails fast (the JoinHandle drops detached) instead
+        // of parking the whole job, mirroring `Session::wait`.
+        let _ = control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .shutdown(Shutdown::Both);
+        drop(writer);
+        drop(reader);
+        match done.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("drive thread did not exit within 5s of hang-up")
+            }
+        }
+        worker.join().unwrap();
+        let reason = *reason.lock().unwrap_or_else(|error| error.into_inner());
+        (reason, progress.try_iter().collect())
     }
 }
 
@@ -819,8 +868,10 @@ fn stop_times_out_when_management_does_not_read() {
     drop(held);
     let outcome = recv.recv_timeout(Duration::from_millis(1600));
     let _ = fill.shutdown(Shutdown::Both);
-    worker.join().unwrap();
+    // Expect before joining: on timeout the panic drops the JoinHandle
+    // detached and fails fast instead of joining a stuck worker forever.
     let (result, elapsed) = outcome.expect("stop blocked for more than 3 seconds");
+    worker.join().unwrap();
     assert!(result.is_err(), "full socket should time out");
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
 }
@@ -840,8 +891,8 @@ fn stop_times_out_waiting_for_control_lock() {
     });
     let observed = recv.recv_timeout(Duration::from_secs(3));
     drop(held);
-    worker.join().unwrap();
     let (result, elapsed) = observed.expect("stop waited over 3 seconds for control lock");
+    worker.join().unwrap();
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
 }
@@ -1030,8 +1081,11 @@ with socket.socket(socket.AF_UNIX) as management, socket.socket(socket.AF_UNIX) 
     }
 
     fn finish(self) -> Outcome {
-        self.wire.get_ref().shutdown(Shutdown::Both).unwrap();
-        self.session.wait().unwrap()
+        let Self { session, wire, .. } = self;
+        // Close the test end instead of only shutting it down, so the
+        // relay sees a persistent EOF rather than a shutdown wake-up.
+        drop(wire);
+        session.wait().unwrap()
     }
 }
 
@@ -1273,8 +1327,12 @@ fn restart_policy_caller_or_stop_rejects_acknowledgement_at_the_deadline() {
             ready.send(()).unwrap();
             hold.send_release(control);
         });
-        contenders.recv().unwrap();
-        contenders.recv().unwrap();
+        contenders
+            .recv_timeout(Duration::from_secs(30))
+            .expect("contender thread did not start");
+        contenders
+            .recv_timeout(Duration::from_secs(30))
+            .expect("contender thread did not start");
         drop(state);
     });
     reply.clear();
