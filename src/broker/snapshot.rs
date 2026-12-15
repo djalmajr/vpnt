@@ -23,8 +23,14 @@ impl<S: SecretStore> Broker<S> {
             }
         }
     }
-    /// Same probe as cleanup: an older helper echoes the probe ID.
+    /// Same probe as cleanup: an older helper echoes the probe ID. The v2
+    /// probe goes first, at the same point the v1 probe used to; a helper
+    /// that does not know it echoes it back and `receive_snapshot` falls
+    /// back to the v1 probe, whose notes carry the older codes.
     pub(super) fn request_failure_snapshot(&mut self) {
+        self.send_failure_probe(protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+    }
+    fn send_failure_probe(&mut self, probe_id: &str) {
         if self.failure_probe.is_some() {
             return;
         }
@@ -37,7 +43,7 @@ impl<S: SecretStore> Broker<S> {
             self.failure_probe = Some(observed);
             if client
                 .send(Request {
-                    id: protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID.into(),
+                    id: probe_id.into(),
                     command: protocol::Command::Snapshot {},
                 })
                 .is_err()
@@ -58,7 +64,12 @@ impl<S: SecretStore> Broker<S> {
         let probe =
             id == protocol::CLEANUP_PROBE_SNAPSHOT_ID || id == protocol::CLEANUP_ACK_SNAPSHOT_ID;
         let note_probe = id == protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID
-            || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID;
+            || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID
+            || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
+            || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID;
+        // The helper echoed the v2 probe: it predates the v2 code, so ask
+        // once with v1 below, after this snapshot is applied.
+        let failure_fallback = id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID;
         #[cfg(target_os = "linux")]
         let route_probe = id == protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID
             || id == protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID;
@@ -77,7 +88,11 @@ impl<S: SecretStore> Broker<S> {
             self.cleanup_capable = id == protocol::CLEANUP_ACK_SNAPSHOT_ID;
             Some(self.cleanup_probe.take().ok_or(())?)
         } else if note_probe {
-            self.failure_capable = id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID;
+            // Either ack enables the notes: v1 acks carry the older codes
+            // (the helper projects the new one there), v2 acks may carry
+            // `ApprovalNotReceived` whole. An echoed probe disables them.
+            self.failure_capable = id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID
+                || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID;
             Some(self.failure_probe.take().ok_or(())?)
         } else if route_probe {
             match self.take_route_probe(&id) {
@@ -242,6 +257,9 @@ impl<S: SecretStore> Broker<S> {
             self.request_route_evidence_snapshot();
         } else if !probe && !note_probe && !route_probe && !verify {
             self.confirm_admin_snapshot();
+        }
+        if failure_fallback {
+            self.send_failure_probe(protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
         }
         Ok(())
     }

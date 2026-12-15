@@ -127,6 +127,10 @@ struct Cycle<T, N> {
     restart_epoch: u64,
     stopped: bool,
     initial_deadline: Option<Instant>,
+    /// True once a tunnel came up in this attempt. A cancelled signature
+    /// before that point is the approval that never arrived; after it, the
+    /// same refusal during a restart keeps the authentication refusal.
+    authenticated: bool,
 }
 
 impl<T: Tunnel, N: Network> Cycle<T, N> {
@@ -143,6 +147,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
             restart_epoch: INITIAL_EPOCH,
             stopped: false,
             initial_deadline: None,
+            authenticated: false,
         }
     }
 
@@ -193,6 +198,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
             )?;
         }
         self.last_up = Some((link, config));
+        self.authenticated = true;
         self.network_active = true;
         self.initial_deadline = None;
         Ok(())
@@ -260,7 +266,13 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         let exit = self.session.exited();
         while let Some(event) = self.session.next() {
             match event {
-                Progress::Refused(SignError::Canceled) => return Err(rejected()),
+                Progress::Refused(SignError::Canceled) => {
+                    return Err(if self.authenticated {
+                        rejected()
+                    } else {
+                        approval_not_received()
+                    });
+                }
                 Progress::Refused(_) => return Err(Failure::at(Step::Tunnel)),
                 Progress::BadNetwork(error) => {
                     eprintln!("vpnt: ovpn routes refused: bad_network variant={error:?}");
@@ -400,6 +412,17 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
             }
             self.network.pause(expires);
         }
+    }
+}
+
+/// The remote signature was cancelled or timed out before the tunnel ever
+/// came up: the approval on the phone never arrived. The state stays the
+/// credentials-rejected end state; only the code names the cause.
+fn approval_not_received() -> Failure {
+    Failure {
+        state: ConnectionState::CredentialsRejected,
+        error: ErrorCode::ApprovalNotReceived,
+        step: Step::Tunnel,
     }
 }
 
