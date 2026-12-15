@@ -64,6 +64,58 @@ impl Attempt for Scripted {
     }
 }
 
+/// Attempt gated at both `start` and `ready` so the test orders the
+/// events instead of racing sleeps on the attempt and worker threads.
+///
+/// `start` stamps `t_s` on entry and blocks until the test releases it;
+/// the worker fixed `expires` before calling `start`, so
+/// `expires <= t_s + connect`. The test holds `start` for a while
+/// (`start_hold`), then releases `ready` at `t_s + connect + after`,
+/// where `after` is past the original deadline but, because
+/// `start_hold > after`, before any deadline rebased at or after the
+/// `start` return (`>= t_s + start_hold + connect`). A delayed test
+/// thread only releases `start` (pushing a rebased deadline later) or
+/// `ready` (later still past the original deadline) later, so the
+/// correct worker keeps timing out; it never releases `ready` before
+/// the original deadline. That holds while the worker's own suspensions
+/// before it reaches `ready` stay inside `connect - start_hold`; the
+/// test sizes that margin (see below) well past any scheduling delay.
+struct GatedReady {
+    counters: Arc<Mutex<Counters>>,
+    start_entered: mpsc::Sender<Instant>,
+    start_release: mpsc::Receiver<()>,
+    ready_entered: mpsc::Sender<()>,
+    ready_release: mpsc::Receiver<()>,
+}
+impl Attempt for GatedReady {
+    fn start(&mut self, _: &AtomicBool, expires: Instant) -> Result<(), Failure> {
+        self.counters.lock().unwrap().start_expires = Some(expires);
+        let _ = self.start_entered.send(Instant::now());
+        let _ = self.start_release.recv();
+        Ok(())
+    }
+    fn ready(&mut self) -> Result<bool, Failure> {
+        self.counters.lock().unwrap().ready += 1;
+        let _ = self.ready_entered.send(());
+        let _ = self.ready_release.recv();
+        Ok(true)
+    }
+    fn healthy(&mut self) -> Result<(), Failure> {
+        self.counters.lock().unwrap().healthy += 1;
+        Err(Failure::at(Step::Health))
+    }
+    fn probe(&mut self, _: &AtomicBool, _: Duration) -> Result<bool, Failure> {
+        self.counters.lock().unwrap().probe += 1;
+        Ok(true)
+    }
+    fn cleanup(&mut self) -> bool {
+        let mut counters = self.counters.lock().unwrap();
+        counters.cleanup += 1;
+        counters.cleanup_times.push(Instant::now());
+        true
+    }
+}
+
 fn signals(canceled: Arc<AtomicBool>) -> Signals {
     Signals {
         canceled,
@@ -368,12 +420,26 @@ fn connected_health_is_immediate_then_counted_by_health_cadence_not_poll() {
     let health = Duration::from_millis(400);
     let run = HealthRun::start(Duration::from_millis(5), health, 0);
     let last = run.initial_probe();
-    // Exactly two health calls (initial + post-probe), despite at least forty
-    // poll periods in this observation window. Then periodic health must resume.
-    run.quiet_for(health / 2);
+    // Exactly two health calls (initial + post-probe), despite many poll
+    // periods in each observation window. Then periodic health must resume
+    // on the health cadence, not the poll cadence. Assert on the instants
+    // the worker stamps into the events, never on silence measured by this
+    // thread's clock: a suspended test thread would otherwise find the
+    // periodic event already queued when its quiet window starts. Any
+    // extra health call between two periodic ones would arrive as an event
+    // stamped less than one health period after its predecessor.
     let next = run.healthy();
-    assert!(next.duration_since(last) >= health);
-    run.quiet_for(health / 2);
+    assert!(
+        next.duration_since(last) >= health,
+        "periodic health came {:?} after the revalidation, before one health period ({health:?})",
+        next.duration_since(last)
+    );
+    let after = run.healthy();
+    assert!(
+        after.duration_since(next) >= health,
+        "next periodic health came {:?} after the previous one, before one health period ({health:?})",
+        after.duration_since(next)
+    );
 }
 
 #[test]
@@ -741,23 +807,53 @@ fn slow_start_times_out_before_ready_and_cleans_up() {
 
 #[test]
 fn slow_ready_true_after_expiry_times_out_without_healthy_or_probe() {
+    // One connection deadline, never rebased after `start` (worker.rs:
+    // fixed before `start`, checked after it, at the poll top and after
+    // `ready`). Scaled-up version of the brief's 100 ms hold / 50 ms
+    // past-deadline release: `connect` 2400 ms, `start` held 400 ms,
+    // `ready` released 200 ms past `t_s + connect`. That leaves a
+    // 2000 ms margin for the worker to pass the pre-`ready` checks and a
+    // 200 ms margin before any rebased deadline.
+    let connect = Duration::from_millis(2400);
+    let start_hold = Duration::from_millis(400);
+    let ready_after = Duration::from_millis(200);
     let counters = Arc::new(Mutex::new(Counters::default()));
     let canceled = Arc::new(AtomicBool::new(false));
-    let attempt = Scripted {
-        canceled: canceled.clone(),
+    let (start_entered, start_entered_rx) = mpsc::channel();
+    let (release_start, release_start_rx) = mpsc::channel();
+    let (ready_entered, ready_entered_rx) = mpsc::channel();
+    let (release_ready, release_ready_rx) = mpsc::channel();
+    let attempt = GatedReady {
         counters: counters.clone(),
-        start_delay: Duration::from_millis(100),
-        ready_delay: Duration::from_millis(250),
-        ready: true,
-        cancel_on_start: false,
-        fail_healthy: true,
+        start_entered,
+        start_release: release_start_rx,
+        ready_entered,
+        ready_release: release_ready_rx,
     };
-    let finished = run(
-        attempt,
-        signals(canceled),
-        timing(Duration::from_millis(300)),
-        clock(1),
-    );
+    let worker = thread::spawn(move || run(attempt, signals(canceled), timing(connect), clock(1)));
+    // Hold `start` until at least `t_s + start_hold`, however long the
+    // worker thread was suspended before entering it. A delayed test
+    // thread only returns `start` later, which pushes any deadline
+    // rebased after `start` later still — never earlier.
+    let t_s = start_entered_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("start was never entered");
+    sleep_until(t_s + start_hold);
+    release_start.send(()).unwrap();
+    // Wait for the ready entry event, then release `ready` only at
+    // `t_s + connect + ready_after`: past the original deadline
+    // (`expires <= t_s + connect`), so the correct worker times out,
+    // and before any rebased deadline (`>= t_s + start_hold + connect`),
+    // so a rebasing worker would wrongly proceed. A delayed release
+    // can only let such a mutant survive this run, never fail the
+    // correct worker. The 60 s guards only stop a hung worker; a
+    // worker that finishes first drops its senders and disconnects.
+    ready_entered_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("ready was never entered");
+    sleep_until(t_s + connect + ready_after);
+    release_ready.send(()).unwrap();
+    let finished = worker.join().unwrap();
     assert_eq!(finished.state, ConnectionState::GatewayTimeout);
     assert_eq!(finished.error, Some(ErrorCode::BackendFailure));
     let counters = counters.lock().unwrap();
