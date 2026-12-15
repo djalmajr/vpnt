@@ -26,11 +26,12 @@ use std::{
 };
 #[cfg(not(target_os = "linux"))]
 use vpnt::connection::ovpn::profile;
+#[cfg(target_os = "linux")]
+use vpnt::connection::ovpn::session::LogTarget;
 use vpnt::connection::ovpn::{
     management::Phase,
     session::{
-        ConfigSource, Launch, LogTarget, Progress, RestartPolicy, Session, SignError, Signatures,
-        Signer,
+        ConfigSource, Launch, Progress, RestartPolicy, Session, SignError, Signatures, Signer,
     },
     signing::{Hash, Padding},
 };
