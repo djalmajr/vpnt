@@ -77,8 +77,9 @@ impl Attempt for Scripted {
 /// thread only releases `start` (pushing a rebased deadline later) or
 /// `ready` (later still past the original deadline) later, so the
 /// correct worker keeps timing out; it never releases `ready` before
-/// the original deadline. The margins are scaled up from the brief's
-/// 100 ms/50 ms sketch (see the test) for scheduling slack under load.
+/// the original deadline. That holds while the worker's own suspensions
+/// before it reaches `ready` stay inside `connect - start_hold`; the
+/// test sizes that margin (see below) well past any scheduling delay.
 struct GatedReady {
     counters: Arc<Mutex<Counters>>,
     start_entered: mpsc::Sender<Instant>,
@@ -809,11 +810,11 @@ fn slow_ready_true_after_expiry_times_out_without_healthy_or_probe() {
     // One connection deadline, never rebased after `start` (worker.rs:
     // fixed before `start`, checked after it, at the poll top and after
     // `ready`). Scaled-up version of the brief's 100 ms hold / 50 ms
-    // past-deadline release: `connect` 1200 ms, `start` held 400 ms,
-    // `ready` released 200 ms past `t_s + connect`. That leaves an
-    // 800 ms margin for the worker to pass the pre-`ready` checks and a
-    // 200 ms margin before any rebased deadline, instead of 200/50 ms.
-    let connect = Duration::from_millis(1200);
+    // past-deadline release: `connect` 2400 ms, `start` held 400 ms,
+    // `ready` released 200 ms past `t_s + connect`. That leaves a
+    // 2000 ms margin for the worker to pass the pre-`ready` checks and a
+    // 200 ms margin before any rebased deadline.
+    let connect = Duration::from_millis(2400);
     let start_hold = Duration::from_millis(400);
     let ready_after = Duration::from_millis(200);
     let counters = Arc::new(Mutex::new(Counters::default()));
