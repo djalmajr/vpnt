@@ -3042,7 +3042,8 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
         } else {
             f.client.shutdown(Shutdown::Write).unwrap();
         }
-        let abandoned = f.wait_marker("abandoned", Duration::from_secs(3));
+        // Guard only: the watchdog kills the child at request + budget + 5 s.
+        let abandoned = f.wait_marker("abandoned", Duration::from_secs(10));
         assert_eq!(
             abandoned,
             if persist_fails {
