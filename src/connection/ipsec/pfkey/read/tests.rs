@@ -135,14 +135,25 @@ fn expired_send_never_rebases_deadline_before_receive() {
     // The peer consumes 160 ms after signalling readiness, so the 150 ms
     // budget is already spent when `send` returns.
     peer.expire_after_ready = true;
+    // The peer stamps the ready instant inside `send` (fixture.rs) when its
+    // reply byte lands, after the child's exec/startup. That wait is fixture
+    // overhead (its own ceiling is 5 s), so the anti-hang ceiling is anchored
+    // to that stamp, not to a clock started before `collect`: under load the
+    // child's scheduling alone can exceed 2 s and fail the correct collector.
+    let (ready_signal, ready_seen) = mpsc::channel();
+    peer.ready = Some(ready_signal);
     let b = Budget::new(Duration::from_millis(150)).unwrap();
-    let started = Instant::now();
     assert_eq!(collect(&peer, Kind::Spd, &b), Err(Error::Timeout));
-    // Anti-hang ceiling only; the oracle is Timeout plus the peer's guard that
-    // receive never runs after the expired send (a re-based deadline calls it).
+    let returned = Instant::now();
+    let ready_at = ready_seen
+        .try_recv()
+        .expect("the peer stamped ready inside send before collect returned");
+    // Anti-hang ceiling only, measured from the ready stamp; the oracle is
+    // Timeout plus the peer's guard that receive never runs after the
+    // expired send (a re-based deadline calls it).
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "collector returned without waiting for a second deadline"
+        returned.duration_since(ready_at) < Duration::from_secs(2),
+        "collector returned long after the ready event"
     );
     peer.finish();
 }
