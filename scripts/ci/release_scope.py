@@ -154,8 +154,12 @@ def _strict_json_loads(data):
 
     Python's json accepts `NaN`/`Infinity`/`-Infinity` and last-key-wins
     duplicates, neither of which is valid JSON for the tools that consume
-    the manifest. The caller treats ValueError as broad.
+    the manifest. The caller treats ValueError as broad. Bytes are decoded
+    explicitly as UTF-8 (a BOM is tolerated): json.loads on bytes would
+    sniff UTF-16/UTF-32, which the tools that consume the manifest reject.
     """
+    if isinstance(data, (bytes, bytearray)):
+        data = bytes(data).decode("utf-8-sig")
     return json.loads(
         data,
         parse_constant=_reject_json_constant,
@@ -163,18 +167,30 @@ def _strict_json_loads(data):
     )
 
 
+_WHITESPACE_BYTES = b" \t\r\n\f\v"
+_STRUCTURAL_BYTES = b"{}[],:"
+
+
 def _strip_whitespace_outside_strings(data):
-    """Remove whitespace outside JSON strings, preserving string contents.
+    """Remove formatting whitespace outside JSON strings only.
 
     A minimal tokenizer over bytes: inside a string every byte (including
     whitespace and `"`) is kept verbatim; a backslash escapes the next byte,
     so `\\"` does not end the string and `\\\\` does not escape the quote
-    after it. Outside strings, whitespace bytes are dropped.
+    after it. Outside strings, a whitespace run is dropped only when it is
+    adjacent to a structural character (`{ } [ ] , :`) or to the start or
+    end of the file. Whitespace between two non-structural bytes (`tr ue`,
+    `1 1`) is kept, so splitting a bare token no longer compares equal to
+    the un-split token and classifies broad.
     """
     out = bytearray()
     in_string = False
     escaped = False
-    for byte in data:
+    prev_significant = None
+    index = 0
+    while index < len(data):
+        byte = data[index]
+        index += 1
         if in_string:
             out.append(byte)
             if escaped:
@@ -183,13 +199,31 @@ def _strip_whitespace_outside_strings(data):
                 escaped = True
             elif byte == 0x22:  # quote
                 in_string = False
+            if byte not in _WHITESPACE_BYTES:
+                prev_significant = byte
         elif byte == 0x22:
             in_string = True
             out.append(byte)
-        elif byte in b" \t\r\n\f\v":
-            continue
+            prev_significant = byte
+        elif byte in _WHITESPACE_BYTES:
+            next_significant = None
+            lookahead = index
+            while lookahead < len(data):
+                if data[lookahead] not in _WHITESPACE_BYTES:
+                    next_significant = data[lookahead]
+                    break
+                lookahead += 1
+            if (
+                prev_significant is None
+                or next_significant is None
+                or prev_significant in _STRUCTURAL_BYTES
+                or next_significant in _STRUCTURAL_BYTES
+            ):
+                continue
+            out.append(byte)
         else:
             out.append(byte)
+            prev_significant = byte
     return bytes(out)
 
 # package.* fields that carry no build behaviour.
@@ -201,6 +235,32 @@ CARGO_NARROW_PACKAGE_FIELDS = {
     "keywords",
     "categories",
 }
+
+# Narrow string fields: the head value must be a string (or the workspace
+# inheritance form below). The remaining narrow fields must be lists of
+# strings. Any other type -- integer, float (including inf/nan), boolean,
+# date/time, a bare string where a list belongs, a list with a non-string
+# item -- is invalid content for cargo and therefore broad.
+CARGO_NARROW_STRING_FIELDS = {
+    "description",
+    "homepage",
+    "documentation",
+    "license",
+}
+
+
+def _narrow_cargo_value_ok(field, value):
+    """True when a narrow Cargo.toml field's head value has cargo's type."""
+    if value is _MISSING:
+        return True  # field removed: cargo accepts its absence
+    if isinstance(value, dict):
+        # Inherited form `{ workspace = true }`; `is True` keeps the
+        # integer 1 (which == True) from passing as the boolean.
+        return len(value) == 1 and value.get("workspace") is True
+    if field in CARGO_NARROW_STRING_FIELDS:
+        return isinstance(value, str)
+    return isinstance(value, list) and all(
+        isinstance(item, str) for item in value)
 
 _MISSING = object()
 
@@ -350,7 +410,12 @@ def _package_json_narrow(base_bytes, head_bytes):
     for name in set(base_scripts) | set(head_scripts):
         if base_scripts.get(name, _MISSING) == head_scripts.get(name, _MISSING):
             continue
-        if _script_change_is_broad(name):
+        if not name or _script_change_is_broad(name):
+            return False
+        # A script value must be a string in the head; a non-string value
+        # is invalid content for the tool that would run it.
+        head_value = head_scripts.get(name, _MISSING)
+        if head_value is not _MISSING and not isinstance(head_value, str):
             return False
     return True
 
@@ -365,11 +430,17 @@ def _cargo_toml_narrow(base_bytes, head_bytes):
         return False
     if base == head:
         return True
-    return all(
-        len(path) == 2 and path[0] == "package"
-        and path[1] in CARGO_NARROW_PACKAGE_FIELDS
-        for path in _diff_paths(base, head)
-    )
+    head_package = head.get("package") if isinstance(head, dict) else None
+    for path in _diff_paths(base, head):
+        if (len(path) != 2 or path[0] != "package"
+                or path[1] not in CARGO_NARROW_PACKAGE_FIELDS):
+            return False
+        if not isinstance(head_package, dict):
+            return False
+        if not _narrow_cargo_value_ok(
+                path[1], head_package.get(path[1], _MISSING)):
+            return False
+    return True
 
 
 def _cargo_lock_narrow(base_bytes, head_bytes):
@@ -386,6 +457,16 @@ def _cargo_lock_narrow(base_bytes, head_bytes):
         if header is None and re.match(rb"version\s*=", line):
             header = index
     if header is None:
+        return False
+    # The head's header line itself must be a lockfile version cargo
+    # understands: `version = <integer>` with the integer at most 4.
+    # Anything else (quoted, empty, fractional, negative, garbage, a
+    # future version) is invalid or unknown-to-this-toolchain content.
+    match = re.fullmatch(rb"version\s*=\s*([0-9]+)", head_lines[header])
+    if not match:
+        return False
+    digits = match.group(1).lstrip(b"0") or b"0"
+    if len(digits) > 1 or digits > b"4":
         return False
     changed = [i for i, (a, b) in enumerate(zip(base_lines, head_lines)) if a != b]
     return changed == [header]
