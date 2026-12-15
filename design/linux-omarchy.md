@@ -134,7 +134,10 @@ Omarchy mostrava um menu em branco.
 - O estado de cada linha é o mesmo que o painel mostra, lido do snapshot
   autoritativo; o host não guarda estado próprio de túnel. Nenhuma linha diz
   "Desligado" para um estado que não é desligado.
-- Clicar numa VPN liga ou desliga pelo mesmo comando do painel. A linha fica
+- Clicar numa VPN envia o comando tipado `Toggle` ao actor: a direção (ligar ou
+  desligar) sai do estado atual do túnel, não do rótulo do menu. O cartão do
+  painel, por sua vez, envia `connect` ou `disconnect` conforme o estado que
+  mostra. A linha fica
   desabilitada nos estados que o broker recusa (offline, helper ausente, programa
   ausente); sem segredo, o clique abre o painel, onde está o diálogo.
 - "Desligar tudo" fica desabilitado quando nenhuma VPN está ligada. "Abrir painel"
