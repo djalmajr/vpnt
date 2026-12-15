@@ -61,12 +61,13 @@ def main():
     files = 'src/install/payload/files.rs'
     policy = 'src/install/policy.rs'
     prefix = 'install::payload::tests::'
-    schema = prefix + 'recipient_schema_and_file_set_cannot_be_broadened_by_a_new_manifest'
+    schema = prefix + 'payload_schema_and_file_set_cannot_be_broadened_by_a_new_manifest'
     changed = prefix + 'unexpected_or_missing_content_and_changed_build_identity_cannot_be_admitted'
     path = prefix + 'linking_exposure_special_files_and_untrusted_dependencies_cannot_be_packaged'
     canon = prefix + 'changing_the_policy_or_a_declared_runtime_patch_is_not_authorized_by_rehashing'
     acl = prefix + 'extended_acl_write_grants_are_rejected_before_any_payload_is_trusted'
     grants = 'install::policy::tests::only_runtime_is_passwordless_and_all_commands_have_fixed_paths_arguments_and_digests'
+    enroll = 'install::policy::tests::enrollment_is_one_digest_pinned_command_with_password_for_local_admins'
     preparation = 'preparation_is_repeatable_parses_its_own_policy_and_refuses_to_replace_a_corrupted_build'
     mutants = [
         ('payload-version-ignored', payload, lambda s: replace(s, '|| manifest.app_version != env!("CARGO_PKG_VERSION")', '|| false'), ['--lib', schema], schema),
@@ -83,13 +84,18 @@ def main():
         ('sticky-private-directory-accepted', files, lambda s: replace(s, 'private && metadata.mode() & 0o7777 != 0o700', 'private && metadata.mode() & 0o777 != 0o700'), ['--lib', prefix + 'sticky_is_admitted_only_on_a_trusted_public_directory_and_never_on_a_private_one'], prefix + 'sticky_is_admitted_only_on_a_trusted_public_directory_and_never_on_a_private_one'),
         ('file-write-grants-accepted', files, lambda s: replace(s, '\n        || metadata.mode() & 0o7022 != 0\n', '\n'), ['--lib', path], path),
         ('adapter-admission-omitted', payload, lambda s: replace(s, 'for name in ADAPTERS {', 'for name in [] as [&str; 0] {'), ['--lib', path], path),
-        ('canonical-policy-not-required', payload, lambda s: replace(s, 'if files::read(&root.join("policy/sudoers"), owner, 16_384)? != expected_policy.as_bytes()', 'if false'), ['--lib', canon], canon),
+        ('canonical-policy-not-required', payload, lambda s: replace(s, 'if files::read(&root.join("policy/enroll"), owner, 16_384)? != expected_policy.as_bytes()', 'if false'), ['--lib', canon], canon),
         ('runtime-integrity-not-required', 'src/helper/runtime.rs', lambda s: replace(s, 'if format!("{:x}", Sha256::digest(&bytes)) != *hash', 'if false'), ['--lib', canon], canon),
         ('directory-acl-not-checked', files, lambda s: replace(s, '        crate::fs_permissions::check_path(ancestor, own && private)\n            .map_err(|_| Error::UntrustedPath)?;\n', ''), ['--lib', acl], acl),
         ('file-acl-not-checked', files, lambda s: replace(s, '    crate::fs_permissions::check_file(&file, false).map_err(|_| Error::UntrustedPath)?;\n', ''), ['--lib', acl], acl),
-        ('administration-is-passwordless', policy, lambda s: replace(s, 'ALL=(root) PASSWD:', 'ALL=(root) NOPASSWD:'), ['--lib', grants], grants),
+        ('administration-is-passwordless', policy, lambda s: replace(s, '#{uid} ALL=(root) PASSWD:', '#{uid} ALL=(root) NOPASSWD:'), ['--lib', grants], grants),
         ('runtime-policy-allows-extra-arguments', policy, lambda s: replace(s, '{} runtime\\n', '{} runtime *\\n'), ['--lib', grants], grants),
-        ('runtime-uses-a-pty', policy, lambda s: replace(s, '!use_pty,', 'use_pty,'), ['--lib', grants], grants),
+        ('runtime-uses-a-pty', policy, lambda s: replace(s, 'Defaults!{runtime},{admin},{remove} !use_pty,', 'Defaults!{runtime},{admin},{remove} use_pty,'), ['--lib', grants], grants),
+        ('enroll-is-passwordless', policy, lambda s: replace(s, '\n%admin ALL=(root) PASSWD:', '\n%admin ALL=(root) NOPASSWD:'), ['--lib', enroll], enroll),
+        ('enroll-allows-extra-arguments', policy, lambda s: replace(s, '{} enroll\\n', '{} enroll unexpected\\n'), ['--lib', enroll], enroll),
+        ('enroll-allows-wildcard', policy, lambda s: replace(s, '{} enroll\\n', '{} enroll *\\n'), ['--lib', enroll], enroll),
+        ('enroll-not-admin-group', policy, lambda s: replace(s, '\n%admin ALL=', '\n%staff ALL='), ['--lib', enroll], enroll),
+        ('enroll-digest-missing', policy, lambda s: replace(s, 'sha256:{helper} {} enroll\\n', '{} enroll\\n'), ['--lib', enroll], enroll),
         ('admin-digest-substituted', policy, lambda s: replace(s, 'Cmnd_Alias {admin} = sha256:{helper} {} admin', 'Cmnd_Alias {admin} = sha256:{installer} {} admin'), ['--lib', grants], grants),
         ('existing-corrupted-output-reused', 'scripts/macos/prepare-installation.py', lambda s: replace(s, 'final.is_symlink() or inspect(binary, final) != summary', 'final.is_symlink()'), ['--test', 'install_preparation', preparation], preparation),
         ('preparation-claims-installation', 'scripts/macos/prepare-installation.py', lambda s: replace(s, "summary['installationPerformed'] = False", "summary['installationPerformed'] = True"), ['--test', 'install_preparation', preparation], preparation),

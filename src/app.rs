@@ -104,6 +104,7 @@ impl App {
             demo: self.demo,
             helper: if self.demo { "installed" } else { "missing" },
             component_operation: None,
+            enrollment: None,
             preferences: self.preferences,
             vpns: self
                 .connections
@@ -281,7 +282,9 @@ impl App {
                 self.scheduled.retain(|scheduled| scheduled.id != id);
             }
             Command::SetPreferences { preferences } => self.preferences = preferences,
-            Command::InstallHelper {} | Command::RemoveHelper {} => return Err("not_implemented"),
+            Command::InstallHelper {} | Command::RemoveHelper {} | Command::EnrollHelper {} => {
+                return Err("not_implemented");
+            }
             Command::InspectOvpn { .. } | Command::ListCertificates { .. } => {
                 return Err("unsupported");
             }

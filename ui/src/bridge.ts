@@ -168,11 +168,14 @@ async function request(command: Command): Promise<Reply> {
     "save_profile",
     "remove_profile",
     "install_helper",
+    "enroll_helper",
     "remove_helper",
     "request_quit",
   ].includes(command.type);
   const component =
-    command.type === "install_helper" || command.type === "remove_helper";
+    command.type === "install_helper" ||
+    command.type === "enroll_helper" ||
+    command.type === "remove_helper";
   // The app waits up to 30 s for a token module to list its certificates.
   const listing = command.type === "list_certificates";
   const timeout = component

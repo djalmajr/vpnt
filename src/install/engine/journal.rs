@@ -15,10 +15,13 @@ pub(super) struct Entry {
 struct Document {
     format: u32,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pruned_users: BTreeSet<u32>,
 }
 pub(super) struct Journal {
     pub root: PathBuf,
     pub entries: Vec<Entry>,
+    pruned_users: BTreeSet<u32>,
 }
 
 impl Journal {
@@ -33,6 +36,7 @@ impl Journal {
         tree: &Tree,
         changes: &BTreeMap<String, Option<Image>>,
         expected: &BTreeMap<String, Option<Stamp>>,
+        pruned_users: BTreeSet<u32>,
     ) -> Result<Self, Error> {
         let root = tree.state.join(ACTIVE);
         if root.try_exists().map_err(|_| Error::Io)? {
@@ -61,7 +65,11 @@ impl Journal {
             });
             backups.push(before);
         }
-        let document = Document { format: 1, entries };
+        let document = Document {
+            format: 1,
+            entries,
+            pruned_users,
+        };
         tree.directory(&root, 0o700)?;
         image::atomic(
             tree,
@@ -81,6 +89,7 @@ impl Journal {
         Ok(Self {
             root,
             entries: document.entries,
+            pruned_users: document.pruned_users,
         })
     }
     pub fn load(tree: &Tree, root: PathBuf) -> Result<Self, Error> {
@@ -110,6 +119,15 @@ impl Journal {
                 allowed.insert(backup(index));
             }
         }
+        for uid in &doc.pruned_users {
+            if !doc.entries.iter().any(|entry| {
+                entry.key == format!("policy/{uid}")
+                    && entry.before.is_some()
+                    && entry.after.is_none()
+            }) {
+                return Err(Error::RecoveryRequired);
+            }
+        }
         for entry in fs::read_dir(&root).map_err(|_| Error::RecoveryRequired)? {
             let name = entry
                 .map_err(|_| Error::RecoveryRequired)?
@@ -123,6 +141,7 @@ impl Journal {
         let journal = Self {
             root,
             entries: doc.entries,
+            pruned_users: doc.pruned_users,
         };
         for (index, entry) in journal.entries.iter().enumerate() {
             journal.before(tree, index, entry)?;

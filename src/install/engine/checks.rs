@@ -7,11 +7,28 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
+// Test seam: lets a fixture make the pre-write syntax check reject an image.
+// Only compiled into tests; other builds always run visudo.
+#[cfg(test)]
+pub(super) type RejectSyntax = Option<fn(&[u8]) -> bool>;
+#[cfg(test)]
+thread_local! {
+    pub(super) static REJECT_SYNTAX: std::cell::Cell<RejectSyntax> = const { std::cell::Cell::new(None) };
+}
 pub(super) struct Checks {
     pub global: PathBuf,
+    #[cfg(test)]
+    pub fixture_parser: bool,
 }
 impl Checks {
     pub fn syntax_image(&self, image: &Image) -> Result<(), Error> {
+        #[cfg(test)]
+        if REJECT_SYNTAX
+            .get()
+            .is_some_and(|reject| reject(&image.bytes))
+        {
+            return Err(Error::PolicyRejected);
+        }
         self.run(Path::new("-"), Some(&image.bytes)).map(|_| ())
     }
     pub fn installed(&self, policies: &[PathBuf]) -> Result<(), Error> {
@@ -27,6 +44,14 @@ impl Checks {
         Ok(())
     }
     fn run(&self, path: &Path, input: Option<&[u8]>) -> Result<String, Error> {
+        #[cfg(test)]
+        if self.fixture_parser {
+            return fs::read_dir(self.global.with_file_name("sudoers.d"))
+                .map_err(|_| Error::Io)?
+                .map(|entry| entry.map(|entry| format!("{}: parsed OK\n", entry.path().display())))
+                .collect::<Result<String, _>>()
+                .map_err(|_| Error::Io);
+        }
         let mut command = Command::new("/usr/sbin/visudo");
         command.args(["-c", "-s", "-f"]).arg(path);
         let mut child = ManagedChild::spawn(&mut command).map_err(|_| Error::PolicyRejected)?;

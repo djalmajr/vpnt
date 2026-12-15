@@ -43,7 +43,7 @@ pub(super) fn run(
             .current_dir("/")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if kind == Kind::Remove {
+        if matches!(kind, Kind::Remove | Kind::Enroll) {
             let (client, capability) = UnixStream::pair().map_err(|_| Error::Unavailable)?;
             client
                 .set_nonblocking(true)
@@ -67,7 +67,7 @@ pub(super) fn run(
         plan.command.stdin(Stdio::null());
         reaped = false;
         let receipt = if let Some(stream) = &mut channel {
-            removal::exchange(stream, &id, expires, &state)
+            removal::exchange(kind, stream, &id, expires, &state)
         } else {
             Ok(None)
         };

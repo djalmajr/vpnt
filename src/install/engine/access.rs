@@ -1,7 +1,7 @@
 use super::*;
 use crate::helper::{paths, server::caller::Caller};
 use std::{
-    ffi::CStr,
+    ffi::{CStr, OsString},
     os::fd::{FromRawFd, OwnedFd},
 };
 pub(super) mod channel;
@@ -22,7 +22,6 @@ pub fn activate_staged() -> Result<Outcome, Error> {
     if directory.file_name().and_then(|n| n.to_str()) != Some(&payload.summary().id) {
         return Err(Error::Integrity);
     }
-    account(payload.summary().uid)?;
     minimum(&payload.summary().minimum_macos)?;
     system().activate(&payload)
 }
@@ -41,7 +40,67 @@ pub unsafe fn remove_inherited() -> Result<(), Error> {
     }
     let caller =
         Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) }).map_err(|_| Error::PermissionDenied)?;
-    channel::serve(caller, &mut system())
+    channel::serve(caller, &mut system(), channel::Action::Remove)
+}
+
+/// Serve enrollment on the authenticated capability inherited by the helper.
+pub(crate) fn enroll_inherited(caller: Caller, sudo_uid: Option<OsString>) -> Result<(), Error> {
+    admitted_root()?;
+    if std::env::current_exe().map_err(|_| Error::UntrustedPath)? != Path::new(paths::HELPER) {
+        return Err(Error::UntrustedPath);
+    }
+    channel::serve(caller, &mut system(), channel::Action::Enroll { sudo_uid })
+}
+
+// Test seam: lets a fixture pass the root check so the installed-executable
+// check after it is reachable. Only compiled into tests; other builds call
+// `root()` unchanged.
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROOT_ADMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn admitted_root() -> Result<(), Error> {
+    #[cfg(test)]
+    if ROOT_ADMITTED.get() {
+        return Ok(());
+    }
+    root()
+}
+
+pub(super) fn account(uid: u32) -> Result<bool, Error> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut storage = [0u8; 16_384];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: getpwuid_r receives a writable passwd, output pointer and buffer.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            entry.as_mut_ptr(),
+            storage.as_mut_ptr().cast(),
+            storage.len(),
+            &mut result,
+        )
+    };
+    let returned_uid = (status == 0 && !result.is_null()).then(|| {
+        // SAFETY: a successful non-null result initialized the passwd record.
+        unsafe { entry.assume_init() }.pw_uid
+    });
+    account_result(uid, status, returned_uid)
+}
+
+// getpwuid_r returns success with a null result for a missing account.
+// Every nonzero status, including an undersized buffer, is inconclusive.
+pub(super) fn account_result(
+    uid: u32,
+    status: libc::c_int,
+    returned_uid: Option<u32>,
+) -> Result<bool, Error> {
+    match (status, returned_uid) {
+        (0, None) => Ok(false),
+        (0, Some(found)) if found == uid => Ok(true),
+        _ => Err(Error::AccountLookup),
+    }
 }
 pub(crate) fn admit_uid(uid: u32) -> Result<(String, bool), Error> {
     root()?;
@@ -64,30 +123,12 @@ pub(super) fn admitted_details(tree: &Tree, uid: u32) -> Result<(String, bool), 
     if receipt.app_version != env!("CARGO_PKG_VERSION") || !receipt.users.contains_key(&uid) {
         return Err(Error::PermissionDenied);
     }
+    if !tree.account_exists(uid)? {
+        return Err(Error::PermissionDenied);
+    }
     receipt.verify(tree)?;
     let sole_owner = receipt.users.len() == 1 && receipt.users.contains_key(&uid);
     Ok((receipt.build, sole_owner))
-}
-fn account(uid: u32) -> Result<(), Error> {
-    policy::account(uid)?;
-    let mut record: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut pointer = std::ptr::null_mut();
-    let mut buffer = [0; 16384];
-    if unsafe {
-        libc::getpwuid_r(
-            uid,
-            &mut record,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut pointer,
-        )
-    } != 0
-        || pointer.is_null()
-        || record.pw_uid != uid
-    {
-        return Err(Error::InvalidManifest);
-    }
-    Ok(())
 }
 fn minimum(required: &str) -> Result<(), Error> {
     let mut bytes = [0u8; 64];

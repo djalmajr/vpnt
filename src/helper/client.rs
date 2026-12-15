@@ -21,6 +21,8 @@ pub enum Error {
     Missing,
     Untrusted,
     Unavailable,
+    #[cfg(target_os = "macos")]
+    EnrollmentRequired,
     Incompatible,
     Busy,
     PreviousSessionFinishing,
@@ -50,7 +52,21 @@ impl Client {
         })?;
         let mut command = Command::new("/usr/bin/sudo");
         command.args(["-n", "--", paths::HELPER, "runtime"]);
-        Self::spawn(command)
+        Self::startup_with_probe(
+            runtime_probe_command(),
+            command,
+            std::time::Duration::from_secs(2),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    fn startup_with_probe(
+        probe: Command,
+        command: Command,
+        budget: std::time::Duration,
+    ) -> Result<Self, Error> {
+        Self::spawn_admitted(command, move |state, stop| {
+            worker::verify_runtime_authorization(probe, budget, state, stop)
+        })
     }
     #[cfg(target_os = "linux")]
     pub fn runtime() -> Result<Self, Error> {
@@ -91,7 +107,14 @@ impl Client {
     pub(crate) fn fixture_build(&self) -> Option<&str> {
         self.fixture_build.as_deref()
     }
+    #[cfg(any(test, target_os = "linux"))]
     fn spawn(command: Command) -> Result<Self, Error> {
+        Self::spawn_admitted(command, |_, _| Ok(()))
+    }
+    fn spawn_admitted(
+        command: Command,
+        admit: impl FnOnce(&State, &AtomicBool) -> Result<(), Error> + Send + 'static,
+    ) -> Result<Self, Error> {
         if !std::path::Path::new(command.get_program()).is_absolute() {
             return Err(Error::Untrusted);
         }
@@ -107,7 +130,7 @@ impl Client {
         std::thread::Builder::new()
             .name("vpnt-helper-client".into())
             .spawn(move || {
-                worker::run(command, input, output, worker_stop, worker_state);
+                worker::run(command, input, output, worker_stop, worker_state, admit);
             })
             .map_err(|_| Error::Unavailable)?;
         Ok(Self {
@@ -162,6 +185,13 @@ impl Client {
         self.stop.store(true, Ordering::Release);
         self.requests = None;
     }
+}
+
+#[cfg(target_os = "macos")]
+fn runtime_probe_command() -> Command {
+    let mut command = Command::new("/usr/bin/sudo");
+    command.args(["-n", "-l", "--", paths::HELPER, "runtime"]);
+    command
 }
 impl Drop for Client {
     fn drop(&mut self) {

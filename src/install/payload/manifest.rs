@@ -7,7 +7,6 @@ use std::fmt;
 pub(super) struct Manifest {
     pub format: u32,
     pub app_version: String,
-    pub uid: u32,
     #[serde(deserialize_with = "unique_files")]
     pub files: BTreeMap<String, String>,
 }

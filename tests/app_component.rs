@@ -52,7 +52,7 @@ impl App {
             String::from_utf8_lossy(&prepared.stderr)
         );
         let result: serde_json::Value = serde_json::from_slice(&prepared.stdout).unwrap();
-        assert_eq!(result["uid"], repository.uid());
+        assert!(result.get("uid").is_none());
         // The packager's default output, run from the fixture root, so the
         // default name (with its space) is what the host is admitted from.
         let bundle = repository.root.join("target/VPN Tray.app");
@@ -111,7 +111,7 @@ fn native_packaged_host_admits_only_its_audited_component_and_preserves_the_app_
         metadata,
         serde_json::from_slice::<serde_json::Value>(&meta_bytes).unwrap()
     );
-    assert_eq!(metadata["uid"], f.repository.uid());
+    assert!(metadata.get("uid").is_none());
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(f.payload.join("payload.json")).unwrap()).unwrap();
     assert_eq!(
@@ -151,11 +151,7 @@ fn native_packaged_host_admits_only_its_audited_component_and_preserves_the_app_
         .root
         .join("target/vpnt-packages")
         .join(metadata["build"].as_str().unwrap())
-        .join(format!(
-            "vpnt-component-{}-{}.pkg",
-            env!("CARGO_PKG_VERSION"),
-            f.repository.uid()
-        ));
+        .join(format!("vpnt-component-{}.pkg", env!("CARGO_PKG_VERSION")));
     fs::write(source, b"corrupted source package").unwrap();
     let replacement = f.package(true);
     assert!(

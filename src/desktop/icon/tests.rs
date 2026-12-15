@@ -70,6 +70,7 @@ fn snapshot(demo: bool, helper: &'static str, vpns: Vec<VpnView>) -> Snapshot {
         demo,
         helper,
         component_operation: None,
+        enrollment: None,
         preferences: Preferences::default(),
         vpns,
         ovpn_route_diagnostics_available: None,

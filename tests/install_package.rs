@@ -29,7 +29,7 @@ impl Package {
             .unwrap();
         }
         let result = json(repository.run());
-        assert_eq!(result["uid"], repository.uid());
+        assert!(result.get("uid").is_none());
         Self {
             repository,
             payload: PathBuf::from(result["payload"].as_str().unwrap()),
@@ -86,9 +86,13 @@ fn native_package_is_repeatable_audited_and_scripts_refuse_volume_or_unprivilege
     let result = json(command.output().unwrap());
     assert_eq!(result["installationPerformed"], false);
     assert_eq!(result["signed"], false);
-    assert_eq!(result["uid"], f.repository.uid());
+    assert!(result.get("uid").is_none());
     assert_eq!(result["payloadFiles"], 12);
     let package = PathBuf::from(result["package"].as_str().unwrap());
+    assert_eq!(
+        package.file_name().unwrap().to_str().unwrap(),
+        format!("vpnt-component-{}.pkg", env!("CARGO_PKG_VERSION"))
+    );
     let inode = fs::metadata(&package).unwrap().ino();
     assert_eq!(f.build(), result);
     assert_eq!(fs::metadata(&package).unwrap().ino(), inode);
@@ -98,6 +102,9 @@ fn native_package_is_repeatable_audited_and_scripts_refuse_volume_or_unprivilege
         "/usr/sbin/pkgutil",
         &[Path::new("--expand-full"), &package, &expanded],
     );
+    let info = fs::read_to_string(expanded.join("Component.pkg/PackageInfo")).unwrap();
+    let identifier = format!("{}.component", vpnt::identifiers::BASE);
+    assert!(info.contains(&format!("identifier=\"{identifier}\"")));
     for script in ["preinstall", "postinstall"] {
         let path = expanded.join("Component.pkg/Scripts").join(script);
         let syntax = Command::new("/bin/sh")

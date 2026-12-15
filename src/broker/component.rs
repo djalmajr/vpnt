@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     install::client::{Error as ComponentError, Kind, Operation, Receipt},
     localization::Locale,
+    model::Enrollment,
 };
 type Connector =
     Box<dyn FnMut(Kind, String, Locale, Instant) -> Result<Operation, ComponentError> + Send>;
@@ -11,6 +12,7 @@ pub(super) struct Flow {
     completion: Option<(u64, Result<(), &'static str>)>,
     disabled: bool,
     closed: bool,
+    enrollment_required: bool,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Phase {
@@ -22,12 +24,14 @@ enum Phase {
 struct Pending {
     token: u64,
     kind: Kind,
+    locale: Locale,
     client: Operation,
     expires: Instant,
     epoch: u64,
     phase: Phase,
     result: Option<Result<Receipt, ComponentError>>,
     reported: bool,
+    verification_failed: bool,
 }
 impl Flow {
     pub fn new() -> Self {
@@ -37,6 +41,7 @@ impl Flow {
             completion: None,
             disabled: false,
             closed: false,
+            enrollment_required: false,
         }
     }
     pub(super) fn busy(&self) -> bool {
@@ -50,6 +55,7 @@ impl Flow {
                 match p.kind {
                     Kind::Install => "installing",
                     Kind::Remove => "removing",
+                    Kind::Enroll => "enrolling",
                 }
             }
         })
@@ -61,6 +67,31 @@ impl Flow {
                 .current
                 .as_ref()
                 .is_some_and(|p| p.phase != Phase::Verifying)
+            || (self.enrollment_required && self.current.is_none())
+    }
+    pub(super) fn enrollment(&self) -> Option<Enrollment> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|p| p.kind == Kind::Enroll && !p.reported)
+        {
+            Some(Enrollment::Pending)
+        } else if self.enrollment_required {
+            Some(Enrollment::Required)
+        } else {
+            None
+        }
+    }
+    pub(super) fn probe_refused(&mut self) {
+        self.enrollment_required = true;
+    }
+    pub(super) fn runtime_failed(&mut self) {
+        if let Some(op) = &mut self.current
+            && op.kind == Kind::Enroll
+            && op.phase == Phase::Verifying
+        {
+            op.verification_failed = true;
+        }
     }
     pub(super) fn close(&mut self) {
         self.closed = true;
@@ -107,30 +138,33 @@ impl<S: SecretStore> Broker<S> {
         if self.component.busy() || self.administration.busy() {
             return Err("component_busy");
         }
-        if Instant::now() >= expires {
-            return Err("component_expired");
-        }
         let kind = match command {
             Command::InstallHelper {} => Kind::Install,
             Command::RemoveHelper {} => Kind::Remove,
+            Command::EnrollHelper {} if self.component.enrollment_required => Kind::Enroll,
             _ => return Err("invalid_request"),
         };
+        if Instant::now() >= expires {
+            return Err(operation_error(kind, ComponentError::Expired));
+        }
         if kind == Kind::Install && self.component_connections_busy() {
             return Err("component_busy");
         }
         let token = self.next.checked_add(1).ok_or("backend_unavailable")?;
         let client = (self.component.connect)(kind, format!("component-{token}"), locale, expires)
-            .map_err(map_error)?;
+            .map_err(|error| operation_error(kind, error))?;
         self.next = token;
         self.component.current = Some(Pending {
             token,
             kind,
+            locale,
             client,
             expires,
             epoch: self.epoch,
             phase: Phase::Admitting,
             result: None,
             reported: false,
+            verification_failed: false,
         });
         Ok(token)
     }
@@ -155,17 +189,27 @@ impl<S: SecretStore> Broker<S> {
         if op.result.is_none() {
             op.result = op.client.poll();
         }
-        if Instant::now() >= op.expires {
+        if self.component.closed || Instant::now() >= op.expires || op.verification_failed {
             op.client.close();
             if !op.reported {
-                self.component.completion = Some((op.token, Err("component_expired")));
+                let code = if op.kind == Kind::Enroll && op.phase == Phase::Verifying {
+                    "enroll_unconfirmed"
+                } else if self.component.closed {
+                    operation_error(op.kind, ComponentError::Canceled)
+                } else {
+                    operation_error(op.kind, ComponentError::Expired)
+                };
+                self.component.completion = Some((op.token, Err(code)));
                 op.reported = true;
+                if op.phase == Phase::Verifying {
+                    self.lost(self.helper == "outdated");
+                }
             }
         }
         if let Some(Err(error)) = op.result
             && !op.reported
         {
-            self.component.completion = Some((op.token, Err(map_error(error))));
+            self.component.completion = Some((op.token, Err(operation_error(op.kind, error))));
             op.reported = true;
         }
         if !op.reported
@@ -201,12 +245,35 @@ impl<S: SecretStore> Broker<S> {
                 match (&op.kind, &op.result) {
                     (Kind::Install, Some(Ok(Receipt::Installed { .. }))) => {
                         self.component.disabled = false;
+                        self.component.enrollment_required = true;
+                        let result = (self.component.connect)(
+                            Kind::Enroll,
+                            format!("enroll-{}", op.token),
+                            op.locale,
+                            op.expires,
+                        );
+                        match result {
+                            Ok(client) => {
+                                op.kind = Kind::Enroll;
+                                op.client = client;
+                                op.phase = Phase::Admitting;
+                                op.result = None;
+                            }
+                            Err(error) => {
+                                self.component.completion =
+                                    Some((op.token, Err(operation_error(Kind::Enroll, error))));
+                                return;
+                            }
+                        }
+                    }
+                    (Kind::Enroll, Some(Ok(Receipt::Enrolled))) => {
                         self.enable_runtime();
                         op.epoch = self.epoch;
                         op.phase = Phase::Verifying;
                     }
                     (Kind::Remove, Some(Ok(Receipt::Removed { .. }))) => {
                         self.component.disabled = true;
+                        self.component.enrollment_required = false;
                         self.client = None;
                         self.dead = true;
                         self.ready = false;
@@ -215,7 +282,10 @@ impl<S: SecretStore> Broker<S> {
                         return;
                     }
                     (_, Some(Ok(_))) => {
-                        self.component.completion = Some((op.token, Err("component_unconfirmed")));
+                        self.component.completion = Some((
+                            op.token,
+                            Err(operation_error(op.kind, ComponentError::InvalidReply)),
+                        ));
                         self.wake_runtime();
                         return;
                     }
@@ -227,6 +297,7 @@ impl<S: SecretStore> Broker<S> {
                 && self.helper == "installed"
                 && self.epoch > op.epoch
             {
+                self.component.enrollment_required = false;
                 self.component.completion = Some((op.token, Ok(())));
                 return;
             }
@@ -246,6 +317,17 @@ impl<S: SecretStore> Broker<S> {
         if let Some(retry) = &mut self.retry {
             retry.wake();
         }
+    }
+}
+fn operation_error(kind: Kind, error: ComponentError) -> &'static str {
+    if kind != Kind::Enroll {
+        return map_error(error);
+    }
+    match error {
+        ComponentError::Expired => "enroll_expired",
+        ComponentError::Canceled => "enroll_canceled",
+        ComponentError::Untrusted | ComponentError::Incompatible => "enroll_incompatible",
+        _ => "enroll_unconfirmed",
     }
 }
 fn map_error(error: ComponentError) -> &'static str {
