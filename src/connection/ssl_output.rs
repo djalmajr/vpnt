@@ -458,6 +458,21 @@ fn line_record(line: &[u8], discarded: bool) -> Zeroizing<Vec<u8>> {
     let mut record = Zeroizing::new(Vec::with_capacity(line.len() + 16));
     record.extend_from_slice(timestamp().as_bytes());
     record.push(b' ');
+    push_record_content(&mut record, line, discarded);
+    record
+}
+
+/// Same whole-line redaction and long-line placeholder as `line_record`,
+/// with the fixed `openvpn: ` prefix instead of the local timestamp: the
+/// journal stamps the line itself, so no timestamp is added here.
+fn stderr_line_record(line: &[u8], discarded: bool) -> Zeroizing<Vec<u8>> {
+    let mut record = Zeroizing::new(Vec::with_capacity(line.len() + 16));
+    record.extend_from_slice(b"openvpn: ");
+    push_record_content(&mut record, line, discarded);
+    record
+}
+
+fn push_record_content(record: &mut Vec<u8>, line: &[u8], discarded: bool) {
     if discarded {
         record.extend_from_slice(LONG_LINE.as_bytes());
     } else if contains_secret_keyword(line) {
@@ -466,7 +481,6 @@ fn line_record(line: &[u8], discarded: bool) -> Zeroizing<Vec<u8>> {
         record.extend_from_slice(line);
     }
     record.push(b'\n');
-    record
 }
 
 fn completion_record(status: Option<ExitStatus>, candidate: bool) -> Zeroizing<Vec<u8>> {
@@ -515,6 +529,9 @@ struct LogSender {
     tx: mpsc::SyncSender<Record>,
     enabled: Arc<AtomicBool>,
     dropped: Arc<AtomicUsize>,
+    /// `true` formats records as `openvpn: <line>` for the process stderr
+    /// (the journal); `false` keeps the timestamped file record.
+    stderr: bool,
 }
 
 impl LogSender {
@@ -522,7 +539,11 @@ impl LogSender {
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        let record = line_record(line, discarded);
+        let record = if self.stderr {
+            stderr_line_record(line, discarded)
+        } else {
+            line_record(line, discarded)
+        };
         match self.tx.try_send(record) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_record)) => {
@@ -554,7 +575,14 @@ impl LogWriter {
 }
 
 fn start_writer(
+    write: impl FnMut(&[u8]) -> bool + Send + 'static,
+) -> io::Result<(LogSender, LogWriter)> {
+    start_writer_formatted(write, false)
+}
+
+fn start_writer_formatted(
     mut write: impl FnMut(&[u8]) -> bool + Send + 'static,
+    stderr: bool,
 ) -> io::Result<(LogSender, LogWriter)> {
     let (tx, rx) = mpsc::sync_channel::<Record>(LOG_QUEUE_CAPACITY);
     let enabled = Arc::new(AtomicBool::new(true));
@@ -570,6 +598,11 @@ fn start_writer(
                 let count = worker_dropped.swap(0, Ordering::AcqRel);
                 if count == 0 {
                     true
+                } else if stderr {
+                    let record = Zeroizing::new(
+                        format!("openvpn: [{count} linhas descartadas]\n").into_bytes(),
+                    );
+                    write(&record)
                 } else {
                     let record =
                         Zeroizing::new(format!("[{count} linhas descartadas]\n").into_bytes());
@@ -598,6 +631,7 @@ fn start_writer(
             tx,
             enabled,
             dropped,
+            stderr,
         },
         LogWriter { summary, thread },
     ))
@@ -628,11 +662,25 @@ impl DiagnosticPipe {
         Self::from_pair(pair)
     }
 
+    /// Drain to this process's stderr (fd 2), one `write` per record, for
+    /// the units that already send stderr to the journal. A failed or
+    /// closed stderr disables the writer and discards silently: this code
+    /// never closes fd 2 and never blocks or fails the session for it.
+    pub fn open_stderr() -> Self {
+        Self::from_pair(start_writer_formatted(write_stderr_record, true).ok())
+    }
+
     /// Test seam: a pipe whose writer is the given closure, so a test can
     /// gate the write and prove `finish` waits for the flush.
     #[cfg(test)]
     fn with_writer(write: impl FnMut(&[u8]) -> bool + Send + 'static) -> Self {
         Self::from_pair(start_writer(write).ok())
+    }
+
+    /// Test seam for `open_stderr`: same records and queue, captured writer.
+    #[cfg(test)]
+    fn with_stderr_writer(write: impl FnMut(&[u8]) -> bool + Send + 'static) -> Self {
+        Self::from_pair(start_writer_formatted(write, true).ok())
     }
 
     fn from_pair(pair: Option<(LogSender, LogWriter)>) -> Self {
@@ -700,6 +748,16 @@ impl Drop for DiagnosticPipe {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// One `write` per record on fd 2, so lines never interleave with other
+/// stderr writes. A short or failed write reports `false`, which stops
+/// the writer thread and discards the rest instead of retrying.
+fn write_stderr_record(record: &[u8]) -> bool {
+    // SAFETY: fd 2 is this process's stderr, borrowed for the call only;
+    // the buffer outlives it and this code never closes the descriptor.
+    let written = unsafe { libc::write(2, record.as_ptr().cast::<libc::c_void>(), record.len()) };
+    written == record.len() as isize
 }
 
 fn open_current(state: &Path, owner: u32, names: LogNames) -> Option<fs::File> {
@@ -1914,5 +1972,140 @@ mod tests {
         assert_eq!(records.len(), 2, "{records:?}");
         assert!(records[0].contains("alpha line"), "{records:?}");
         assert!(records[1].contains("beta line"), "{records:?}");
+    }
+
+    /// Feed `input` through a stderr-format pipe whose writer records each
+    /// call, and return the records after `finish`.
+    fn run_stderr_pipe(input: &[u8]) -> Vec<String> {
+        use std::sync::mpsc;
+        let (records_tx, records_rx) = mpsc::channel();
+        let mut pipe = DiagnosticPipe::with_stderr_writer(move |record| {
+            records_tx
+                .send(String::from_utf8_lossy(record).into_owned())
+                .unwrap();
+            true
+        });
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let reader = unsafe { fs::File::from_raw_fd(ends[0]) };
+        let mut pipe_writer = unsafe { fs::File::from_raw_fd(ends[1]) };
+        pipe_writer.write_all(input).unwrap();
+        drop(pipe_writer);
+        pipe.attach(reader).unwrap();
+        pipe.finish();
+        let mut records = Vec::new();
+        while let Ok(record) = records_rx.recv_timeout(Duration::from_secs(2)) {
+            records.push(record);
+        }
+        records
+    }
+
+    #[test]
+    fn stderr_target_writes_each_line_with_the_openvpn_prefix() {
+        // Mutation captured: dropping the `openvpn: ` prefix (or writing
+        // the file timestamp instead) breaks the exact records below.
+        let records = run_stderr_pipe(b"alpha line\nbeta line\n\n");
+        assert_eq!(
+            records,
+            [
+                "openvpn: alpha line\n",
+                "openvpn: beta line\n",
+                "openvpn: \n"
+            ]
+        );
+    }
+
+    #[test]
+    fn stderr_target_redacts_a_line_with_a_token() {
+        // Mutation captured: skipping the whole-line redaction on the
+        // stderr path puts the fictional token in the captured record.
+        let records = run_stderr_pipe(b"auth token=fictional-secret-123\nplain\n");
+        assert_eq!(records, ["openvpn: [linha redigida]\n", "openvpn: plain\n"]);
+        assert!(
+            !records.iter().any(|r| r.contains("fictional-secret-123")),
+            "{records:?}"
+        );
+    }
+
+    #[test]
+    fn stderr_target_writes_the_long_line_placeholder() {
+        let mut input = vec![b'a'; 5000];
+        input.push(b'\n');
+        input.extend_from_slice(b"after\n");
+        let records = run_stderr_pipe(&input);
+        assert_eq!(
+            records,
+            ["openvpn: [linha longa descartada]\n", "openvpn: after\n"]
+        );
+    }
+
+    #[test]
+    fn stderr_target_drops_lines_when_the_queue_is_full_without_blocking() {
+        // Mutation captured: a blocking send on a full queue stalls the
+        // drain thread, the dropped count never reaches 3 and this test
+        // times out instead of observing the drops.
+        use std::sync::mpsc;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (records_tx, records_rx) = mpsc::channel();
+        let mut first = true;
+        let mut pipe = DiagnosticPipe::with_stderr_writer(move |record| {
+            if first {
+                first = false;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            let _ = records_tx.send(String::from_utf8_lossy(record).into_owned());
+            true
+        });
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let reader = unsafe { fs::File::from_raw_fd(ends[0]) };
+        let mut pipe_writer = unsafe { fs::File::from_raw_fd(ends[1]) };
+        pipe_writer.write_all(b"first\n").unwrap();
+        pipe.attach(reader).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let dropped = pipe
+            .log
+            .as_ref()
+            .expect("stderr pipe has a log sender")
+            .dropped
+            .clone();
+        let start = Instant::now();
+        for _ in 0..LOG_QUEUE_CAPACITY + 3 {
+            pipe_writer.write_all(b"queued\n").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dropped.load(Ordering::Relaxed) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let elapsed = start.elapsed();
+        let drops = dropped.load(Ordering::Relaxed);
+        release_tx.send(()).unwrap();
+        drop(pipe_writer);
+        pipe.finish();
+        assert_eq!(drops, 3, "queue-full drops");
+        assert!(elapsed < Duration::from_secs(2), "pushing took {elapsed:?}");
+        let mut records = Vec::new();
+        while let Ok(record) = records_rx.recv_timeout(Duration::from_secs(2)) {
+            records.push(record);
+        }
+        assert_eq!(
+            records.first().map(String::as_str),
+            Some("openvpn: first\n")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r == "openvpn: [3 linhas descartadas]\n"),
+            "{records:?}"
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r.as_str() == "openvpn: queued\n")
+                .count(),
+            LOG_QUEUE_CAPACITY
+        );
     }
 }

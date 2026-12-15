@@ -1091,7 +1091,7 @@ impl NativeOvpnAttempt<'_> {
             env: vec![],
             // macOS diagnostic log: STATE is the validated state directory
             // and its logs are root-owned in production (owner 0).
-            log: Some(LogTarget {
+            log: Some(LogTarget::File {
                 state: PathBuf::from(paths::STATE),
                 owner: 0,
             }),

@@ -9,7 +9,10 @@ use crate::{
         management::{Phase, Reason},
         network::{NetworkConfig, NetworkError},
         pkcs11::TokenKey,
-        session::{ConfigSource, Launch, Progress, RestartPolicy, Session, SignError, Signatures},
+        session::{
+            ConfigSource, Launch, LogTarget, Progress, RestartPolicy, Session, SignError,
+            Signatures,
+        },
     },
     helper::protocol::{ErrorCode, Step},
     model::{OvpnSettings, OvpnTls, Profile, VpnKind},
@@ -271,6 +274,29 @@ trait Starter<N, T> {
         key: Self::Key,
     ) -> Result<T, Failure>;
 }
+/// The Linux launch: openvpn output goes to this process's stderr
+/// (`LogTarget::Stderr`), which the unit sends to the journal; no log
+/// file, directory or `--log`/`--verb` option is involved.
+fn launch_for(
+    program: PathBuf,
+    config: ConfigSource,
+    settings: &OvpnSettings,
+    name: String,
+) -> Launch<ConfigSource> {
+    Launch {
+        openvpn: program,
+        config,
+        signatures: match settings.tls {
+            OvpnTls::Any => Signatures::Any,
+            OvpnTls::Pkcs1Only => Signatures::Pkcs1Only,
+        },
+        dev: Some(name),
+        extra: vec![],
+        env: vec![],
+        log: Some(LogTarget::Stderr),
+    }
+}
+
 pub(super) struct RealStart;
 impl Starter<RealNetwork, RealTunnel> for RealStart {
     type Key = TokenKey;
@@ -320,18 +346,7 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
         // Linux keeps its existing /tmp directories and the controller-owned
         // acknowledgement of each restart.
         let session = Session::start_with(
-            Launch {
-                openvpn: program.into(),
-                config,
-                signatures: match settings.tls {
-                    OvpnTls::Any => Signatures::Any,
-                    OvpnTls::Pkcs1Only => Signatures::Pkcs1Only,
-                },
-                dev: Some(name),
-                extra: vec![],
-                env: vec![],
-                log: None,
-            },
+            launch_for(program.into(), config, settings, name),
             key,
             Path::new("/tmp"),
             RestartPolicy::Caller,
