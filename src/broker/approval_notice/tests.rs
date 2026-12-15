@@ -303,16 +303,41 @@ fn write_stale(peer: &Peer, value: serde_json::Value) {
     std::fs::rename(temporary, peer.marker.with_extension("stale")).unwrap();
 }
 
-/// Drive profile "one" into `Connecting` at a known generation and wait
-/// for the v2 failure-note acknowledgement, so failure notes are accepted.
-fn connecting_broker<S: SecretStore>(broker: &mut super::super::Broker<S>) -> u64 {
-    set_notify(broker, true);
+/// Submit the Toggle for profile "one" once the startup probes are drained,
+/// then wait for this connect's `Accepted` receipt. The broker renders
+/// `Connecting` optimistically on submit, so that state does not prove the
+/// peer read the Connect; a stale frame written before then is sent first
+/// and overwritten by the Connect's own `Changed` (see VPT-107 and
+/// `broker::tests::wait_connect_accepted`).
+fn toggle_accepted<S: SecretStore>(broker: &mut super::super::Broker<S>) {
+    wait_until(broker, "startup probes drained", |b| {
+        b.failure_capable && b.cleanup_probe.is_none() && b.failure_probe.is_none()
+    });
     broker
         .dispatch(
             Command::Toggle { id: "one".into() },
             Instant::now() + Duration::from_secs(2),
         )
         .unwrap();
+    let request = broker.connections["one"]
+        .pending
+        .as_ref()
+        .expect("the Toggle submitted a connect")
+        .id
+        .clone();
+    wait_until(broker, "connect accepted", |b| {
+        b.connections["one"]
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.id == request && p.accepted)
+    });
+}
+
+/// Drive profile "one" into `Connecting` at a known generation and wait
+/// for the v2 failure-note acknowledgement, so failure notes are accepted.
+fn connecting_broker<S: SecretStore>(broker: &mut super::super::Broker<S>) -> u64 {
+    set_notify(broker, true);
+    toggle_accepted(broker);
     let mut generation = 0;
     wait_until(broker, "connecting with v2 capability", |b| {
         generation = b.connections["one"].generation;
@@ -438,12 +463,7 @@ fn approval_notifications_respect_the_notify_preference() {
         .with_notifier(Box::new(fake.clone()));
     wait_until(&mut broker, "installed", |b| b.helper == "installed");
     set_notify(&mut broker, false);
-    broker
-        .dispatch(
-            Command::Toggle { id: "one".into() },
-            Instant::now() + Duration::from_secs(2),
-        )
-        .unwrap();
+    toggle_accepted(&mut broker);
     let mut generation = 0;
     wait_until(&mut broker, "connecting with v2 capability", |b| {
         generation = b.connections["one"].generation;
