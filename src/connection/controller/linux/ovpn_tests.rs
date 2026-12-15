@@ -1658,6 +1658,103 @@ fn refusal_and_early_exit_are_classified() {
     );
 }
 #[test]
+fn cancelled_signature_before_any_up_is_approval_not_received() {
+    // A cancelled signature before the tunnel ever came up is the approval
+    // that never arrived, not a credential refusal: same end state and step,
+    // own code.
+    let (mut a, _) = attempt(
+        profile(),
+        vec![Progress::Refused(SignError::Canceled)],
+        None,
+    );
+    let failure = a.ready().unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::ApprovalNotReceived,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
+fn cancelled_signature_after_authentication_keeps_the_credential_refusal() {
+    let (mut a, _) = configured_attempt();
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Refused(SignError::Canceled));
+    let failure = a.ready().unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::InvalidSecret,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
+fn ping_restart_after_authentication_reconnects_without_approval_not_received() {
+    // The restart releases its hold and a new UP reconnects the session.
+    let (mut a, observed) = configured_attempt();
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    assert!(observed.lock().unwrap().holds.contains(&(1, 2)));
+    process_health(&mut a, [Progress::Up(network())]).unwrap();
+    assert_eq!(observed.lock().unwrap().configs.len(), 3);
+    // A cancellation in that same attempt's restart, before a new UP,
+    // keeps the credential refusal: the ping restart did not re-arm the
+    // approval-not-received code.
+    let (mut a, _) = configured_attempt();
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    let failure = process_health(&mut a, [Progress::Refused(SignError::Canceled)]).unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::InvalidSecret,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
+fn new_attempt_resets_authentication_so_cancellation_is_approval_not_received() {
+    // A fresh attempt starts unauthenticated.
+    let (mut a, _) = attempt(
+        profile(),
+        vec![Progress::Refused(SignError::Canceled)],
+        None,
+    );
+    let failure = a.ready().unwrap_err();
+    assert_eq!(failure.error, ErrorCode::ApprovalNotReceived);
+    // Starting again on an already-authenticated attempt clears the flag:
+    // NoStart cannot open a real session, so start fails, but the reset at
+    // its entry has already happened and the fixture tunnel survives.
+    let (mut a, _) = configured_attempt();
+    assert!(
+        a.start(
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(2)
+        )
+        .is_err()
+    );
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Refused(SignError::Canceled));
+    let failure = a.ready().unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::ApprovalNotReceived,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
 fn route_conflict_is_reported_at_routes() {
     let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
     state.lock().unwrap().configure_error = Some(NetFailure::RouteConflict);
