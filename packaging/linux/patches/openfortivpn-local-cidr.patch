@@ -239,7 +239,7 @@ diff --git a/src/main.c b/src/main.c
 diff --git a/src/tunnel.c b/src/tunnel.c
 --- a/src/tunnel.c
 +++ b/src/tunnel.c
-@@ -187,6 +187,14 @@
+@@ -188,6 +188,14 @@
  	static const char ppp_path[] = PPP_PATH;
  #endif
  
@@ -254,7 +254,7 @@ diff --git a/src/tunnel.c b/src/tunnel.c
  	if (access(ppp_path, F_OK) != 0) {
  		log_error("%s: %s.\n", ppp_path, strerror(errno));
  		return 1;
-@@ -299,6 +307,22 @@
+@@ -300,6 +308,22 @@
  				"noauth",
  				"default-asyncmap",
  				"nopcomp",
@@ -277,7 +277,7 @@ diff --git a/src/tunnel.c b/src/tunnel.c
  				"receive-all",
  				"nodefaultroute",
  				"nodetach",
-@@ -1657,5 +1681,7 @@
+@@ -1708,5 +1732,7 @@
  		free(tunnel.ipv4.split_rt);
  		tunnel.ipv4.split_rt = NULL;
  	}
