@@ -10,6 +10,7 @@ export function Onboarding({
   blocked,
   failed,
   outdated = false,
+  enrolling = false,
   t,
 }: {
   navigate: Navigate;
@@ -19,6 +20,7 @@ export function Onboarding({
   blocked: boolean;
   failed: boolean;
   outdated?: boolean;
+  enrolling?: boolean;
   t: T;
 }) {
   return (
@@ -32,8 +34,24 @@ export function Onboarding({
         <span className="primary-text">
           <Icon name="shield" large />
         </span>
-        <strong>{t(outdated ? "update" : "welcomeTitle")}</strong>
-        <p>{t(outdated ? "helperOutdated" : "welcomeHint")}</p>
+        <strong>
+          {t(
+            enrolling
+              ? "helperInstalled"
+              : outdated
+                ? "update"
+                : "welcomeTitle",
+          )}
+        </strong>
+        <p>
+          {t(
+            enrolling
+              ? "enrollBanner"
+              : outdated
+                ? "helperOutdated"
+                : "welcomeHint",
+          )}
+        </p>
         {blocked && (
           <p>
             {t(outdated ? "componentUpdateBlocked" : "componentInstallBlocked")}
@@ -46,6 +64,7 @@ export function Onboarding({
             pending={pending}
             disabled={busy || blocked}
             updating={outdated}
+            enrolling={enrolling}
             failed={failed}
             t={t}
           />

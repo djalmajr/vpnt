@@ -3,11 +3,12 @@ use super::*;
 
 #[test]
 fn every_injected_install_update_and_remove_failure_restores_the_previous_file_images() {
-    for (operation, steps) in [("install", 11), ("update", 4), ("remove", 12)] {
+    for (operation, steps) in [("install", 12), ("update", 6), ("remove", 14)] {
         for step in 0..steps {
             let mut f = Fixture::new();
             if operation != "install" {
                 f.activate().unwrap();
+                f.seed_users(&[601]);
             }
             if operation == "update" {
                 f.revise();
@@ -42,9 +43,20 @@ fn recovery_restores_interrupted_updates_but_never_overwrites_an_unrecognized_im
     let before = files(&f.root);
     f.revise();
     let old = Receipt::load(&f.executor.tree).unwrap();
-    let plan =
-        plan::Plan::activate(&f.executor.tree, old.as_ref(), &f.source.inspect().unwrap()).unwrap();
-    let journal = Journal::prepare(&f.executor.tree, &plan.wanted, &plan.before).unwrap();
+    let plan = plan::Plan::activate(
+        &f.executor.tree,
+        old.as_ref(),
+        &f.source.inspect().unwrap(),
+        BTreeSet::new(),
+    )
+    .unwrap();
+    let journal = Journal::prepare(
+        &f.executor.tree,
+        &plan.wanted,
+        &plan.before,
+        BTreeSet::new(),
+    )
+    .unwrap();
     journal.suspend(&f.executor.tree).unwrap();
     let image = plan.wanted["adapters/helper"].as_ref().unwrap();
     image::set(
@@ -60,7 +72,13 @@ fn recovery_restores_interrupted_updates_but_never_overwrites_an_unrecognized_im
     );
     Journal::recover(&f.executor.tree).unwrap();
     assert_eq!(files(&f.root), before);
-    let journal = Journal::prepare(&f.executor.tree, &plan.wanted, &plan.before).unwrap();
+    let journal = Journal::prepare(
+        &f.executor.tree,
+        &plan.wanted,
+        &plan.before,
+        BTreeSet::new(),
+    )
+    .unwrap();
     let path = f.executor.tree.resolve("adapters/helper").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&path, b"unknown writer").unwrap();

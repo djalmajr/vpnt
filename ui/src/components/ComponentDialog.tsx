@@ -6,25 +6,31 @@ import { Dialog, Icon, Notice, type T } from "./common";
 export function ComponentStatus({
   snapshot,
   installing,
+  enrolling = false,
   t,
 }: {
   snapshot: Snapshot;
   installing: boolean;
+  enrolling?: boolean;
   t: T;
 }) {
   const state = snapshot.componentOperation;
-  if (!installing && !state) return null;
+  if (!installing && !enrolling && !state) return null;
+  const pendingEnrollment =
+    state === "enrolling" || snapshot.enrollment === "pending" || enrolling;
   return (
     <Notice tone="warn">
       <p role="status">
         {t(
-          installing
-            ? "componentInstallPending"
-            : state === "settling"
-              ? "componentSettling"
-              : state === "installing"
+          state === "settling"
+            ? "componentSettling"
+            : pendingEnrollment
+              ? "enrollPending"
+              : installing
                 ? "componentInstallPending"
-                : "componentRemovePending",
+                : state === "installing"
+                  ? "componentInstallPending"
+                  : "componentRemovePending",
         )}
       </p>
     </Notice>
@@ -36,6 +42,7 @@ export function InstallButton({
   pending,
   disabled,
   updating,
+  enrolling = false,
   failed,
   className,
   t,
@@ -44,6 +51,7 @@ export function InstallButton({
   pending: boolean;
   disabled: boolean;
   updating: boolean;
+  enrolling?: boolean;
   failed: boolean;
   className: string;
   t: T;
@@ -57,7 +65,15 @@ export function InstallButton({
       onClick={install}
     >
       {pending && <Icon name="loader" />}
-      {t(failed && !pending ? "tryAgain" : updating ? "update" : "install")}
+      {t(
+        failed && !pending
+          ? "tryAgain"
+          : enrolling
+            ? "enroll"
+            : updating
+              ? "update"
+              : "install",
+      )}
     </button>
   );
 }

@@ -101,7 +101,8 @@ export type Snapshot = {
   version: string;
   demo: boolean;
   helper: "installed" | "missing" | "outdated" | "previous_session_finishing";
-  componentOperation?: "installing" | "removing" | "settling";
+  componentOperation?: "installing" | "enrolling" | "removing" | "settling";
+  enrollment?: "required" | "pending";
   // Required: the backend that ships inside this app always produces it. The
   // UI only falls back to documented defaults before the first snapshot (or a
   // poll) has arrived; it never caches or replays a native choice.
@@ -127,6 +128,7 @@ export type Command =
         | "get_snapshot"
         | "disconnect_all"
         | "install_helper"
+        | "enroll_helper"
         | "remove_helper"
         | "hide"
         | "open_project"

@@ -22,6 +22,33 @@ impl Journal {
         tree.sync(&tree.state)?;
         Ok(Self::collect(tree).is_err())
     }
+    /// Inspect the receipt recovery will retain without changing journal or live images.
+    pub fn recovery_receipt(tree: &Tree) -> Result<Option<Receipt>, Error> {
+        if !Self::pending(tree)? {
+            return Receipt::load(tree);
+        }
+        let journal = Self::load(tree, tree.state.join(ACTIVE))?;
+        if journal.disposition(tree)? == Some(true) {
+            return Receipt::load(tree);
+        }
+        let Some((index, entry)) = journal
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.key == "receipt")
+        else {
+            return Receipt::load(tree);
+        };
+        let current = image::snapshot(tree, "receipt")?;
+        if image::same(current.as_ref(), entry.before.as_ref()) {
+            return Receipt::from_image(tree, current);
+        }
+        let before = journal.before(tree, index, entry)?;
+        if !image::same(before.as_ref(), entry.before.as_ref()) {
+            return Err(Error::RecoveryRequired);
+        }
+        Receipt::from_image(tree, before)
+    }
     pub fn recover(tree: &Tree) -> Result<(), Error> {
         Self::collect(tree)?;
         if !Self::pending(tree)? {
@@ -79,8 +106,27 @@ impl Journal {
             return tree.sync(&tree.state);
         }
         let journal = Self::load(tree, root)?;
-        if journal.disposition(tree)?.is_none() {
-            return Err(Error::RecoveryRequired);
+        let after = journal.disposition(tree)?.ok_or(Error::RecoveryRequired)?;
+        if after && !journal.pruned_users.is_empty() {
+            // Receipt and policy removal are committed. Delete data before
+            // dropping the durable list so interrupted collection can retry.
+            journal.verify(tree, true)?;
+            let receipt = Receipt::load(tree)?.ok_or(Error::RecoveryRequired)?;
+            if journal
+                .pruned_users
+                .iter()
+                .any(|uid| receipt.users.contains_key(uid))
+            {
+                return Err(Error::RecoveryRequired);
+            }
+            for &uid in &journal.pruned_users {
+                if let Some(path) = tree.pruned_user_path(uid)? {
+                    fs::remove_dir_all(&path).map_err(|_| Error::RecoveryRequired)?;
+                }
+            }
+            if let Some(users) = tree.users_directory()? {
+                tree.sync(&users)?;
+            }
         }
         for (index, e) in journal.entries.iter().enumerate() {
             if e.before.is_some() {

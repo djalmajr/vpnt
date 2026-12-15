@@ -29,29 +29,26 @@ pub(super) fn files(root: &Path) -> BTreeMap<String, (u32, Vec<u8>)> {
     result
 }
 impl Fixture {
-    pub(super) fn recipient(&self, uid: u32) {
-        let helper = hash(&fs::read(self.source.root.join("adapters/helper")).unwrap());
-        let installer = hash(&fs::read(self.source.root.join("adapters/installer")).unwrap());
-        fs::write(
-            self.source.root.join("policy/sudoers"),
-            policy::sudoers(uid, &helper, &installer).unwrap(),
-        )
-        .unwrap();
-        self.source.manifest(uid);
-    }
     pub(super) fn revise(&self) {
         let path = self.source.root.join("adapters/helper");
         let mut bytes = fs::read(&path).unwrap();
         bytes.extend_from_slice(b"revision");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(path, bytes).unwrap();
-        self.recipient(601);
+        let helper = hash(&fs::read(self.source.root.join("adapters/helper")).unwrap());
+        fs::write(
+            self.source.root.join("policy/enroll"),
+            policy::sudoers_enroll(&helper).unwrap(),
+        )
+        .unwrap();
+        self.source.manifest();
     }
 }
 #[test]
 fn update_refreshes_digests_for_registered_users_and_removing_one_preserves_the_other() {
     let mut f = Fixture::new();
     f.activate().unwrap();
+    f.seed_users(&[601]);
     let reads = std::cell::Cell::new(0usize);
     let query = |uid| {
         crate::helper::server::gated_diagnostics(
@@ -77,8 +74,7 @@ fn update_refreshes_digests_for_registered_users_and_removing_one_preserves_the_
         access::admitted_details(&f.executor.tree, 602),
         Err(Error::PermissionDenied)
     );
-    f.recipient(602);
-    assert_eq!(f.activate().unwrap().users, vec![601, 602]);
+    f.seed_users(&[602]);
     assert!(!access::admitted_details(&f.executor.tree, 601).unwrap().1);
     assert!(!access::admitted_details(&f.executor.tree, 602).unwrap().1);
     let (status, _) = crate::helper::server::gated_diagnostics(
@@ -90,10 +86,27 @@ fn update_refreshes_digests_for_registered_users_and_removing_one_preserves_the_
     );
     assert_eq!(status, crate::helper::protocol::DiagnosticsStatus::Shared);
     assert_eq!(reads.get(), 1);
-    let original = fs::read(f.policy(601)).unwrap();
+    // The previous release recorded per-user policies with no enrollment file.
+    let tree = &f.executor.tree;
+    let mut legacy = Receipt::load(tree).unwrap().unwrap();
+    let enrollment = legacy.files.remove("policy/enroll").unwrap();
+    image::set(tree, "policy/enroll", Some(&enrollment), None).unwrap();
+    let path = tree.resolve("receipt").unwrap();
+    fs::write(path, legacy.image().unwrap().bytes).unwrap();
+    Receipt::load(tree).unwrap().unwrap().verify(tree).unwrap();
+    assert!(!f.enrollment_policy().exists());
+    assert!(!tree.state.join("users/602").exists());
+
+    let original = [
+        fs::read(f.policy(601)).unwrap(),
+        fs::read(f.policy(602)).unwrap(),
+    ];
     f.revise();
     assert_eq!(f.activate().unwrap().users, vec![601, 602]);
-    assert_ne!(fs::read(f.policy(601)).unwrap(), original);
+    assert_ne!(fs::read(f.policy(601)).unwrap(), original[0]);
+    assert_ne!(fs::read(f.policy(602)).unwrap(), original[1]);
+    assert!(f.enrollment_policy().is_file());
+    assert!(f.executor.tree.state.join("users/602").is_dir());
     let receipt = Receipt::load(&f.executor.tree).unwrap().unwrap();
     receipt.verify(&f.executor.tree).unwrap();
     assert_eq!(
@@ -145,6 +158,7 @@ fn active_controller_unknown_files_and_corrupted_receipts_refuse_mutation() {
 fn observed_foreign_changes_and_a_policy_that_is_not_included_are_never_silently_adopted() {
     let mut f = Fixture::new();
     f.activate().unwrap();
+    f.seed_users(&[601]);
     let helper = f.executor.tree.resolve("adapters/helper").unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&helper, b"foreign after installation").unwrap();
@@ -196,6 +210,13 @@ fn installed_receipts_require_a_complete_canonical_inventory_and_matching_modes(
     let mut f = Fixture::new();
     f.activate().unwrap();
     let path = f.executor.tree.resolve("receipt").unwrap();
+    assert!(
+        Receipt::load(&f.executor.tree)
+            .unwrap()
+            .unwrap()
+            .users
+            .is_empty()
+    );
     let original = fs::read(&path).unwrap();
     for case in [
         "missing",
@@ -294,7 +315,8 @@ fn a_sticky_public_tools_directory_traverses_install_update_rollback_and_remove_
     f.executor.fault = None;
 
     // Install through the real executor, not a mask check.
-    assert_eq!(f.activate().unwrap().files, 10);
+    assert_eq!(f.activate().unwrap().files, 11);
+    f.seed_users(&[601]);
     assert_eq!(mode(), 0o1755);
     Receipt::load(&f.executor.tree)
         .unwrap()
@@ -359,6 +381,7 @@ fn links_in_the_runtime_tree_are_preserved_not_removed_by_cleanup() {
     let link = bin.join("link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
+    f.seed_users(&[601]);
     let removed = f.executor.remove(601).unwrap();
     assert!(removed.users.is_empty());
     assert!(
@@ -399,6 +422,7 @@ fn a_lib_branch_link_is_preserved_empty_siblings_are_collected_and_presence_is_i
     let link = version_dir.join("lib");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
+    f.seed_users(&[601]);
     let removed = f.executor.remove(601).unwrap();
     assert!(removed.users.is_empty());
     assert!(

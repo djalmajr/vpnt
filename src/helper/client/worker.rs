@@ -15,13 +15,71 @@ use std::{
 use zeroize::Zeroizing;
 const DEADLINE: Duration = Duration::from_secs(5);
 
+#[cfg(target_os = "macos")]
+pub(super) fn verify_runtime_authorization(
+    mut command: Command,
+    budget: Duration,
+    state: &State,
+    stop: &AtomicBool,
+) -> Result<(), Error> {
+    let mut child = command
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Error::Unavailable)?;
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => Ok(()),
+                    Some(_) => Err(Error::EnrollmentRequired),
+                    None => Err(Error::Unavailable),
+                };
+            }
+            Ok(None) if !stop.load(Ordering::Acquire) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                // This child only lists policy and never owns a VPN session.
+                // Report the timeout before reaping. The worker stays owned
+                // until the probe exits, and never opens the runtime channel.
+                if let Ok(mut fault) = state.fault.lock() {
+                    *fault = Some(Error::Unavailable);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Unavailable);
+            }
+        }
+    }
+}
+
 pub(super) fn run(
     mut command: Command,
     requests: Receiver<Request>,
     output: SyncSender<Message>,
     stop: Arc<AtomicBool>,
     state: Arc<State>,
+    admit: impl FnOnce(&State, &AtomicBool) -> Result<(), Error>,
 ) {
+    if stop.load(Ordering::Acquire) {
+        state.finished.store(true, Ordering::Release);
+        return;
+    }
+    if let Err(error) = admit(&state, &stop) {
+        // The broker may send its first request after this worker has exited.
+        // Publish the admission fault before dropping its request receiver.
+        if let Ok(mut fault) = state.fault.lock() {
+            *fault = Some(error);
+        }
+        drop(requests);
+        state.finished.store(true, Ordering::Release);
+        return;
+    }
     let result = (|| {
         let (mut stream, capability) = UnixStream::pair().map_err(|_| Error::Unavailable)?;
         stream

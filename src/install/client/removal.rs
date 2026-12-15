@@ -6,6 +6,7 @@ use std::{
     os::unix::net::UnixStream,
 };
 pub(super) fn exchange(
+    kind: Kind,
     stream: &mut UnixStream,
     id: &str,
     expires: Instant,
@@ -50,7 +51,16 @@ pub(super) fn exchange(
         Some(Reply::Removed {
             id: got,
             component_present,
-        }) if got == id => Ok(Some(Receipt::Removed { component_present })),
+        }) if got == id && kind == Kind::Remove => Ok(Some(Receipt::Removed { component_present })),
+        Some(Reply::Enrolled { id: got, uid })
+            if got == id && kind == Kind::Enroll && uid == unsafe { libc::getuid() } =>
+        {
+            Ok(Some(Receipt::Enrolled))
+        }
+        Some(Reply::Failed {
+            id: Some(got),
+            error: crate::install::Error::AlreadyEnrolled,
+        }) if got == id && kind == Kind::Enroll => Ok(Some(Receipt::Enrolled)),
         Some(Reply::Failed {
             id: Some(got),
             error,

@@ -291,6 +291,8 @@ pub struct Snapshot {
     pub helper: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component_operation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<Enrollment>,
     pub preferences: Preferences,
     pub vpns: Vec<VpnView>,
     /// Linux-only OpenVPN route diagnostics, decided by the broker: the UI
@@ -302,6 +304,13 @@ pub struct Snapshot {
     /// event carries; serde serializes the inner value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ovpn_route_diagnostic: Option<Box<OvpnRouteDiagnostic>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Enrollment {
+    Required,
+    Pending,
 }
 
 /// `OvpnRouteDiagnostic` in `ui/src/model.ts`: the broker's answer to one
