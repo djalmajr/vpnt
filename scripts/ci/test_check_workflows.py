@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Check the Checks workflows using the workflow subset they use.
+
+Stdlib only, in the pattern of scripts/macos/tests/test_release_workflow.py:
+a line-structural parse of the two workflow files, no YAML dependency.
+VPNT_CHECK_WORKFLOW / VPNT_READY_ORACLES_WORKFLOW may point at copies (the
+mutation runs use them); by default the repository files are read.
+"""
+import os
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CHECK = Path(os.environ.get(
+    "VPNT_CHECK_WORKFLOW", ROOT / ".github/workflows/check.yml"))
+READY = Path(os.environ.get(
+    "VPNT_READY_ORACLES_WORKFLOW",
+    ROOT / ".github/workflows/check-ready-oracles.yml"))
+
+# Jobs that execute repository scripts or code and must therefore test the
+# merged tree (merge ref) with a fallback to the head sha.
+MERGE_JOBS_CHECK = [
+    "release-scope", "light-checks", "light-macos", "linux-desktop",
+    "linux-openfortivpn", "macos", "runtime-handoff", "core",
+]
+MERGE_REF = "refs/pull/${{ github.event.pull_request.number }}/merge"
+HEAD_REF = "${{ github.event.pull_request.head.sha || github.sha }}"
+FALLBACK_IF = ("steps.co-merge.outcome != 'success' || "
+               "steps.co-ok.outcome != 'success'")
+REPO = "djalmajr/vpnt"
+HEAVY_JOBS = ["linux-desktop", "linux-openfortivpn", "macos",
+              "runtime-handoff", "core"]
+
+
+def job_names(source):
+    names = []
+    in_jobs = False
+    for line in source.splitlines():
+        if line == "jobs:":
+            in_jobs = True
+            continue
+        if in_jobs:
+            match = re.fullmatch(r"  ([\w-]+):", line)
+            if match:
+                names.append(match.group(1))
+    return names
+
+
+def job_block(source, job):
+    lines = source.splitlines(keepends=True)
+    start = next(i for i, l in enumerate(lines) if l == f"  {job}:\n")
+    end = next(
+        (i for i in range(start + 1, len(lines))
+         if re.fullmatch(r"  [\w-]+:\n?", lines[i])),
+        len(lines))
+    return "".join(lines[start:end])
+
+
+def trigger_types(source):
+    for line in source.splitlines():
+        match = re.fullmatch(r"    types: \[(.+)\]", line)
+        if match:
+            return [t.strip() for t in match.group(1).split(",")]
+    raise AssertionError("pull_request types not found")
+
+
+def concurrency(source):
+    group = re.search(r"(?m)^  group: (.+)$", source)
+    cancel = re.search(r"(?m)^  cancel-in-progress: (.+)$", source)
+    assert group and cancel, "workflow concurrency block not found"
+    return group.group(1), cancel.group(1)
+
+
+def normalized(text):
+    return " ".join(text.split())
+
+
+def job_if(source, job):
+    lines = job_block(source, job).splitlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("if:"):
+            first = stripped[3:].strip()
+            if first in (">-", ">", "|-", "|"):
+                parts = []
+                for nxt in lines[i + 1:]:
+                    if nxt.startswith("      ") and nxt.strip():
+                        parts.append(nxt.strip())
+                    elif nxt.strip():
+                        break
+                return " ".join(parts)
+            return first
+    raise AssertionError(f"no if found for job {job}")
+
+
+def eval_gha(expr, context):
+    """Evaluate the subset of GHA expressions the workflows use."""
+    from types import SimpleNamespace
+
+    expr = expr.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    expr = re.sub(r"\bformat\(", "gha_format(", expr)
+    expr = re.sub(r"\bstartsWith\(", "gha_startsWith(", expr)
+    expr = re.sub(r"\bfromJSON\(", "gha_fromJSON(", expr)
+    expr = expr.replace("cancelled()", "False")
+    expr = re.sub(r"[A-Za-z_][\w-]*(?:\.[\w-]+)+",
+                  lambda m: f"ctx({m.group(0)!r})", expr)
+    expr = expr.replace("&&", " and ").replace("||", " or ")
+    expr = re.sub(r"!(?!=)", " not ", expr)
+    expr = re.sub(r"\btrue\b", "True", expr)
+    expr = re.sub(r"\bfalse\b", "False", expr)
+
+    def ctx(path):
+        return context[path]
+
+    def gha_format(fmt, *args):
+        return fmt.format(*args)
+
+    def gha_starts_with(value, prefix):
+        return str(value).startswith(str(prefix))
+
+    def gha_from_json(value):
+        return SimpleNamespace(**value) if isinstance(value, dict) else value
+
+    return eval(expr, {"__builtins__": {}}, {
+        "ctx": ctx, "gha_format": gha_format,
+        "gha_startsWith": gha_starts_with, "gha_fromJSON": gha_from_json,
+    })
+
+
+def scenario(action, base_ref, head_ref, draft):
+    # github.event_name is 'pull_request' for every PR activity; the
+    # activity itself (opened, ready_for_review, ...) is github.event.action.
+    return {
+        "github.event_name": "pull_request",
+        "github.event.action": action,
+        "github.base_ref": base_ref,
+        "github.head_ref": head_ref,
+        "github.event.pull_request.draft": draft,
+        "github.event.pull_request.number": 42,
+        "github.event.pull_request.head.repo.full_name": REPO,
+        "github.repository": REPO,
+        "github.ref": "refs/heads/x",
+        "needs.release-scope.outputs.selection": {"macos": True},
+    }
+
+
+class CheckWorkflowsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.check = CHECK.read_text(encoding="utf-8")
+        cls.ready = READY.read_text(encoding="utf-8")
+
+    def test_ready_event_is_listened_to_by_both_workflows(self):
+        # F1: ready_for_review is back in check.yml (the release PR opened
+        # as a draft only runs the heavy jobs on this event); the slice
+        # ready noop is kept out of the jobs by their conditions below.
+        self.assertEqual(trigger_types(self.check),
+                         ["opened", "synchronize", "ready_for_review",
+                          "reopened"])
+        self.assertNotIn("converted_to_draft", trigger_types(self.check))
+        self.assertNotIn("converted_to_draft", trigger_types(self.ready))
+        self.assertEqual(trigger_types(self.ready),
+                         ["opened", "synchronize", "ready_for_review",
+                          "reopened"])
+
+    def check_jobs_run(self, ctx):
+        ctx = dict(ctx)
+        ctx["needs.release-scope.result"] = "success"
+        runs = {"release-scope": bool(
+            eval_gha(job_if(self.check, "release-scope"), ctx))}
+        ctx["needs.release-scope.result"] = (
+            "success" if runs["release-scope"] else "skipped")
+        for job in job_names(self.check):
+            if job == "release-scope":
+                continue
+            runs[job] = bool(eval_gha(job_if(self.check, job), ctx))
+        return runs
+
+    def test_slice_ready_runs_no_check_job(self):
+        # Slice PR (base release/*) marked ready: the draft run already
+        # tested this head, so no check.yml job may run.
+        ctx = scenario("ready_for_review", "release/1.2.3", "feat-x", False)
+        runs = self.check_jobs_run(ctx)
+        self.assertEqual([j for j, ran in runs.items() if ran], [])
+        # ... and the noop run sits in its own concurrency group, apart
+        # from the group of the draft run in progress.
+        group, _ = concurrency(self.check)
+        ready_group = eval_gha(group, ctx)
+        draft_group = eval_gha(
+            group, scenario("opened", "release/1.2.3", "feat-x", True))
+        self.assertEqual(ready_group, "checks-42-ready-noop")
+        self.assertEqual(draft_group, "checks-42")
+        self.assertNotEqual(ready_group, draft_group)
+
+    def test_slice_draft_opened_runs_every_check_job(self):
+        # Control for the slice-ready noop: in draft, the same PR runs
+        # release-scope, the light jobs and every heavy job.
+        runs = self.check_jobs_run(
+            scenario("opened", "release/1.2.3", "feat-x", True))
+        self.assertEqual([j for j, ran in runs.items() if not ran], [])
+
+    def test_release_ready_runs_every_check_job(self):
+        # Release PR (release/* to main) marked ready: every job runs,
+        # heavy ones included, as in the baseline.
+        ctx = scenario("ready_for_review", "main", "release/1.2.3", False)
+        runs = self.check_jobs_run(ctx)
+        self.assertEqual([j for j, ran in runs.items() if not ran], [])
+        for job in HEAVY_JOBS:
+            self.assertTrue(runs[job], job)
+        group, _ = concurrency(self.check)
+        self.assertEqual(eval_gha(group, ctx), "checks-42")
+
+    def test_release_draft_opened_skips_only_the_heavy_jobs(self):
+        # Control for the release-ready case: opened as a draft, the
+        # release PR runs release-scope and the light jobs, not the heavy.
+        runs = self.check_jobs_run(
+            scenario("opened", "main", "release/1.2.3", True))
+        self.assertTrue(runs["release-scope"])
+        self.assertTrue(runs["light-checks"])
+        for job in HEAVY_JOBS:
+            self.assertFalse(runs[job], job)
+
+    def test_oracles_job_moved_out_of_check(self):
+        self.assertNotIn("macos-oracles", job_names(self.check))
+        self.assertEqual(job_names(self.ready), ["macos-oracles"])
+        self.assertNotIn("needs:", job_block(self.ready, "macos-oracles"))
+
+    def test_oracles_condition_requires_non_draft_own_repo_release_paths(self):
+        block = normalized(job_block(self.ready, "macos-oracles"))
+        self.assertIn("github.event.pull_request.draft == false", block)
+        self.assertIn(
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            block)
+        self.assertIn("startsWith(github.base_ref, 'release/')", block)
+        self.assertIn(
+            "(github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))",
+            block)
+        self.assertIn("group: [installation, control, network]", block)
+
+    def test_concurrency_groups_are_distinct_per_workflow(self):
+        check_group, check_cancel = concurrency(self.check)
+        ready_group, ready_cancel = concurrency(self.ready)
+        # check.yml's group carries the ready-noop arm for slice PRs (see
+        # test_slice_ready_runs_no_check_job for its evaluated value).
+        self.assertIn("format('checks-{0}-ready-noop'", check_group)
+        self.assertIn("format('checks-{0}'", check_group)
+        self.assertIn("ready_for_review", check_group)
+        self.assertEqual(
+            ready_group,
+            "checks-ready-${{ github.event.pull_request.number || github.ref }}")
+        self.assertNotEqual(check_group, ready_group)
+        self.assertEqual((check_cancel, ready_cancel), ("true", "true"))
+
+    def assert_merge_checkout(self, source, job):
+        block = job_block(source, job)
+        with self.subTest(job=job):
+            self.assertIn(MERGE_REF, block)
+            self.assertIn("id: co-merge", block)
+            self.assertIn("id: co-ok", block)
+            self.assertIn("continue-on-error: true", block)
+            # F2: both parents of the merge commit must match the event
+            # (HEAD^1 == base sha and HEAD^2 == head sha); either mismatch
+            # fails co-ok and falls back to the head sha below.
+            self.assertIn("git rev-parse 'HEAD^1'", block)
+            self.assertIn('test "$(git rev-parse \'HEAD^1\')" = "$BASE_SHA"',
+                          block)
+            self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+                          block)
+            self.assertIn("git rev-parse 'HEAD^2'", block)
+            self.assertIn('test "$(git rev-parse \'HEAD^2\')" = "$HEAD_SHA"',
+                          block)
+            self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+                          block)
+            self.assertIn(f"if: {FALLBACK_IF}", block)
+            self.assertIn(f"ref: {HEAD_REF}", block)
+            # Exactly the merge checkout plus its head fallback.
+            self.assertEqual(block.count("actions/checkout@"), 2)
+
+    def test_every_script_job_checks_out_the_merge_ref_with_fallback(self):
+        for job in MERGE_JOBS_CHECK:
+            self.assertIn(job, job_names(self.check))
+            self.assert_merge_checkout(self.check, job)
+        self.assert_merge_checkout(self.ready, "macos-oracles")
+
+    def test_release_scope_keeps_full_fetch_and_explicit_sha_diff(self):
+        block = job_block(self.check, "release-scope")
+        self.assertEqual(block.count("fetch-depth: 0"), 2)
+        self.assertIn(
+            'git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA"',
+            block)
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+                      block)
+        self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+                      block)
+
+    def test_all_actions_are_sha_pinned(self):
+        for source in (self.check, self.ready):
+            for line in source.splitlines():
+                match = re.search(r"uses: (\S+)", line)
+                if match:
+                    self.assertRegex(
+                        match.group(1), r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$",
+                        line)
+
+
+if __name__ == "__main__":
+    unittest.main()
