@@ -1283,8 +1283,23 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     // handshake shows again: Connecting, never a latch on the approval.
     assert_eq!(cycle.phase(), Some(ConnectionState::Connecting));
 
+    // A cancelled signature before the tunnel ever came up is the approval
+    // that never arrived, not a credential refusal: same end state and step,
+    // own code.
+    let mut cycle = fixture();
+    cycle.push(Progress::Refused(SignError::Canceled));
+    let failure = cycle.ready(&profile()).unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::ApprovalNotReceived,
+            Step::Tunnel
+        )
+    );
+    assert!(cycle.take_effects().is_empty());
+
     for event in [
-        Progress::Refused(SignError::Canceled),
         restart(8, Some(OvpnReason::AuthFailure)),
         Progress::State(State {
             phase: Phase::Exiting,
@@ -1322,6 +1337,36 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     cycle.push(Progress::Up(up(Some("utun40"))));
     assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Tunnel);
     assert!(cycle.take_effects().is_empty());
+}
+
+#[test]
+fn ping_restart_after_authentication_reconnects_without_approval_not_received() {
+    let mut cycle = fixture();
+    cycle.open();
+    cycle.take_effects();
+    cycle.network.current = Interfaces::default();
+    cycle.push(restart(8, None));
+    assert!(!cycle.ready(&profile()).unwrap());
+    assert!(cycle.take_effects().contains(&Effect::Release(8)));
+    cycle.network.current = fixture_interfaces(&[("utun40", 40), ("en0", 2), ("utun7", 7)]);
+    cycle.push(Progress::Up(up(Some("utun40"))));
+    assert!(cycle.ready(&profile()).unwrap());
+}
+
+#[test]
+fn cancelled_signature_after_authentication_keeps_the_credential_refusal() {
+    let mut cycle = fixture();
+    cycle.open();
+    cycle.push(Progress::Refused(SignError::Canceled));
+    let failure = cycle.ready(&profile()).unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::InvalidSecret,
+            Step::Tunnel
+        )
+    );
 }
 
 #[test]

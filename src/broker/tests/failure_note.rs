@@ -2,7 +2,8 @@
 //! the log entry the UI reads (`ui/src/model.ts`, `FailureView`).
 use super::*;
 use crate::helper::protocol::{
-    ErrorCode, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID, FailureNote, Step,
+    ErrorCode, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+    FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote, Step,
     TunnelStatus,
 };
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -72,19 +73,30 @@ impl Wire {
         let cleanup = requests.recv().unwrap();
         assert_eq!(cleanup.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let probe = requests.recv().unwrap();
-        assert_eq!(probe.id, FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        assert_eq!(probe.id, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
         assert!(matches!(probe.command, protocol::Command::Snapshot {}));
         replies
             .send(reply(&cleanup.id, 0, State::Off, None))
             .unwrap();
         // An older helper echoes the probe ID; a current one answers the ack.
         let answer = if ack {
-            FAILURE_NOTE_ACK_SNAPSHOT_ID
+            FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
         } else {
-            FAILURE_NOTE_PROBE_SNAPSHOT_ID
+            FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
         };
         replies.send(reply(answer, 0, State::Off, None)).unwrap();
         broker.poll();
+        if !ack {
+            // The v2 echo makes the broker fall back to the v1 probe once;
+            // this helper predates that too and echoes it, leaving the
+            // capability off.
+            let fallback = requests.recv().unwrap();
+            assert_eq!(fallback.id, FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+            replies
+                .send(reply(&fallback.id, 0, State::Off, None))
+                .unwrap();
+            broker.poll();
+        }
         assert!(broker.ready);
         assert!(broker.failure_probe.is_none());
         assert_eq!(broker.failure_capable, ack);
@@ -175,9 +187,9 @@ fn a_negotiated_note_reaches_the_card_and_the_failure_log_entry_as_the_ui_reads_
     // A fresh probe snapshot carries the note in `TunnelStatus` too.
     wire.broker.request_failure_snapshot();
     let probe = wire.requests.recv().unwrap();
-    assert_eq!(probe.id, FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+    assert_eq!(probe.id, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
     wire.send(reply(
-        FAILURE_NOTE_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
         generation,
         State::Dropped,
         Some(note(Step::Dns)),
@@ -286,6 +298,37 @@ fn losing_the_helper_forgets_the_capability_and_the_note() {
     let view = &wire.broker.connections["one"].view;
     assert_eq!(view.state, State::HelperMissing);
     assert_eq!(view.failure, None);
+}
+
+#[test]
+fn a_failed_v2_probe_answer_clears_the_outstanding_probe() {
+    // The helper answers a failed probe snapshot with `Failed` carrying the
+    // ack ID it rewrote the probe to (or the probe ID itself): either v2
+    // frame must clear the outstanding probe and drop the capability, or
+    // `request_failure_snapshot` stays a no-op for the rest of the
+    // connection.
+    for failed_id in [
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+    ] {
+        let mut wire = Wire::new(true);
+        assert!(wire.broker.failure_capable);
+        wire.broker.request_failure_snapshot();
+        let probe = wire.requests.recv().unwrap();
+        assert_eq!(probe.id, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+        assert!(wire.broker.failure_probe.is_some());
+        wire.broker
+            .receive(Message::Failed {
+                id: failed_id.into(),
+                error: ErrorCode::Unavailable,
+            })
+            .unwrap();
+        assert!(
+            wire.broker.failure_probe.is_none(),
+            "Failed({failed_id}) must clear the outstanding probe"
+        );
+        assert!(!wire.broker.failure_capable);
+    }
 }
 
 #[test]
