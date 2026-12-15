@@ -2173,6 +2173,58 @@ fn menu_model_lists_every_vpn_with_its_state_label() {
 }
 
 #[test]
+fn menu_model_shows_the_approval_terminal_title_for_an_approval_not_received_failure() {
+    use crate::helper::protocol::{ErrorCode, Step};
+    use crate::localization::Locale;
+    use crate::model::{FailureView, VpnKind::Ssl};
+    use crate::session::ConnectionState::CredentialsRejected;
+    for locale in [Locale::PtBr, Locale::EnUs] {
+        let mut view = tray_view("a", Ssl, CredentialsRejected, &[1]);
+        view.profile.name = "Casa".into();
+        view.failure = Some(FailureView {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Tunnel,
+        });
+        let model = menu_model_of(&tray_snapshot(vec![view]), locale, true);
+        let expected_title = locale.native().approval_terminal_title;
+        assert_eq!(
+            menu_label(&model, "toggle:a"),
+            format!("Casa — {expected_title}"),
+            "{}",
+            locale.code()
+        );
+        assert!(model.item("toggle:a").unwrap().enabled);
+    }
+    // Any other failure keeps the generic state label.
+    let mut view = tray_view("a", Ssl, CredentialsRejected, &[1]);
+    view.profile.name = "Casa".into();
+    view.failure = Some(FailureView {
+        code: ErrorCode::InvalidSecret,
+        step: Step::Tunnel,
+    });
+    let model = menu_model_of(&tray_snapshot(vec![view]), Locale::PtBr, true);
+    assert_eq!(menu_label(&model, "toggle:a"), "Casa — Não conectou");
+    // A locale switch relabels the row through the same rebuilt texts.
+    let mut view = tray_view("a", Ssl, CredentialsRejected, &[1]);
+    view.profile.name = "Casa".into();
+    view.failure = Some(FailureView {
+        code: ErrorCode::ApprovalNotReceived,
+        step: Step::Tunnel,
+    });
+    let mut state = TrayMenuState::new(Locale::PtBr);
+    state.note_snapshot(tray_snapshot(vec![view]));
+    assert_eq!(
+        menu_label(&state.model(), "toggle:a"),
+        "Casa — Aprovação não recebida"
+    );
+    assert!(state.set_locale(Locale::EnUs));
+    assert_eq!(
+        menu_label(&state.model(), "toggle:a"),
+        "Casa — Approval not received"
+    );
+}
+
+#[test]
 fn menu_model_omits_the_vpn_section_when_there_are_no_profiles() {
     use crate::localization::Locale;
     let model = menu_model_of(&tray_snapshot(vec![]), Locale::PtBr, false);

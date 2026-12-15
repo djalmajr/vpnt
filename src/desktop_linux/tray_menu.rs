@@ -13,6 +13,7 @@
 
 use crate::{
     bridge::{Command, QuitResult, Reply, Request},
+    helper::protocol::ErrorCode,
     localization::Locale,
     model::Snapshot,
     session::ConnectionState,
@@ -65,6 +66,10 @@ pub(super) struct TrayTexts {
     pub(super) disconnect_all: String,
     pub(super) preferences: String,
     pub(super) quit: String,
+    /// `approval_terminal_title` from the native catalog for this locale:
+    /// shown in place of the state label when the current failure is
+    /// `ApprovalNotReceived`.
+    pub(super) approval_terminal_title: String,
     states: BTreeMap<String, String>,
 }
 
@@ -98,6 +103,7 @@ pub(super) fn messages(locale: Locale) -> Result<TrayTexts, String> {
         disconnect_all: entry.disconnect_all,
         preferences: entry.preferences,
         quit,
+        approval_terminal_title: locale.native().approval_terminal_title,
         states: entry.states,
     })
 }
@@ -162,12 +168,23 @@ impl MenuModel {
         let vpns = snapshot.map_or(&[][..], |snapshot| &snapshot.vpns[..]);
         let mut entries: Vec<MenuEntry> = Vec::new();
         for vpn in vpns {
+            // An approval that never arrived reads as a refused credential
+            // in the state label; the failure code names it instead (the
+            // same field the broker's approval notice decides on).
+            let suffix = if vpn
+                .failure
+                .is_some_and(|failure| failure.code == ErrorCode::ApprovalNotReceived)
+            {
+                texts.approval_terminal_title.clone()
+            } else {
+                texts.state_label(vpn.state)
+            };
             entries.push(MenuEntry::Item(MenuItemModel {
                 id: format!("{TOGGLE_PREFIX}{}", vpn.profile.id),
                 label: format!(
                     "{} — {}",
                     display_name(&vpn.profile.name, &vpn.profile.id),
-                    texts.state_label(vpn.state)
+                    suffix
                 ),
                 // The broker refuses `Toggle` in exactly these states
                 // (`src/app.rs`); every other state, the transients and
