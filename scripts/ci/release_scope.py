@@ -25,6 +25,11 @@ import re
 import sys
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - python < 3.11 has no tomllib
+    tomllib = None
+
 
 IPSEC_INSTANCE_PATHS = {
     b"src/tunneld/ipsec_instance.rs",
@@ -78,6 +83,191 @@ LINUX_ONLY_MODULES = {
 # Manifests, the lock and the build script change Rust typing: the same
 # portable library suite as Rust-outside-the-map changes.
 MANIFEST_PATHS = {b"Cargo.toml", b"Cargo.lock", b"build.rs"}
+
+# Manifests whose base/head contents the release-scope job exports (see
+# VPNT_CI_MANIFESTS_DIR below) for field-level classification. A narrow
+# manifest does not trigger its family; everything else is broad.
+CLASSIFIED_MANIFEST_PATHS = {
+    b"Cargo.toml",
+    b"Cargo.lock",
+    b"build.rs",
+    b"ui/package.json",
+    b"ui/bun.lock",
+}
+MANIFESTS_DIR_ENV = "VPNT_CI_MANIFESTS_DIR"
+
+# Scripts invoked by the workflows (bun run lint/typecheck/build in
+# check.yml); changing one of their values is always broad.
+WORKFLOW_INVOKED_SCRIPTS = {"lint", "typecheck", "build"}
+
+# Lifecycle scripts `bun install` can run, plus `dependencies` (kept here so
+# a script named after the top-level field never slips through as narrow).
+# Changing one is always broad. Names starting with `pre`/`post` are broad
+# too, because they may be hooks of another script (`prebuild`, `postlint`);
+# that prefix rule also covers the `pre*`/`post*` entries below, so the set
+# is defence in depth, not the only guard for those names.
+LIFECYCLE_SCRIPTS = {
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepare",
+    "preprepare",
+    "postprepare",
+    "prepublish",
+    "prepublishOnly",
+    "prepack",
+    "postpack",
+    "dependencies",
+}
+
+
+def _script_change_is_broad(name):
+    """True when a changed script name can never be a narrow change.
+
+    Narrow only when the name is none of: a workflow-invoked script, a
+    lifecycle script, or a `pre*`/`post*` hook of another script. On any
+    doubt the change is broad.
+    """
+    return (
+        name in WORKFLOW_INVOKED_SCRIPTS
+        or name in LIFECYCLE_SCRIPTS
+        or name.startswith("pre")
+        or name.startswith("post")
+    )
+
+
+def _reject_json_constant(name):
+    raise ValueError(f"invalid JSON constant: {name}")
+
+
+def _object_without_duplicates(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_loads(data):
+    """json.loads that rejects non-standard constants and duplicate keys.
+
+    Python's json accepts `NaN`/`Infinity`/`-Infinity` and last-key-wins
+    duplicates, neither of which is valid JSON for the tools that consume
+    the manifest. The caller treats ValueError as broad. Bytes are decoded
+    explicitly as UTF-8 (a BOM is tolerated): json.loads on bytes would
+    sniff UTF-16/UTF-32, which the tools that consume the manifest reject.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        data = bytes(data).decode("utf-8-sig")
+    return json.loads(
+        data,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_object_without_duplicates,
+    )
+
+
+_WHITESPACE_BYTES = b" \t\r\n\f\v"
+_STRUCTURAL_BYTES = b"{}[],:"
+
+
+def _strip_whitespace_outside_strings(data):
+    """Remove formatting whitespace outside JSON strings only.
+
+    A minimal tokenizer over bytes: inside a string every byte (including
+    whitespace and `"`) is kept verbatim; a backslash escapes the next byte,
+    so `\\"` does not end the string and `\\\\` does not escape the quote
+    after it. Outside strings, a whitespace run is dropped only when it is
+    adjacent to a structural character (`{ } [ ] , :`) or to the start or
+    end of the file. Whitespace between two non-structural bytes (`tr ue`,
+    `1 1`) is kept, so splitting a bare token no longer compares equal to
+    the un-split token and classifies broad. A `/` outside a string starts
+    a JSONC comment, whose newline matters; the function returns None and
+    the change is broad.
+    """
+    out = bytearray()
+    in_string = False
+    escaped = False
+    prev_significant = None
+    index = 0
+    while index < len(data):
+        byte = data[index]
+        index += 1
+        if not in_string and byte == 0x2F:  # a JSONC comment: broad
+            return None
+        if in_string:
+            out.append(byte)
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # quote
+                in_string = False
+            if byte not in _WHITESPACE_BYTES:
+                prev_significant = byte
+        elif byte == 0x22:
+            in_string = True
+            out.append(byte)
+            prev_significant = byte
+        elif byte in _WHITESPACE_BYTES:
+            next_significant = None
+            lookahead = index
+            while lookahead < len(data):
+                if data[lookahead] not in _WHITESPACE_BYTES:
+                    next_significant = data[lookahead]
+                    break
+                lookahead += 1
+            if (
+                prev_significant is None
+                or next_significant is None
+                or prev_significant in _STRUCTURAL_BYTES
+                or next_significant in _STRUCTURAL_BYTES
+            ):
+                continue
+            out.append(byte)
+        else:
+            out.append(byte)
+            prev_significant = byte
+    return bytes(out)
+
+# package.* fields that carry no build behaviour.
+CARGO_NARROW_PACKAGE_FIELDS = {
+    "description",
+    "homepage",
+    "documentation",
+    "license",
+    "keywords",
+    "categories",
+}
+
+# Narrow string fields: the head value must be a string (or the workspace
+# inheritance form below). The remaining narrow fields must be lists of
+# strings. Any other type -- integer, float (including inf/nan), boolean,
+# date/time, a bare string where a list belongs, a list with a non-string
+# item -- is invalid content for cargo and therefore broad.
+CARGO_NARROW_STRING_FIELDS = {
+    "description",
+    "homepage",
+    "documentation",
+    "license",
+}
+
+
+def _narrow_cargo_value_ok(field, value):
+    """True when a narrow Cargo.toml field's head value has cargo's type."""
+    if value is _MISSING:
+        return True  # field removed: cargo accepts its absence
+    if isinstance(value, dict):
+        # The inherited form `{ workspace = true }` is valid only when the
+        # workspace root defines the field; this crate has no workspace, and
+        # checking another manifest is out of reach here, so it is broad.
+        return False
+    if field in CARGO_NARROW_STRING_FIELDS:
+        return isinstance(value, str)
+    return isinstance(value, list) and all(
+        isinstance(item, str) for item in value)
+
+_MISSING = object()
 
 # Rust outside the map: at least the portable library suite, never a silent
 # pass. `src/` files take a derived parent filter when they are test modules.
@@ -189,7 +379,149 @@ def integration_selection(path):
     return ("all", None)
 
 
-def select_checks(paths):
+def _diff_paths(base, head, prefix=()):
+    """Yield the key paths whose values differ between parsed TOML values."""
+    if base == head:
+        return
+    if isinstance(base, dict) and isinstance(head, dict):
+        for key in set(base) | set(head):
+            yield from _diff_paths(
+                base.get(key, _MISSING), head.get(key, _MISSING),
+                prefix + (key,))
+    else:
+        yield prefix
+
+
+def _package_json_narrow(base_bytes, head_bytes):
+    try:
+        base = _strict_json_loads(base_bytes)
+        head = _strict_json_loads(head_bytes)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        return False
+    changed = {
+        key for key in set(base) | set(head)
+        if base.get(key, _MISSING) != head.get(key, _MISSING)
+    }
+    if not changed:
+        return True
+    if changed != {"scripts"}:
+        return False
+    base_scripts = base.get("scripts", {})
+    head_scripts = head.get("scripts", {})
+    if not isinstance(base_scripts, dict) or not isinstance(head_scripts, dict):
+        return False
+    for name in set(base_scripts) | set(head_scripts):
+        if base_scripts.get(name, _MISSING) == head_scripts.get(name, _MISSING):
+            continue
+        if not name or _script_change_is_broad(name):
+            return False
+        # A script value must be a string in the head; a non-string value
+        # is invalid content for the tool that would run it.
+        head_value = head_scripts.get(name, _MISSING)
+        if head_value is not _MISSING and not isinstance(head_value, str):
+            return False
+    return True
+
+
+def _cargo_toml_narrow(base_bytes, head_bytes):
+    if tomllib is None:
+        return False
+    try:
+        base = tomllib.loads(base_bytes.decode("utf-8"))
+        head = tomllib.loads(head_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if base == head:
+        return True
+    head_package = head.get("package") if isinstance(head, dict) else None
+    for path in _diff_paths(base, head):
+        if (len(path) != 2 or path[0] != "package"
+                or path[1] not in CARGO_NARROW_PACKAGE_FIELDS):
+            return False
+        if not isinstance(head_package, dict):
+            return False
+        if not _narrow_cargo_value_ok(
+                path[1], head_package.get(path[1], _MISSING)):
+            return False
+    return True
+
+
+def _cargo_lock_narrow(base_bytes, head_bytes):
+    if base_bytes == head_bytes:
+        return True
+    base_lines = base_bytes.splitlines()
+    head_lines = head_bytes.splitlines()
+    if len(base_lines) != len(head_lines):
+        return False
+    header = None
+    for index, line in enumerate(base_lines):
+        if line.startswith(b"[[package]]"):
+            break
+        if header is None and re.match(rb"version\s*=", line):
+            header = index
+    if header is None:
+        return False
+    # The head's header line itself must be a lockfile version this cargo
+    # reads, spelled canonically: 3 or 4. Anything else (leading zeros,
+    # older or future versions, quoted, garbage) is broad.
+    if not re.fullmatch(rb"version[ \t]*=[ \t]*[34]", head_lines[header]):
+        return False
+    changed = [i for i, (a, b) in enumerate(zip(base_lines, head_lines)) if a != b]
+    return changed == [header]
+
+
+def classify_manifest(path, base_bytes, head_bytes):
+    """"broad"/"narrow" for one manifest's base/head contents.
+
+    Fail-safe: a missing side, unparsable content, or any change outside
+    the narrow rules is broad. `build.rs` is always broad.
+    """
+    if base_bytes is None or head_bytes is None:
+        return "broad"
+    if isinstance(path, bytes):
+        path = path.decode("utf-8", "replace")
+    if path == "ui/package.json":
+        return "narrow" if _package_json_narrow(base_bytes, head_bytes) else "broad"
+    if path == "Cargo.toml":
+        return "narrow" if _cargo_toml_narrow(base_bytes, head_bytes) else "broad"
+    if path == "Cargo.lock":
+        return "narrow" if _cargo_lock_narrow(base_bytes, head_bytes) else "broad"
+    if path == "ui/bun.lock":
+        base_stripped = _strip_whitespace_outside_strings(base_bytes)
+        head_stripped = _strip_whitespace_outside_strings(head_bytes)
+        return (
+            "narrow"
+            if base_stripped is not None and base_stripped == head_stripped
+            else "broad"
+        )
+    return "broad"
+
+
+def manifest_blobs(path, manifests_dir=None):
+    """(base, head) bytes exported under <dir>/base/<path>, <dir>/head/<path>.
+
+    A missing directory, variable, or file yields None for that side, which
+    classify_manifest treats as broad.
+    """
+    if manifests_dir is None:
+        manifests_dir = os.environ.get(MANIFESTS_DIR_ENV)
+    if not manifests_dir:
+        return (None, None)
+    rel = path.decode("utf-8", "replace") if isinstance(path, bytes) else path
+    root = Path(manifests_dir)
+
+    def read(side):
+        try:
+            return (root / side / rel).read_bytes()
+        except OSError:
+            return None
+
+    return (read("base"), read("head"))
+
+
+def select_checks(paths, manifests_dir=None):
     flags = {
         "ui": False,
         "ipsec_instance": False,
@@ -218,6 +550,10 @@ def select_checks(paths):
     macos_full = False
     all_integration = False
     for path in paths:
+        if path in CLASSIFIED_MANIFEST_PATHS:
+            base_bytes, head_bytes = manifest_blobs(path, manifests_dir)
+            if classify_manifest(path, base_bytes, head_bytes) == "narrow":
+                continue
         if path in IPSEC_INSTANCE_PATHS:
             flags["ipsec_instance"] = True
         elif path in UI_CONFIG_PATHS or path.startswith(b"ui/src/"):

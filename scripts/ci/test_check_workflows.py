@@ -296,6 +296,23 @@ class CheckWorkflowsTests(unittest.TestCase):
         self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
                       block)
 
+    def test_release_scope_exports_manifest_versions_for_classification(self):
+        block = job_block(self.check, "release-scope")
+        self.assertIn("mktemp -d", block)
+        self.assertIn("VPNT_CI_MANIFESTS_DIR", block)
+        self.assertIn('export VPNT_CI_MANIFESTS_DIR="$manifests_dir"', block)
+        for manifest in ("Cargo.toml", "Cargo.lock", "build.rs",
+                         "ui/package.json", "ui/bun.lock"):
+            self.assertIn(manifest, block)
+        self.assertIn('git show "$BASE_SHA:$manifest"', block)
+        self.assertIn('git show "$HEAD_SHA:$manifest"', block)
+        self.assertIn('"$manifests_dir/base/$manifest"', block)
+        self.assertIn('"$manifests_dir/head/$manifest"', block)
+        # The heavy jobs never consume the classification.
+        for job in HEAVY_JOBS:
+            self.assertNotIn("VPNT_CI_MANIFESTS_DIR", job_block(self.check, job))
+            self.assertNotIn("needs.release-scope", job_block(self.check, job))
+
     def test_all_actions_are_sha_pinned(self):
         for source in (self.check, self.ready):
             for line in source.splitlines():
