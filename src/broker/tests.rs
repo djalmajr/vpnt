@@ -443,6 +443,91 @@ fn native_isolated_keychain_supplies_the_child_without_putting_credentials_in_th
 }
 
 #[test]
+fn negotiated_v2_note_reaches_the_broker_with_approval_not_received() {
+    use crate::helper::protocol::{ErrorCode, Step};
+    let mut peer = Peer::new("approval-note");
+    let root = peer.root().to_owned();
+    let mut broker = broker_with(&mut peer, Secrets::new());
+    wait(&mut broker, |s| s.helper == "installed");
+    let until = Instant::now() + Duration::from_secs(15);
+    while !broker.failure_capable {
+        broker.poll();
+        assert!(Instant::now() < until, "v2 probe was never acked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let snapshots = std::fs::read_to_string(peer.marker.with_extension("snapshots")).unwrap();
+    assert!(
+        snapshots.lines().any(|id| id == "failure-note-v2"),
+        "broker must send the v2 probe: {snapshots}"
+    );
+    dispatch(&mut broker, Command::Toggle { id: "one".into() });
+    wait(&mut broker, |s| {
+        s.vpns.iter().any(|v| v.state == State::Connecting)
+    });
+    let generation = broker.connections["one"].generation;
+    write_stale(
+        &peer,
+        serde_json::json!({"id":"one","generation":generation,"state":"dropped","failures":0,"failure":{"code":"approval_not_received","step":"tunnel"}})
+            .to_string(),
+    );
+    wait(&mut broker, |s| {
+        s.vpns[0].failure
+            == Some(FailureView {
+                code: ErrorCode::ApprovalNotReceived,
+                step: Step::Tunnel,
+            })
+    });
+    drop(broker);
+    drop(peer);
+    assert!(!root.exists(), "fixture {root:?} did not clean up");
+}
+
+#[test]
+fn helper_without_v2_ack_falls_back_to_the_v1_backend_failure_note() {
+    use crate::helper::protocol::{ErrorCode, Step};
+    let mut peer = Peer::new("approval-note-v1");
+    let root = peer.root().to_owned();
+    let mut broker = broker_with(&mut peer, Secrets::new());
+    wait(&mut broker, |s| s.helper == "installed");
+    let until = Instant::now() + Duration::from_secs(15);
+    while !broker.failure_capable {
+        broker.poll();
+        assert!(Instant::now() < until, "v1 fallback probe was never acked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let snapshots = std::fs::read_to_string(peer.marker.with_extension("snapshots")).unwrap();
+    let probes: Vec<&str> = snapshots
+        .lines()
+        .filter(|id| id.contains("failure-note"))
+        .collect();
+    assert_eq!(
+        probes,
+        ["failure-note-v2", "failure-note-v1"],
+        "v2 first, v1 fallback: {snapshots}"
+    );
+    dispatch(&mut broker, Command::Toggle { id: "one".into() });
+    wait(&mut broker, |s| {
+        s.vpns.iter().any(|v| v.state == State::Connecting)
+    });
+    let generation = broker.connections["one"].generation;
+    write_stale(
+        &peer,
+        serde_json::json!({"id":"one","generation":generation,"state":"dropped","failures":0,"failure":{"code":"backend_failure","step":"tunnel"}})
+            .to_string(),
+    );
+    wait(&mut broker, |s| {
+        s.vpns[0].failure
+            == Some(FailureView {
+                code: ErrorCode::BackendFailure,
+                step: Step::Tunnel,
+            })
+    });
+    drop(broker);
+    drop(peer);
+    assert!(!root.exists(), "fixture {root:?} did not clean up");
+}
+
+#[test]
 fn an_initial_connected_snapshot_is_rejected_before_any_credential_load() {
     let mut peer = Peer::new("unearned");
     let secrets = Secrets::new();

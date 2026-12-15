@@ -509,7 +509,9 @@ impl<S: SecretStore> Broker<S> {
                 }
                 if self.failure_probe.is_some()
                     && (id == protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID
-                        || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID)
+                        || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID)
                 {
                     self.failure_probe = None;
                     self.failure_capable = false;

@@ -256,7 +256,16 @@ impl Wire {
         #[cfg(not(target_os = "linux"))]
         let probes = 2;
         for _ in 0..probes {
-            self.messages.send(snapshot(self.request().id)).unwrap();
+            let probe = self.request();
+            // Ack the failure-note v2 probe like a current helper: echoing
+            // it would queue the broker's v1 fallback as an extra request
+            // ahead of the first command these tests submit.
+            let id = if probe.id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID {
+                protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID.to_owned()
+            } else {
+                probe.id
+            };
+            self.messages.send(snapshot(id)).unwrap();
         }
         self.broker.poll();
         assert!(self.broker.ready);

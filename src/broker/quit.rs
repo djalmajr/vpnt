@@ -334,7 +334,7 @@ mod tests {
         let cleanup_probe = requests.recv().unwrap();
         assert_eq!(cleanup_probe.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let notes_probe = requests.recv().unwrap();
-        assert_eq!(notes_probe.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        assert_eq!(notes_probe.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
         // The optional route-evidence probe follows the two existing probes;
         // this fixture consumes it explicitly and echoes it (no capability).
         #[cfg(target_os = "linux")]
@@ -365,7 +365,11 @@ mod tests {
         send_reply
             .send(snapshot(protocol::CLEANUP_ACK_SNAPSHOT_ID.into()))
             .unwrap();
-        send_reply.send(snapshot(notes_probe.id)).unwrap();
+        // Ack the v2 probe like a current helper: echoing it would queue
+        // the broker's v1 fallback ahead of the requests these tests read.
+        send_reply
+            .send(snapshot(protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID.into()))
+            .unwrap();
         #[cfg(target_os = "linux")]
         send_reply.send(snapshot(route_probe.id)).unwrap();
         broker.poll();
@@ -1231,7 +1235,7 @@ mod tests {
         let request = requests.recv().unwrap();
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = requests.recv().unwrap();
-        assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        assert_eq!(request.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
         #[cfg(target_os = "linux")]
         let request = requests.recv().unwrap();
         #[cfg(target_os = "linux")]
@@ -1294,7 +1298,7 @@ mod tests {
         let request = fresh_requests.recv().unwrap();
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = fresh_requests.recv().unwrap();
-        assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        assert_eq!(request.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
         #[cfg(target_os = "linux")]
         let request = fresh_requests.recv().unwrap();
         #[cfg(target_os = "linux")]
@@ -1352,7 +1356,7 @@ mod tests {
         let request = fresh_requests.recv().unwrap();
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = fresh_requests.recv().unwrap();
-        assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        assert_eq!(request.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
         #[cfg(target_os = "linux")]
         let request = fresh_requests.recv().unwrap();
         #[cfg(target_os = "linux")]
@@ -1423,7 +1427,7 @@ mod tests {
         let request = requests.recv().unwrap();
         assert_eq!(request.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let request = requests.recv().unwrap();
-        assert_eq!(request.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);
+        assert_eq!(request.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
         #[cfg(target_os = "linux")]
         let request = requests.recv().unwrap();
         #[cfg(target_os = "linux")]
