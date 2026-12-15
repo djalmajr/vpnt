@@ -1,4 +1,4 @@
-use super::{Route, TrayRoutes, backend::Backend, icon, placement};
+use super::{Route, TrayRoutes, backend::Backend, icon, note_reply_for_menu, placement, tray_menu};
 use crate::bridge::{Command, Reply, Request};
 use std::{
     collections::HashMap,
@@ -1456,8 +1456,8 @@ fn one_broken_variant_falls_back_to_pixmap_for_that_reading_only() {
 #[test]
 fn tray_builder_registers_the_same_identity_with_either_art() {
     let path = std::path::PathBuf::from("/usr/share/icons/hicolor/symbolic/apps/vpnt-symbolic");
-    let symbolic = super::tray_builder(&icon::TrayArt::SymbolicPath(path)).unwrap();
-    let pixmap = super::tray_builder(&icon::TrayArt::Pixmap).unwrap();
+    let symbolic = super::tray_builder(&icon::TrayArt::SymbolicPath(path), None).unwrap();
+    let pixmap = super::tray_builder(&icon::TrayArt::Pixmap, None).unwrap();
     assert_eq!(symbolic.id(), pixmap.id());
     assert_eq!(*symbolic.id(), super::TRAY_ID);
 }
@@ -2079,4 +2079,461 @@ fn the_request_quit_budget_matches_the_interactive_category() {
         work.expires.duration_since(received),
         Duration::from_secs(119)
     );
+}
+
+// The tray context menu (VPT-85): pure model and dispatch, no display.
+use tray_menu::{MenuAction, MenuEntry, MenuModel, TrayMenuState};
+
+fn menu_model_of(
+    snapshot: &crate::model::Snapshot,
+    locale: crate::localization::Locale,
+    quit_armed: bool,
+) -> MenuModel {
+    MenuModel::from_snapshot(
+        Some(snapshot),
+        &tray_menu::messages(locale).unwrap(),
+        quit_armed,
+    )
+}
+
+fn menu_row_ids(model: &MenuModel) -> Vec<String> {
+    model
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item(item) => item.id.clone(),
+            MenuEntry::Separator => "<separator>".to_owned(),
+        })
+        .collect()
+}
+
+fn menu_label<'a>(model: &'a MenuModel, id: &str) -> &'a str {
+    &model.item(id).expect("menu row").label
+}
+
+struct MenuRecorder {
+    sent: Vec<String>,
+    events: Vec<String>,
+}
+
+fn run_menu_dispatch(action: MenuAction, recorder: &mut MenuRecorder) {
+    use std::{cell::RefCell, rc::Rc};
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let open_events = Rc::clone(&events);
+    let script_events = Rc::clone(&events);
+    tray_menu::dispatch(
+        action,
+        &mut |command| {
+            recorder.sent.push(match &command {
+                Command::Toggle { id } => format!("toggle:{id}"),
+                Command::DisconnectAll {} => "disconnect-all".to_owned(),
+                _ => "other".to_owned(),
+            });
+        },
+        &mut move || open_events.borrow_mut().push("open".to_owned()),
+        &mut move |script| script_events.borrow_mut().push(format!("script:{script}")),
+    );
+    recorder.events.append(&mut events.borrow_mut());
+}
+
+#[test]
+fn menu_model_lists_every_vpn_with_its_state_label() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::{Connected, Dropped, Off};
+    let mut casa = tray_view("a", Ssl, Connected, &[1]);
+    casa.profile.name = "Casa".into();
+    let mut hostile = tray_view("b", Ssl, Dropped, &[2]);
+    hostile.profile.name = "Trabalho\n\u{7}".into();
+    let snap = tray_snapshot(vec![casa, hostile]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    assert_eq!(
+        menu_row_ids(&model),
+        [
+            "toggle:a",
+            "toggle:b",
+            "<separator>",
+            "disconnect-all",
+            "open-panel",
+            "preferences",
+            "<separator>",
+            "quit"
+        ]
+    );
+    assert_eq!(menu_label(&model, "toggle:a"), "Casa — Conectado");
+    // Control characters in a profile name never reach the label, and a
+    // dropped tunnel never reads as off.
+    assert_eq!(menu_label(&model, "toggle:b"), "Trabalho — A conexão caiu");
+    assert!(!menu_label(&model, "toggle:b").contains("Desligado"));
+    // Boundary: an empty name falls back to the profile id, never blank.
+    let mut unnamed = tray_view("c", Ssl, Off, &[]);
+    unnamed.profile.name = "\n".into();
+    let model = menu_model_of(&tray_snapshot(vec![unnamed]), Locale::PtBr, true);
+    assert_eq!(menu_label(&model, "toggle:c"), "c — Desligado");
+}
+
+#[test]
+fn menu_model_omits_the_vpn_section_when_there_are_no_profiles() {
+    use crate::localization::Locale;
+    let model = menu_model_of(&tray_snapshot(vec![]), Locale::PtBr, false);
+    assert_eq!(
+        menu_row_ids(&model),
+        [
+            "disconnect-all",
+            "open-panel",
+            "preferences",
+            "<separator>",
+            "quit"
+        ]
+    );
+    assert!(!model.item("disconnect-all").unwrap().enabled);
+    assert!(!model.item("quit").unwrap().enabled);
+    // No snapshot yet: the same fixed section, Quit still disarmed.
+    let fresh = MenuModel::from_snapshot(None, &tray_menu::messages(Locale::EnUs).unwrap(), false);
+    assert_eq!(menu_row_ids(&fresh), menu_row_ids(&model));
+}
+
+#[test]
+fn menu_model_disables_disconnect_all_when_nothing_is_active() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::*;
+    for state in [Off, MissingSecret, Dropped, Disconnecting] {
+        let snap = tray_snapshot(vec![tray_view("a", Ssl, state, &[1])]);
+        let model = menu_model_of(&snap, Locale::PtBr, true);
+        assert!(
+            !model.item("disconnect-all").unwrap().enabled,
+            "{state:?} is not active"
+        );
+    }
+    for state in [Connecting, Connected, AwaitingApproval, Verifying] {
+        let snap = tray_snapshot(vec![tray_view("a", Ssl, state, &[1])]);
+        let model = menu_model_of(&snap, Locale::PtBr, true);
+        assert!(
+            model.item("disconnect-all").unwrap().enabled,
+            "{state:?} is active"
+        );
+    }
+}
+
+#[test]
+fn menu_model_disables_vpns_the_broker_cannot_toggle() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::*;
+    // The states the broker refuses in `Toggle` (`src/app.rs`): the row is
+    // disabled because the click could only be refused.
+    for state in [Offline, HelperMissing, MissingProgram] {
+        let snap = tray_snapshot(vec![tray_view("a", Ssl, state, &[1])]);
+        let model = menu_model_of(&snap, Locale::PtBr, true);
+        assert!(!model.item("toggle:a").unwrap().enabled, "{state:?}");
+    }
+    // Everything else stays clickable, transients and MissingSecret (which
+    // opens the panel) included: the broker decides.
+    for state in [
+        Off,
+        Connecting,
+        AwaitingApproval,
+        Verifying,
+        Connected,
+        Unresponsive,
+        Reconnecting,
+        Disconnecting,
+        Dropped,
+        CredentialsRejected,
+        GatewayTimeout,
+        MissingSecret,
+        CleanupUnconfirmed,
+    ] {
+        let snap = tray_snapshot(vec![tray_view("a", Ssl, state, &[1])]);
+        let model = menu_model_of(&snap, Locale::PtBr, true);
+        assert!(model.item("toggle:a").unwrap().enabled, "{state:?}");
+    }
+}
+
+#[test]
+fn menu_dispatch_toggle_uses_the_profile_id_from_the_item() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::{Connected, Off};
+    // Reordered list: the second row answers to its own id, not to the
+    // position the first row occupied in an earlier snapshot.
+    let snap = tray_snapshot(vec![
+        tray_view("b", Ssl, Connected, &[1]),
+        tray_view("a", Ssl, Off, &[2]),
+    ]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    assert_eq!(menu_row_ids(&model)[0], "toggle:b");
+    let action = tray_menu::resolve_action("toggle:a", &model);
+    assert_eq!(action, MenuAction::Toggle("a".to_owned()));
+    let mut recorder = MenuRecorder {
+        sent: Vec::new(),
+        events: Vec::new(),
+    };
+    run_menu_dispatch(action, &mut recorder);
+    assert_eq!(recorder.sent, ["toggle:a"]);
+    assert!(recorder.events.is_empty());
+}
+
+#[test]
+fn menu_dispatch_ignores_unknown_and_stale_ids() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    let snap = tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    for id in [
+        "bogus",
+        "",
+        "quit ",
+        "QUIT",
+        "toggle:",
+        "toggle:gone",
+        "open",
+    ] {
+        assert_eq!(
+            tray_menu::resolve_action(id, &model),
+            MenuAction::Ignore,
+            "{id:?}"
+        );
+    }
+    // A profile removed between two replies: its old id is stale.
+    let emptied = menu_model_of(&tray_snapshot(vec![]), Locale::PtBr, true);
+    assert_eq!(
+        tray_menu::resolve_action("toggle:a", &emptied),
+        MenuAction::Ignore
+    );
+    let mut recorder = MenuRecorder {
+        sent: Vec::new(),
+        events: Vec::new(),
+    };
+    run_menu_dispatch(MenuAction::Ignore, &mut recorder);
+    assert!(recorder.sent.is_empty() && recorder.events.is_empty());
+}
+
+#[test]
+fn menu_dispatch_missing_secret_opens_the_panel() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::MissingSecret;
+    let snap = tray_snapshot(vec![tray_view("a", Ssl, MissingSecret, &[1])]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    assert!(model.item("toggle:a").unwrap().enabled);
+    let action = tray_menu::resolve_action("toggle:a", &model);
+    assert_eq!(action, MenuAction::OpenPanel);
+    let mut recorder = MenuRecorder {
+        sent: Vec::new(),
+        events: Vec::new(),
+    };
+    run_menu_dispatch(action, &mut recorder);
+    assert_eq!(recorder.events, ["open"]);
+    assert!(recorder.sent.is_empty(), "no Toggle reaches the actor");
+}
+
+#[test]
+fn menu_dispatch_disconnect_all_open_panel_and_preferences() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    let snap = tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    let mut recorder = MenuRecorder {
+        sent: Vec::new(),
+        events: Vec::new(),
+    };
+    run_menu_dispatch(
+        tray_menu::resolve_action("disconnect-all", &model),
+        &mut recorder,
+    );
+    assert_eq!(recorder.sent, ["disconnect-all"]);
+    run_menu_dispatch(
+        tray_menu::resolve_action("open-panel", &model),
+        &mut recorder,
+    );
+    assert_eq!(recorder.events, ["open"]);
+    run_menu_dispatch(
+        tray_menu::resolve_action("preferences", &model),
+        &mut recorder,
+    );
+    // Slice 1: the panel opens first, then the WebView event fires.
+    assert_eq!(
+        recorder.events,
+        [
+            "open",
+            "open",
+            "script:window.dispatchEvent(new CustomEvent('vpnt:preferences'))"
+        ]
+    );
+}
+
+#[test]
+fn quit_from_menu_dispatches_vpnt_quit_and_never_exits_directly() {
+    use crate::localization::Locale;
+    let model = menu_model_of(&tray_snapshot(vec![]), Locale::PtBr, true);
+    let action = tray_menu::resolve_action("quit", &model);
+    assert_eq!(action, MenuAction::Quit);
+    let mut recorder = MenuRecorder {
+        sent: Vec::new(),
+        events: Vec::new(),
+    };
+    run_menu_dispatch(action, &mut recorder);
+    assert_eq!(
+        recorder.events,
+        ["script:window.dispatchEvent(new CustomEvent('vpnt:quit'))"]
+    );
+    assert!(
+        recorder.sent.is_empty(),
+        "the menu sends no command and exits nothing by itself"
+    );
+}
+
+#[test]
+fn quit_reply_confirm_or_error_from_menu_opens_the_panel() {
+    use crate::bridge::QuitResult;
+    fn quit_request(id: &str) -> Request {
+        Request {
+            id: id.to_owned(),
+            command: Command::RequestQuit {
+                confirmed_ids: None,
+            },
+            locale: None,
+        }
+    }
+    fn quit_reply(id: &str, quit: Option<QuitResult>, error: Option<&str>) -> Reply {
+        Reply {
+            id: id.to_owned(),
+            error: error.map(str::to_owned),
+            quit,
+            ..Reply::default()
+        }
+    }
+    let mut tracker = tray_menu::MenuQuitTracker::default();
+    // A quit the panel itself started is not a menu quit.
+    tracker.note_request(&quit_request("panel"));
+    assert!(!tracker.needs_panel(&quit_reply(
+        "panel",
+        Some(QuitResult::Confirm { targets: vec![] }),
+        None
+    )));
+    // Menu origin: Confirm opens the panel, exactly once.
+    tracker.note_menu_quit();
+    tracker.note_request(&quit_request("q1"));
+    let confirm = quit_reply("q1", Some(QuitResult::Confirm { targets: vec![] }), None);
+    assert!(tracker.needs_panel(&confirm));
+    assert!(
+        !tracker.needs_panel(&confirm),
+        "consumed: no second opening"
+    );
+    // Menu origin: an error opens the panel too.
+    tracker.note_menu_quit();
+    tracker.note_request(&quit_request("q2"));
+    assert!(tracker.needs_panel(&quit_reply("q2", None, Some("unavailable"))));
+    // Menu origin: the typed Exit never opens anything (the host exits).
+    tracker.note_menu_quit();
+    tracker.note_request(&quit_request("q3"));
+    assert!(!tracker.needs_panel(&quit_reply("q3", Some(QuitResult::Exit {}), None)));
+    // Menu origin: a request that never reached the actor opens the panel
+    // at once and leaves nothing pending to answer later.
+    tracker.note_menu_quit();
+    tracker.note_request(&quit_request("q4"));
+    assert!(tracker.note_send_failure("q4"));
+    assert!(!tracker.needs_panel(&quit_reply("q4", None, Some("backend_unavailable"))));
+}
+
+#[test]
+fn menu_relabels_when_locale_changes_and_quit_starts_disabled_until_first_snapshot() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    let mut state = TrayMenuState::default();
+    assert!(!state.model().item("quit").unwrap().enabled);
+    assert!(state.arm_quit());
+    assert!(!state.arm_quit(), "arming is one-shot");
+    assert!(state.model().item("quit").unwrap().enabled);
+    let mut view = tray_view("a", Ssl, Connected, &[1]);
+    view.profile.name = "Casa".into();
+    state.note_snapshot(tray_snapshot(vec![view]));
+    let english = state.model();
+    assert_eq!(menu_label(&english, "toggle:a"), "Casa — Connected");
+    assert_eq!(menu_label(&english, "disconnect-all"), "Disconnect all");
+    assert_eq!(menu_label(&english, "open-panel"), "Open panel");
+    assert_eq!(menu_label(&english, "quit"), "Quit");
+    assert!(state.set_locale(Locale::PtBr));
+    assert!(
+        !state.set_locale(Locale::PtBr),
+        "same locale relabels nothing"
+    );
+    let portuguese = state.model();
+    assert_eq!(menu_label(&portuguese, "toggle:a"), "Casa — Conectado");
+    assert_eq!(menu_label(&portuguese, "disconnect-all"), "Desligar tudo");
+    assert_eq!(menu_label(&portuguese, "open-panel"), "Abrir painel");
+    assert_eq!(menu_label(&portuguese, "preferences"), "Preferências");
+    assert_eq!(menu_label(&portuguese, "quit"), "Sair");
+    assert!(portuguese.item("quit").unwrap().enabled, "arming survives");
+}
+
+#[test]
+fn menu_labels_follow_the_stamped_snapshot() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Dropped;
+    let view = || tray_view("b", Ssl, Dropped, &[7]);
+    let mut routes = TrayRoutes::default();
+    routes.note_reply(&mut snapshot_reply("r1", tray_snapshot(vec![view()])));
+    routes.note_request(&tray_request("d1", dismiss("b", Dropped, 1, Some(7))));
+    let mut reply = snapshot_reply("r2", tray_snapshot(vec![view()]));
+    let (_route, stamped) = note_reply_for_menu(&mut routes, &mut reply);
+    // The host hands the menu the reply's snapshot after the stamp: the
+    // model's dismissal verdict is the panel's. Reading the routes'
+    // pre-stamp clone instead would show `notice_dismissed == false` here.
+    let stamped = stamped.expect("stamped snapshot syncs the menu");
+    assert!(stamped.vpns[0].notice_dismissed);
+    let model = menu_model_of(&stamped, Locale::PtBr, true);
+    let row = model.item("toggle:b").unwrap();
+    assert!(row.notice_dismissed);
+    assert_eq!(row.label, "profile b — A conexão caiu");
+}
+
+#[test]
+fn tray_catalogs_cover_every_state_and_read_quit_from_menus() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState;
+    let menus: serde_json::Value =
+        serde_json::from_str(include_str!("../../ui/src/locales/menus.json")).unwrap();
+    let all_states = [
+        ConnectionState::Off,
+        ConnectionState::Connecting,
+        ConnectionState::AwaitingApproval,
+        ConnectionState::Verifying,
+        ConnectionState::Connected,
+        ConnectionState::Unresponsive,
+        ConnectionState::Reconnecting,
+        ConnectionState::Disconnecting,
+        ConnectionState::Dropped,
+        ConnectionState::CredentialsRejected,
+        ConnectionState::GatewayTimeout,
+        ConnectionState::MissingSecret,
+        ConnectionState::MissingProgram,
+        ConnectionState::Offline,
+        ConnectionState::HelperMissing,
+        ConnectionState::CleanupUnconfirmed,
+    ];
+    for locale in [Locale::EnUs, Locale::PtBr] {
+        let texts = tray_menu::messages(locale).unwrap();
+        assert_eq!(texts.quit, menus[locale.code()]["quit"].as_str().unwrap());
+        assert!(!texts.open_panel.trim().is_empty());
+        for state in all_states {
+            let snap = tray_snapshot(vec![tray_view("a", Ssl, state, &[1])]);
+            let model = menu_model_of(&snap, locale, true);
+            let label = menu_label(&model, "toggle:a");
+            let state_text = label.rsplit(" — ").next().unwrap();
+            assert!(!state_text.is_empty(), "{locale:?} {state:?}");
+            assert_ne!(
+                state_text,
+                tray_menu::state_key(state),
+                "{locale:?} {state:?} falls back to its key"
+            );
+        }
+    }
 }

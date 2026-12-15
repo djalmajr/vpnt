@@ -1,0 +1,418 @@
+//! The Linux tray context menu: a pure model derived from the authoritative
+//! snapshot, plus the `muda` menu built from it.
+//!
+//! The snapshot is the only source of labels and enabled states — the host
+//! keeps no tunnel state of its own (decision 9 of VPT-85: the `Menu` is
+//! rebuilt and handed to the tray item with `set_menu` on every sync, so the
+//! published items always match the model exactly, in order, with no stale
+//! handle bookkeeping for profiles that move, appear or vanish).
+//!
+//! Items are addressed by stable id (`toggle:<profile-id>` and the fixed
+//! ids below), never by position. A `MenuEvent` whose id the host did not
+//! create — or whose profile no longer exists — resolves to `Ignore`.
+
+use crate::{
+    bridge::{Command, QuitResult, Reply, Request},
+    localization::Locale,
+    model::Snapshot,
+    session::ConnectionState,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashSet};
+use tray_icon::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
+
+/// Shared pt-BR/en-US tray catalog (`ui/src/locales/tray.json`); the
+/// `Locale` codes are its keys. `quit` is not repeated here: it comes from
+/// `menus.json`, which the macOS loader reads with `deny_unknown_fields`, so
+/// the Linux loader reads only that one key and ignores the rest.
+const TRAY_CATALOG: &str = include_str!("../../ui/src/locales/tray.json");
+const MENUS_CATALOG: &str = include_str!("../../ui/src/locales/menus.json");
+
+pub(super) const TOGGLE_PREFIX: &str = "toggle:";
+pub(super) const DISCONNECT_ALL_ID: &str = "disconnect-all";
+pub(super) const OPEN_PANEL_ID: &str = "open-panel";
+pub(super) const PREFERENCES_ID: &str = "preferences";
+pub(super) const QUIT_ID: &str = "quit";
+
+/// The only way out through the menu: the same typed quit query the panel
+/// footer sends, dispatched to the WebView. The host never exits directly.
+pub(super) const QUIT_SCRIPT: &str = "window.dispatchEvent(new CustomEvent('vpnt:quit'))";
+/// Preferences navigation for slice 2: dispatched after the panel opens; with
+/// no listener yet the event is harmless.
+pub(super) const PREFERENCES_SCRIPT: &str =
+    "window.dispatchEvent(new CustomEvent('vpnt:preferences'))";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrayCatalogEntry {
+    open_panel: String,
+    disconnect_all: String,
+    preferences: String,
+    states: BTreeMap<String, String>,
+}
+
+/// Only `quit` is read, without `deny_unknown_fields`: the rest of
+/// `menus.json` belongs to the macOS Edit menu loader.
+#[derive(Deserialize)]
+struct QuitCatalogEntry {
+    quit: String,
+}
+
+/// The resolved tray-menu texts for one locale.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TrayTexts {
+    pub(super) open_panel: String,
+    pub(super) disconnect_all: String,
+    pub(super) preferences: String,
+    pub(super) quit: String,
+    states: BTreeMap<String, String>,
+}
+
+impl TrayTexts {
+    /// The label of one connection state. A catalog gap falls back to the
+    /// state key itself — never to another state's label, so a profile is
+    /// never presented as "Disconnected" unless it is off.
+    fn state_label(&self, state: ConnectionState) -> String {
+        let key = state_key(state);
+        self.states
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
+    }
+}
+
+pub(super) fn messages(locale: Locale) -> Result<TrayTexts, String> {
+    let mut catalogs: BTreeMap<String, TrayCatalogEntry> =
+        serde_json::from_str(TRAY_CATALOG).map_err(|error| format!("tray catalog: {error}"))?;
+    let entry = catalogs
+        .remove(locale.code())
+        .ok_or_else(|| format!("tray catalog has no {}", locale.code()))?;
+    let mut menus: BTreeMap<String, QuitCatalogEntry> =
+        serde_json::from_str(MENUS_CATALOG).map_err(|error| format!("menu catalog: {error}"))?;
+    let quit = menus
+        .remove(locale.code())
+        .ok_or_else(|| format!("menu catalog has no {}", locale.code()))?
+        .quit;
+    Ok(TrayTexts {
+        open_panel: entry.open_panel,
+        disconnect_all: entry.disconnect_all,
+        preferences: entry.preferences,
+        quit,
+        states: entry.states,
+    })
+}
+
+/// The catalog key of a state, as the panel catalog names it (`state.<key>`).
+pub(super) fn state_key(state: ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Off => "off",
+        ConnectionState::Connecting => "connecting",
+        ConnectionState::AwaitingApproval => "awaiting_approval",
+        ConnectionState::Verifying => "verifying",
+        ConnectionState::Connected => "connected",
+        ConnectionState::Unresponsive => "unresponsive",
+        ConnectionState::Reconnecting => "reconnecting",
+        ConnectionState::Disconnecting => "disconnecting",
+        ConnectionState::Dropped => "dropped",
+        ConnectionState::CredentialsRejected => "credentials_rejected",
+        ConnectionState::GatewayTimeout => "gateway_timeout",
+        ConnectionState::MissingSecret => "missing_secret",
+        ConnectionState::MissingProgram => "missing_program",
+        ConnectionState::Offline => "offline",
+        ConnectionState::HelperMissing => "helper_missing",
+        ConnectionState::CleanupUnconfirmed => "cleanup_unconfirmed",
+    }
+}
+
+/// One menu row. `profile_id` and `state` are set only on VPN rows;
+/// `notice_dismissed` mirrors the host-stamped snapshot the model was built
+/// from, so a model built before the stamp is visibly not the panel's.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct MenuItemModel {
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) enabled: bool,
+    pub(super) profile_id: Option<String>,
+    pub(super) state: Option<ConnectionState>,
+    pub(super) notice_dismissed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum MenuEntry {
+    Item(MenuItemModel),
+    Separator,
+}
+
+/// The whole menu as rows, in display order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct MenuModel {
+    pub(super) entries: Vec<MenuEntry>,
+}
+
+impl MenuModel {
+    /// Derives the menu from a snapshot: one row per VPN in snapshot order,
+    /// then the fixed actions. With no VPNs the VPN section and its
+    /// separator do not appear. `quit_armed` is false until the first
+    /// `GetSnapshot` (parity with the macOS context item).
+    pub(super) fn from_snapshot(
+        snapshot: Option<&Snapshot>,
+        texts: &TrayTexts,
+        quit_armed: bool,
+    ) -> Self {
+        let vpns = snapshot.map_or(&[][..], |snapshot| &snapshot.vpns[..]);
+        let mut entries: Vec<MenuEntry> = Vec::new();
+        for vpn in vpns {
+            entries.push(MenuEntry::Item(MenuItemModel {
+                id: format!("{TOGGLE_PREFIX}{}", vpn.profile.id),
+                label: format!(
+                    "{} — {}",
+                    display_name(&vpn.profile.name, &vpn.profile.id),
+                    texts.state_label(vpn.state)
+                ),
+                // The broker refuses `Toggle` in exactly these states
+                // (`src/app.rs`); every other state, the transients and
+                // `MissingSecret` included, stays clickable.
+                enabled: !matches!(
+                    vpn.state,
+                    ConnectionState::Offline
+                        | ConnectionState::HelperMissing
+                        | ConnectionState::MissingProgram
+                ),
+                profile_id: Some(vpn.profile.id.clone()),
+                state: Some(vpn.state),
+                notice_dismissed: vpn.notice_dismissed,
+            }));
+        }
+        if !vpns.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(fixed_item(
+            DISCONNECT_ALL_ID,
+            &texts.disconnect_all,
+            vpns.iter().any(|vpn| vpn.state.active()),
+        ));
+        entries.push(fixed_item(OPEN_PANEL_ID, &texts.open_panel, true));
+        entries.push(fixed_item(PREFERENCES_ID, &texts.preferences, true));
+        entries.push(MenuEntry::Separator);
+        entries.push(fixed_item(QUIT_ID, &texts.quit, quit_armed));
+        Self { entries }
+    }
+
+    pub(super) fn item(&self, id: &str) -> Option<&MenuItemModel> {
+        self.entries.iter().find_map(|entry| match entry {
+            MenuEntry::Item(item) if item.id == id => Some(item),
+            _ => None,
+        })
+    }
+}
+
+fn fixed_item(id: &str, label: &str, enabled: bool) -> MenuEntry {
+    MenuEntry::Item(MenuItemModel {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        enabled,
+        profile_id: None,
+        state: None,
+        notice_dismissed: false,
+    })
+}
+
+/// The name a row shows: control characters never reach a label, and an
+/// empty name falls back to the profile id so the row is never blank.
+fn display_name(name: &str, id: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.trim().is_empty() {
+        let cleaned_id: String = id.chars().filter(|c| !c.is_control()).collect();
+        if cleaned_id.trim().is_empty() {
+            return "VPN".to_owned();
+        }
+        return cleaned_id;
+    }
+    cleaned
+}
+
+/// What a menu click asks the host to do. `Ignore` is the only safe answer
+/// to an id the host did not create, a disabled row, or a vanished profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum MenuAction {
+    Toggle(String),
+    DisconnectAll,
+    OpenPanel,
+    Preferences,
+    Quit,
+    Ignore,
+}
+
+/// Resolves a `MenuEvent` id against the current model — by id, never by
+/// position. A `MissingSecret` row opens the panel instead of sending
+/// `Toggle`, because the secret dialog lives there.
+pub(super) fn resolve_action(menu_id: &str, model: &MenuModel) -> MenuAction {
+    match menu_id {
+        DISCONNECT_ALL_ID => MenuAction::DisconnectAll,
+        OPEN_PANEL_ID => MenuAction::OpenPanel,
+        PREFERENCES_ID => MenuAction::Preferences,
+        QUIT_ID => MenuAction::Quit,
+        _ => match menu_id.strip_prefix(TOGGLE_PREFIX) {
+            Some(profile_id) => match model.item(menu_id) {
+                Some(item) if item.enabled && item.profile_id.as_deref() == Some(profile_id) => {
+                    if item.state == Some(ConnectionState::MissingSecret) {
+                        MenuAction::OpenPanel
+                    } else {
+                        MenuAction::Toggle(profile_id.to_owned())
+                    }
+                }
+                _ => MenuAction::Ignore,
+            },
+            None => MenuAction::Ignore,
+        },
+    }
+}
+
+/// Performs one resolved action through the host's own channels: commands go
+/// to the actor by the same `backend.send` the panel uses, the panel opens
+/// through the tray click's path, and quit/preferences are WebView events.
+pub(super) fn dispatch(
+    action: MenuAction,
+    send: &mut dyn FnMut(Command),
+    open_panel: &mut dyn FnMut(),
+    script: &mut dyn FnMut(&str),
+) {
+    match action {
+        MenuAction::Toggle(id) => send(Command::Toggle { id }),
+        MenuAction::DisconnectAll => send(Command::DisconnectAll {}),
+        MenuAction::OpenPanel => open_panel(),
+        MenuAction::Preferences => {
+            open_panel();
+            script(PREFERENCES_SCRIPT);
+        }
+        MenuAction::Quit => script(QUIT_SCRIPT),
+        MenuAction::Ignore => {}
+    }
+}
+
+/// Tracks quit requests that originated from the tray menu, so their
+/// `Confirm`/error reply opens the panel to show it (the Linux equivalent
+/// of the macOS `quit_reply_needs_panel`). A quit the user started in the
+/// panel is not tracked here: the panel is already in front of them.
+#[derive(Default)]
+pub(super) struct MenuQuitTracker {
+    /// The menu dispatched `vpnt:quit`; the next WebView `RequestQuit`
+    /// answers it.
+    awaiting: bool,
+    pending: HashSet<String>,
+}
+
+impl MenuQuitTracker {
+    pub(super) fn note_menu_quit(&mut self) {
+        self.awaiting = true;
+    }
+
+    pub(super) fn note_request(&mut self, request: &Request) {
+        if self.awaiting && matches!(request.command, Command::RequestQuit { .. }) {
+            self.pending.insert(request.id.clone());
+            self.awaiting = false;
+        }
+    }
+
+    /// The tracked request never reached the actor: the panel must open to
+    /// say so, and nothing stays pending.
+    pub(super) fn note_send_failure(&mut self, id: &str) -> bool {
+        let was_pending = self.pending.remove(id);
+        if was_pending {
+            self.awaiting = false;
+        }
+        was_pending
+    }
+
+    /// Whether this reply is the tracked quit's confirmation or error.
+    pub(super) fn needs_panel(&mut self, reply: &Reply) -> bool {
+        self.pending.remove(&reply.id)
+            && (matches!(reply.quit, Some(QuitResult::Confirm { .. })) || reply.error.is_some())
+    }
+}
+
+/// The host's menu state: the locale's texts, whether Quit is armed, and
+/// the newest stamped snapshot the model is derived from.
+#[derive(Clone, Debug)]
+pub(super) struct TrayMenuState {
+    locale: Locale,
+    texts: TrayTexts,
+    quit_armed: bool,
+    snapshot: Option<Snapshot>,
+}
+
+impl Default for TrayMenuState {
+    fn default() -> Self {
+        Self::new(Locale::default())
+    }
+}
+
+impl TrayMenuState {
+    pub(super) fn new(locale: Locale) -> Self {
+        Self {
+            locale,
+            texts: messages(locale).expect("compiled tray catalogs"),
+            quit_armed: false,
+            snapshot: None,
+        }
+    }
+
+    pub(super) fn model(&self) -> MenuModel {
+        MenuModel::from_snapshot(self.snapshot.as_ref(), &self.texts, self.quit_armed)
+    }
+
+    /// Records the stamped snapshot (the caller stamps the reply's snapshot
+    /// first, so the menu reads exactly what the panel receives).
+    pub(super) fn note_snapshot(&mut self, snapshot: Snapshot) {
+        self.snapshot = Some(snapshot);
+    }
+
+    /// Arms Quit once the renderer proved it mounted (first `GetSnapshot`).
+    /// Returns whether anything changed.
+    pub(super) fn arm_quit(&mut self) -> bool {
+        let was_armed = self.quit_armed;
+        self.quit_armed = true;
+        !was_armed
+    }
+
+    /// Relabels when the effective locale changes. Returns whether anything
+    /// changed.
+    pub(super) fn set_locale(&mut self, locale: Locale) -> bool {
+        if locale == self.locale {
+            return false;
+        }
+        self.texts = messages(locale).expect("compiled tray catalogs");
+        self.locale = locale;
+        true
+    }
+}
+
+/// Builds the `muda` menu for one model. On the no-op Linux platform the
+/// items live in the shared snapshot the KSNI backend publishes; the
+/// handles are cloned into the menu, so the holders can drop here.
+pub(super) fn build_menu(model: &MenuModel) -> Result<Menu, String> {
+    enum Holder {
+        Item(MenuItem),
+        Separator(PredefinedMenuItem),
+    }
+    let mut holders: Vec<Holder> = Vec::new();
+    for entry in &model.entries {
+        holders.push(match entry {
+            MenuEntry::Item(item) => Holder::Item(MenuItem::with_id(
+                item.id.clone(),
+                item.label.clone(),
+                item.enabled,
+                None,
+            )),
+            MenuEntry::Separator => Holder::Separator(PredefinedMenuItem::separator()),
+        });
+    }
+    let items: Vec<&dyn IsMenuItem> = holders
+        .iter()
+        .map(|holder| match holder {
+            Holder::Item(item) => item as &dyn IsMenuItem,
+            Holder::Separator(separator) => separator as &dyn IsMenuItem,
+        })
+        .collect();
+    Menu::with_items(&items).map_err(|error| error.to_string())
+}

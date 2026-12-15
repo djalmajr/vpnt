@@ -53,6 +53,7 @@ mod placement;
 mod preferences;
 #[cfg(test)]
 mod tests;
+mod tray_menu;
 
 use crate::{
     assets::{CONTENT_SECURITY_POLICY, asset},
@@ -72,12 +73,15 @@ use tao::{
     platform::unix::{WindowBuilderExtUnix, WindowExtUnix},
     window::{Window, WindowBuilder},
 };
-use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::MenuEvent};
 use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix, http::Response};
 use zeroize::Zeroizing;
 
 enum UserEvent {
     Tray(TrayIconEvent, Option<placement::Anchor>),
+    /// One tray-menu click, by the item's stable id. Resolving the id is
+    /// the loop's work, never the global handler's.
+    Menu(String),
     Ipc(Zeroizing<String>, Instant),
     /// One `vpnt ctl` request, handed over by the control listener.
     Ctl(crate::ctl::Pending),
@@ -152,6 +156,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_proxy.send_event(UserEvent::Tray(event, placement::capture()));
     }));
+    let menu_proxy = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let _ = menu_proxy.send_event(UserEvent::Menu(event.id().as_ref().to_owned()));
+    }));
     let window = WindowBuilder::new()
         .with_title(PRODUCT_NAME)
         .with_inner_size(LogicalSize::new(320, DEFAULT_HEIGHT))
@@ -224,6 +232,8 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_focus_hide = None;
     let mut deadline: Option<Instant> = None;
     let mut visible = false;
+    let mut menu_quit = tray_menu::MenuQuitTracker::default();
+    let mut menu_request_seq: u64 = 0;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         match event {
@@ -255,9 +265,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            // With the menu attached the host opens it on the right click
+            // itself: no right-click `Click` reaches this loop any more.
             Event::UserEvent(UserEvent::Tray(
                 TrayIconEvent::Click {
-                    button: MouseButton::Left | MouseButton::Right,
+                    button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
                 },
@@ -289,12 +301,69 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Menu(id)) => {
+                let model = match &tray {
+                    Some(tray) => tray.menu_model(),
+                    None => tray_menu::TrayMenuState::default().model(),
+                };
+                let action = tray_menu::resolve_action(&id, &model);
+                tray_menu::dispatch(
+                    action,
+                    &mut |command: Command| {
+                        menu_request_seq += 1;
+                        let request = Request {
+                            id: format!("tray-menu-{menu_request_seq}"),
+                            command,
+                            locale: None,
+                        };
+                        let request_id = request.id.clone();
+                        if backend.send(request, Instant::now()).is_err() {
+                            if let Some(tray) = &mut tray {
+                                tray.note_send_failure(&request_id);
+                            }
+                            send_reply(&webview, &Reply::error(request_id, "backend_unavailable"));
+                        }
+                    },
+                    &mut || {
+                        open_panel_window(
+                            &window,
+                            &positioner,
+                            &generation,
+                            &mut anchor,
+                            &mut opening,
+                            &mut open,
+                            &mut visible,
+                            &mut deadline,
+                            height,
+                        );
+                    },
+                    &mut |script: &str| {
+                        if script == tray_menu::QUIT_SCRIPT {
+                            menu_quit.note_menu_quit();
+                        }
+                        let _ = webview.evaluate_script(script);
+                    },
+                );
+            }
             Event::UserEvent(UserEvent::Ipc(body, received)) => {
                 if let Ok(mut request) = parse_request(&body) {
                     // A legacy Quit from a WebView is a selection query, never
                     // an automatic confirmation: normalize it before anything
                     // else sees the request.
                     request.command = crate::bridge::normalize_legacy_quit(request.command);
+                    menu_quit.note_request(&request);
+                    // The first valid snapshot request proves the renderer
+                    // mounted its quit listener: the menu's Quit arms.
+                    if matches!(request.command, Command::GetSnapshot { .. })
+                        && let Some(tray) = &mut tray
+                    {
+                        tray.arm_quit();
+                    }
+                    if let Some(locale) = request.locale
+                        && let Some(tray) = &mut tray
+                    {
+                        tray.set_locale(locale);
+                    }
                     if matches!(request.command, Command::Hide {}) {
                         placement::advance(&generation);
                         open = false;
@@ -337,6 +406,21 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(tray) = &mut tray {
                             tray.note_send_failure(&id);
                         }
+                        // A menu quit that never reached the actor must not
+                        // vanish into a hidden panel.
+                        if menu_quit.note_send_failure(&id) {
+                            open_panel_window(
+                                &window,
+                                &positioner,
+                                &generation,
+                                &mut anchor,
+                                &mut opening,
+                                &mut open,
+                                &mut visible,
+                                &mut deadline,
+                                height,
+                            );
+                        }
                         send_reply(&webview, &Reply::error(id, "backend_unavailable"));
                     }
                 }
@@ -356,6 +440,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                             home,
                             published,
                             routes,
+                            menu: _,
                         } = tray;
                         dispatch_ctl_request(
                             routes,
@@ -382,6 +467,22 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     let exit = crate::bridge::exit_authorized(&reply);
                     if let Some(tray) = &mut tray {
                         tray.note_reply(&mut reply);
+                    }
+                    // A menu quit's confirmation or error is readable only
+                    // in the panel: open it before the reply is delivered
+                    // to a webview that may be hidden.
+                    if menu_quit.needs_panel(&reply) {
+                        open_panel_window(
+                            &window,
+                            &positioner,
+                            &generation,
+                            &mut anchor,
+                            &mut opening,
+                            &mut open,
+                            &mut visible,
+                            &mut deadline,
+                            height,
+                        );
                     }
                     send_reply(&webview, &reply);
                     if exit {
@@ -492,6 +593,46 @@ fn show_decision(open: bool, visible: bool, current: bool, ready: bool) -> ShowD
         ShowDecision::Reposition
     } else {
         ShowDecision::Show
+    }
+}
+
+/// Opens and focuses the panel (the menu's "Open panel" path): an already
+/// open panel is only focused, never toggled closed. The placement goes
+/// through the same queue the tray click uses.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the panel state the event loop already keeps apart"
+)]
+fn open_panel_window(
+    window: &Window,
+    positioner: &placement::Positioner,
+    generation: &Arc<placement::Generation>,
+    anchor: &mut Option<placement::Anchor>,
+    opening: &mut u64,
+    open: &mut bool,
+    visible: &mut bool,
+    deadline: &mut Option<Instant>,
+    height: u32,
+) {
+    if *open {
+        window.set_focus();
+        return;
+    }
+    *open = true;
+    let current = placement::advance(generation);
+    *opening = current;
+    let queued = reposition(
+        window,
+        positioner,
+        placement::click_request(current, *anchor, height),
+    );
+    if queued {
+        *deadline = Some(Instant::now() + Duration::from_millis(400));
+    } else {
+        *deadline = None;
+        window.set_visible(true);
+        *visible = true;
+        window.set_focus();
     }
 }
 
@@ -613,19 +754,24 @@ fn apply_placed(
 }
 
 /// The tray identity for the chosen art. Both branches keep `TRAY_ID`, the tooltip,
-/// the title and the plain click (no menu on either button); only the icon payload
-/// changes. In the locked tray-icon 0.26.1 KSNI backend `with_native_icon` is the
+/// the title, the plain left click and the attached context menu (the host
+/// opens it on the right click); only the icon payload changes. In the locked tray-icon 0.26.1 KSNI backend `with_native_icon` is the
 /// `IconName` path: it publishes the name and clears the pixmap, which is what lets
 /// the Omarchy bar mask the icon with the bar's foreground. The name under Omarchy
 /// is the installed file itself, so the bar reads it from disk instead of going
 /// through a themed lookup a running shell can keep cached as a miss.
-fn tray_builder(art: &icon::TrayArt) -> Result<TrayIconBuilder, String> {
-    let builder = TrayIconBuilder::new()
+fn tray_builder(
+    art: &icon::TrayArt,
+    menu: Option<Box<dyn tray_icon::menu::ContextMenu>>,
+) -> Result<TrayIconBuilder, String> {
+    let mut builder = TrayIconBuilder::new()
         .with_id(TRAY_ID)
         .with_tooltip(PRODUCT_NAME)
         .with_title(PRODUCT_NAME)
-        .with_menu_on_left_click(false)
-        .with_menu_on_right_click(false);
+        .with_menu_on_left_click(false);
+    if let Some(menu) = menu {
+        builder = builder.with_menu(menu);
+    }
     match art {
         icon::TrayArt::SymbolicPath(path) => {
             Ok(builder
@@ -652,6 +798,8 @@ struct Tray {
     /// The last payload published: an unchanged reading does no work.
     published: Option<(icon::TrayState, icon::TrayArt)>,
     routes: TrayRoutes,
+    /// The context-menu state derived from the stamped snapshots.
+    menu: tray_menu::TrayMenuState,
 }
 
 /// What one event proves to the tray's reading.
@@ -960,18 +1108,36 @@ fn ctl_dispatch_publishes_a_dismiss_and_forwards_every_request() {
     }
 }
 
+/// Routes one reply and returns the snapshot the tray menu must sync from:
+/// the reply's own snapshot after `TrayRoutes::note_reply` stamped the
+/// dismissals into it — never a clone taken before the stamp. A kept route
+/// (metadata, snapshot-free) syncs nothing. Extracted from `Tray::note_reply`
+/// so the stamp ordering is testable without a tray item (tests).
+fn note_reply_for_menu(routes: &mut TrayRoutes, reply: &mut Reply) -> (Route, Option<Snapshot>) {
+    let route = routes.note_reply(reply);
+    let snapshot = if route != Route::Keep {
+        reply.snapshot.clone()
+    } else {
+        None
+    };
+    (route, snapshot)
+}
+
 impl Tray {
     fn new(omarchy: bool, home: PathBuf) -> Result<Self, String> {
-        let published = Self::art_for(omarchy, &home, icon::TrayState::Open);
-        let item = tray_builder(&published)?
+        let art = Self::art_for(omarchy, &home, icon::TrayState::Open);
+        let menu_state = tray_menu::TrayMenuState::default();
+        let initial_menu = tray_menu::build_menu(&menu_state.model())?;
+        let item = tray_builder(&art, Some(Box::new(initial_menu)))?
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
             item,
             omarchy,
             home,
-            published: Some((icon::TrayState::Open, published)),
+            published: Some((icon::TrayState::Open, art)),
             routes: TrayRoutes::default(),
+            menu: menu_state,
         })
     }
 
@@ -988,8 +1154,38 @@ impl Tray {
     }
 
     fn note_reply(&mut self, reply: &mut Reply) {
-        if let Route::Publish(state) = self.routes.note_reply(reply) {
+        let (route, snapshot) = note_reply_for_menu(&mut self.routes, reply);
+        if let Some(snapshot) = snapshot {
+            self.menu.note_snapshot(snapshot);
+            self.sync_menu();
+        }
+        if let Route::Publish(state) = route {
             self.publish(state);
+        }
+    }
+
+    fn menu_model(&self) -> tray_menu::MenuModel {
+        self.menu.model()
+    }
+
+    /// Rebuilds the context menu from the current model and hands it to the
+    /// tray item; the KSNI backend republishes from the new snapshot.
+    fn sync_menu(&mut self) {
+        match tray_menu::build_menu(&self.menu.model()) {
+            Ok(menu) => self.item.set_menu(Some(Box::new(menu))),
+            Err(error) => eprintln!("Could not update tray menu: {error}"),
+        }
+    }
+
+    fn arm_quit(&mut self) {
+        if self.menu.arm_quit() {
+            self.sync_menu();
+        }
+    }
+
+    fn set_locale(&mut self, locale: crate::localization::Locale) {
+        if self.menu.set_locale(locale) {
+            self.sync_menu();
         }
     }
 

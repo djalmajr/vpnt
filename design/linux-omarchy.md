@@ -82,7 +82,8 @@ O mecanismo é o do próprio shell, sem paleta nem arte especial do Omarchy.
   nele. Cor, contraste e opacidade ficam com o tema e se refazem na troca de tema
   sem reabrir o app.
 - Invariantes nos dois caminhos: identificação `TRAY_ID` (`vpnt`), alvo de clique,
-  tooltip, título e o clique que abre o painel. Nenhum token novo entra aqui; as
+  tooltip, título, o clique esquerdo que abre o painel e o menu do clique direito
+  (seção abaixo). Nenhum token novo entra aqui; as
   janelas, os catálogos, os perfis e o estado dos túneis não mudam.
 
 ### Prova do caminho simbólico
@@ -117,6 +118,33 @@ painel oculto incluído; o pixmap ARGB publicado no D-Bus coincidiu nos 1.024
 pixels com a máscara empilhada e o ID do item SNI não mudou em nenhuma troca. A
 receita Arch com o PKGBUILD das oito entradas simbólicas foi construída e o
 pacote conferido contra os SVGs de `packaging/linux`.
+
+## Menu do clique direito na bandeja
+
+Por decisão do Djalma em 2026-12-14 (VPT-85), o clique direito no ícone da bandeja
+no Linux abre o menu do protótipo (`design/build-proto.mjs`, "Menu do clique
+direito"). O host SNI decide o gesto: o clique esquerdo chama `Activate` e chega ao
+app como clique, que abre o painel; o clique direito abre o dbusmenu que o item
+publica. Antes desta decisão o item publicava um dbusmenu vazio, e a barra do
+Omarchy mostrava um menu em branco.
+
+- Ordem: uma linha por VPN, na ordem dos perfis, como `<nome> — <estado>`;
+  separador; "Desligar tudo"; "Abrir painel"; "Preferências"; separador; "Sair".
+  Sem perfis, a seção de VPNs e o primeiro separador não aparecem.
+- O estado de cada linha é o mesmo que o painel mostra, lido do snapshot
+  autoritativo; o host não guarda estado próprio de túnel. Nenhuma linha diz
+  "Desligado" para um estado que não é desligado.
+- Clicar numa VPN liga ou desliga pelo mesmo comando do painel. A linha fica
+  desabilitada nos estados que o broker recusa (offline, helper ausente, programa
+  ausente); sem segredo, o clique abre o painel, onde está o diálogo.
+- "Desligar tudo" fica desabilitado quando nenhuma VPN está ligada. "Abrir painel"
+  abre e foca o painel, sem alternar. "Preferências" abre o painel na página de
+  preferências.
+- "Sair" segue o mesmo fluxo tipado do painel e do macOS, com a confirmação de
+  fechar com VPN ligada (VPT-46): o menu nunca encerra o processo direto, e o
+  painel abre quando a saída pede confirmação ou falha.
+- Os rótulos vêm dos catálogos compartilhados pt-BR/en-US e seguem o idioma
+  efetivo. No macOS o menu de contexto do item continua só com "Sair".
 
 ## Ícone do lançador
 
