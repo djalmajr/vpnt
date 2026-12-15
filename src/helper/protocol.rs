@@ -740,13 +740,8 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Option<Message>, Protoc
         }
         #[cfg(unix)]
         Message::Diagnostics { id, status, logs } => {
-            use super::diagnostics::Status;
-            let names = [
-                "openfortivpn.log",
-                "openfortivpn.previous.log",
-                "charon.log",
-                "charon.previous.log",
-            ];
+            use super::diagnostics::{LOG_NAMES, Status};
+            let names = LOG_NAMES;
             if !valid_profile_id(id)
                 || (*status != DiagnosticsStatus::Ready && !logs.is_empty())
                 || (*status == DiagnosticsStatus::Ready
@@ -967,6 +962,10 @@ mod cleanup_tests {
             "openfortivpn.previous.log",
             "charon.log",
             "charon.previous.log",
+            "openvpn.log",
+            "openvpn.previous.log",
+            "helper.log",
+            "helper.previous.log",
         ];
         let logs: Vec<_> = names
             .iter()
@@ -991,6 +990,18 @@ mod cleanup_tests {
             read_message(&mut &bytes[..])
         }
         assert!(roundtrip(logs.clone()).is_ok());
+        for count in [4, 6, 7] {
+            assert!(
+                roundtrip(logs[..count].to_vec()).is_err(),
+                "{count} entries must be refused"
+            );
+        }
+        let mut nine = logs.clone();
+        nine.push(logs[logs.len() - 1].clone());
+        assert!(roundtrip(nine).is_err(), "9 entries must be refused");
+        let mut wrong_order = logs.clone();
+        wrong_order.swap(0, 2);
+        assert!(roundtrip(wrong_order).is_err());
         let mut duplicate = logs.clone();
         duplicate[1].name = duplicate[0].name.clone();
         assert!(roundtrip(duplicate).is_err());

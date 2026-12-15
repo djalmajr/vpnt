@@ -71,7 +71,7 @@ while True:
         if mode!="build-missing":snapshot["build"]=("b" if mode=="build-different" else "a")*64
         send(snapshot)
     elif command["type"]=="diagnostics":
-        names=["openfortivpn.log","openfortivpn.previous.log","charon.log","charon.previous.log"]
+        names=["openfortivpn.log","openfortivpn.previous.log","charon.log","charon.previous.log","openvpn.log","openvpn.previous.log","helper.log","helper.previous.log"]
         send(dict(type="diagnostics",id=request["id"],status="ready",logs=[dict(name=name,status="missing",modified=None,lines=0,text="") for name in names]))
     elif command["type"]=="connect":
         assert command["credentials"]["password"]=="fictional-client-secret"

@@ -11,12 +11,26 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
 const LIMIT: u64 = 64 * 1024;
 const LINES: usize = 200;
+
+/// The only list of diagnostic log names, in wire order. `collect` reads the
+/// files in this order and the protocol validator requires exactly these
+/// entries, in this order, for a `Ready` diagnostics reply.
+pub(crate) const LOG_NAMES: [&str; 8] = [
+    "openfortivpn.log",
+    "openfortivpn.previous.log",
+    "charon.log",
+    "charon.previous.log",
+    "openvpn.log",
+    "openvpn.previous.log",
+    "helper.log",
+    "helper.previous.log",
+];
 
 #[cfg(test)]
 mod tests;
@@ -68,14 +82,6 @@ pub(crate) fn collect(state: &Path, owner: u32, admit: impl FnOnce() -> bool) ->
     if !admit() {
         return None;
     }
-    let ssl = paths::openfortivpn_log(state);
-    let charon = paths::charon_log(state);
-    let files = [
-        ssl.clone(),
-        ssl.with_file_name("openfortivpn.previous.log"),
-        charon.clone(),
-        charon.with_file_name("charon.previous.log"),
-    ];
     let state_dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -94,6 +100,23 @@ pub(crate) fn collect(state: &Path, owner: u32, admit: impl FnOnce() -> bool) ->
         }
         _ => Err(Status::Unavailable),
     };
+    // Each writer owns its current-file path in `paths`; the matching
+    // previous name comes from `LOG_NAMES`, the pairs' second entries.
+    let bases = [
+        paths::openfortivpn_log(state),
+        paths::charon_log(state),
+        paths::openvpn_log(state),
+        paths::helper_log(state),
+    ];
+    let mut files: Vec<PathBuf> = Vec::with_capacity(LOG_NAMES.len());
+    for (base, pair) in bases.into_iter().zip(LOG_NAMES.chunks(2)) {
+        debug_assert_eq!(
+            base.file_name().and_then(|name| name.to_str()),
+            Some(pair[0])
+        );
+        files.push(base.clone());
+        files.push(base.with_file_name(pair[1]));
+    }
     Some(
         files
             .iter()

@@ -10,8 +10,8 @@ use crate::{
             network::NetworkConfig,
             profile::inspect,
             session::{
-                ConfigSource, Launch, Progress, RestartPolicy, Session, SignError, Signatures,
-                Signer,
+                ConfigSource, Launch, LogTarget, Progress, RestartPolicy, Session, SignError,
+                Signatures, Signer,
             },
             signing::Padding,
         },
@@ -1066,6 +1066,12 @@ impl NativeOvpnAttempt<'_> {
             signatures,
             extra: vec![],
             env: vec![],
+            // macOS diagnostic log: STATE is the validated state directory
+            // and its logs are root-owned in production (owner 0).
+            log: Some(LogTarget {
+                state: PathBuf::from(paths::STATE),
+                owner: 0,
+            }),
         };
         self.cycle.session.session = Some(
             Session::start_with(

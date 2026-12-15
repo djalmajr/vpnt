@@ -40,6 +40,14 @@ pub(crate) fn openfortivpn_log(state: &Path) -> PathBuf {
     state.join("logs").join("openfortivpn.log")
 }
 
+pub(crate) fn openvpn_log(state: &Path) -> PathBuf {
+    state.join("logs").join("openvpn.log")
+}
+
 pub(crate) fn cleanup_log(state: &Path) -> PathBuf {
     state.join("logs").join("cleanup.log")
+}
+
+pub(crate) fn helper_log(state: &Path) -> PathBuf {
+    state.join("logs").join("helper.log")
 }
