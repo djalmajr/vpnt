@@ -18,6 +18,14 @@ pub(super) enum Action {
         #[cfg(any(test, feature = "desktop"))]
         current: Arc<AtomicBool>,
     },
+    Approval {
+        id: String,
+        kind: super::approval_notice::ApprovalKind,
+        #[cfg(any(test, feature = "desktop"))]
+        generation: u64,
+        #[cfg(any(test, feature = "desktop"))]
+        current: Arc<AtomicBool>,
+    },
     Reconnect {
         id: String,
         #[cfg(any(test, feature = "desktop"))]
@@ -25,10 +33,20 @@ pub(super) enum Action {
     },
 }
 impl Action {
-    fn key(&self) -> (&str, bool) {
+    fn key(&self) -> (&str, u8) {
         match self {
-            Self::Notify { id, .. } => (id, true),
-            Self::Reconnect { id, .. } => (id, false),
+            Self::Notify { id, .. } => (id, 0),
+            Self::Approval {
+                id,
+                kind: super::approval_notice::ApprovalKind::Start,
+                ..
+            } => (id, 1),
+            Self::Approval {
+                id,
+                kind: super::approval_notice::ApprovalKind::Terminal,
+                ..
+            } => (id, 2),
+            Self::Reconnect { id, .. } => (id, 3),
         }
     }
 }
@@ -69,10 +87,21 @@ impl<S: SecretStore> Broker<S> {
         }
         self.automatic.retain(|action| match action {
             Action::Reconnect { id, .. } => target.is_some_and(|target| target != id),
-            Action::Notify { .. } => true,
+            Action::Notify { .. } | Action::Approval { .. } => true,
         });
     }
     pub(super) fn refresh_actions(&mut self) {
+        // A removed profile takes its tracker (and its live tokens, via
+        // `Drop`) with it; the broker map must not outlive the connection.
+        let gone: Vec<String> = self
+            .approval_notices
+            .keys()
+            .filter(|id| !self.connections.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.approval_notices.remove(&id);
+        }
         let mut pending = Vec::new();
         for (id, c) in &mut self.connections {
             let effects =
@@ -88,6 +117,28 @@ impl<S: SecretStore> Broker<S> {
                 });
                 // Only `perform_automatic` reads the token; without it the
                 // queued key alone keeps refresh and interruption unchanged.
+                #[cfg(not(any(test, feature = "desktop")))]
+                drop(current);
+            }
+            if let Some((kind, current)) = self
+                .approval_notices
+                .entry(id.clone())
+                .or_default()
+                .observe(
+                    c.generation,
+                    c.view.state,
+                    c.view.failure,
+                    self.preferences.notify,
+                )
+            {
+                pending.push(Action::Approval {
+                    id: id.clone(),
+                    kind,
+                    #[cfg(any(test, feature = "desktop"))]
+                    generation: c.generation,
+                    #[cfg(any(test, feature = "desktop"))]
+                    current,
+                });
                 #[cfg(not(any(test, feature = "desktop")))]
                 drop(current);
             }
@@ -169,6 +220,54 @@ impl<S: SecretStore> Broker<S> {
                         body: messages
                             .unresponsive_body
                             .replace("{profile}", &c.view.profile.name),
+                        current: token,
+                    });
+                    return;
+                }
+                Action::Approval {
+                    id,
+                    kind,
+                    generation,
+                    current: token,
+                } => {
+                    let Some(c) = self.connections.get(&id) else {
+                        continue;
+                    };
+                    // The token is the preference gate: `observe` revokes
+                    // it when the preference is off (the SetPreferences
+                    // dispatch refreshes actions before returning), and the
+                    // kernel rechecks it before delivery.
+                    let episode_current = match kind {
+                        super::approval_notice::ApprovalKind::Start => {
+                            c.view.state == State::AwaitingApproval
+                        }
+                        super::approval_notice::ApprovalKind::Terminal => {
+                            c.view.state == State::Dropped
+                                && c.view.failure.is_some_and(|failure| {
+                                    failure.code == protocol::ErrorCode::ApprovalNotReceived
+                                })
+                        }
+                    };
+                    if c.generation != generation
+                        || !episode_current
+                        || !token.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    let messages = self.locale.native();
+                    let (title, body) = match kind {
+                        super::approval_notice::ApprovalKind::Start => {
+                            (messages.approval_start_title, messages.approval_start_body)
+                        }
+                        super::approval_notice::ApprovalKind::Terminal => (
+                            messages.approval_terminal_title,
+                            messages.approval_terminal_body,
+                        ),
+                    };
+                    self.notifier.send(Notice {
+                        id: format!("{id}-{generation}-{}", kind.suffix()),
+                        title,
+                        body: body.replace("{profile}", &c.view.profile.name),
                         current: token,
                     });
                     return;

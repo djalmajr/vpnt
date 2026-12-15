@@ -47,6 +47,18 @@ describe("catálogo do menu da bandeja", () => {
     }
   });
 
+  test("o estado de espera de aprovação na bandeja é o título do catálogo nativo", () => {
+    // The tray catalog has no failure-code dimension: the dropped with
+    // approval_not_received reads through the warning icon (macOS) and
+    // this state label, which must not drift from the native approval
+    // start title the panel and the notification share.
+    for (const locale of ["en-US", "pt-BR"] as const) {
+      expect(trayCatalogs[locale].states.awaiting_approval).toBe(
+        catalogs[locale].approvalStartTitle,
+      );
+    }
+  });
+
   test("openPanel nomeia a ação em cada idioma", () => {
     expect(trayCatalogs["en-US"].openPanel).toBe("Open panel");
     expect(trayCatalogs["pt-BR"].openPanel).toBe("Abrir painel");
