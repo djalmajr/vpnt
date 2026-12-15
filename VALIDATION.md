@@ -22,14 +22,32 @@ manual no PR da release para a `main`.
 Os PRs usam lint, tipagem e testes focados nos caminhos alterados. Mudanças
 em testes executam os testes de integração afetados (apoio compartilhado roda
 todos), um módulo de teste incluído pelo pai roda o filtro do módulo pai, e
-Rust fora do mapa roda a suíte portátil da biblioteca. Os PRs deste
-repositório para um branch `release/*` (PRs de fatia) também rodam a matriz
-completa e os gates de runtime, inclusive em rascunho, para que a suíte
-inteira rode na CI enquanto a revisão acontece; os oráculos nativos por host
-entram quando o PR de fatia fica pronto para revisão. O PR de release pronto
-para revisão roda tudo de novo e é o último gate: o push na `main` e a tag não rodam testes. Cada execução valida o
-SHA do head correspondente, e o merge na `main` exige que esse head
-contenha a `main` atual. Enquanto a `main` não tiver proteção de branch,
+Rust fora do mapa roda a suíte portátil da biblioteca. A CI de PR tem dois
+workflows. O `check.yml` dispara em `opened`, `synchronize` e `reopened` —
+não em `ready_for_review` nem em `converted_to_draft`, que não mudam head
+nem base e só repetiriam o mesmo SHA. Os PRs deste repositório para um
+branch `release/*` (PRs de fatia) também rodam nele a matriz completa e os
+gates de runtime, inclusive em rascunho, para que a suíte inteira rode na CI
+(sob o grupo de concorrência `checks-<PR>`) enquanto a revisão acontece. O
+workflow `check-ready-oracles.yml` roda só o job `macos-oracles` (grupos
+`installation`, `control` e `network`), só quando o PR está pronto para
+revisão (`draft == false`), é do próprio repositório e vai para um branch
+`release/*` — ou é o PR de release (`release/*` para `main`) —, sob o grupo
+próprio `checks-ready-<PR>`, para o ready não cancelar nem repetir o run do
+`check.yml`. Um `synchronize` depois do ready dispara os dois workflows no
+head novo. Não há `needs` entre os workflows: o merge exige todos os checks
+verdes nos dois, lidos pelo orquestrador. O PR de release pronto para
+revisão roda tudo nos dois e é o último gate: o push na `main` e a tag não
+rodam testes. Os jobs que executam scripts ou código do repositório
+(`release-scope`, `light-checks`, `light-macos`, `linux-desktop`,
+`linux-openfortivpn`, `macos`, `runtime-handoff`, `core` e `macos-oracles`)
+fazem checkout do merge ref do PR (`refs/pull/<N>/merge`) e voltam para o
+head quando o merge ref falha ou quando `HEAD^2` não é o SHA do head do
+evento; a árvore testada é, portanto, a mesclada (base + head) quando o
+merge ref está disponível, e o head puro no fallback. O `release-scope`
+mantém o diff `BASE...HEAD` por SHAs explícitos com `fetch-depth: 0`. O
+merge na `main` exige que o head da release contenha a `main` atual.
+Enquanto a `main` não tiver proteção de branch,
 confira com `git merge-base --is-ancestor origin/main <head>` antes do
 merge; se falhar, atualize o branch da release e espere a CI do head
 novo. A geração automática do pacote Arch roda só no PR de release pronto,
@@ -85,8 +103,9 @@ variáveis, que podem anular medidas mesmo quando os nomes coincidem.
 
 O workflow mantém a validação nativa, o pacote e o askpass no job `macos`,
 seguidos por pinentry, PPP, mutações de PPP e transporte, em série no mesmo
-checkout. Depois desse gate, `macos-oracles` distribui as campanhas em três
-runners isolados: instalação, controle e rede. Todos preparam o registry Rust
+checkout. Em workflow próprio (`check-ready-oracles.yml`, sem `needs:
+macos`), `macos-oracles` distribui as campanhas em três runners isolados:
+instalação, controle e rede. Todos preparam o registry Rust
 com `cargo +1.99.0 fetch --locked`; controle e rede também compilam `ui/dist`.
 As 20 campanhas originais permanecem, com os mesmos comandos, versões,
 permissões, timeouts e quatro threads de teste; `fail-fast: false` preserva as
