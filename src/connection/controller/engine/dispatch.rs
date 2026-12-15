@@ -48,7 +48,7 @@ pub(super) fn dispatch<F: Factory>(
     output: &mut VecDeque<Message>,
     interval: &ProbeClock,
     cleanup_capable: bool,
-    failure_capable: bool,
+    note_level: FailureNoteLevel,
     route_evidence_capable: bool,
 ) {
     dispatch_with_diagnostics(
@@ -58,7 +58,7 @@ pub(super) fn dispatch<F: Factory>(
         output,
         interval,
         cleanup_capable,
-        failure_capable,
+        note_level,
         route_evidence_capable,
         &mut &diagnostic_sink::ENGINE,
     );
@@ -75,7 +75,7 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
     output: &mut VecDeque<Message>,
     interval: &ProbeClock,
     cleanup_capable: bool,
-    failure_capable: bool,
+    note_level: FailureNoteLevel,
     route_evidence_capable: bool,
     diagnostics: &mut impl Sink,
 ) {
@@ -85,7 +85,7 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
     let fail = |output: &mut VecDeque<_>, error| {
         output.push_back(Message::Failed {
             id: request.id.clone(),
-            error,
+            error: note_level.project_error(error),
         })
     };
     if !valid_profile_id(&request.id) {
@@ -108,7 +108,7 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
             return;
         }
         let _ = factory.verify_cleanup(&slot.profile);
-        output.push_back(snapshot(request.id, factory, slots, true, failure_capable));
+        output.push_back(snapshot(request.id, factory, slots, true, note_level));
         return;
     }
     // A global cadence preference: no profile/slot lookup, no credential or
@@ -215,7 +215,7 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
                 factory,
                 slots,
                 cleanup_capable,
-                failure_capable,
+                note_level,
             ));
             return;
         }
@@ -350,7 +350,7 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
         }
     }
     output.push_back(Message::Accepted { id: request.id });
-    output.push_back(slot.changed(failure_capable));
+    output.push_back(slot.changed(note_level));
 }
 
 fn snapshot<F: Factory>(
@@ -358,7 +358,7 @@ fn snapshot<F: Factory>(
     factory: &F,
     slots: &BTreeMap<String, Slot<'_>>,
     cleanup_capable: bool,
-    failure_capable: bool,
+    note_level: FailureNoteLevel,
 ) -> Message {
     Message::Snapshot {
         id,
@@ -380,7 +380,10 @@ fn snapshot<F: Factory>(
                     },
                     failures: if blocked { 0 } else { slot.failures },
                     cleaning: if blocked { false } else { slot.cleaning },
-                    failure: slot.failure.filter(|_| failure_capable && !blocked),
+                    failure: slot
+                        .failure
+                        .filter(|_| !blocked)
+                        .and_then(|note| note_level.project_note(note)),
                 }
             })
             .collect(),

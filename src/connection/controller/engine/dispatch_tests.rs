@@ -108,7 +108,7 @@ fn dispatch_diagnostics_record_slot_and_generation_rejections_and_disconnects() 
                 &mut output,
                 &interval,
                 false,
-                false,
+                FailureNoteLevel::None,
                 false,
                 &mut Memory(&mut diagnostics),
             );
@@ -178,7 +178,7 @@ fn dispatch_diagnostics_record_slot_and_generation_rejections_and_disconnects() 
             &mut output,
             &interval,
             false,
-            false,
+            FailureNoteLevel::None,
             false,
             &mut Memory(&mut diagnostics),
         );
@@ -229,7 +229,7 @@ fn set_probe_interval_replaces_the_default_and_every_slot_clock_and_accepts() {
         &mut outgoing,
         &default,
         false,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert_eq!(default.get(), Duration::from_secs(60));
@@ -277,7 +277,7 @@ fn connect_carries_its_generation_interval_and_resets_a_failure_streak() {
         &mut outgoing,
         &default,
         false,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert_eq!(slots["one"].generation, 1);
@@ -358,7 +358,7 @@ fn cleanup_verification_refuses_a_profile_with_queued_connection() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert!(slots["one"].pending.is_some());
@@ -376,7 +376,7 @@ fn cleanup_verification_refuses_a_profile_with_queued_connection() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert!(matches!(
@@ -403,7 +403,7 @@ fn cleanup_verification_refuses_a_profile_with_queued_connection() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert!(matches!(out.pop_front(), Some(Message::Snapshot { .. })));
@@ -433,7 +433,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
             &mut out,
             &interval,
             capable,
-            false,
+            FailureNoteLevel::None,
             false,
         );
         let Some(Message::Snapshot { connections, .. }) = out.pop_front() else {
@@ -460,7 +460,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert!(matches!(
@@ -478,7 +478,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert!(matches!(out.pop_front(), Some(Message::Accepted { .. })));
@@ -496,7 +496,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         false,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert!(matches!(
@@ -514,7 +514,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     let Some(Message::Snapshot { connections, .. }) = out.pop_front() else {
@@ -531,7 +531,7 @@ fn cleanup_capability_preserves_legacy_snapshot_and_guards_connect() {
         &mut out,
         &interval,
         true,
-        false,
+        FailureNoteLevel::None,
         false,
     );
     assert!(matches!(out.pop_front(), Some(Message::Accepted { .. })));
@@ -587,7 +587,7 @@ mod recovery {
                 out,
                 &clock,
                 true,
-                false,
+                FailureNoteLevel::None,
                 false,
             )
         };
