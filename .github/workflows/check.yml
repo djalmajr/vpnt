@@ -73,6 +73,13 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          manifests_dir=$(mktemp -d)
+          mkdir -p "$manifests_dir/base/ui" "$manifests_dir/head/ui"
+          for manifest in Cargo.toml Cargo.lock build.rs ui/package.json ui/bun.lock; do
+            git show "$BASE_SHA:$manifest" > "$manifests_dir/base/$manifest" 2>/dev/null || rm -f "$manifests_dir/base/$manifest"
+            git show "$HEAD_SHA:$manifest" > "$manifests_dir/head/$manifest" 2>/dev/null || rm -f "$manifests_dir/head/$manifest"
+          done
+          export VPNT_CI_MANIFESTS_DIR="$manifests_dir"
           selection=$(git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" -- |
             python3 scripts/ci/release_scope.py)
           if ! git diff --quiet "$BASE_SHA...$HEAD_SHA" -- scripts/ci/; then
