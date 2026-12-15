@@ -25,6 +25,11 @@ import re
 import sys
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - python < 3.11 has no tomllib
+    tomllib = None
+
 
 IPSEC_INSTANCE_PATHS = {
     b"src/tunneld/ipsec_instance.rs",
@@ -78,6 +83,34 @@ LINUX_ONLY_MODULES = {
 # Manifests, the lock and the build script change Rust typing: the same
 # portable library suite as Rust-outside-the-map changes.
 MANIFEST_PATHS = {b"Cargo.toml", b"Cargo.lock", b"build.rs"}
+
+# Manifests whose base/head contents the release-scope job exports (see
+# VPNT_CI_MANIFESTS_DIR below) for field-level classification. A narrow
+# manifest does not trigger its family; everything else is broad.
+CLASSIFIED_MANIFEST_PATHS = {
+    b"Cargo.toml",
+    b"Cargo.lock",
+    b"build.rs",
+    b"ui/package.json",
+    b"ui/bun.lock",
+}
+MANIFESTS_DIR_ENV = "VPNT_CI_MANIFESTS_DIR"
+
+# Scripts invoked by the workflows (bun run lint/typecheck/build in
+# check.yml); changing one of their values is always broad.
+WORKFLOW_INVOKED_SCRIPTS = {"lint", "typecheck", "build"}
+
+# package.* fields that carry no build behaviour.
+CARGO_NARROW_PACKAGE_FIELDS = {
+    "description",
+    "homepage",
+    "documentation",
+    "license",
+    "keywords",
+    "categories",
+}
+
+_MISSING = object()
 
 # Rust outside the map: at least the portable library suite, never a silent
 # pass. `src/` files take a derived parent filter when they are test modules.
@@ -189,7 +222,127 @@ def integration_selection(path):
     return ("all", None)
 
 
-def select_checks(paths):
+def _diff_paths(base, head, prefix=()):
+    """Yield the key paths whose values differ between parsed TOML values."""
+    if base == head:
+        return
+    if isinstance(base, dict) and isinstance(head, dict):
+        for key in set(base) | set(head):
+            yield from _diff_paths(
+                base.get(key, _MISSING), head.get(key, _MISSING),
+                prefix + (key,))
+    else:
+        yield prefix
+
+
+def _package_json_narrow(base_bytes, head_bytes):
+    try:
+        base = json.loads(base_bytes)
+        head = json.loads(head_bytes)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(base, dict) or not isinstance(head, dict):
+        return False
+    changed = {
+        key for key in set(base) | set(head)
+        if base.get(key, _MISSING) != head.get(key, _MISSING)
+    }
+    if not changed:
+        return True
+    if changed != {"scripts"}:
+        return False
+    base_scripts = base.get("scripts", {})
+    head_scripts = head.get("scripts", {})
+    if not isinstance(base_scripts, dict) or not isinstance(head_scripts, dict):
+        return False
+    for name in WORKFLOW_INVOKED_SCRIPTS:
+        if base_scripts.get(name, _MISSING) != head_scripts.get(name, _MISSING):
+            return False
+    return True
+
+
+def _cargo_toml_narrow(base_bytes, head_bytes):
+    if tomllib is None:
+        return False
+    try:
+        base = tomllib.loads(base_bytes.decode("utf-8"))
+        head = tomllib.loads(head_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if base == head:
+        return True
+    return all(
+        len(path) == 2 and path[0] == "package"
+        and path[1] in CARGO_NARROW_PACKAGE_FIELDS
+        for path in _diff_paths(base, head)
+    )
+
+
+def _cargo_lock_narrow(base_bytes, head_bytes):
+    if base_bytes == head_bytes:
+        return True
+    base_lines = base_bytes.splitlines()
+    head_lines = head_bytes.splitlines()
+    if len(base_lines) != len(head_lines):
+        return False
+    header = None
+    for index, line in enumerate(base_lines):
+        if line.startswith(b"[[package]]"):
+            break
+        if header is None and re.match(rb"version\s*=", line):
+            header = index
+    if header is None:
+        return False
+    changed = [i for i, (a, b) in enumerate(zip(base_lines, head_lines)) if a != b]
+    return changed == [header]
+
+
+def classify_manifest(path, base_bytes, head_bytes):
+    """"broad"/"narrow" for one manifest's base/head contents.
+
+    Fail-safe: a missing side, unparsable content, or any change outside
+    the narrow rules is broad. `build.rs` is always broad.
+    """
+    if base_bytes is None or head_bytes is None:
+        return "broad"
+    if isinstance(path, bytes):
+        path = path.decode("utf-8", "replace")
+    if path == "ui/package.json":
+        return "narrow" if _package_json_narrow(base_bytes, head_bytes) else "broad"
+    if path == "Cargo.toml":
+        return "narrow" if _cargo_toml_narrow(base_bytes, head_bytes) else "broad"
+    if path == "Cargo.lock":
+        return "narrow" if _cargo_lock_narrow(base_bytes, head_bytes) else "broad"
+    if path == "ui/bun.lock":
+        def strip(data):
+            return re.sub(rb"\s+", b"", data)
+        return "narrow" if strip(base_bytes) == strip(head_bytes) else "broad"
+    return "broad"
+
+
+def manifest_blobs(path, manifests_dir=None):
+    """(base, head) bytes exported under <dir>/base/<path>, <dir>/head/<path>.
+
+    A missing directory, variable, or file yields None for that side, which
+    classify_manifest treats as broad.
+    """
+    if manifests_dir is None:
+        manifests_dir = os.environ.get(MANIFESTS_DIR_ENV)
+    if not manifests_dir:
+        return (None, None)
+    rel = path.decode("utf-8", "replace") if isinstance(path, bytes) else path
+    root = Path(manifests_dir)
+
+    def read(side):
+        try:
+            return (root / side / rel).read_bytes()
+        except OSError:
+            return None
+
+    return (read("base"), read("head"))
+
+
+def select_checks(paths, manifests_dir=None):
     flags = {
         "ui": False,
         "ipsec_instance": False,
@@ -218,6 +371,10 @@ def select_checks(paths):
     macos_full = False
     all_integration = False
     for path in paths:
+        if path in CLASSIFIED_MANIFEST_PATHS:
+            base_bytes, head_bytes = manifest_blobs(path, manifests_dir)
+            if classify_manifest(path, base_bytes, head_bytes) == "narrow":
+                continue
         if path in IPSEC_INSTANCE_PATHS:
             flags["ipsec_instance"] = True
         elif path in UI_CONFIG_PATHS or path.startswith(b"ui/src/"):

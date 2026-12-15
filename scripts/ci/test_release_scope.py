@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Exercise the release selector's command-line contract."""
 
+import contextlib
 import json
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -45,15 +48,36 @@ def linux_only_modules_from_lib_rs():
 
 
 class ReleaseScopeTests(unittest.TestCase):
-    def run_selector(self, data):
+    def run_selector(self, data, env_extra=None):
+        env = dict(os.environ)
+        env.pop("VPNT_CI_MANIFESTS_DIR", None)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             [sys.executable, str(SCRIPT)], input=data, capture_output=True,
+            env=env,
         )
 
     def assert_selection(self, paths, *selected, rust_check=False, shared=False,
                          integration=(), integration_all=False, lib_filters=(),
-                         macos_lib_filters=(), macos_full_lib=False, macos=None):
-        result = self.run_selector(b"".join(path + b"\0" for path in paths))
+                         macos_lib_filters=(), macos_full_lib=False, macos=None,
+                         manifests=None):
+        # manifests=(base_map, head_map): {path str: bytes} written under a
+        # temp VPNT_CI_MANIFESTS_DIR/base|head/<path>; absent maps = absent
+        # files (missing base/head -> broad). Without it the env var is unset.
+        tmp = (tempfile.TemporaryDirectory() if manifests is not None
+               else contextlib.nullcontext(None))
+        with tmp as root:
+            env_extra = None
+            if manifests is not None:
+                for side, contents in zip(("base", "head"), manifests):
+                    for rel, data in contents.items():
+                        target = Path(root) / side / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(data)
+                env_extra = {"VPNT_CI_MANIFESTS_DIR": root}
+            result = self.run_selector(
+                b"".join(path + b"\0" for path in paths), env_extra=env_extra)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, b"")
         self.assertEqual(len(result.stdout.splitlines()), 1)
@@ -276,6 +300,155 @@ class ReleaseScopeTests(unittest.TestCase):
             [IPSEC, b"src/tunneld/helper.rs"], "ipsec_instance", rust_check=True)
         self.assert_selection(
             [b"ui/index.html", b".github/other.yml"], "ui", shared=True)
+
+    def test_manifest_field_granularity(self):
+        def pkg(**overrides):
+            doc = {
+                "name": "vpnt-ui",
+                "scripts": {"lint": "biome check .", "typecheck": "tsc --noEmit",
+                            "build": "vite build", "test": "bun test src"},
+                "dependencies": {"react": "19.2.8"},
+            }
+            doc.update(overrides)
+            return json.dumps(doc, indent=2).encode()
+
+        def pkg_scripts(**scripts):
+            base_scripts = {"lint": "biome check .", "typecheck": "tsc --noEmit",
+                            "build": "vite build", "test": "bun test src"}
+            base_scripts.update(scripts)
+            return pkg(scripts=base_scripts)
+
+        cargo = (b'[package]\nname = "vpnt"\nversion = "0.3.0"\n'
+                 b'description = "a"\nlicense = "MIT"\nkeywords = ["vpn"]\n'
+                 b'[features]\ndefault = []\n')
+        lock = (b"# generated\nversion = 4\n\n[[package]]\n"
+                b'name = "adler2"\nversion = "2.0.1"\n')
+        bun = b'{\n  "packages": {"a": "1.0"}\n}\n'
+        # (label, paths, base_map, head_map, selected, kwargs)
+        cases = [
+            ("package.json: new non-invoked script is narrow",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg_scripts(docs="vitepress dev")}, (), {}),
+            ("package.json: changed non-invoked script is narrow",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg_scripts(test="bun test other")}, (), {}),
+            ("package.json: changed scripts.lint is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg_scripts(lint="biome check --x")},
+             ("ui",), {}),
+            ("package.json: changed scripts.typecheck is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg_scripts(typecheck="tsc")}, ("ui",), {}),
+            ("package.json: changed scripts.build is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg_scripts(build="vite build --x")}, ("ui",), {}),
+            ("package.json: new dependency is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg(dependencies={"react": "19.2.8", "vue": "3"})},
+             ("ui",), {}),
+            ("package.json: overrides is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg(overrides={"react": "19"})}, ("ui",), {}),
+            ("package.json: engines is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg(engines={"node": ">=20"})}, ("ui",), {}),
+            ("package.json: packageManager is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": pkg(packageManager="bun@1.4.4")}, ("ui",), {}),
+            ("package.json: invalid JSON is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()},
+             {"ui/package.json": b"{not json"}, ("ui",), {}),
+            ("package.json: missing base is broad",
+             [b"ui/package.json"], {},
+             {"ui/package.json": pkg_scripts(docs="vitepress dev")}, ("ui",), {}),
+            ("package.json: missing head is broad",
+             [b"ui/package.json"], {"ui/package.json": pkg()}, {}, ("ui",), {}),
+            ("Cargo.toml: description is narrow",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": cargo.replace(b'"a"', b'"b"')}, (), {}),
+            ("Cargo.toml: license is narrow",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": cargo.replace(b'"MIT"', b'"Apache-2.0"')}, (), {}),
+            ("Cargo.toml: keywords is narrow",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": cargo.replace(b'["vpn"]', b'["vpn", "x"]')}, (), {}),
+            ("Cargo.toml: comment-only is narrow",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": b"# hello\n" + cargo}, (), {}),
+            ("Cargo.toml: new feature is broad",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": cargo.replace(b"default = []", b"default = []\nextra = []")},
+             (), {"rust_check": True, "macos_full_lib": True}),
+            ("Cargo.toml: version is broad",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": cargo.replace(b'"0.3.0"', b'"0.4.0"')},
+             (), {"rust_check": True, "macos_full_lib": True}),
+            ("Cargo.toml: new dependency is broad",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": cargo + b'[dependencies]\nserde = "1"\n'},
+             (), {"rust_check": True, "macos_full_lib": True}),
+            ("Cargo.toml: invalid TOML is broad",
+             [b"Cargo.toml"], {"Cargo.toml": cargo},
+             {"Cargo.toml": b"[package\n"},
+             (), {"rust_check": True, "macos_full_lib": True}),
+            ("Cargo.toml: missing base is broad",
+             [b"Cargo.toml"], {}, {"Cargo.toml": cargo},
+             (), {"rust_check": True, "macos_full_lib": True}),
+            ("Cargo.lock: header version only is narrow",
+             [b"Cargo.lock"], {"Cargo.lock": lock},
+             {"Cargo.lock": lock.replace(b"version = 4", b"version = 5")}, (), {}),
+            ("Cargo.lock: package version bump is broad",
+             [b"Cargo.lock"], {"Cargo.lock": lock},
+             {"Cargo.lock": lock.replace(b'"2.0.1"', b'"2.0.2"')},
+             (), {"rust_check": True, "macos_full_lib": True}),
+            ("bun.lock: whitespace only is narrow",
+             [b"ui/bun.lock"], {"ui/bun.lock": bun},
+             {"ui/bun.lock": b'{\n    "packages":  {"a": "1.0"}\n}\n'}, (), {}),
+            ("bun.lock: content change is broad",
+             [b"ui/bun.lock"], {"ui/bun.lock": bun},
+             {"ui/bun.lock": bun.replace(b'"1.0"', b'"1.1"')}, ("ui",), {}),
+            ("build.rs: always broad",
+             [b"build.rs"], {"build.rs": b"fn main() {}\n"},
+             {"build.rs": b"fn main() { println!(1); }\n"},
+             (), {"rust_check": True, "macos_full_lib": True}),
+        ]
+        for label, paths, base_map, head_map, selected, kwargs in cases:
+            with self.subTest(label=label):
+                self.assert_selection(paths, *selected,
+                                      manifests=(base_map, head_map), **kwargs)
+
+    def test_manifests_without_env_var_are_broad(self):
+        # VPNT_CI_MANIFESTS_DIR unset (assert_selection strips it): every
+        # classified manifest keeps its current broad family behaviour.
+        self.assert_selection([b"ui/package.json"], "ui")
+        self.assert_selection([b"ui/bun.lock"], "ui")
+        self.assert_selection([b"Cargo.toml"], rust_check=True, macos_full_lib=True)
+        self.assert_selection([b"Cargo.lock"], rust_check=True, macos_full_lib=True)
+        self.assert_selection([b"build.rs"], rust_check=True, macos_full_lib=True)
+
+    def test_only_narrow_manifests_give_explicit_empty_selection(self):
+        # Distinct from the empty diff: shared_fallback stays False and no
+        # family is selected.
+        cargo = b'[package]\nname = "vpnt"\ndescription = "a"\n'
+        base_pkg = json.dumps({"name": "x", "scripts": {"lint": "l"}}).encode()
+        head_pkg = json.dumps(
+            {"name": "x", "scripts": {"lint": "l", "docs": "d"}}).encode()
+        self.assert_selection(
+            [b"Cargo.toml", b"ui/package.json"],
+            manifests=(
+                {"Cargo.toml": cargo, "ui/package.json": base_pkg},
+                {"Cargo.toml": cargo.replace(b'"a"', b'"b"'),
+                 "ui/package.json": head_pkg}))
+        # A narrow manifest does not suppress other paths in the diff.
+        self.assert_selection(
+            [b"ui/package.json", UI], "ui",
+            manifests=({"ui/package.json": base_pkg},
+                       {"ui/package.json": head_pkg}))
+        self.assert_selection(
+            [b"Cargo.toml", b"src/connection/ssl.rs"], "connection",
+            macos_lib_filters=("connection",),
+            manifests=({"Cargo.toml": cargo},
+                       {"Cargo.toml": cargo.replace(b'"a"', b'"b"')}))
 
     def test_invalid_diff_fails_without_emitting_a_selection(self):
         for data, error in (
