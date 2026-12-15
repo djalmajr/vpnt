@@ -472,13 +472,55 @@ fn enrollment_refusal_keeps_required_then_retry_waits_for_fresh_runtime() {
     wait_stage("cold authorization probe refused", || {
         broker.snapshot().enrollment == Some(Enrollment::Required)
     });
-    let mut outcomes = ["identity_mismatch", "already_enrolled"].into_iter();
+    // Release the held refusal child even when an assertion below panics:
+    // it exits on the marker and is reaped instead of outliving the test.
+    struct ReleaseRefusal(std::path::PathBuf);
+    impl Drop for ReleaseRefusal {
+        fn drop(&mut self) {
+            let _ = fs::write(self.0.join("refusal-release"), b"");
+        }
+    }
+    let _release_on_drop = ReleaseRefusal(root.clone());
+    let peer_root = root.clone();
+    let mut enroll_calls = 0usize;
     broker.component.connect = Box::new(move |kind, id, locale, expires| {
         assert_eq!(kind, Kind::Enroll);
-        let outcome = outcomes.next().expect("at most two explicit attempts");
+        enroll_calls += 1;
+        if enroll_calls == 1 {
+            // Refusal peer that stays alive after replying: it closes the
+            // channel (EOF lets the exchange publish its error) and then
+            // waits for the release marker before exiting.
+            let mut command = Process::new("/usr/bin/python3");
+            command
+                .args([
+                    "-c",
+                    r#"import json,pathlib,socket,sys,time
+root=pathlib.Path(sys.argv[1])
+channel=socket.socket(fileno=0)
+def send(reply):
+    channel.sendall((json.dumps(reply)+'\n').encode())
+send(dict(type='ready',format=1,version=sys.argv[2]))
+request=json.loads(channel.makefile('rb').read())
+assert set(request)=={'id'}
+send(dict(type='failed',id=request['id'],error='identity_mismatch'))
+try:
+    channel.shutdown(socket.SHUT_WR)
+except OSError:
+    pass
+channel.close()
+deadline=time.monotonic()+60
+while not (root/'refusal-release').exists() and time.monotonic()<deadline:
+    time.sleep(0.005)
+"#,
+                ])
+                .arg(&peer_root)
+                .arg(env!("CARGO_PKG_VERSION"));
+            return Operation::fixture(kind, command, id, locale, expires);
+        }
+        assert_eq!(enroll_calls, 2, "at most two explicit attempts");
         Operation::fixture(
             kind,
-            enrollment_peer(&root, outcome, false),
+            enrollment_peer(&peer_root, "already_enrolled", false),
             id,
             locale,
             expires,
@@ -507,6 +549,35 @@ fn enrollment_refusal_keeps_required_then_retry_waits_for_fresh_runtime() {
     let (token, error) = completion(&mut broker);
     assert_eq!(token, first);
     assert_eq!(error.unwrap_err(), "enroll_unconfirmed");
+    // The refusal is reported while the enroll child is still alive: the
+    // worker publishes the exchange error at EOF, before reaping the child
+    // (`install/client/worker.rs:74`), and `poll_component` keeps a
+    // reported operation current — `settling`, still busy — until the
+    // client finishes (`component.rs:224`). The held fixture makes that
+    // window deterministic, where the unheld peer left it to scheduling:
+    // a retry in the window is rightly refused, and the broker clears
+    // only once the child exits and is reaped.
+    assert!(
+        broker.component_busy(),
+        "reported refusal must retain exclusion while the child lives"
+    );
+    assert_eq!(
+        serde_json::to_value(broker.snapshot()).unwrap()["componentOperation"],
+        "settling"
+    );
+    assert_eq!(
+        broker.begin_component(
+            Command::EnrollHelper {},
+            Locale::PtBr,
+            Instant::now() + Duration::from_secs(5)
+        ),
+        Err("component_busy")
+    );
+    fs::write(root.join("refusal-release"), b"").unwrap();
+    wait_stage("refused enrollment operation cleared", || {
+        broker.poll();
+        !broker.component_busy()
+    });
     assert_eq!(broker.snapshot().enrollment, Some(Enrollment::Required));
     assert_ne!(broker.snapshot().helper, "installed");
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
