@@ -107,6 +107,19 @@ export function App() {
     },
     [commitNavigation, navigationGuard],
   );
+  // O menu nativo da bandeja (Linux) envia este evento fixo, sem payload:
+  // abre exatamente a mesma navegação do botão de preferências do
+  // cabeçalho, pelas mesmas guardas do `navigate` acima — um perfil em
+  // edição pede a confirmação de descarte e um salvamento em curso recusa
+  // em silêncio. Qualquer `detail` é ignorado. Antes do primeiro snapshot
+  // a rota fica registrada e a tela aparece quando ele chega
+  // (`reconcileRoute` preserva rotas explícitas).
+  useLayoutEffect(() => {
+    const onTrayPreferences = () => navigate({ page: "preferences" });
+    window.addEventListener("vpnt:preferences", onTrayPreferences);
+    return () =>
+      window.removeEventListener("vpnt:preferences", onTrayPreferences);
+  }, [navigate]);
   return (
     <main id="panel" className="panel" ref={panelRef} tabIndex={-1}>
       <div className="panel-content">
