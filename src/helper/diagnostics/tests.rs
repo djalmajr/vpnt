@@ -81,6 +81,42 @@ fn admission_precedes_all_log_access_and_missing_are_not_fatal() {
 }
 
 #[test]
+fn collect_eight_ready_logs_roundtrip_through_protocol() {
+    use crate::helper::protocol::{DiagnosticsStatus, Message, read_message, write_message};
+    let f = Fixture::new();
+    f.put("helper.log", b"fixture helper\n");
+    let logs = f.read();
+    assert_eq!(logs.len(), LOG_NAMES.len());
+    assert_eq!(
+        logs.iter().map(|log| log.name.as_str()).collect::<Vec<_>>(),
+        LOG_NAMES.to_vec()
+    );
+    let message = Message::Diagnostics {
+        id: "diag-1".into(),
+        status: DiagnosticsStatus::Ready,
+        logs,
+    };
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &message).unwrap();
+    let back = read_message(&mut &bytes[..]).unwrap();
+    assert!(
+        matches!(
+            back,
+            Some(Message::Diagnostics {
+                status: DiagnosticsStatus::Ready,
+                ref logs,
+                ..
+            }) if logs.len() == 8
+                && logs
+                    .iter()
+                    .map(|log| log.name.as_str())
+                    .eq(LOG_NAMES.iter().copied())
+        ),
+        "collect output must roundtrip as an 8-entry Ready reply"
+    );
+}
+
+#[test]
 fn eight_fixed_files_are_bounded_and_use_shared_keyword_redaction() {
     let f = Fixture::new();
     for name in [
