@@ -2821,6 +2821,16 @@ fn stuck_helper_process_fixture() {
         }
         fn abandon(&mut self, reason: Reason) -> Result<(), AbandonError> {
             std::fs::write(self.root.join("abandoned"), format!("{reason:?}")).unwrap();
+            // Held until the parent observed the attempt (or the fixture's
+            // Drop released cleanup): while held, the worker cannot finish
+            // cleanup or exit, so the parent's lock/aliveness checks below
+            // race no deadline. The `allow-cleanup` exit keeps a panicking
+            // parent from stranding this thread.
+            while !self.root.join("abandon-seen").exists()
+                && !self.root.join("allow-cleanup").exists()
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
             if self.persist_fails {
                 return Err(AbandonError::Persist);
             }
@@ -3021,7 +3031,11 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             command.env("VPNT_STUCK_PERSIST", "1");
         }
         if stuck {
-            command.env("VPNT_STUCK_DEADLINE_MS", "400");
+            // The production margin (engine.rs DEADLINE_MARGIN): the
+            // watchdog may fire only after the budget, by enough that the
+            // parent's marker observation and checks (held by the
+            // fixture's abandon) cannot cross its kill under load.
+            command.env("VPNT_STUCK_DEADLINE_MS", "5000");
         }
         let child = command.spawn().unwrap();
         let recorded = identity(child.id()).expect("ps must capture the fixture child identity");
@@ -3072,7 +3086,8 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
         } else {
             f.client.shutdown(Shutdown::Write).unwrap();
         }
-        let abandoned = f.wait_marker("abandoned", Duration::from_secs(3));
+        // Guard only: the watchdog kills the child at request + budget + 5 s.
+        let abandoned = f.wait_marker("abandoned", Duration::from_secs(10));
         assert_eq!(
             abandoned,
             if persist_fails {
@@ -3092,10 +3107,15 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             );
             assert!(f.lock_busy(), "write failure released the lock");
         }
+        // Release the held abandon only after the checks above observed
+        // it; until this write the worker cannot finish or exit.
+        std::fs::write(f.root.join("abandon-seen"), b"1").unwrap();
         if stuck {
             // The cleanup never finishes: only the watchdog ends the helper,
-            // at request + 300 ms budget + 400 ms margin.
-            let until = Instant::now() + Duration::from_secs(3);
+            // at request + 300 ms budget + 5000 ms margin (the production
+            // DEADLINE_MARGIN). The 10 s bound below is a guard on the exit
+            // event, not a window the assertions race.
+            let until = Instant::now() + Duration::from_secs(10);
             let status = loop {
                 if let Some(status) = f.child.try_wait().unwrap() {
                     break status;
@@ -3109,7 +3129,7 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             let elapsed = start.elapsed();
             eprintln!("stuck_exit={:?} elapsed={elapsed:?}", status.code());
             assert_eq!(status.code(), Some(crate::helper::fd_guard::DEADLINE_EXIT));
-            assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
+            assert!(elapsed >= Duration::from_millis(5300), "{elapsed:?}");
             let log = std::fs::read_to_string(crate::helper::paths::cleanup_log(&f.root)).unwrap();
             assert!(log.ends_with(" exit=deadline unjournaled=no\n"), "{log}");
         } else if persist_fails {
@@ -3120,7 +3140,7 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             "helper did not exit after {}",
             if signal { "SIGTERM" } else { "EOF" }
         );
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(10));
         let uid = unsafe { libc::geteuid() };
         assert!(crate::helper::controller_lock::ControllerLock::fixture(&f.root, uid).is_ok());
     }
