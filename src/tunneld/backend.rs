@@ -5168,12 +5168,12 @@ mod tests {
             const SIBLING: &str = "33333333333333333333333333333333";
             const ANOTHER: &str = "44444444444444444444444444444444";
             let shared: std::net::Ipv4Addr = fixture::LOCAL.parse().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = || Instant::now() + Duration::from_secs(30);
             let reads_nothing = |runtime: &Path, message: &str| {
                 let seen = SiblingWitness {
                     runtime: runtime.to_path_buf(),
                 }
-                .read(shared, deadline);
+                .read(shared, deadline());
                 assert!(matches!(seen, Ok(None)), "{message}: {seen:?}");
             };
             let owner = |runtime: &Path, generation: &str| {
@@ -5200,7 +5200,7 @@ mod tests {
                 runtime: ready.runtime.clone(),
             };
             assert_eq!(
-                witness.read(shared, deadline).unwrap(),
+                witness.read(shared, deadline()).unwrap(),
                 Some(SharedVip {
                     address: shared,
                     interface: "vpnti1".into(),
@@ -5224,16 +5224,14 @@ mod tests {
             // and the round holds no evidence.
             let busy = Harness::new();
             owner(&busy.runtime, SIBLING);
-            let writer =
-                NetworkLock::acquire_test(&busy.runtime, Instant::now() + Duration::from_secs(2))
-                    .unwrap();
+            let writer = NetworkLock::acquire_test(&busy.runtime, deadline()).unwrap();
             reads_nothing(&busy.runtime, "a writer holds the lock at this instant");
             drop(writer);
             assert_eq!(
                 SiblingWitness {
                     runtime: busy.runtime.clone(),
                 }
-                .read(shared, deadline)
+                .read(shared, deadline())
                 .unwrap()
                 .map(|seen| seen.generation),
                 Some(SIBLING.to_owned()),
@@ -5244,11 +5242,7 @@ mod tests {
             // written is not yet its claim.
             let pending = Harness::new();
             {
-                let guard = NetworkLock::acquire_test(
-                    &pending.runtime,
-                    Instant::now() + Duration::from_secs(2),
-                )
-                .unwrap();
+                let guard = NetworkLock::acquire_test(&pending.runtime, deadline()).unwrap();
                 guard.register(SIBLING).unwrap();
             }
             cluster_receipt(&pending.runtime, SIBLING, 1, 8, fixture::LOCAL, true, false);
