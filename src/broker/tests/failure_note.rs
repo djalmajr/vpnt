@@ -2,9 +2,8 @@
 //! the log entry the UI reads (`ui/src/model.ts`, `FailureView`).
 use super::*;
 use crate::helper::protocol::{
-    ErrorCode, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
-    FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote, Step,
-    TunnelStatus,
+    ErrorCode, FAILURE_NOTE_PROBE_SNAPSHOT_ID, FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+    FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote, Step, TunnelStatus,
 };
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
