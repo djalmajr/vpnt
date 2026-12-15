@@ -311,7 +311,7 @@ where
     let source = fixture.path.join("login.c");
     let module = fixture.path.join("login.so");
     let hold_enumeration = step == b'E';
-    let (mut operator, provider) = UnixStream::pair().unwrap();
+    let (operator, provider) = UnixStream::pair().unwrap();
     let budget = Duration::from_secs(5);
     // The operator's read timeout is only a poll interval for read_marker
     // below, never the deadline for the worker to reach the provider call:
@@ -431,8 +431,13 @@ Ulong C_GetFunctionList(struct FunctionList **list) { *list = &functions; return
     );
 
     let canceled = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let canceled = &canceled;
+    let canceled_ref = &canceled;
+    // The operator end moves into the scope closure, so a panic there drops
+    // it during unwind, before the scope joins the worker: the provider's
+    // blocking resume read then sees EOF instead of waiting forever.
+    thread::scope(move |scope| {
+        let mut operator = operator;
+        let canceled = canceled_ref;
         let expires = Instant::now() + budget * 2;
         let worker = scope.spawn(move || {
             let _provider = provider;
