@@ -466,7 +466,7 @@ def _cargo_lock_narrow(base_bytes, head_bytes):
     # The head's header line itself must be a lockfile version this cargo
     # reads, spelled canonically: 3 or 4. Anything else (leading zeros,
     # older or future versions, quoted, garbage) is broad.
-    if not re.fullmatch(rb"version\s*=\s*[34]", head_lines[header]):
+    if not re.fullmatch(rb"version[ \t]*=[ \t]*[34]", head_lines[header]):
         return False
     changed = [i for i, (a, b) in enumerate(zip(base_lines, head_lines)) if a != b]
     return changed == [header]
