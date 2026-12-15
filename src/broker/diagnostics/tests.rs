@@ -177,34 +177,40 @@ fn storage_refuses_symlinks_modes_hardlinks_and_wrong_owner() {
     }
 }
 fn max_log_text() -> String {
-    // 200 linhas terminadas em '\n', exatamente 65 536 bytes: o máximo que
-    // o validador do protocolo aceita por log (helper/protocol.rs).
-    let mut text = String::new();
-    for _ in 0..199 {
-        text.push_str(&"a".repeat(326));
+    use crate::helper::diagnostics::{MAX_LOG_BYTES, MAX_LOG_LINES};
+    // Exatamente `MAX_LOG_LINES` linhas terminadas em '\n' e
+    // `MAX_LOG_BYTES` bytes: o máximo que o validador do protocolo aceita
+    // por log, derivado das constantes de origem (helper/diagnostics.rs)
+    // para acompanhar qualquer mudança delas.
+    let bytes = MAX_LOG_BYTES as usize;
+    assert!(bytes >= MAX_LOG_LINES, "fixture needs at least 1 byte/line");
+    let payload = bytes - MAX_LOG_LINES;
+    let base = payload / MAX_LOG_LINES;
+    let remainder = payload % MAX_LOG_LINES;
+    let mut text = String::with_capacity(bytes);
+    for i in 0..MAX_LOG_LINES {
+        text.push_str(&"a".repeat(base + usize::from(i < remainder)));
         text.push('\n');
     }
-    text.push_str(&"a".repeat(462));
-    text.push('\n');
-    assert_eq!(text.len(), 65_536);
-    assert_eq!(text.lines().count(), 200);
+    assert_eq!(text.len(), bytes);
+    assert_eq!(text.lines().count(), MAX_LOG_LINES);
     text
 }
 fn header_len(name: &str, lines: usize, modified: u64) -> usize {
     format!("== {name} ({lines} linhas, hora de modificação: {modified})\n").len()
 }
 fn derived_ceiling() -> usize {
-    use crate::helper::diagnostics::LOG_NAMES;
+    use crate::helper::diagnostics::{LOG_NAMES, MAX_LOG_BYTES, MAX_LOG_LINES};
     let longest_header = LOG_NAMES
         .iter()
-        .map(|name| header_len(name, 200, u64::MAX))
+        .map(|name| header_len(name, MAX_LOG_LINES, u64::MAX))
         .max()
         .unwrap();
-    LOG_NAMES.len() * (65_536 + longest_header)
+    LOG_NAMES.len() * (MAX_LOG_BYTES as usize + longest_header)
 }
 #[test]
 fn full_bundle_of_eight_max_logs_is_saved() {
-    use crate::helper::diagnostics::LOG_NAMES;
+    use crate::helper::diagnostics::{LOG_NAMES, MAX_LOG_BYTES, MAX_LOG_LINES};
     let f = Fixture::new();
     let text = max_log_text();
     let logs: Vec<Log> = LOG_NAMES
@@ -213,19 +219,59 @@ fn full_bundle_of_eight_max_logs_is_saved() {
             name: (*name).into(),
             status: Status::Present,
             modified: Some(u64::MAX),
-            lines: 200,
+            lines: MAX_LOG_LINES,
             text: text.clone(),
         })
         .collect();
     let rendered = render(DiagnosticsStatus::Ready, &logs);
-    // Conta do maior bundle aceito pelo validador: 8 x (65 536 + cabeçalho).
+    // Conta do maior bundle aceito pelo validador: um log por nome, cada um
+    // com `MAX_LOG_BYTES` de texto + cabeçalho.
     let expected: usize = LOG_NAMES
         .iter()
-        .map(|name| 65_536 + header_len(name, 200, u64::MAX))
+        .map(|name| MAX_LOG_BYTES as usize + header_len(name, MAX_LOG_LINES, u64::MAX))
         .sum();
     assert_eq!(rendered.len(), expected);
     assert!(expected > 400_000, "bundle cheio excede o teto antigo");
     assert!(expected <= derived_ceiling());
+    assert!(expected <= MAX_DIAGNOSTICS_BYTES);
+    save_at(&f.home, f.uid, &rendered).unwrap();
+    assert_eq!(fs::read_to_string(f.file()).unwrap(), rendered);
+}
+#[test]
+fn largest_bundle_the_validator_accepts_fits_the_broker_ceiling() {
+    use crate::helper::diagnostics::{LOG_NAMES, MAX_LOG_BYTES, MAX_LOG_LINES};
+    use crate::helper::protocol::{Message, read_message, write_message};
+    let f = Fixture::new();
+    let text = max_log_text();
+    assert_eq!(text.len(), MAX_LOG_BYTES as usize);
+    assert_eq!(text.lines().count(), MAX_LOG_LINES);
+    let logs: Vec<Log> = LOG_NAMES
+        .iter()
+        .map(|name| Log {
+            name: (*name).into(),
+            status: Status::Present,
+            modified: Some(u64::MAX),
+            lines: MAX_LOG_LINES,
+            text: text.clone(),
+        })
+        .collect();
+    // O maior bundle nos limites do validador passa pela validação do
+    // protocolo (write/read_message) e cabe no teto do broker derivado das
+    // mesmas constantes — sem literal repetido em nenhum dos três lugares.
+    let message = Message::Diagnostics {
+        id: "diag-1".into(),
+        status: DiagnosticsStatus::Ready,
+        logs: logs.clone(),
+    };
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &message).unwrap();
+    let accepted = read_message(&mut &bytes[..])
+        .expect("validator must accept the bundle at its maxima")
+        .expect("complete frame");
+    assert!(matches!(accepted, Message::Diagnostics { .. }));
+    let rendered = render(DiagnosticsStatus::Ready, &logs);
+    assert!(rendered.len() <= MAX_DIAGNOSTICS_BYTES);
+    assert!(rendered.len() <= derived_ceiling());
     save_at(&f.home, f.uid, &rendered).unwrap();
     assert_eq!(fs::read_to_string(f.file()).unwrap(), rendered);
 }

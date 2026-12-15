@@ -740,7 +740,7 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Option<Message>, Protoc
         }
         #[cfg(unix)]
         Message::Diagnostics { id, status, logs } => {
-            use super::diagnostics::{LOG_NAMES, Status};
+            use super::diagnostics::{LOG_NAMES, MAX_LOG_BYTES, MAX_LOG_LINES, Status};
             let names = LOG_NAMES;
             if !valid_profile_id(id)
                 || (*status != DiagnosticsStatus::Ready && !logs.is_empty())
@@ -748,8 +748,8 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Option<Message>, Protoc
                     && (logs.len() != names.len()
                         || logs.iter().zip(names).any(|(log, name)| {
                             log.name != name
-                                || log.text.len() > 65_536
-                                || log.lines > 200
+                                || log.text.len() > MAX_LOG_BYTES as usize
+                                || log.lines > MAX_LOG_LINES
                                 || log.text.lines().count() != log.lines
                                 || (log.status != Status::Present
                                     && (!log.text.is_empty()
@@ -1006,8 +1006,24 @@ mod cleanup_tests {
         duplicate[1].name = duplicate[0].name.clone();
         assert!(roundtrip(duplicate).is_err());
         let mut oversize = logs.clone();
-        oversize[0].text = "x".repeat(65_537);
+        oversize[0].text = "x".repeat(super::super::diagnostics::MAX_LOG_BYTES as usize + 1);
+        oversize[0].lines = 1;
         assert!(roundtrip(oversize).is_err());
+        // Boundary derived from the source constants: exactly the
+        // collector's per-log maxima must still be accepted, so raising
+        // those constants moves the validator with them.
+        let mut at_bytes_max = logs.clone();
+        at_bytes_max[0].text = "x".repeat(super::super::diagnostics::MAX_LOG_BYTES as usize);
+        at_bytes_max[0].lines = 1;
+        assert!(roundtrip(at_bytes_max).is_ok());
+        let mut at_lines_max = logs.clone();
+        at_lines_max[0].text = "a\n".repeat(super::super::diagnostics::MAX_LOG_LINES);
+        at_lines_max[0].lines = super::super::diagnostics::MAX_LOG_LINES;
+        assert!(roundtrip(at_lines_max).is_ok());
+        let mut over_lines_max = logs.clone();
+        over_lines_max[0].text = "a\n".repeat(super::super::diagnostics::MAX_LOG_LINES + 1);
+        over_lines_max[0].lines = super::super::diagnostics::MAX_LOG_LINES + 1;
+        assert!(roundtrip(over_lines_max).is_err());
         let mut missing = logs;
         missing[0].status = super::super::diagnostics::Status::Missing;
         assert!(roundtrip(missing).is_err());
