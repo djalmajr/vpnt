@@ -144,6 +144,72 @@ fn approval_observe_with_notify_off_queues_nothing_and_revokes() {
     );
 }
 
+#[test]
+fn approval_clear_keeps_sent_flags_for_the_same_generation() {
+    let mut notices = ApprovalNotices::default();
+    let (_, start_token) = notices
+        .observe(7, State::AwaitingApproval, None, true)
+        .expect("the wait queues the start notice");
+    // Channel loss: live tokens die, but the sent flags survive, so a
+    // rebuilt snapshot of the same generation and state requeues neither
+    // kind.
+    notices.clear();
+    assert!(
+        !start_token.load(Ordering::Acquire),
+        "clear revokes the live start token"
+    );
+    assert!(
+        notices
+            .observe(7, State::AwaitingApproval, None, true)
+            .is_none(),
+        "same generation rebuilt after loss does not requeue the start notice"
+    );
+    let (_, terminal_token) = notices
+        .observe(
+            7,
+            State::Dropped,
+            Some(failure(ErrorCode::ApprovalNotReceived)),
+            true,
+        )
+        .expect("the approval failure queues the terminal notice");
+    notices.clear();
+    assert!(
+        !terminal_token.load(Ordering::Acquire),
+        "clear revokes the live terminal token"
+    );
+    assert!(
+        notices
+            .observe(
+                7,
+                State::Dropped,
+                Some(failure(ErrorCode::ApprovalNotReceived)),
+                true
+            )
+            .is_none(),
+        "same generation rebuilt after loss does not requeue the terminal notice"
+    );
+}
+
+#[test]
+fn approval_restarted_helper_generation_zero_resets_flags_before_new_attempt() {
+    let mut notices = ApprovalNotices::default();
+    notices
+        .observe(1, State::AwaitingApproval, None, true)
+        .expect("the old attempt queues its start notice");
+    notices.clear();
+    // A restarted helper reports generation 0 in its initial snapshot;
+    // observing it is the generation change that resets the flags.
+    assert!(
+        notices.observe(0, State::Off, None, true).is_none(),
+        "the generation-0 initial snapshot queues nothing"
+    );
+    let (kind, token) = notices
+        .observe(1, State::AwaitingApproval, None, true)
+        .expect("the new attempt at generation 1 queues its start notice");
+    assert_eq!(kind, ApprovalKind::Start);
+    assert!(token.load(Ordering::Acquire));
+}
+
 // --- Broker over the wire peer -------------------------------------------
 
 struct FixtureSecrets;
@@ -165,10 +231,12 @@ impl SecretStore for FixtureSecrets {
     }
 }
 
+type SentNotice = (String, String, String, Arc<AtomicBool>);
+
 #[derive(Clone, Default)]
-struct RecordingNotifier(Arc<Mutex<Vec<(String, String, String, Arc<AtomicBool>)>>>);
+struct RecordingNotifier(Arc<Mutex<Vec<SentNotice>>>);
 impl RecordingNotifier {
-    fn sent(&self) -> Vec<(String, String, String, Arc<AtomicBool>)> {
+    fn sent(&self) -> Vec<SentNotice> {
         self.0.lock().unwrap().clone()
     }
     fn count(&self) -> usize {

@@ -92,14 +92,16 @@ impl ApprovalNotices {
         None
     }
 
-    /// Forget every episode (helper loss, channel loss): tokens revoked,
-    /// generation and sent flags cleared so a rebuilt snapshot may queue
-    /// its own notice for the generation it reports.
+    /// Forget live sends (helper loss, channel loss): tokens revoked so
+    /// a queued notice cannot deliver after the loss, but generation and
+    /// sent flags survive, so a rebuilt snapshot of the same generation
+    /// never requeues either kind. A restarted helper reports generation
+    /// 0 in its initial snapshot, whose `observe` (run by
+    /// `refresh_actions` before the broker is ready again) resets the
+    /// flags on the generation change, so a new attempt at generation 1
+    /// still notifies.
     pub(super) fn clear(&mut self) {
         self.revoke_tokens();
-        self.generation = 0;
-        self.start_sent = false;
-        self.terminal_sent = false;
     }
 
     fn revoke_tokens(&mut self) {
