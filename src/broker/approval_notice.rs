@@ -23,6 +23,7 @@ pub(super) enum ApprovalKind {
     Terminal,
 }
 impl ApprovalKind {
+    #[cfg(any(test, feature = "desktop"))]
     pub(super) fn suffix(self) -> &'static str {
         match self {
             Self::Start => "approval-start",
@@ -121,5 +122,7 @@ impl Drop for ApprovalNotices {
     }
 }
 
-#[cfg(test)]
+// The tracker tests drive the broker over the macOS helper peer, like the
+// rest of the broker suite.
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
