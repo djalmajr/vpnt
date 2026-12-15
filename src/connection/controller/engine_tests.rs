@@ -2169,6 +2169,156 @@ fn engine_prepares_the_diagnostic_sink_at_startup() {
     assert_eq!(result, Ok(()));
 }
 
+#[cfg(target_os = "macos")]
+struct HelperLogFixture {
+    root: std::path::PathBuf,
+    owner: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl HelperLogFixture {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "vpnt-helper-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            root,
+            // SAFETY: UID queries have no memory preconditions.
+            owner: unsafe { libc::geteuid() },
+        }
+    }
+    fn log(&self) -> std::path::PathBuf {
+        crate::helper::paths::helper_log(&self.root)
+    }
+    fn previous(&self) -> std::path::PathBuf {
+        self.root.join("logs").join("helper.previous.log")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HelperLogFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_engine_with_helper_log(
+    sink: &Arc<crate::diagnostic_sink::StderrSink>,
+    fixture: &HelperLogFixture,
+) {
+    let (input, requests) = mpsc::sync_channel(1);
+    let (output, _replies) = mpsc::sync_channel(1);
+    drop(input);
+    let mut options = RunOptions::new(Timing::default());
+    options.sink = Some(Arc::clone(sink));
+    options.helper_log = Some((fixture.root.clone(), fixture.owner));
+    let result = run_with_exit(
+        StartupFactory(Arc::clone(sink)),
+        501,
+        Vec::new(),
+        requests,
+        output,
+        options,
+    );
+    assert_eq!(result, Ok(()));
+}
+
+#[cfg(target_os = "macos")]
+fn record_engine_line(sink: &Arc<crate::diagnostic_sink::StderrSink>, line: &str) {
+    let mut reference: &crate::diagnostic_sink::StderrSink = sink;
+    crate::diagnostic_sink::Sink::record(&mut reference, line.to_owned());
+}
+
+#[cfg(target_os = "macos")]
+fn poll_log_contains(path: &std::path::Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) || Instant::now() >= deadline {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_log_receives_engine_lines_with_timestamp_and_redaction() {
+    let fixture = HelperLogFixture::new();
+    let sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&sink, &fixture);
+    record_engine_line(&sink, "engine plain line");
+    record_engine_line(&sink, "token=abcdef");
+    let _ = poll_log_contains(&fixture.log(), "engine plain line");
+    let text = poll_log_contains(&fixture.log(), "[linha redigida]");
+    assert!(text.contains("engine plain line"), "{text}");
+    assert!(!text.contains("abcdef"), "{text}");
+    let first = text.lines().next().unwrap();
+    let bytes = first.as_bytes();
+    assert!(
+        bytes.len() > 9 && bytes[2] == b':' && bytes[5] == b':' && bytes[8] == b' ',
+        "{first}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_log_rotates_on_the_second_engine_start() {
+    let fixture = HelperLogFixture::new();
+    let first_sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&first_sink, &fixture);
+    record_engine_line(&first_sink, "first engine run");
+    let text = poll_log_contains(&fixture.log(), "first engine run");
+    assert!(text.contains("first engine run"), "{text}");
+    drop(first_sink);
+    let second_sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&second_sink, &fixture);
+    let previous = poll_log_contains(&fixture.previous(), "first engine run");
+    assert!(previous.contains("first engine run"), "{previous}");
+    record_engine_line(&second_sink, "second engine run");
+    let current = poll_log_contains(&fixture.log(), "second engine run");
+    assert!(current.contains("second engine run"), "{current}");
+    assert!(!current.contains("first engine run"), "{current}");
+    let previous = std::fs::read_to_string(fixture.previous()).unwrap();
+    assert!(!previous.contains("second engine run"), "{previous}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_log_symlink_falls_back_to_stderr_and_leaves_the_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fixture = HelperLogFixture::new();
+    let logs = fixture.root.join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = fixture.root.join("sentinel");
+    std::fs::write(&sentinel, b"unchanged").unwrap();
+    symlink(&sentinel, logs.join("helper.log")).unwrap();
+    let sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&sink, &fixture);
+    assert!(
+        sink.is_prepared(),
+        "fallback sink must be prepared on stderr"
+    );
+    record_engine_line(&sink, "still received without error");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
+    assert!(
+        std::fs::symlink_metadata(logs.join("helper.log"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[path = "engine/capabilities_tests.rs"]
 mod capabilities_tests;
 
@@ -2466,6 +2616,7 @@ fn in_flight_engine(budget: Duration, margin: Duration) -> InFlightEngine {
                 #[cfg(target_os = "macos")]
                 sign_replies: None,
                 sink: None,
+                helper_log: None,
             },
         );
         let _ = drain.join();
@@ -2694,6 +2845,7 @@ fn stuck_helper_process_fixture() {
                 queue_launches: false,
                 sign_replies: None,
                 sink: None,
+                helper_log: None,
             },
         )
     });

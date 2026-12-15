@@ -467,6 +467,30 @@ fn scripted_openvpn_with_output(
     path
 }
 
+/// Like `scripted_openvpn_with_output` but exits as soon as it has written:
+/// no sleep leaves the log writer no idle time to catch up, so a
+/// `Session::wait` that does not flush the diagnostic pipe can return
+/// before the last lines reach the file.
+fn scripted_openvpn_exiting_immediately(
+    directory: &Path,
+    stdout_lines: &str,
+    marker: &Path,
+) -> PathBuf {
+    let path = directory.join("openvpn");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport os, socket, stat, sys\n\
+         if '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\n\
+         path = sys.argv[sys.argv.index('--management') + 1]\n\
+         s = socket.socket(socket.AF_UNIX)\ns.connect(path)\n\
+         sys.stdout.write({stdout_lines:?}); sys.stdout.flush()\n\
+         with open({marker:?}, 'w') as marker_file:\n\
+         \tmarker_file.write(str(stat.S_ISFIFO(os.fstat(1).st_mode)) + ' ' + str(stat.S_ISFIFO(os.fstat(2).st_mode)))\n"
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 fn start_scripted_with_log(openvpn: &Path, token: FakeToken, log: Option<LogTarget>) -> Session {
     for _ in 0..50 {
         let mut settings = launch(openvpn);
@@ -1763,6 +1787,41 @@ fn openvpn_log_redacts_rotates_and_stays_private() {
     assert!(previous.contains("plain stdout one"), "{previous}");
     assert!(previous.contains("[linha redigida]"), "{previous}");
     assert!(!previous.contains("hunter2"), "{previous}");
+}
+
+#[test]
+fn openvpn_log_is_flushed_before_session_wait_returns() {
+    // F1 (VPT-73 review): the fixture writes and exits without sleeping, so
+    // the only thing that can put the tail lines in the file before the
+    // read below is `DiagnosticPipe::finish` flushing its writer inside
+    // `Session::wait`. No polling after `wait`.
+    let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let state = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let owner = unsafe { libc::geteuid() };
+    let log_path = crate::helper::paths::openvpn_log(&state.path);
+    let marker = scratch.path.join("marker");
+    let mut stdout_lines = String::new();
+    for index in 0..40 {
+        stdout_lines.push_str(&format!("tail line {index}\n"));
+    }
+    stdout_lines.push_str("last-line-before-exit\n");
+    let executable = scripted_openvpn_exiting_immediately(&scratch.path, &stdout_lines, &marker);
+    let session = start_scripted_with_log(
+        &executable,
+        FakeToken::default(),
+        Some(LogTarget {
+            state: state.path.clone(),
+            owner,
+        }),
+    );
+    let outcome = session.wait().unwrap();
+    assert!(outcome.status.success(), "{outcome:?}");
+    let text = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        text.contains("tail line 0\n") || text.contains("tail line 0"),
+        "{text}"
+    );
+    assert!(text.contains("last-line-before-exit"), "{text}");
 }
 
 #[test]

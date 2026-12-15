@@ -55,6 +55,10 @@ pub(crate) const OPENVPN_LOG_NAMES: LogNames = LogNames {
     current: "openvpn.log",
     previous: "openvpn.previous.log",
 };
+pub(crate) const HELPER_LOG_NAMES: LogNames = LogNames {
+    current: "helper.log",
+    previous: "helper.previous.log",
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Observation {
@@ -240,6 +244,88 @@ pub(crate) fn prepare_log(state: &Path, owner: u32) -> io::Result<()> {
 /// `openvpn.previous.log`): same directory, modes, owner and refusal rules.
 pub(crate) fn prepare_openvpn_log(state: &Path, owner: u32) -> io::Result<()> {
     prepare_named_log(state, owner, OPENVPN_LOG_NAMES)
+}
+
+/// `prepare_log` for the helper's own ENGINE diagnostic sink (`helper.log` /
+/// `helper.previous.log`): same directory, modes, owner and refusal rules.
+/// Rotation happens once per helper process, when the sink is prepared.
+pub(crate) fn prepare_helper_log(state: &Path, owner: u32) -> io::Result<()> {
+    prepare_named_log(state, owner, HELPER_LOG_NAMES)
+}
+
+/// Open `helper.log` for the ENGINE sink after rotating it: the previous
+/// run's file moves to `helper.previous.log` and the new file starts empty.
+/// Any refusal (symlink, foreign owner, open mode, ACL) is an error so the
+/// caller falls back to stderr; nothing at the configured path is adopted.
+pub(crate) fn open_helper_sink_writer(state: &Path, owner: u32) -> io::Result<SinkLogWriter> {
+    prepare_helper_log(state, owner)?;
+    let log = DiagnosticLog::open_named(state, owner, HELPER_LOG_NAMES);
+    if log.file.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper log refused",
+        ));
+    }
+    Ok(SinkLogWriter {
+        log,
+        pending: Zeroizing::new(Vec::with_capacity(4096)),
+        discarded: false,
+        disabled: false,
+    })
+}
+
+/// `Write` adapter handing each complete sink line to `DiagnosticLog`
+/// through the same `line_record` as the client logs: timestamp, whole-line
+/// redaction, long-line placeholder and the 8 MiB ceiling. Partial writes
+/// are buffered until the newline the sink appends. A write error (or the
+/// ceiling) disables the writer; later bytes are consumed and dropped so
+/// the sink's drain thread never blocks or dies on the file.
+pub(crate) struct SinkLogWriter {
+    log: DiagnosticLog,
+    pending: Zeroizing<Vec<u8>>,
+    discarded: bool,
+    disabled: bool,
+}
+
+impl SinkLogWriter {
+    fn emit_pending(&mut self) {
+        if self.disabled {
+            self.pending.zeroize();
+            self.discarded = false;
+            return;
+        }
+        let record = line_record(&self.pending, self.discarded);
+        self.pending.zeroize();
+        self.discarded = false;
+        if !self.log.push_bytes(&record) {
+            self.disabled = true;
+        }
+    }
+}
+
+impl Write for SinkLogWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for byte in bytes {
+            if *byte == b'\n' {
+                self.emit_pending();
+            } else if !self.disabled && !self.discarded {
+                if self.pending.len() == 4096 {
+                    self.pending.zeroize();
+                    self.discarded = true;
+                } else {
+                    self.pending.push(*byte);
+                }
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() || self.discarded {
+            self.emit_pending();
+        }
+        Ok(())
+    }
 }
 
 fn prepare_named_log(state: &Path, owner: u32, names: LogNames) -> io::Result<()> {
@@ -539,6 +625,17 @@ impl DiagnosticPipe {
         } else {
             None
         };
+        Self::from_pair(pair)
+    }
+
+    /// Test seam: a pipe whose writer is the given closure, so a test can
+    /// gate the write and prove `finish` waits for the flush.
+    #[cfg(test)]
+    fn with_writer(write: impl FnMut(&[u8]) -> bool + Send + 'static) -> Self {
+        Self::from_pair(start_writer(write).ok())
+    }
+
+    fn from_pair(pair: Option<(LogSender, LogWriter)>) -> Self {
         let (log, writer) = match pair {
             Some((sender, writer)) => (Some(sender), Some(writer)),
             None => (None, None),
@@ -1654,5 +1751,168 @@ mod tests {
             len <= OPENFORTIVPN_LOG_MAX_BYTES,
             "log grew past the ceiling: {len}"
         );
+    }
+
+    #[test]
+    fn helper_sink_writer_timestamps_redacts_and_discards_long_lines() {
+        let state = State::new();
+        let mut writer = open_helper_sink_writer(&state.directory, State::owner()).unwrap();
+        writer.write_all(b"plain engine line\n").unwrap();
+        writer.write_all(b"token=abcdef secret\n").unwrap();
+        writer
+            .write_all(format!("{}\n", "x".repeat(5000)).as_bytes())
+            .unwrap();
+        writer
+            .write_all(b"vpnt-helper: diagnostics: dropped=3\n")
+            .unwrap();
+        writer.flush().unwrap();
+        let text = fs::read_to_string(paths::helper_log(&state.directory)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        for line in &lines {
+            // line_record timestamp: local HH:MM:SS then a space.
+            let bytes = line.as_bytes();
+            assert!(bytes.len() > 9, "{line}");
+            assert!(
+                bytes[2] == b':' && bytes[5] == b':' && bytes[8] == b' ',
+                "{line}"
+            );
+            assert!(
+                bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit(),
+                "{line}"
+            );
+        }
+        assert!(lines[0].ends_with("plain engine line"), "{text}");
+        assert!(lines[1].ends_with(REDACTED_LINE), "{text}");
+        assert!(!text.contains("abcdef"), "{text}");
+        assert!(lines[2].ends_with(LONG_LINE), "{text}");
+        assert!(
+            lines[3].ends_with("vpnt-helper: diagnostics: dropped=3"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn helper_sink_writer_stops_at_the_eight_mib_ceiling_without_error() {
+        let state = State::new();
+        prepare_helper_log(&state.directory, State::owner()).unwrap();
+        let path = paths::helper_log(&state.directory);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(OPENFORTIVPN_LOG_MAX_BYTES - 10)
+            .unwrap();
+        let log = DiagnosticLog::open_named(&state.directory, State::owner(), HELPER_LOG_NAMES);
+        let mut writer = SinkLogWriter {
+            log,
+            pending: Zeroizing::new(Vec::new()),
+            discarded: false,
+            disabled: false,
+        };
+        // Past the ceiling the writer disables itself and keeps consuming.
+        for _ in 0..4 {
+            assert_eq!(writer.write(b"over the ceiling line\n").unwrap(), 22);
+        }
+        let len = fs::metadata(&path).unwrap().len();
+        assert!(
+            len <= OPENFORTIVPN_LOG_MAX_BYTES,
+            "log grew past the ceiling: {len}"
+        );
+    }
+
+    #[test]
+    fn helper_log_refuses_symlink_open_mode_and_wrong_owner() {
+        for case in ["link", "mode", "owner"] {
+            let state = State::new();
+            let logs = state.directory.join("logs");
+            fs::create_dir(&logs).unwrap();
+            fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+            let target = state.directory.join("sentinel");
+            fs::write(&target, b"unchanged").unwrap();
+            let log = logs.join("helper.log");
+            let owner = State::owner();
+            match case {
+                "link" => symlink(&target, &log).unwrap(),
+                "mode" => {
+                    fs::write(&log, b"mine").unwrap();
+                    fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                _ => {
+                    fs::write(&log, b"mine").unwrap();
+                    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+            let refused_owner = if case == "owner" {
+                owner.wrapping_add(1)
+            } else {
+                owner
+            };
+            assert!(
+                open_helper_sink_writer(&state.directory, refused_owner).is_err(),
+                "{case}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"unchanged", "{case}");
+            if case == "link" {
+                assert!(
+                    fs::symlink_metadata(&log).unwrap().file_type().is_symlink(),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(fs::read(&log).unwrap(), b"mine", "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostic_pipe_finish_waits_for_the_gated_writer_to_flush() {
+        use std::sync::mpsc;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (records_tx, records_rx) = mpsc::channel();
+        let mut first = true;
+        let mut pipe = DiagnosticPipe::with_writer(move |record| {
+            if first {
+                first = false;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            records_tx
+                .send(String::from_utf8(record.to_vec()).unwrap())
+                .unwrap();
+            true
+        });
+        let mut ends = [0; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let reader = unsafe { fs::File::from_raw_fd(ends[0]) };
+        let mut pipe_writer = unsafe { fs::File::from_raw_fd(ends[1]) };
+        pipe_writer.write_all(b"alpha line\nbeta line\n").unwrap();
+        drop(pipe_writer);
+        pipe.attach(reader).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            pipe.finish();
+            let _ = done_tx.send(());
+        });
+        // The writer is still gated: a finish that does not drop the sender
+        // and wait for the writer returns here and fails this assertion.
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(400)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "finish returned before the gated writer flushed"
+        );
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        let mut records = Vec::new();
+        while let Ok(record) = records_rx.recv_timeout(Duration::from_secs(2)) {
+            records.push(record);
+        }
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records[0].contains("alpha line"), "{records:?}");
+        assert!(records[1].contains("beta line"), "{records:?}");
     }
 }

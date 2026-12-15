@@ -47,7 +47,7 @@ fn admission_precedes_all_log_access_and_missing_are_not_fatal() {
     fs::write(&bad_path, b"sentinel").unwrap();
     assert!(collect(&bad_path, f.uid, || false).is_none());
     let missing = f.read();
-    assert_eq!(missing.len(), 6);
+    assert_eq!(missing.len(), 8);
     assert_eq!(
         missing
             .iter()
@@ -60,6 +60,8 @@ fn admission_precedes_all_log_access_and_missing_are_not_fatal() {
             "charon.previous.log",
             "openvpn.log",
             "openvpn.previous.log",
+            "helper.log",
+            "helper.previous.log",
         ]
     );
     assert!(
@@ -79,7 +81,7 @@ fn admission_precedes_all_log_access_and_missing_are_not_fatal() {
 }
 
 #[test]
-fn six_fixed_files_are_bounded_and_use_shared_keyword_redaction() {
+fn eight_fixed_files_are_bounded_and_use_shared_keyword_redaction() {
     let f = Fixture::new();
     for name in [
         "openfortivpn.log",
@@ -88,6 +90,8 @@ fn six_fixed_files_are_bounded_and_use_shared_keyword_redaction() {
         "charon.previous.log",
         "openvpn.log",
         "openvpn.previous.log",
+        "helper.log",
+        "helper.previous.log",
     ] {
         let mut text = String::new();
         for i in 0..230 {

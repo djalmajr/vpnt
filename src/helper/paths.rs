@@ -47,3 +47,7 @@ pub(crate) fn openvpn_log(state: &Path) -> PathBuf {
 pub(crate) fn cleanup_log(state: &Path) -> PathBuf {
     state.join("logs").join("cleanup.log")
 }
+
+pub(crate) fn helper_log(state: &Path) -> PathBuf {
+    state.join("logs").join("helper.log")
+}
