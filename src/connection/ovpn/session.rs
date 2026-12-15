@@ -204,13 +204,17 @@ impl ConfigSource {
     }
 }
 
-/// Opt-in destination for the redacted openvpn diagnostic log:
-/// `state/logs/openvpn.log` (rotated to `openvpn.previous.log` per attempt),
-/// written only when the directory and file match `owner` exactly.
-#[derive(Clone, Debug)]
-pub struct LogTarget {
-    pub state: PathBuf,
-    pub owner: u32,
+/// Opt-in destination for the redacted openvpn diagnostic log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LogTarget {
+    /// `state/logs/openvpn.log` (rotated to `openvpn.previous.log` per
+    /// attempt), written only when the directory and file match `owner`
+    /// exactly.
+    File { state: PathBuf, owner: u32 },
+    /// This process's stderr (fd 2), one prefixed, redacted line per
+    /// `write`; the journal stamps and stores it. Used on Linux, where
+    /// the unit already sends the process stderr to the journal.
+    Stderr,
 }
 
 pub struct Launch<C = PathBuf> {
@@ -673,13 +677,16 @@ impl Session {
         // supervises it; this session only spawns and keeps it (VPT-19).
         // Logging never fails setup: a refused log keeps the pipes drained
         // and discarded, and the session proceeds exactly as without a log.
-        let mut log_pipe = log_target.as_ref().map(|target| {
-            let _ = crate::connection::ssl_output::prepare_openvpn_log(&target.state, target.owner);
-            crate::connection::ssl_output::DiagnosticPipe::open(
-                &target.state,
-                target.owner,
-                crate::connection::ssl_output::OPENVPN_LOG_NAMES,
-            )
+        let mut log_pipe = log_target.as_ref().map(|target| match target {
+            LogTarget::File { state, owner } => {
+                let _ = crate::connection::ssl_output::prepare_openvpn_log(state, *owner);
+                crate::connection::ssl_output::DiagnosticPipe::open(
+                    state,
+                    *owner,
+                    crate::connection::ssl_output::OPENVPN_LOG_NAMES,
+                )
+            }
+            LogTarget::Stderr => crate::connection::ssl_output::DiagnosticPipe::open_stderr(),
         });
         let mut openvpn = Openvpn::new(command.spawn()?);
         if let Some(pipe) = &mut log_pipe {

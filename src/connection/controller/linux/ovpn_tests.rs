@@ -3085,3 +3085,27 @@ fn ovpn_route_evidence_connected_reapply_classifies_local_validation() {
         Configuration::LocalRejected
     );
 }
+
+#[test]
+fn linux_launch_sends_openvpn_output_to_stderr() {
+    // Mutation captured: handing `launch_for` a `None` log (or the file
+    // target) discards the openvpn lines again instead of journaling them.
+    let settings = OvpnSettings {
+        certificate_id: "00".into(),
+        module: "/usr/lib/softhsm/libsofthsm2.so".into(),
+        tls: OvpnTls::Any,
+    };
+    let launch = launch_for(
+        PathBuf::from("/usr/bin/openvpn"),
+        ConfigSource::from("/dev/null"),
+        &settings,
+        "tun0".into(),
+    );
+    assert!(
+        matches!(launch.log, Some(LogTarget::Stderr)),
+        "Linux launch log target is {:?}, expected Some(Stderr)",
+        launch.log
+    );
+    assert_eq!(launch.dev.as_deref(), Some("tun0"));
+    assert!(launch.extra.is_empty() && launch.env.is_empty());
+}
