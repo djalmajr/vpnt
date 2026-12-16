@@ -231,6 +231,45 @@ fn enrollment_mode_requires_one_exact_argument() {
     assert_eq!(Mode::parse(&["Enroll".into()]), None);
 }
 #[test]
+fn sudo_uid_from_reads_only_the_sudo_uid_key_once_and_unchanged() {
+    use std::{
+        cell::Cell,
+        ffi::OsString,
+        os::unix::ffi::{OsStrExt, OsStringExt},
+    };
+
+    // Absent: the reader is asked once, exactly for "SUDO_UID", and the
+    // absence stays None.
+    let reads = Cell::new(0);
+    let mut asked = String::new();
+    let absent = caller::sudo_uid_from(|key| {
+        reads.set(reads.get() + 1);
+        asked = key.to_owned();
+        None
+    });
+    assert_eq!(absent, None, "an absent SUDO_UID must stay None");
+    assert_eq!(reads.get(), 1, "the reader must be called exactly once");
+    assert_eq!(asked, "SUDO_UID", "the key asked must be exactly SUDO_UID");
+
+    // Present: a non-UTF-8 value comes back byte for byte unchanged.
+    let hostile = OsString::from_vec(vec![0xff, 0xfe]);
+    let reads = Cell::new(0);
+    let mut asked = String::new();
+    let present = caller::sudo_uid_from(|key| {
+        reads.set(reads.get() + 1);
+        asked = key.to_owned();
+        Some(hostile.clone())
+    });
+    assert_eq!(reads.get(), 1, "the reader must be called exactly once");
+    assert_eq!(asked, "SUDO_UID", "the key asked must be exactly SUDO_UID");
+    let returned = present.expect("a present SUDO_UID must not be dropped");
+    assert_eq!(
+        returned.as_bytes(),
+        hostile.as_bytes(),
+        "a present SUDO_UID must return byte for byte, non-UTF-8 included"
+    );
+}
+#[test]
 fn admin_and_runtime_require_sudo_uid_to_name_the_kernel_peer() {
     use std::{
         ffi::{OsStr, OsString},

@@ -171,6 +171,7 @@ def mutations():
         ('enroll-sudo-identity-not-compared', 'src/helper/server/caller.rs', lambda s: replace(s, 'sudo_uid == Some(OsStr::new(&peer_uid.to_string()))', 'cfg!(test) || sudo_uid == Some(OsStr::new(&peer_uid.to_string()))'), prefix + 'channel::enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer'),
         ('remove-sudo-identity-not-compared', base + '/access/channel.rs', lambda s: replace(s, 'Action::Remove { sudo_uid } | Action::Enroll { sudo_uid } => {', 'Action::Remove { .. } => true,\n                Action::Enroll { sudo_uid } => {'), prefix + 'channel::removal_channel_refuses_a_sudo_uid_that_is_not_the_kernel_peer'),
         ('admin-runtime-sudo-identity-not-compared', 'src/helper/server.rs', lambda s: replace(s, 'if mode == Mode::Enroll || caller::sudo_uid_matches_peer(peer_uid, sudo_uid) {', 'if true || caller::sudo_uid_matches_peer(peer_uid, sudo_uid) {'), 'helper::server::tests::admin_and_runtime_require_sudo_uid_to_name_the_kernel_peer'),
+        ('sudo-uid-read-key-changed', 'src/helper/server/caller.rs', lambda s: replace(s, 'read("SUDO_UID")', 'read("SUDO_USER")'), 'helper::server::tests::sudo_uid_from_reads_only_the_sudo_uid_key_once_and_unchanged'),
     ]
     return [(label, file, mutate, ['--lib', test], [test]) for label, file, mutate, test in cases] + [
         ('prune-list-unvalidated', base + '/journal.rs', lambda s: replace(s, prune_guard, ''), ['--lib', prune_recovery], invalid_pruning_tests),

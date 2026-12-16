@@ -40,7 +40,7 @@ pub unsafe fn remove_inherited() -> Result<(), Error> {
     }
     let caller =
         Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) }).map_err(|_| Error::PermissionDenied)?;
-    let sudo_uid = std::env::var_os("SUDO_UID");
+    let sudo_uid = crate::helper::server::caller::sudo_uid_from(|key| std::env::var_os(key));
     channel::serve(caller, &mut system(), channel::Action::Remove { sudo_uid })
 }
 
