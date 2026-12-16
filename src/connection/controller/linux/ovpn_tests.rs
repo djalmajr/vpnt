@@ -3183,26 +3183,85 @@ fn ovpn_route_evidence_connected_reapply_classifies_local_validation() {
     );
 }
 
-#[test]
-fn linux_launch_sends_openvpn_output_to_stderr() {
-    // Mutation captured: handing `launch_for` a `None` log (or the file
-    // target) discards the openvpn lines again instead of journaling them.
-    let settings = OvpnSettings {
+fn launch_settings() -> OvpnSettings {
+    OvpnSettings {
         certificate_id: "00".into(),
         module: "/usr/lib/softhsm/libsofthsm2.so".into(),
         tls: OvpnTls::Any,
-    };
+    }
+}
+
+/// `$HOME/.cache` scratch: `linux_app_dir_for_env` refuses ancestors
+/// writable by others, so a `/tmp` fixture (1777) would never resolve.
+struct XdgScratch(PathBuf);
+impl XdgScratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join(".cache")
+            .join(format!(
+                "vpnt-ovpn-launch-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        fs::DirBuilder::new().recursive(true).create(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+}
+impl Drop for XdgScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn linux_launch_logs_openvpn_output_to_the_app_dir_file() {
+    // Mutation captured (M1): handing `launch_for` a `None` log discards
+    // the openvpn lines again instead of writing `<app_dir>/logs/openvpn.log`.
+    let euid = unsafe { libc::geteuid() };
+    assert_ne!(euid, 0, "fixture requires an unprivileged euid");
+    let scratch = XdgScratch::new();
+    let xdg = scratch.0.join("xdg");
+    fs::create_dir(&xdg).unwrap();
+    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
     let launch = launch_for(
         PathBuf::from("/usr/bin/openvpn"),
         ConfigSource::from("/dev/null"),
-        &settings,
+        &launch_settings(),
         "tun0".into(),
+        Some(xdg.clone().into_os_string()),
+        None,
+        euid,
     );
-    assert!(
-        matches!(launch.log, Some(LogTarget::Stderr)),
-        "Linux launch log target is {:?}, expected Some(Stderr)",
-        launch.log
+    assert_eq!(
+        launch.log,
+        Some(LogTarget::File {
+            state: xdg.join("vpnt"),
+            owner: euid,
+        })
     );
+    assert_eq!(launch.dev.as_deref(), Some("tun0"));
+    assert!(launch.extra.is_empty() && launch.env.is_empty());
+}
+
+#[test]
+fn linux_launch_without_a_resolvable_app_dir_proceeds_without_log() {
+    // Mutation captured (M2): propagating the resolution failure as a
+    // connection failure (or panicking on it) instead of launching with
+    // `log: None` fails here: uid 0 is refused by `linux_app_dir_for_env`
+    // and the launch still comes back whole, output discarded.
+    let launch = launch_for(
+        PathBuf::from("/usr/bin/openvpn"),
+        ConfigSource::from("/dev/null"),
+        &launch_settings(),
+        "tun0".into(),
+        Some(PathBuf::from("/nonexistent-xdg").into_os_string()),
+        None,
+        0,
+    );
+    assert_eq!(launch.log, None);
+    assert_eq!(launch.openvpn, PathBuf::from("/usr/bin/openvpn"));
     assert_eq!(launch.dev.as_deref(), Some("tun0"));
     assert!(launch.extra.is_empty() && launch.env.is_empty());
 }

@@ -43,6 +43,7 @@ impl Retry {
     pub(super) fn ready(&mut self) {
         self.delay = self.minimum;
     }
+    #[cfg(target_os = "macos")]
     pub(super) fn wake(&mut self) {
         self.next = Instant::now();
         self.delay = self.minimum;

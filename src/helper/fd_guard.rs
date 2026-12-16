@@ -12,17 +12,22 @@
 //! process with `_exit`, still under the guard, instead of returning rights it
 //! cannot account for. The kernel closes every descriptor on exit.
 
+#[cfg(target_os = "macos")]
 use super::local_socket::Budget;
-use std::{
-    io,
-    sync::{Mutex, MutexGuard, TryLockError},
-    thread,
-    time::Duration,
-};
+#[cfg(target_os = "macos")]
+use std::io;
+#[cfg(target_os = "macos")]
+use std::sync::TryLockError;
+use std::sync::{Mutex, MutexGuard};
+#[cfg(target_os = "macos")]
+use std::thread;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 static SPAWN_AND_RECEIVE: Mutex<()> = Mutex::new(());
 
 /// Exit code of the importer fail-stop (root decision). Never a core dump.
+#[cfg(target_os = "macos")]
 pub(crate) const FAIL_STOP_EXIT: libc::c_int = 78;
 /// Exit code of the exit watchdog: an EOF or SIGTERM whose cleanup was still
 /// in flight at request + cleanup budget + margin. One past `FAIL_STOP_EXIT`,
@@ -39,6 +44,7 @@ pub(crate) fn spawn() -> MutexGuard<'static, ()> {
 
 /// Bounded acquisition for the receive path: `try_lock` plus budget checks, so
 /// a busy helper cannot hold the caller past its deadline or cancellation.
+#[cfg(target_os = "macos")]
 pub(crate) fn receive(budget: &Budget) -> io::Result<MutexGuard<'static, ()>> {
     loop {
         budget.check()?;
@@ -55,6 +61,7 @@ pub(crate) fn receive(budget: &Budget) -> io::Result<MutexGuard<'static, ()>> {
 
 /// Marks one kernel-delivered descriptor close-on-exec. The caller owns the
 /// descriptor and must close it when this fails or when the message is refused.
+#[cfg(target_os = "macos")]
 pub(crate) fn mark_cloexec(fd: libc::c_int) -> io::Result<()> {
     // SAFETY: the descriptor was just delivered by the kernel; F_SETFD takes
     // integer flags and touches no memory. F_SETFL is deliberately not used.
@@ -67,6 +74,7 @@ pub(crate) fn mark_cloexec(fd: libc::c_int) -> io::Result<()> {
 /// Fail-stop the importing process without unwinding, flushing or a core dump.
 /// The caller must hold the fd guard and must not have released anything to a
 /// spawn; the kernel closes every descriptor, including unreported ones.
+#[cfg(target_os = "macos")]
 pub(crate) fn fail_stop() -> ! {
     // SAFETY: `_exit` is async-signal-safe and terminates immediately.
     unsafe { libc::_exit(FAIL_STOP_EXIT) }

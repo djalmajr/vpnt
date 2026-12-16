@@ -24,7 +24,7 @@ pub(super) enum ApprovalKind {
     Terminal,
 }
 impl ApprovalKind {
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub(super) fn suffix(self) -> &'static str {
         match self {
             Self::Start => "approval-start",
