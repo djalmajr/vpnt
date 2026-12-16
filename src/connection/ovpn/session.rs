@@ -131,6 +131,13 @@ fn add_extra_options(command: &mut Command, extra: &[OsString], version: Version
     }
 }
 
+/// `--suppress-timestamps`, only for the stderr (journal) destination:
+/// openvpn's own timestamp would duplicate the journal's. The file log on
+/// macOS and the discarded-output case keep openvpn's timestamps.
+fn suppress_timestamps_arg(log: &Option<LogTarget>) -> Option<&'static str> {
+    matches!(log, Some(LogTarget::Stderr)).then_some("--suppress-timestamps")
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `wait` lets the management thread read openvpn's last lines.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -618,6 +625,9 @@ impl Session {
                 Stdio::null()
             });
         add_extra_options(&mut command, &launch.extra, version);
+        if let Some(flag) = suppress_timestamps_arg(&log_target) {
+            command.arg(flag);
+        }
         command.args(["--remote-cert-tls", "server"]);
         match launch.signatures {
             Signatures::Any => {
