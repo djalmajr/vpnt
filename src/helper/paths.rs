@@ -36,14 +36,17 @@ pub fn user_directory(uid: u32) -> Option<PathBuf> {
 
 /// Production callers pass the controller's validated STATE directory;
 /// fixtures pass their own controller root without touching installed state.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn charon_log(state: &Path) -> PathBuf {
     state.join("logs").join("charon.log")
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn openfortivpn_log(state: &Path) -> PathBuf {
     state.join("logs").join("openfortivpn.log")
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn openvpn_log(state: &Path) -> PathBuf {
     state.join("logs").join("openvpn.log")
 }
@@ -52,6 +55,7 @@ pub(crate) fn cleanup_log(state: &Path) -> PathBuf {
     state.join("logs").join("cleanup.log")
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn helper_log(state: &Path) -> PathBuf {
     state.join("logs").join("helper.log")
 }

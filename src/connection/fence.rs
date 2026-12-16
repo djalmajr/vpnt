@@ -506,7 +506,9 @@ pub fn read_all(state_root: &Path, owner: u32, uid: u32) -> Result<Vec<Fence>, E
 
 /// Preserve the path identity even when an individual record is rejected.
 /// A directory or filename that cannot be trusted fails the entire scan.
+#[cfg(any(target_os = "macos", test))]
 type ScannedFence = (String, u64, Result<Fence, Error>);
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn scan(
     state_root: &Path,
     owner: u32,
