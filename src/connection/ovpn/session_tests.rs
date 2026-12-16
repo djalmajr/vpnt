@@ -765,6 +765,27 @@ fn dns_updown_follows_extra_options_only_for_supported_versions() {
 }
 
 #[test]
+fn suppress_timestamps_only_for_the_stderr_log_target() {
+    assert_eq!(
+        suppress_timestamps_arg(&Some(LogTarget::Stderr)),
+        Some("--suppress-timestamps")
+    );
+    assert_eq!(
+        suppress_timestamps_arg(&Some(LogTarget::File {
+            state: PathBuf::from("state"),
+            owner: 1000,
+        })),
+        None,
+        "the macOS file log keeps openvpn's timestamps"
+    );
+    assert_eq!(
+        suppress_timestamps_arg(&None),
+        None,
+        "discarded output gains no flag"
+    );
+}
+
+#[test]
 fn version_detection_caches_and_times_out() {
     let dir = PrivateDir::create(&std::env::temp_dir()).unwrap();
     let executable = dir.path.join("version");
