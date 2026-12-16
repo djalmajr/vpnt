@@ -1,13 +1,14 @@
 use super::*;
+use crate::helper::server::caller::sudo_uid_matches_peer;
 use crate::install::protocol::{FORMAT, Reply, Request};
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     io::{Read, Write},
     time::{Duration, Instant},
 };
 
 pub(in crate::install::engine) enum Action {
-    Remove,
+    Remove { sudo_uid: Option<OsString> },
     Enroll { sudo_uid: Option<OsString> },
 }
 
@@ -72,21 +73,25 @@ pub(in crate::install::engine) fn serve(
     let reply = match request {
         Ok(Request { id }) => {
             let uid = caller.uid;
-            let result = match &action {
-                Action::Remove => executor.remove(uid),
-                Action::Enroll { sudo_uid } => {
-                    // Comparing with the kernel UID's canonical spelling also
-                    // rejects missing, nondecimal, padded and overflowing values.
-                    if sudo_uid.as_deref() == Some(OsStr::new(&uid.to_string())) {
-                        executor.enroll(uid)
-                    } else {
-                        Err(Error::IdentityMismatch)
-                    }
+            // Refuse before the executor opens the store, the controller
+            // lock or any privileged program: the account sudo authenticated
+            // must be the account that created this socket.
+            let identity_matches = match &action {
+                Action::Remove { sudo_uid } | Action::Enroll { sudo_uid } => {
+                    sudo_uid_matches_peer(uid, sudo_uid.as_deref())
+                }
+            };
+            let result = if !identity_matches {
+                Err(Error::PermissionDenied)
+            } else {
+                match &action {
+                    Action::Remove { .. } => executor.remove(uid),
+                    Action::Enroll { .. } => executor.enroll(uid),
                 }
             };
             match result {
                 Ok(outcome) => match action {
-                    Action::Remove => Reply::Removed {
+                    Action::Remove { .. } => Reply::Removed {
                         id,
                         component_present: outcome.files != 0,
                     },
