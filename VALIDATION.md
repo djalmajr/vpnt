@@ -392,6 +392,19 @@ O `vpnt-tunneld.service`, ativado por `vpnt-tunneld.socket`
 Fortinet, o DNS por link. A política root `/etc/vpnt/tunnel-policy.json` guarda
 as aprovações. O pacote não instala sudoers.
 
+Identidade de quem conecta (netd e tunneld). Os dois serviços leem a conta do
+cliente uma única vez, no `accept` (`SO_PEERCRED`, `peer_uid` em
+`src/helper/local_socket.rs`). A conta vale para a conexão inteira: escolhe o
+dono da tun no netd e a entrada da política no tunneld. Recusam a conta root e
+limitam a duas conexões por conta. Só membros do grupo `vpnt` conectam (sockets
+`0660 root:vpnt`). Diferente do helper do macOS, não há sudo nesse caminho. Uma
+conta que passa o próprio socket já conectado a outro processo (`SCM_RIGHTS`)
+delega a ele a conexão: o outro processo age como essa conta até a conexão
+fechar e não ganha nada que ela já não pudesse fazer. Isso faz parte do
+contrato. Reler a credencial a cada mensagem não mudaria o resultado, porque o
+kernel continua informando quem conectou (decisão do Djalma, 16/12/2026,
+VPT-113).
+
 ### Gates
 
 Os mesmos da seção Linux anterior. A CI roda também:
