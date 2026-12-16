@@ -536,7 +536,7 @@ impl<A: UnitAttestor> UnitAttestor for CapturePeer<'_, A> {
 impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     #[allow(
         clippy::too_many_arguments,
-        reason = "admission threads attempt, setup, channel, cancel and reservation through bring_up"
+        reason = "admission threads attempt, setup, entry, authorization, channel, cancel and reservation through bring_up"
     )]
     fn bring_up(
         &self,
