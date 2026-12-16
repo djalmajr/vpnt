@@ -231,6 +231,46 @@ fn enrollment_mode_requires_one_exact_argument() {
     assert_eq!(Mode::parse(&["Enroll".into()]), None);
 }
 #[test]
+fn admin_and_runtime_require_sudo_uid_to_name_the_kernel_peer() {
+    use std::{
+        ffi::{OsStr, OsString},
+        os::unix::ffi::OsStringExt,
+    };
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0);
+    let different = if uid == 601 { 602 } else { 601 };
+    let hostile: Vec<Option<OsString>> = vec![
+        None,
+        Some(OsString::new()),
+        Some(format!("+{uid}").into()),
+        Some(format!("0{uid}").into()),
+        Some(format!(" {uid}").into()),
+        Some(format!("{uid} ").into()),
+        Some(format!("{uid}\n").into()),
+        Some(format!("{uid}0").into()),
+        Some(different.to_string().into()),
+        Some("0".into()),
+        Some(OsString::from_vec(vec![0xff])),
+    ];
+    for mode in [Mode::Admin, Mode::Runtime] {
+        assert_eq!(
+            verify_sudo_uid_for_mode(mode, uid, Some(OsStr::new(&uid.to_string()))),
+            Ok(()),
+            "{mode:?}: the peer's own canonical UID must be admitted"
+        );
+        for sudo_uid in &hostile {
+            assert_eq!(
+                verify_sudo_uid_for_mode(mode, uid, sudo_uid.as_deref()),
+                Err(ErrorCode::PermissionDenied),
+                "{mode:?}: {sudo_uid:?} must be refused"
+            );
+        }
+    }
+    // Enrollment answers on the installation channel instead; the same
+    // rule is enforced there before the executor runs.
+    assert_eq!(verify_sudo_uid_for_mode(Mode::Enroll, uid, None), Ok(()));
+}
+#[test]
 fn runtime_attaches_admitted_build_to_controller_snapshots() {
     let (a, b) = UnixStream::pair().unwrap();
     let task = thread::spawn(move || {

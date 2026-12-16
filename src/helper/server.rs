@@ -1,5 +1,6 @@
 //! Root entrypoint with closed modes and a private inherited Unix channel.
-//! The socket's kernel peer UID, not IPC or sudo environment, selects storage.
+//! The socket's kernel peer UID selects storage, and `SUDO_UID` must name
+//! that same peer in every mode; neither IPC nor the environment alone grants it.
 pub(crate) mod caller;
 mod io;
 #[cfg(target_os = "macos")]
@@ -323,6 +324,24 @@ mod ovpn_startup_tests {
     }
 }
 
+/// Admission for the runtime and admin modes: the account sudo
+/// authenticated must be the kernel peer that created the inherited socket.
+/// Enrollment is excluded because its identity refusal is answered on the
+/// installation channel, with the request ID echoed; the same rule is
+/// enforced there before the executor runs.
+#[cfg(target_os = "macos")]
+fn verify_sudo_uid_for_mode(
+    mode: Mode,
+    peer_uid: u32,
+    sudo_uid: Option<&std::ffi::OsStr>,
+) -> Result<(), ErrorCode> {
+    if mode == Mode::Enroll || caller::sudo_uid_matches_peer(peer_uid, sudo_uid) {
+        Ok(())
+    } else {
+        Err(ErrorCode::PermissionDenied)
+    }
+}
+
 /// Only for the standalone helper process, before it starts any threads.
 /// No path, target UID or ownership override is accepted.
 ///
@@ -341,8 +360,8 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
     }
     let mut caller = Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) })
         .map_err(|_| ErrorCode::PermissionDenied)?;
+    let sudo_uid = std::env::var_os("SUDO_UID");
     if mode == Mode::Enroll {
-        let sudo_uid = std::env::var_os("SUDO_UID");
         return crate::install::engine::enroll_inherited(caller, sudo_uid).map_err(|error| {
             match error {
                 crate::install::Error::PermissionDenied | crate::install::Error::UntrustedPath => {
@@ -352,6 +371,9 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
             }
         });
     }
+    // Before signals, store, lock or any privileged program: a socketpair
+    // handed over by another account must not select that account's store.
+    verify_sudo_uid_for_mode(mode, caller.uid, sudo_uid.as_deref())?;
     let _signals = signals::Guard::install().map_err(|_| ErrorCode::Unavailable)?;
     let mut announced = None;
     let admitted = (|| {
