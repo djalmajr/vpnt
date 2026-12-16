@@ -493,6 +493,25 @@ impl Actor {
                                 reply(Reply::error(work.request.id.clone(), "unavailable"));
                                 continue;
                             }
+                            // The closed-dialog report is answered here, before
+                            // the broker: ok with the current snapshot, no
+                            // broker queue entry, no snapshot change. Hosts
+                            // already intercept it for their own bookkeeping
+                            // (the Linux menu unmark); this arm is the shared
+                            // floor both hosts' replies rest on.
+                            if matches!(work.request.command, Command::QuitDialogClosed {}) {
+                                let id = work.request.id.clone();
+                                if let Some(demo) = &mut demo {
+                                    #[cfg(target_os = "macos")]
+                                    let now = Instant::now();
+                                    #[cfg(target_os = "linux")]
+                                    let now = work.received;
+                                    reply(Reply::from_result(id, Ok(demo.snapshot_at(now))));
+                                } else if let Some(normal) = &mut normal {
+                                    reply(Reply::from_result(id, Ok(normal.snapshot())));
+                                }
+                                continue;
+                            }
                             if let Command::RequestQuit { confirmed_ids } = &work.request.command {
                                 let id = work.request.id.clone();
                                 // The locale is applied like for any request,

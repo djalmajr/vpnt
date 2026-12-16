@@ -256,6 +256,22 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         // Metadata replies do not change the authoritative tray snapshot.
                         return;
                     }
+                    // The closed-dialog report has no macOS effect: answer ok
+                    // here, before the actor/broker, with the snapshot the
+                    // tray already holds. It never enters the broker queue
+                    // and never changes the snapshot.
+                    if matches!(request.command, Command::QuitDialogClosed {}) {
+                        let reply = Reply {
+                            id: request.id.clone(),
+                            snapshot: last_snapshot.clone(),
+                            ..Reply::default()
+                        };
+                        if let Ok(json) = serde_json::to_string(&reply) {
+                            let _ =
+                                webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                        }
+                        return;
+                    }
                     if matches!(request.command, Command::Hide {}) {
                         open = false;
                         window.set_visible(false);

@@ -186,6 +186,9 @@ impl<S: SecretStore> Broker<S> {
             // bridge must never route it here. The arm keeps the enum's
             // exhaustiveness honest.
             Command::RequestQuit { .. } => return Err("invalid_request"),
+            // The host/actor answers the closed-dialog report before the
+            // broker; reaching dispatch means the routing missed it.
+            Command::QuitDialogClosed {} => return Err("invalid_request"),
             #[cfg(target_os = "linux")]
             Command::InspectOvpnRoute { id, destination } => {
                 self.inspect_ovpn_route(&id, &destination, expires)?;

@@ -256,6 +256,24 @@ mod tests {
     }
 
     #[test]
+    fn quit_dialog_closed_is_ok_and_changes_nothing() {
+        let mut app = App::demo();
+        handle_command(
+            &mut app,
+            &json_request(r#"{"type":"connect","id":"cluster"}"#),
+        )
+        .unwrap();
+        let reply =
+            handle_command(&mut app, &json_request(r#"{"type":"quit_dialog_closed"}"#)).unwrap();
+        assert_eq!(reply.id, "req-1");
+        assert!(reply.error.is_none());
+        assert!(reply.quit.is_none(), "not a quit outcome");
+        let snapshot = reply.snapshot.expect("ok carries the snapshot");
+        // The connection the dialog was about is untouched.
+        assert_eq!(snapshot.vpns[0].state, ConnectionState::Connecting);
+    }
+
+    #[test]
     fn legacy_quit_is_a_selection_query_and_confirms_with_demo_names() {
         let mut app = App::demo();
         handle_command(
