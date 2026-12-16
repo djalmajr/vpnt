@@ -3265,3 +3265,44 @@ fn linux_launch_without_a_resolvable_app_dir_proceeds_without_log() {
     assert_eq!(launch.dev.as_deref(), Some("tun0"));
     assert!(launch.extra.is_empty() && launch.env.is_empty());
 }
+
+#[test]
+fn linux_session_launch_reads_xdg_data_home_home_and_the_euid_in_order() {
+    // VPT-110: `RealStart::session` builds its launch through
+    // `launch_from_environment`, so this pins the production call into
+    // `launch_for`: `XDG_DATA_HOME` in the xdg slot, `HOME` in the home slot
+    // and the euid as the log owner. Both directories resolve, so swapping
+    // the two variables lands the log under the home-derived directory and
+    // fails here, as do a `None` for `XDG_DATA_HOME` and another euid.
+    // The reader is fake: the process environment is never read or set
+    // (tests run in parallel; `std::env::set_var` is forbidden).
+    let euid = unsafe { libc::geteuid() };
+    assert_ne!(euid, 0, "fixture requires an unprivileged euid");
+    let scratch = XdgScratch::new();
+    let xdg = scratch.0.join("xdg");
+    let home = scratch.0.join("home");
+    for dir in [&xdg, &home] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let launch = launch_from_environment(
+        |name| match name {
+            "XDG_DATA_HOME" => Some(xdg.clone().into_os_string()),
+            "HOME" => Some(home.clone().into_os_string()),
+            _ => None,
+        },
+        euid,
+        PathBuf::from("/usr/bin/openvpn"),
+        ConfigSource::from("/dev/null"),
+        &launch_settings(),
+        "tun0".into(),
+    );
+    assert_eq!(
+        launch.log,
+        Some(LogTarget::File {
+            state: xdg.join("vpnt"),
+            owner: euid,
+        })
+    );
+    assert_eq!(launch.dev.as_deref(), Some("tun0"));
+}
