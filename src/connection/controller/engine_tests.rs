@@ -560,6 +560,8 @@ struct Control {
     cleanup_allowed: bool,
     cleanup_calls: usize,
     cleanup_unconfirmed: bool,
+    /// The factory is holding this attempt's creation at the gate (VPT-70).
+    create_held: bool,
     abandon_result: Option<Result<(), AbandonError>>,
     stopped: bool,
     finished: bool,
@@ -579,6 +581,11 @@ struct Kernel {
     start_refusals: BTreeMap<String, Option<Receiver<()>>>,
     /// Profiles whose attempt thread is lost inside `start` (VPT-56).
     start_panics: Vec<String>,
+    /// Attempts whose factory creation is held until the test drops the
+    /// matching sender (VPT-70). Creation runs inside the worker thread
+    /// before the connection budget starts, so a held attempt cannot expire
+    /// while the test observes the queue; the wait in `create` is bounded.
+    hold_creates: BTreeMap<(String, u64), Option<Receiver<()>>>,
 }
 type Shared = Arc<Mutex<Kernel>>;
 struct Table(Shared);
@@ -636,6 +643,7 @@ impl Factory for Fixture {
     ) -> Self::Attempt {
         assert_eq!(uid, self.uid);
         assert!(generation > 0);
+        let key = (profile.id.clone(), generation);
         let mut kernel = self.kernel.lock().unwrap();
         let index = 3 + kernel.attempts.len() as u16;
         let cleanup_allowed = kernel.test_shutdown;
@@ -643,7 +651,7 @@ impl Factory for Fixture {
             kernel
                 .attempts
                 .insert(
-                    (profile.id.clone(), generation),
+                    key.clone(),
                     Control {
                         index,
                         cleanup_allowed,
@@ -652,7 +660,25 @@ impl Factory for Fixture {
                 )
                 .is_none()
         );
+        let hold = kernel
+            .hold_creates
+            .get_mut(&key)
+            .and_then(|held| held.take());
+        if hold.is_some() {
+            kernel.attempts.get_mut(&key).unwrap().create_held = true;
+        }
         drop(kernel);
+        if let Some(hold) = hold {
+            // Bounded gate (VPT-70): the test drops its sender after the
+            // assertions, and dropping it also disconnects on unwind, so
+            // this never waits forever; a timeout is a loud failure.
+            match hold.recv_timeout(Duration::from_secs(60)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("create gate timed out for {key:?}")
+                }
+            }
+        }
         FixtureAttempt {
             kernel: self.kernel.clone(),
             routes: self.routes.clone(),
@@ -1110,6 +1136,19 @@ impl Harness {
                 .is_some_and(|c| c.started)
         });
     }
+    /// Wait until the factory is holding that attempt's creation at its
+    /// gate (VPT-70): the attempt exists but its worker has not started, so
+    /// its connection budget has not begun and the queue cannot move.
+    fn create_held(&mut self, id: &str, generation: u64) {
+        self.wait(|h| {
+            h.kernel
+                .lock()
+                .unwrap()
+                .attempts
+                .get(&(id.into(), generation))
+                .is_some_and(|c| c.create_held)
+        });
+    }
     /// Whether the engine created that attempt, which is what consumes the
     /// credentials and the token of that click.
     fn created(&self, id: &str, generation: u64) -> bool {
@@ -1514,9 +1553,20 @@ fn a_second_profile_waits_while_a_sibling_holds_the_pending_marker() {
         64,
         Duration::from_secs(5),
     );
-    h.kernel.lock().unwrap().test_shutdown = true;
+    // Declared after the harness so unwinding drops the sender (and thus
+    // opens the gate) before Harness::drop joins the worker (VPT-70).
+    let (release_one, hold_one) = mpsc::channel();
+    {
+        let mut kernel = h.kernel.lock().unwrap();
+        kernel.test_shutdown = true;
+        kernel
+            .hold_creates
+            .insert(("one".into(), 1), Some(hold_one));
+    }
     h.connect("one", 1);
-    h.started("one", 1);
+    // Held in factory creation, before its 5 s budget starts: observing the
+    // queue below cannot race that budget (VPT-70).
+    h.create_held("one", 1);
     h.connect("two", 1);
     // Both clicks were answered in dispatch; the second one now sits in its own
     // slot's queue.
@@ -1544,6 +1594,7 @@ fn a_second_profile_waits_while_a_sibling_holds_the_pending_marker() {
         c.ready = true;
         c.responsive = true;
     });
+    drop(release_one);
     h.wait(|h| h.published("one", 1));
     h.started("two", 1);
     assert_eq!(h.attempt_count(), 2, "neither click was retried");
@@ -1569,9 +1620,26 @@ fn three_profiles_connect_in_every_order_with_overlapping_requests() {
             64,
             Duration::from_secs(5),
         );
-        h.kernel.lock().unwrap().test_shutdown = true;
+        // The first two attempts are held in factory creation, before
+        // their 5 s budgets start, so the snapshot assertions below cannot
+        // race a budget expiry (VPT-70). Senders are declared after the
+        // harness so unwinding opens both gates before its Drop joins.
+        let (release_first, hold_first) = mpsc::channel();
+        let (release_second, hold_second) = mpsc::channel();
+        let mut release_first = Some(release_first);
+        let mut release_second = Some(release_second);
+        {
+            let mut kernel = h.kernel.lock().unwrap();
+            kernel.test_shutdown = true;
+            kernel
+                .hold_creates
+                .insert((first.into(), 1), Some(hold_first));
+            kernel
+                .hold_creates
+                .insert((second.into(), 1), Some(hold_second));
+        }
         h.connect(first, 1);
-        h.started(first, 1);
+        h.create_held(first, 1);
 
         for (active, queued) in [(first, second), (second, third)] {
             h.connect(queued, 1);
@@ -1584,7 +1652,17 @@ fn three_profiles_connect_in_every_order_with_overlapping_requests() {
                 control.ready = true;
                 control.responsive = true;
             });
-            h.started(queued, 1);
+            // Open the active attempt's gate only after the assertions.
+            if active == first {
+                drop(release_first.take());
+            } else {
+                drop(release_second.take());
+            }
+            if queued == second {
+                h.create_held(queued, 1);
+            } else {
+                h.started(queued, 1);
+            }
         }
         h.control(third, 1, |control| {
             control.ready = true;
@@ -1738,12 +1816,24 @@ fn an_exhausted_budget_releases_the_queued_launch() {
         64,
         Duration::from_millis(300),
     );
-    h.kernel.lock().unwrap().test_shutdown = true;
+    // Declared after the harness so unwinding opens the gate before
+    // Harness::drop joins the worker (VPT-70).
+    let (release_one, hold_one) = mpsc::channel();
+    {
+        let mut kernel = h.kernel.lock().unwrap();
+        kernel.test_shutdown = true;
+        kernel
+            .hold_creates
+            .insert(("one".into(), 1), Some(hold_one));
+    }
     h.connect("one", 1);
-    h.started("one", 1);
+    // Held before its 300 ms budget starts: the assertion below cannot race
+    // that budget expiring and releasing the queue (VPT-70).
+    h.create_held("one", 1);
     h.connect("two", 1);
     h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
     assert!(!h.created("two", 1));
+    drop(release_one);
     // The first attempt never becomes ready. Its own connection budget is the
     // only timer in play, and expiring it releases the queue on its own.
     h.wait(|h| h.state("one", 1, ConnectionState::GatewayTimeout));
@@ -1806,9 +1896,19 @@ fn a_replaced_attempt_holds_the_queue_of_its_sibling() {
     h.wait(|h| h.state("one", 1, ConnectionState::Connected));
     // The same profile is clicked again while connected: the live worker is
     // replaced, and the new attempt reopens the preflight window.
+    // Held in factory creation, before the replacement's 5 s budget
+    // starts, so the assertion below cannot race that budget (VPT-70).
+    // Declared after the harness so unwinding opens the gate first.
+    let (release_replacement, hold_replacement) = mpsc::channel();
+    h.kernel
+        .lock()
+        .unwrap()
+        .hold_creates
+        .insert(("one".into(), 2), Some(hold_replacement));
     h.connect("one", 2);
     h.wait(|h| h.state("one", 2, ConnectionState::Reconnecting));
     h.wait(|h| h.created("one", 2));
+    h.create_held("one", 2);
     h.connect("two", 1);
     h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
     assert!(
@@ -1816,6 +1916,7 @@ fn a_replaced_attempt_holds_the_queue_of_its_sibling() {
         "the replacement preflight holds the queue"
     );
     h.control("one", 2, |c| c.ready = true);
+    drop(release_replacement);
     h.wait(|h| h.published("one", 2));
     h.started("two", 1);
     assert_eq!(h.attempt_count(), 3);
