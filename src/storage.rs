@@ -71,50 +71,79 @@ impl ProfileStore {
         home: Option<std::ffi::OsString>,
         uid: u32,
     ) -> Result<Self, StoreError> {
-        if uid == 0 {
-            return Err(StoreError::InvalidData);
-        }
-        let xdg = xdg.filter(|s| !s.is_empty());
-        if let Some(value) = &xdg {
-            reject_dot_components(Path::new(value))?;
-        }
-        let base = match xdg.as_deref().map(Path::new).filter(|p| p.is_absolute()) {
-            Some(path) => path.to_path_buf(),
-            None => {
-                let home = home
-                    .as_deref()
-                    .map(Path::new)
-                    .filter(|p| p.is_absolute())
-                    .ok_or(StoreError::UntrustedPath)?;
-                reject_dot_components(home)?;
-                let parent = home.join(".local");
-                check_ancestors(&parent, uid)?;
-                let share = parent.join("share");
-                create_private_dir_if_missing(&share, uid, false)?;
-                share
-            }
-        };
-        match fs::symlink_metadata(&base) {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let parent = base.parent().ok_or(StoreError::UntrustedPath)?;
-                check_ancestors(parent, uid)?;
-                create_private_dir_if_missing(&base, uid, true)?;
-            }
-            Err(_) => return Err(StoreError::UntrustedPath),
-        }
-        check_ancestors(&base, uid)?;
-        let app_dir = base.join("vpnt");
-        create_private_dir_if_missing(&app_dir, uid, false)?;
-        let metadata = fs::symlink_metadata(&app_dir).map_err(|_| StoreError::UntrustedPath)?;
-        if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
-            return Err(StoreError::UntrustedPath);
-        }
+        let app_dir = resolve_app_dir(xdg, home, uid)?;
         let dir = app_dir.join("profiles");
         create_private_dir_if_missing(&dir, uid, true)?;
         Self::open(dir, uid)
     }
+}
 
+/// Resolve (creating it private when missing) the per-user `vpnt/` app
+/// directory under `$XDG_DATA_HOME` or `~/.local/share`, with the profile
+/// store's path rules: uid 0 and `.`/`..` components refused, ancestors
+/// checked for owner and writable-by-others bits, a missing base created
+/// only when its parent already validates. Never creates `profiles/`:
+/// callers hang their own names (`logs/`, `profiles/`) off the result.
+/// A relative or empty `XDG_DATA_HOME` falls back to `HOME` (per the XDG
+/// spec, as the store has always done); a relative `HOME` is refused.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_app_dir_for_env(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    uid: u32,
+) -> Result<PathBuf, StoreError> {
+    resolve_app_dir(xdg, home, uid)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_app_dir(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    uid: u32,
+) -> Result<PathBuf, StoreError> {
+    if uid == 0 {
+        return Err(StoreError::InvalidData);
+    }
+    let xdg = xdg.filter(|s| !s.is_empty());
+    if let Some(value) = &xdg {
+        reject_dot_components(Path::new(value))?;
+    }
+    let base = match xdg.as_deref().map(Path::new).filter(|p| p.is_absolute()) {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let home = home
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+                .ok_or(StoreError::UntrustedPath)?;
+            reject_dot_components(home)?;
+            let parent = home.join(".local");
+            check_ancestors(&parent, uid)?;
+            let share = parent.join("share");
+            create_private_dir_if_missing(&share, uid, false)?;
+            share
+        }
+    };
+    match fs::symlink_metadata(&base) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let parent = base.parent().ok_or(StoreError::UntrustedPath)?;
+            check_ancestors(parent, uid)?;
+            create_private_dir_if_missing(&base, uid, true)?;
+        }
+        Err(_) => return Err(StoreError::UntrustedPath),
+    }
+    check_ancestors(&base, uid)?;
+    let app_dir = base.join("vpnt");
+    create_private_dir_if_missing(&app_dir, uid, false)?;
+    let metadata = fs::symlink_metadata(&app_dir).map_err(|_| StoreError::UntrustedPath)?;
+    if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(StoreError::UntrustedPath);
+    }
+    Ok(app_dir)
+}
+
+impl ProfileStore {
     /// Path of a file directly in the validated store directory, for state
     /// such as the runtime lock. The name is fixed by the caller, never IPC.
     pub fn private_file(&self, name: &'static str) -> Result<PathBuf, StoreError> {
@@ -908,6 +937,74 @@ mod linux_tests {
             ProfileStore::for_user_environment(Some(f.path.clone().into_os_string()), None, 0),
             Err(StoreError::InvalidData)
         ));
+    }
+    #[test]
+    fn linux_app_dir_resolves_xdg_without_creating_profiles() {
+        let f = Fixture::new();
+        let base = f.path.join("xdg");
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let app_dir =
+            linux_app_dir_for_env(Some(base.clone().into_os_string()), None, f.uid).unwrap();
+        assert_eq!(app_dir, base.join("vpnt"));
+        assert_eq!(mode(&app_dir), 0o700);
+        assert!(!app_dir.join("profiles").exists());
+    }
+    #[test]
+    fn linux_app_dir_home_fallback_for_missing_empty_or_relative_xdg() {
+        for xdg in [
+            Some(OsString::from("relative")),
+            Some(OsString::new()),
+            None,
+        ] {
+            let f = Fixture::new();
+            let home = f.home();
+            let app_dir =
+                linux_app_dir_for_env(xdg, Some(home.clone().into_os_string()), f.uid).unwrap();
+            assert_eq!(app_dir, home.join(".local/share/vpnt"));
+            assert!(!app_dir.join("profiles").exists());
+        }
+    }
+    #[test]
+    fn linux_app_dir_refuses_root_dot_components_and_relative_home() {
+        let f = Fixture::new();
+        let home = f.home();
+        assert!(matches!(
+            linux_app_dir_for_env(Some(f.path.clone().into_os_string()), None, 0),
+            Err(StoreError::InvalidData)
+        ));
+        for value in [
+            format!("{}/./bad", f.path.display()),
+            format!("{}/../bad", f.path.display()),
+        ] {
+            assert!(
+                matches!(
+                    linux_app_dir_for_env(
+                        Some(value.clone().into()),
+                        Some(home.clone().into_os_string()),
+                        f.uid
+                    ),
+                    Err(StoreError::UntrustedPath)
+                ),
+                "{value}"
+            );
+        }
+        assert!(matches!(
+            linux_app_dir_for_env(None, Some("relative".into()), f.uid),
+            Err(StoreError::UntrustedPath)
+        ));
+        assert!(!f.path.join("vpnt").exists());
+    }
+    #[test]
+    fn linux_app_dir_refuses_group_writable_app_dir_without_creating_profiles() {
+        let f = Fixture::new();
+        let app = f.path.join("vpnt");
+        fs::DirBuilder::new().mode(0o700).create(&app).unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            linux_app_dir_for_env(Some(f.path.clone().into_os_string()), None, f.uid),
+            Err(StoreError::UntrustedPath)
+        ));
+        assert!(!app.join("profiles").exists());
     }
     #[test]
     fn app_directory_shared_with_webkit_is_accepted_without_changing_contents() {
