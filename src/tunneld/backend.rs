@@ -11267,17 +11267,19 @@ printf '%s\n' "$*" >> '{log}'
             );
         }
 
-        /// Wait until the worker has written its verdict (or a bound passes).
-        /// The pipe is non-blocking, exactly like the real dialogue's wake.
-        fn wait_for_verdict(proof: &CurrentProof, timeout: Duration) -> bool {
+        /// Wait until the pipe's read end has a byte readable (or a bound
+        /// passes). The pipe is non-blocking, exactly like the real dialogue's
+        /// wake.
+        fn verdict_pipe_readable(reader: &OwnedFd, timeout: Duration) -> bool {
             use std::os::fd::AsRawFd;
             let deadline = Instant::now() + timeout;
             loop {
                 let mut pfd = libc::pollfd {
-                    fd: proof.reader.as_raw_fd(),
+                    fd: reader.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 };
+                // SAFETY: poll describes one live pipe descriptor, timeout 0.
                 if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
                     return true;
                 }
@@ -11286,6 +11288,121 @@ printf '%s\n' "$*" >> '{log}'
                 }
                 thread::sleep(Duration::from_millis(1));
             }
+        }
+
+        #[test]
+        fn write_round_verdict_publishes_the_verdict_byte_and_the_completion_instant() {
+            // VPT-54 F1: the presence half of the publication contract,
+            // without contention: a proven outcome writes exactly one byte
+            // (verdict 1) and the slot holds the completion instant — the
+            // writer's own, bounded between the writer's start and the
+            // reader's observation.
+            use std::os::fd::AsRawFd;
+            let (read, write) = completion_pipe().unwrap();
+            let slot = Arc::new(Mutex::new(None));
+            let slot_for_writer = Arc::clone(&slot);
+            let started = Instant::now();
+            let writer = thread::spawn(move || {
+                write_round_verdict(write, Ok(()), &slot_for_writer);
+            });
+            assert!(
+                verdict_pipe_readable(&read, Duration::from_secs(5)),
+                "the verdict byte never arrived"
+            );
+            let mut buffer = [0u8; 1];
+            // SAFETY: read describes one live pipe descriptor for one byte.
+            let count = unsafe {
+                libc::read(
+                    read.as_raw_fd(),
+                    buffer.as_mut_ptr().cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            assert_eq!(count, 1, "a proven verdict is exactly one byte");
+            assert_eq!(buffer[0], 1u8, "a proven outcome writes verdict 1");
+            let completed = slot.lock().unwrap().expect("the completion instant");
+            assert!(
+                completed >= started,
+                "the instant is the writer's own: it cannot predate the writer's start"
+            );
+            assert!(
+                completed <= Instant::now(),
+                "the instant is stamped no later than the reader observed it"
+            );
+            writer.join().unwrap();
+        }
+
+        #[test]
+        fn write_round_verdict_holds_back_the_verdict_byte_while_the_instant_lock_is_held() {
+            // VPT-54 F1.2: the ordering half of the publication contract —
+            // the instant must be published before the verdict byte, because
+            // the reader wakes on the byte and reads the slot right after.
+            // The test holds the slot's lock before the writer starts: a
+            // correct writer blocks at the stamping and cannot reach the
+            // pipe write, so no byte may be readable while the lock is
+            // held. A writer that wrote the byte first would expose it
+            // immediately; the bounded observation window catches it
+            // deterministically. Every bound is short and finite; no fixed
+            // long sleep.
+            use std::os::fd::AsRawFd;
+            let (read, write) = completion_pipe().unwrap();
+            let slot = Arc::new(Mutex::new(None));
+            // Hold the lock before the writer exists: the correct writer can
+            // only stamp after the release below.
+            let held = slot.lock().unwrap();
+            let slot_for_writer = Arc::clone(&slot);
+            let writer = thread::spawn(move || {
+                write_round_verdict(write, Ok(()), &slot_for_writer);
+            });
+            // Bounded observation: while the lock is held, no byte may be
+            // readable.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd: read.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll describes one live pipe descriptor, timeout 0.
+                let ready =
+                    unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & libc::POLLIN) != 0;
+                assert!(
+                    !ready,
+                    "the verdict byte became readable while the slot's lock was held: the instant was not published first"
+                );
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            // The release lets the correct writer stamp and write; both must
+            // arrive, byte and instant together.
+            drop(held);
+            assert!(
+                verdict_pipe_readable(&read, Duration::from_secs(5)),
+                "the verdict byte never arrived after the lock was released"
+            );
+            let mut buffer = [0u8; 1];
+            // SAFETY: read describes one live pipe descriptor for one byte.
+            let count = unsafe {
+                libc::read(
+                    read.as_raw_fd(),
+                    buffer.as_mut_ptr().cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            assert_eq!(count, 1, "the verdict must be exactly one byte");
+            assert_eq!(buffer[0], 1u8, "a proven outcome writes verdict 1");
+            assert!(
+                slot.lock().unwrap().is_some(),
+                "the completion instant must be published with the verdict"
+            );
+            writer.join().unwrap();
+        }
+
+        /// Wait until the worker has written its verdict (or a bound passes).
+        fn wait_for_verdict(proof: &CurrentProof, timeout: Duration) -> bool {
+            verdict_pipe_readable(&proof.reader, timeout)
         }
 
         #[test]
@@ -11837,14 +11954,6 @@ printf '%s\n' "$*" >> '{log}'
             assert!(
                 wait_for_verdict(proof, Duration::from_secs(5)),
                 "worker never wrote the verdict"
-            );
-            // The completion instant is published before the verdict byte:
-            // the byte is visible, so this round's instant must already be
-            // in the slot — the decision never reads a missing instant and
-            // never inherits the previous round's.
-            assert!(
-                proof.completed_at.lock().unwrap().is_some(),
-                "the completion instant must be stamped before the verdict byte"
             );
             assert!(!session.process_completion_wake(started + window / 2));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
