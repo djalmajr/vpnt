@@ -940,175 +940,60 @@ fn none_target_keeps_openvpn_output_discarded() {
     );
 }
 
-/// True when the text after `openvpn: ` starts with an openvpn timestamp:
-/// `YYYY-MM-DD HH:MM:SS` (non-TTY output) or the weekday form
-/// `Mon Dec 15 21:40:05 2026` other versions emit. A line that merely starts
-/// with digits (a profile name such as `2026-profile`) is not a timestamp.
-#[cfg(target_os = "linux")]
-fn openvpn_line_has_timestamp(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("openvpn: ") else {
-        return false;
-    };
-    let bytes = rest.as_bytes();
-    let digit = |index: usize| bytes.get(index).is_some_and(u8::is_ascii_digit);
-    let iso = (0..4).all(digit)
-        && bytes.get(4) == Some(&b'-')
-        && (5..7).all(digit)
-        && bytes.get(7) == Some(&b'-')
-        && (8..10).all(digit)
-        && bytes.get(10) == Some(&b' ')
-        && (11..13).all(digit)
-        && bytes.get(13) == Some(&b':')
-        && (14..16).all(digit)
-        && bytes.get(16) == Some(&b':')
-        && (17..19).all(digit)
-        && bytes.get(19).is_none_or(|byte| *byte == b' ');
-    if iso {
-        return true;
-    }
-    let mut words = rest.split_whitespace();
-    let weekday = matches!(
-        words.next(),
-        Some("Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
-    );
-    let month = matches!(
-        words.next(),
-        Some(
-            "Jan"
-                | "Feb"
-                | "Mar"
-                | "Apr"
-                | "May"
-                | "Jun"
-                | "Jul"
-                | "Aug"
-                | "Sep"
-                | "Oct"
-                | "Nov"
-                | "Dec"
-        )
-    );
-    let day = words.next().is_some_and(|day| {
-        (day.len() == 1 || day.len() == 2) && day.bytes().all(|byte| byte.is_ascii_digit())
-    });
-    let time = words.next().is_some_and(|time| {
-        let parts: Vec<&str> = time.split(':').collect();
-        parts.len() == 3
-            && parts
-                .iter()
-                .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
-    });
-    weekday && month && day && time
-}
-
+/// The file target with a real openvpn: the production Linux destination.
+/// The session connects and stops cleanly and the redacted openvpn lines
+/// land in `<state>/logs/openvpn.log`, flushed by the time `wait` returns.
+/// Runs only under VPNT_TEST_OPENVPN.
+/// Mutation captured (M3): the openvpn output going anywhere else (the
+/// process stderr, or discarded with `log: None`) leaves the file absent
+/// or empty and fails here.
 #[cfg(target_os = "linux")]
 #[test]
-fn openvpn_timestamp_pattern_is_precise() {
-    assert!(openvpn_line_has_timestamp(
-        "openvpn: 2026-12-15 21:40:05 Note: x"
-    ));
-    assert!(openvpn_line_has_timestamp(
-        "openvpn: Mon Dec 15 21:40:05 2026 Note: x"
-    ));
-    assert!(openvpn_line_has_timestamp(
-        "openvpn: Tue Jan  5 01:02:03 2027 x"
-    ));
-    assert!(!openvpn_line_has_timestamp(
-        "openvpn: 2026-profile connected"
-    ));
-    assert!(!openvpn_line_has_timestamp("openvpn: 2026-12-15 connected"));
-    assert!(!openvpn_line_has_timestamp(
-        "openvpn: Note: peer 2026-12-15 21:40:05"
-    ));
-    assert!(!openvpn_line_has_timestamp(
-        "openvpn: Initialization Sequence Completed"
-    ));
-}
-
-/// The Linux stderr target with a real openvpn: the re-executed child owns
-/// the session, so the redacted `openvpn: ` lines land on the child's
-/// stderr, which the parent captures. Runs only under VPNT_TEST_OPENVPN.
-#[cfg(target_os = "linux")]
-#[test]
-fn stderr_target_reaches_process_stderr_with_a_real_openvpn() {
-    const CHILD: &str = "VPNT_STDERR_CHILD";
-    const PORTS: &str = "VPNT_STDERR_PORTS";
-    if let Some(directory) = std::env::var_os(CHILD) {
-        let fixture = Fixture {
-            directory: directory.into(),
-            openvpn: std::env::var_os("VPNT_TEST_OPENVPN").unwrap().into(),
-        };
-        let ports_text = std::env::var(PORTS).unwrap();
-        let (udp, tcp) = ports_text
-            .split_once(',')
-            .map(|(udp, tcp)| (udp.parse().unwrap(), tcp.parse().unwrap()))
-            .unwrap();
-        let _server = fixture.server((udp, tcp));
-        let launch = Launch {
-            openvpn: fixture.openvpn.clone(),
-            config: config_source(&fixture.client_config((udp, tcp), "")),
-            dev: None,
-            signatures: Signatures::Any,
-            extra: fixture.client_extra((udp, tcp), ""),
-            env: Vec::new(),
-            log: Some(LogTarget::Stderr),
-        };
-        let session =
-            Session::start_with(launch, fixture.signer(), &session_base(), restart_policy())
-                .unwrap();
-        wait_for_connected(&session, Duration::from_secs(30));
-        session.stop().unwrap();
-        assert!(
-            session.wait().unwrap().status.success(),
-            "openvpn did not stop cleanly"
-        );
-        println!("VPNT_STDERR_DONE");
-        return;
-    }
+fn file_target_receives_real_openvpn_lines_in_the_log_file() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let Some(fixture) = Fixture::new("stderr-target") else {
+    let Some(fixture) = Fixture::new("file-target") else {
         return;
     };
+    let state = fixture.path("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let ports = free_udp_ports();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "stderr_target_reaches_process_stderr_with_a_real_openvpn",
-            "--nocapture",
-        ])
-        .env(CHILD, &fixture.directory)
-        .env(PORTS, format!("{},{}", ports.0, ports.1))
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "child failed: {stdout} {stderr}");
+    let _server = fixture.server(ports);
+    let launch = Launch {
+        openvpn: fixture.openvpn.clone(),
+        config: config_source(&fixture.client_config(ports, "")),
+        dev: None,
+        signatures: Signatures::Any,
+        extra: fixture.client_extra(ports, ""),
+        env: Vec::new(),
+        log: Some(LogTarget::File {
+            state: state.clone(),
+            owner: unsafe { libc::geteuid() },
+        }),
+    };
+    let session =
+        Session::start_with(launch, fixture.signer(), &session_base(), restart_policy()).unwrap();
+    wait_for_connected(&session, Duration::from_secs(30));
+    session.stop().unwrap();
+    let outcome = session.wait().unwrap();
     assert!(
-        stdout.contains("VPNT_STDERR_DONE"),
-        "child did not run: {stdout}"
+        outcome.status.success(),
+        "openvpn did not stop cleanly: {:?}",
+        outcome.status
     );
-    let prefixed: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.starts_with("openvpn: "))
-        .collect();
+    let log_path = state.join("logs").join("openvpn.log");
+    let text = fs::read_to_string(&log_path)
+        .unwrap_or_else(|error| panic!("no log file at {log_path:?}: {error}"));
     assert!(
-        !prefixed.is_empty(),
-        "no `openvpn: ` line on the captured stderr: {stderr}"
-    );
-    // `--suppress-timestamps` for the stderr target: the journal stamps
-    // these lines itself, so no `openvpn: ` line may carry openvpn's own
-    // timestamp. Mutation captured: dropping the flag puts the timestamp
-    // back at the start of these lines and fails here.
-    let stamped: Vec<&&str> = prefixed
-        .iter()
-        .filter(|line| openvpn_line_has_timestamp(line))
-        .collect();
-    assert!(
-        stamped.is_empty(),
-        "openvpn timestamps reached the stderr target: {stamped:?}"
+        text.contains("Initialization Sequence Completed"),
+        "openvpn lines did not reach the log file: {text}"
     );
     assert!(
-        !stderr.contains("-----BEGIN"),
-        "key material reached the captured stderr"
+        !text.lines().any(|line| line.starts_with("openvpn: ")),
+        "stderr-format lines reached the log file: {text}"
+    );
+    assert!(
+        !text.contains("-----BEGIN"),
+        "key material reached the log file: {text}"
     );
 }

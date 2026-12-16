@@ -25,6 +25,7 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     fs,
     io::Read,
     net::{Ipv4Addr, TcpStream, ToSocketAddrs},
@@ -274,15 +275,26 @@ trait Starter<N, T> {
         key: Self::Key,
     ) -> Result<T, Failure>;
 }
-/// The Linux launch: openvpn output goes to this process's stderr
-/// (`LogTarget::Stderr`), which the unit sends to the journal; no log
-/// file, directory or `--log`/`--verb` option is involved.
+/// The Linux launch: openvpn output goes to the per-user diagnostic log
+/// (`LogTarget::File` under `<app_dir>/logs/openvpn.log`), in the same
+/// directory as `helper.log` and `app.log`, resolved with the profile
+/// store's path rules and owned by the euid; no `--log`/`--verb` option
+/// is involved, the session pipes stdout/stderr through the redacted
+/// writer. When the directory cannot be resolved the launch proceeds
+/// with `log: None` (output discarded): the connection is neither
+/// failed nor announced for the missing log.
 fn launch_for(
     program: PathBuf,
     config: ConfigSource,
     settings: &OvpnSettings,
     name: String,
+    xdg_data_home: Option<OsString>,
+    home: Option<OsString>,
+    euid: u32,
 ) -> Launch<ConfigSource> {
+    let log = crate::storage::linux_app_dir_for_env(xdg_data_home, home, euid)
+        .ok()
+        .map(|state| LogTarget::File { state, owner: euid });
     Launch {
         openvpn: program,
         config,
@@ -293,7 +305,7 @@ fn launch_for(
         dev: Some(name),
         extra: vec![],
         env: vec![],
-        log: Some(LogTarget::Stderr),
+        log,
     }
 }
 
@@ -346,7 +358,15 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
         // Linux keeps its existing /tmp directories and the controller-owned
         // acknowledgement of each restart.
         let session = Session::start_with(
-            launch_for(program.into(), config, settings, name),
+            launch_for(
+                program.into(),
+                config,
+                settings,
+                name,
+                std::env::var_os("XDG_DATA_HOME"),
+                std::env::var_os("HOME"),
+                unsafe { libc::geteuid() },
+            ),
             key,
             Path::new("/tmp"),
             RestartPolicy::Caller,

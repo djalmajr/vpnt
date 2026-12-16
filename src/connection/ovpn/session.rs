@@ -131,13 +131,6 @@ fn add_extra_options(command: &mut Command, extra: &[OsString], version: Version
     }
 }
 
-/// `--suppress-timestamps`, only for the stderr (journal) destination:
-/// openvpn's own timestamp would duplicate the journal's. The file log on
-/// macOS and the discarded-output case keep openvpn's timestamps.
-fn suppress_timestamps_arg(log: &Option<LogTarget>) -> Option<&'static str> {
-    matches!(log, Some(LogTarget::Stderr)).then_some("--suppress-timestamps")
-}
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `wait` lets the management thread read openvpn's last lines.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -218,10 +211,6 @@ pub enum LogTarget {
     /// attempt), written only when the directory and file match `owner`
     /// exactly.
     File { state: PathBuf, owner: u32 },
-    /// This process's stderr (fd 2), one prefixed, redacted line per
-    /// `write`; the journal stamps and stores it. Used on Linux, where
-    /// the unit already sends the process stderr to the journal.
-    Stderr,
 }
 
 pub struct Launch<C = PathBuf> {
@@ -625,9 +614,6 @@ impl Session {
                 Stdio::null()
             });
         add_extra_options(&mut command, &launch.extra, version);
-        if let Some(flag) = suppress_timestamps_arg(&log_target) {
-            command.arg(flag);
-        }
         command.args(["--remote-cert-tls", "server"]);
         match launch.signatures {
             Signatures::Any => {
@@ -687,16 +673,14 @@ impl Session {
         // supervises it; this session only spawns and keeps it (VPT-19).
         // Logging never fails setup: a refused log keeps the pipes drained
         // and discarded, and the session proceeds exactly as without a log.
-        let mut log_pipe = log_target.as_ref().map(|target| match target {
-            LogTarget::File { state, owner } => {
-                let _ = crate::connection::ssl_output::prepare_openvpn_log(state, *owner);
-                crate::connection::ssl_output::DiagnosticPipe::open(
-                    state,
-                    *owner,
-                    crate::connection::ssl_output::OPENVPN_LOG_NAMES,
-                )
-            }
-            LogTarget::Stderr => crate::connection::ssl_output::DiagnosticPipe::open_stderr(),
+        let mut log_pipe = log_target.as_ref().map(|target| {
+            let LogTarget::File { state, owner } = target;
+            let _ = crate::connection::ssl_output::prepare_openvpn_log(state, *owner);
+            crate::connection::ssl_output::DiagnosticPipe::open(
+                state,
+                *owner,
+                crate::connection::ssl_output::OPENVPN_LOG_NAMES,
+            )
         });
         let mut openvpn = Openvpn::new(command.spawn()?);
         if let Some(pipe) = &mut log_pipe {
