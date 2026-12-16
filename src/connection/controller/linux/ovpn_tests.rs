@@ -3265,3 +3265,27 @@ fn linux_launch_without_a_resolvable_app_dir_proceeds_without_log() {
     assert_eq!(launch.dev.as_deref(), Some("tun0"));
     assert!(launch.extra.is_empty() && launch.env.is_empty());
 }
+
+#[test]
+fn linux_session_log_environment_maps_the_reader_values_and_euid() {
+    // VPT-110: the production point `RealStart::session` uses to fill the
+    // log path must read `XDG_DATA_HOME` into the xdg slot, `HOME` into
+    // the home slot and hand the euid through; `launch_for` sets
+    // `LogTarget::File { owner: euid }`, so the euid is the log owner.
+    // Swapping the two variables, passing `None` for `XDG_DATA_HOME`, or
+    // replacing the euid (mutations E4 a/b/c) fails an assertion here.
+    // The reader is fake: the process environment is never read or set
+    // (tests run in parallel; `std::env::set_var` is forbidden).
+    let euid = 4242;
+    let (xdg, home, got_euid) = log_environment(
+        |name| match name {
+            "XDG_DATA_HOME" => Some(OsString::from("xdg-marker")),
+            "HOME" => Some(OsString::from("home-marker")),
+            _ => None,
+        },
+        euid,
+    );
+    assert_eq!(xdg, Some(OsString::from("xdg-marker")));
+    assert_eq!(home, Some(OsString::from("home-marker")));
+    assert_eq!(got_euid, euid);
+}
