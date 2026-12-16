@@ -379,6 +379,9 @@ mod tests {
             serde_json::json!({"type": "hide"}),
             serde_json::json!({"type": "set_demo_state", "id": "fixture-a", "state": "off"}),
             serde_json::json!({"type": "resize", "height": 480}),
+            // The closed-dialog report is a WebView-to-host signal (VPT-88):
+            // the ctl must not fake it, so it stays off the allowlist.
+            serde_json::json!({"type": "quit_dialog_closed"}),
         ] {
             let (pending, replies) = request("ctl-test-7", command.clone());
             let sends = Arc::new(AtomicUsize::new(0));

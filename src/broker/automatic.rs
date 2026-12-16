@@ -76,6 +76,9 @@ impl<S: SecretStore> Broker<S> {
             | Command::InstallHelper {}
             | Command::RemoveHelper {} => None,
             Command::SetPreferences { preferences } if !preferences.reconnect => None,
+            // The closed-dialog report never interrupts automatic work:
+            // unlike Quit it addresses no profile and abandons nothing.
+            Command::QuitDialogClosed {} => return,
             _ => return,
         };
         for (id, connection) in &mut self.connections {
