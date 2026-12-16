@@ -68,6 +68,16 @@ fn stale_stop(rendered: State, prior_stop: bool) {
     stale_until(&mut broker, &peer, "helper setup", |b| {
         b.snapshot().helper == "installed"
     });
+    // Drain the startup probes before submitting. A probe snapshot reply
+    // still in flight when the stale frame lands is applied after it: the
+    // v1 fallback probe is sent from the echoed v2 reply with the
+    // generations observed at that moment, so a reply processed after the
+    // Connect can carry the Connecting status for the current generation
+    // and overwrite the stale Off. Drained probes cannot.
+    stale_until(&mut broker, &peer, "startup probes drained", |b| {
+        b.poll();
+        b.cleanup_probe.is_none() && b.failure_probe.is_none()
+    });
     stale_dispatch(&mut broker, Command::Toggle { id: "one".into() });
     stale_until(&mut broker, &peer, "connecting setup", |broker| {
         broker.poll();

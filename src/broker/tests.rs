@@ -82,6 +82,38 @@ fn wait<S: SecretStore>(b: &mut Broker<S>, mut predicate: impl FnMut(&Snapshot) 
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+// The broker renders Connecting optimistically at submit, before the peer
+// reads the Connect request. The peer checks the stale marker at its loop
+// top, before reading queued requests, so a stale frame written on the
+// optimistic render can overtake the Connect on the wire and then be
+// overwritten by the peer's later Connecting frame. The Accepted receipt
+// for this request is the event that proves the peer read the Connect: it
+// sends Accepted, then the Connecting changed, before its next stale
+// check, so a stale frame sent afterwards cannot be overtaken by them.
+// Same bounded guard shape as `wait`.
+#[track_caller]
+fn wait_connect_accepted<S: SecretStore>(b: &mut Broker<S>, profile: &str, request: &str) {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        b.snapshot();
+        if b.connections[profile]
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.id == request && p.accepted)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "connect was never accepted at {}: helper={}, states={:?}, generations={:?}",
+            std::panic::Location::caller(),
+            b.helper,
+            states(b),
+            generations(b),
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 // `Broker::new` arms its own 5 s startup deadline, so the fixture peer must
 // already be inside its read loop before the broker exists. Same guard shape:
 // a 3 s pause in the peer start is fine, a stalled peer still fails here.
@@ -450,7 +482,13 @@ fn negotiated_v2_note_reaches_the_broker_with_approval_not_received() {
     let mut broker = broker_with(&mut peer, Secrets::new());
     wait(&mut broker, |s| s.helper == "installed");
     let until = Instant::now() + Duration::from_secs(15);
-    while !broker.failure_capable {
+    // Drain both startup probes before submitting: a late probe snapshot
+    // reply applied after the stale frame would overwrite it (see
+    // `wait_connect_accepted`).
+    while !(broker.failure_capable
+        && broker.cleanup_probe.is_none()
+        && broker.failure_probe.is_none())
+    {
         broker.poll();
         assert!(Instant::now() < until, "v2 probe was never acked");
         std::thread::sleep(Duration::from_millis(5));
@@ -461,9 +499,13 @@ fn negotiated_v2_note_reaches_the_broker_with_approval_not_received() {
         "broker must send the v2 probe: {snapshots}"
     );
     dispatch(&mut broker, Command::Toggle { id: "one".into() });
-    wait(&mut broker, |s| {
-        s.vpns.iter().any(|v| v.state == State::Connecting)
-    });
+    let request = broker.connections["one"]
+        .pending
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    wait_connect_accepted(&mut broker, "one", &request);
     let generation = broker.connections["one"].generation;
     write_stale(
         &peer,
@@ -491,7 +533,13 @@ fn helper_without_v2_ack_falls_back_to_the_v1_backend_failure_note() {
     let mut broker = broker_with(&mut peer, Secrets::new());
     wait(&mut broker, |s| s.helper == "installed");
     let until = Instant::now() + Duration::from_secs(15);
-    while !broker.failure_capable {
+    // Drain both startup probes before submitting, as in the v2 test: the
+    // v1 fallback snapshot is sent from the echoed v2 reply, so its reply
+    // is the last startup frame that could overwrite a stale note.
+    while !(broker.failure_capable
+        && broker.cleanup_probe.is_none()
+        && broker.failure_probe.is_none())
+    {
         broker.poll();
         assert!(Instant::now() < until, "v1 fallback probe was never acked");
         std::thread::sleep(Duration::from_millis(5));
@@ -507,9 +555,13 @@ fn helper_without_v2_ack_falls_back_to_the_v1_backend_failure_note() {
         "v2 first, v1 fallback: {snapshots}"
     );
     dispatch(&mut broker, Command::Toggle { id: "one".into() });
-    wait(&mut broker, |s| {
-        s.vpns.iter().any(|v| v.state == State::Connecting)
-    });
+    let request = broker.connections["one"]
+        .pending
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    wait_connect_accepted(&mut broker, "one", &request);
     let generation = broker.connections["one"].generation;
     write_stale(
         &peer,
