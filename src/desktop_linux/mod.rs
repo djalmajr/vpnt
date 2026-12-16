@@ -85,6 +85,9 @@ enum UserEvent {
     Ipc(Zeroizing<String>, Instant),
     /// One `vpnt ctl` request, handed over by the control listener.
     Ctl(crate::ctl::Pending),
+    /// The WebView is navigating (initial load, reload, or a new URL): the
+    /// page state — including any quit confirmation (VPT-88) — is gone.
+    Navigated,
     Reply(Reply),
     Theme(omarchy::Theme),
     Show {
@@ -171,6 +174,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         .with_skip_taskbar(true)
         .with_rgba_visual(true)
         .build(&event_loop)?;
+    // Cloned before the IPC handler below moves `proxy`: a navigation
+    // (initial load, reload) reports itself here so the host can drop the
+    // quit-confirmation mark the discarded page carried (VPT-88).
+    let navigation_proxy = proxy.clone();
     let mut webview_builder = WebViewBuilder::new();
     let omarchy_script = if detected {
         Some(initial_theme.as_ref().map_or_else(
@@ -208,7 +215,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = proxy.send_event(UserEvent::Ipc(body, Instant::now()));
             }
         })
-        .with_navigation_handler(|url| trusted_origin(&url))
+        .with_navigation_handler(move |url| {
+            navigation_decision(&url, || {
+                let _ = navigation_proxy.send_event(UserEvent::Navigated);
+            })
+        })
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .build_gtk(window.default_vbox().expect("default GTK box"))?;
     let reply_proxy = event_loop.create_proxy();
@@ -339,7 +350,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     &mut |script: &str| {
                         if script == tray_menu::QUIT_SCRIPT {
-                            menu_quit.note_menu_quit();
+                            menu_quit.note_menu_quit(Instant::now());
                         }
                         let _ = webview.evaluate_script(script);
                     },
@@ -351,7 +362,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     // an automatic confirmation: normalize it before anything
                     // else sees the request.
                     request.command = crate::bridge::normalize_legacy_quit(request.command);
-                    menu_quit.note_request(&request);
+                    menu_quit.note_request(&request, received);
                     // The first valid snapshot request proves the renderer
                     // mounted its quit listener: the menu's Quit arms.
                     if matches!(request.command, Command::GetSnapshot { .. })
@@ -397,6 +408,13 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             fix_height(&window, placement::unplaced_height(height));
                         }
+                    }
+                    // The UI reports the quit confirmation closed without
+                    // exiting (cancel, X/Esc, the error notice): unmark and
+                    // republish before the command goes to the actor, which
+                    // answers it ok without touching the broker (VPT-88).
+                    if let Some(tray) = &mut tray {
+                        tray.note_ipc_request(&request.command);
                     }
                     if let Some(tray) = &mut tray {
                         tray.note_request(&request);
@@ -495,6 +513,15 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     placement::advance(&generation);
                     ctl::stop(&mut ctl_listener);
                     *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::Navigated) => {
+                // A fresh page has no quit dialog: unmark (and republish,
+                // when it was marked) so a reload cannot strand the menu
+                // disabled (VPT-88). Only an allowed navigation gets here
+                // (`navigation_decision`).
+                if let Some(tray) = &mut tray {
+                    tray.note_navigation();
                 }
             }
             Event::UserEvent(UserEvent::Theme(theme)) => {
@@ -1123,6 +1150,62 @@ fn note_reply_for_menu(routes: &mut TrayRoutes, reply: &mut Reply) -> (Route, Op
     (route, snapshot)
 }
 
+/// The reply arm's whole tray composition (VPT-88), extracted like
+/// `note_reply_for_menu` so it is testable without a tray item: route the
+/// reply, let the quit mark follow it (`Confirm` without error marks,
+/// `Exit` clears), and sync the menu from the stamped snapshot when the
+/// reply carries one — exactly once — or when only the mark changed. The
+/// caller republishes exactly when the returned flag says so, before it
+/// publishes the reading route; dropping the mark or the sync decision
+/// fails the host tests.
+fn dispatch_reply_to_tray(
+    routes: &mut TrayRoutes,
+    menu: &mut tray_menu::TrayMenuState,
+    reply: &mut Reply,
+) -> (Route, bool) {
+    let (route, snapshot) = note_reply_for_menu(routes, reply);
+    // The quit mark follows the reply this same event delivers to the
+    // WebView (VPT-88): Confirm disables the gated items, Exit clears.
+    let dialog_changed = menu.note_quit_reply(reply);
+    let sync_menu = if let Some(snapshot) = snapshot {
+        menu.note_snapshot(snapshot);
+        true
+    } else {
+        dialog_changed
+    };
+    (route, sync_menu)
+}
+
+/// The IPC arm's quit-dialog note (VPT-88): a `QuitDialogClosed` report
+/// unmarks the confirmation; any other command leaves the mark alone.
+/// Returns whether the caller must republish the menu — exactly when a
+/// mark was actually cleared, so a stray or duplicate report (or any
+/// other command) republishes nothing.
+fn note_ipc_quit_dialog_closed(menu: &mut tray_menu::TrayMenuState, command: &Command) -> bool {
+    matches!(command, Command::QuitDialogClosed {}) && menu.close_quit_dialog()
+}
+
+/// The navigation arm's note (VPT-88): only an allowed navigation reaches
+/// it (see `navigation_decision`), and a fresh page carries no dialog, so
+/// it unmarks. Returns whether the caller must republish — exactly when a
+/// mark was cleared; the initial load of an unmarked menu changes nothing.
+fn note_navigation_for_menu(menu: &mut tray_menu::TrayMenuState) -> bool {
+    menu.close_quit_dialog()
+}
+
+/// The WebView navigation gate (VPT-88): the trusted-origin criterion
+/// decides both the verdict returned to the WebView and whether the host
+/// hears about the navigation at all. A refused attempt leaves the
+/// current page — and its dialog — intact, so it must not unmark; only an
+/// allowed navigation discards the page and reports it.
+fn navigation_decision(url: &str, navigated: impl FnOnce()) -> bool {
+    let allowed = trusted_origin(url);
+    if allowed {
+        navigated();
+    }
+    allowed
+}
+
 impl Tray {
     fn new(omarchy: bool, home: PathBuf) -> Result<Self, String> {
         let art = Self::art_for(omarchy, &home, icon::TrayState::Open);
@@ -1154,9 +1237,8 @@ impl Tray {
     }
 
     fn note_reply(&mut self, reply: &mut Reply) {
-        let (route, snapshot) = note_reply_for_menu(&mut self.routes, reply);
-        if let Some(snapshot) = snapshot {
-            self.menu.note_snapshot(snapshot);
+        let (route, sync_menu) = dispatch_reply_to_tray(&mut self.routes, &mut self.menu, reply);
+        if sync_menu {
             self.sync_menu();
         }
         if let Route::Publish(state) = route {
@@ -1166,6 +1248,23 @@ impl Tray {
 
     fn menu_model(&self) -> tray_menu::MenuModel {
         self.menu.model()
+    }
+
+    /// The IPC quit-dialog report (VPT-88): unmarks and republishes when
+    /// it cleared a mark; every other command leaves the menu alone.
+    fn note_ipc_request(&mut self, command: &Command) {
+        if note_ipc_quit_dialog_closed(&mut self.menu, command) {
+            self.sync_menu();
+        }
+    }
+
+    /// A permitted navigation discarded the page (VPT-88): unmarks and
+    /// republishes when a mark was set, so a reload cannot strand the
+    /// menu disabled.
+    fn note_navigation(&mut self) {
+        if note_navigation_for_menu(&mut self.menu) {
+            self.sync_menu();
+        }
     }
 
     /// Rebuilds the context menu from the current model and hands it to the

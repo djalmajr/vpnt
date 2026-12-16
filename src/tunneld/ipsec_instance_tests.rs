@@ -907,7 +907,7 @@ fn initiate_child_sa_four_forms_report_the_fixed_category() {
         ("limited", "CHILD_SA establishment limited"),
         ("failed", "establishing CHILD_SA failed"),
     ] {
-        let (mut fixture, log) = child_sa_instance(form);
+        let (fixture, log) = child_sa_instance(form);
         let lines: Vec<_> = log.lines().collect();
         assert_eq!(
             lines[0], "tunnel instance: IPsec VICI initiate did not succeed",
@@ -941,7 +941,7 @@ fn initiate_child_sa_four_forms_report_the_fixed_category() {
 
 #[test]
 fn initiate_child_sa_without_errmsg_is_generic() {
-    let (mut fixture, log) = child_sa_instance("no-errmsg");
+    let (fixture, log) = child_sa_instance("no-errmsg");
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
         ["tunnel instance: IPsec VICI initiate did not succeed"]
@@ -972,7 +972,7 @@ fn initiate_child_sa_rejects_foreign_name_and_unrecognized_shapes() {
         "timeout-no-suffix",
         "timeout-overflow",
     ] {
-        let (mut fixture, log) = child_sa_instance(form);
+        let (fixture, log) = child_sa_instance(form);
         assert_eq!(
             log.lines().collect::<Vec<_>>(),
             ["tunnel instance: IPsec VICI initiate did not succeed"],
@@ -994,7 +994,7 @@ fn initiate_child_sa_rejects_foreign_name_and_unrecognized_shapes() {
 
 #[test]
 fn initiate_child_sa_falls_back_to_the_previous_projection() {
-    let (mut fixture, log) = child_sa_instance("ike-sa-recognized");
+    let (fixture, log) = child_sa_instance("ike-sa-recognized");
     let lines: Vec<_> = log.lines().collect();
     assert_eq!(
         lines,

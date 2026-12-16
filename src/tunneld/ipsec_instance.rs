@@ -1062,9 +1062,7 @@ fn child_sa_ack_message(text: &str, child_name: &str) -> Option<&'static str> {
     }
     let timeout_prefix = format!("CHILD_SA '{child_name}' not established after ");
     if let Some(rest) = text.strip_prefix(timeout_prefix.as_str()) {
-        let Some(digits) = rest.strip_suffix("ms") else {
-            return None;
-        };
+        let digits = rest.strip_suffix("ms")?;
         if !digits.is_empty()
             && digits.bytes().all(|byte| byte.is_ascii_digit())
             && digits.parse::<i32>().is_ok()

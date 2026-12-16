@@ -40,7 +40,8 @@ pub unsafe fn remove_inherited() -> Result<(), Error> {
     }
     let caller =
         Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) }).map_err(|_| Error::PermissionDenied)?;
-    channel::serve(caller, &mut system(), channel::Action::Remove)
+    let sudo_uid = std::env::var_os("SUDO_UID");
+    channel::serve(caller, &mut system(), channel::Action::Remove { sudo_uid })
 }
 
 /// Serve enrollment on the authenticated capability inherited by the helper.

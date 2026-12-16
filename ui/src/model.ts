@@ -138,6 +138,10 @@ export type Command =
   // app asks for the current selection; the presence carries the dialog's exact
   // ids. The legacy `quit` stays until the footer is wired.
   | { type: "request_quit"; confirmed_ids?: string[] }
+  // The quit confirmation (or its error) closed without exiting: the host
+  // answers ok before the broker; on Linux it unmarks the dialog so the
+  // tray menu returns to normal.
+  | { type: "quit_dialog_closed" }
   | { type: "toggle" | "reconnect" | "probe" | "remove_profile"; id: string }
   // Explicit direction for the manual card action. `toggle` stays typed only as
   // the legacy contract: a toggle derives the command from the latest snapshot,

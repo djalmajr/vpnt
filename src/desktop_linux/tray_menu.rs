@@ -20,6 +20,7 @@ use crate::{
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 use tray_icon::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 
 /// Shared pt-BR/en-US tray catalog (`ui/src/locales/tray.json`); the
@@ -159,11 +160,16 @@ impl MenuModel {
     /// Derives the menu from a snapshot: one row per VPN in snapshot order,
     /// then the fixed actions. With no VPNs the VPN section and its
     /// separator do not appear. `quit_armed` is false until the first
-    /// `GetSnapshot` (parity with the macOS context item).
+    /// `GetSnapshot` (parity with the macOS context item). While
+    /// `quit_dialog_open` the VPN rows, "Disconnect all" and "Preferences"
+    /// publish disabled (VPT-88): the panel's quit confirmation owns the
+    /// screen, and acting underneath it would change what it lists;
+    /// "Open panel" and "Quit" keep their state.
     pub(super) fn from_snapshot(
         snapshot: Option<&Snapshot>,
         texts: &TrayTexts,
         quit_armed: bool,
+        quit_dialog_open: bool,
     ) -> Self {
         let vpns = snapshot.map_or(&[][..], |snapshot| &snapshot.vpns[..]);
         let mut entries: Vec<MenuEntry> = Vec::new();
@@ -189,12 +195,13 @@ impl MenuModel {
                 // The broker refuses `Toggle` in exactly these states
                 // (`src/app.rs`); every other state, the transients and
                 // `MissingSecret` included, stays clickable.
-                enabled: !matches!(
-                    vpn.state,
-                    ConnectionState::Offline
-                        | ConnectionState::HelperMissing
-                        | ConnectionState::MissingProgram
-                ),
+                enabled: !quit_dialog_open
+                    && !matches!(
+                        vpn.state,
+                        ConnectionState::Offline
+                            | ConnectionState::HelperMissing
+                            | ConnectionState::MissingProgram
+                    ),
                 profile_id: Some(vpn.profile.id.clone()),
                 state: Some(vpn.state),
                 notice_dismissed: vpn.notice_dismissed,
@@ -206,10 +213,14 @@ impl MenuModel {
         entries.push(fixed_item(
             DISCONNECT_ALL_ID,
             &texts.disconnect_all,
-            vpns.iter().any(|vpn| vpn.state.active()),
+            !quit_dialog_open && vpns.iter().any(|vpn| vpn.state.active()),
         ));
         entries.push(fixed_item(OPEN_PANEL_ID, &texts.open_panel, true));
-        entries.push(fixed_item(PREFERENCES_ID, &texts.preferences, true));
+        entries.push(fixed_item(
+            PREFERENCES_ID,
+            &texts.preferences,
+            !quit_dialog_open,
+        ));
         entries.push(MenuEntry::Separator);
         entries.push(fixed_item(QUIT_ID, &texts.quit, quit_armed));
         Self { entries }
@@ -265,10 +276,10 @@ pub(super) enum MenuAction {
 /// `Toggle`, because the secret dialog lives there.
 pub(super) fn resolve_action(menu_id: &str, model: &MenuModel) -> MenuAction {
     match menu_id {
-        DISCONNECT_ALL_ID => MenuAction::DisconnectAll,
-        OPEN_PANEL_ID => MenuAction::OpenPanel,
-        PREFERENCES_ID => MenuAction::Preferences,
-        QUIT_ID => MenuAction::Quit,
+        DISCONNECT_ALL_ID => fixed_action(model, DISCONNECT_ALL_ID, MenuAction::DisconnectAll),
+        OPEN_PANEL_ID => fixed_action(model, OPEN_PANEL_ID, MenuAction::OpenPanel),
+        PREFERENCES_ID => fixed_action(model, PREFERENCES_ID, MenuAction::Preferences),
+        QUIT_ID => fixed_action(model, QUIT_ID, MenuAction::Quit),
         _ => match menu_id.strip_prefix(TOGGLE_PREFIX) {
             Some(profile_id) => match model.item(menu_id) {
                 Some(item) if item.enabled && item.profile_id.as_deref() == Some(profile_id) => {
@@ -282,6 +293,17 @@ pub(super) fn resolve_action(menu_id: &str, model: &MenuModel) -> MenuAction {
             },
             None => MenuAction::Ignore,
         },
+    }
+}
+
+/// A fixed item acts only when the model publishes it enabled — the same
+/// `enabled` criterion the VPN rows already enforce below. A direct D-Bus
+/// call naming a disabled fixed id resolves to `Ignore`, never to action.
+fn fixed_action(model: &MenuModel, id: &str, action: MenuAction) -> MenuAction {
+    if model.item(id).is_some_and(|item| item.enabled) {
+        action
+    } else {
+        MenuAction::Ignore
     }
 }
 
@@ -307,27 +329,46 @@ pub(super) fn dispatch(
     }
 }
 
+/// How long a menu quit waits for its WebView `RequestQuit` before the
+/// tracker disarms itself (VPT-87). The dispatch-to-request hop is a
+/// listener invocation plus one IPC send, so five seconds is generous.
+/// No new timer: expiry is checked with the `Instant` the event loop
+/// already stamps on menu/IPC events whenever the tracker next hears
+/// from the quit flow (the panel polls `GetSnapshot` every 500 ms while
+/// mounted), and the tracker publishes no menu state of its own, so
+/// disarming lazily is observably the same as disarming on a tick.
+pub(super) const MENU_QUIT_AWAITING_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Tracks quit requests that originated from the tray menu, so their
 /// `Confirm`/error reply opens the panel to show it (the Linux equivalent
 /// of the macOS `quit_reply_needs_panel`). A quit the user started in the
 /// panel is not tracked here: the panel is already in front of them.
 #[derive(Default)]
 pub(super) struct MenuQuitTracker {
-    /// The menu dispatched `vpnt:quit`; the next WebView `RequestQuit`
-    /// answers it.
-    awaiting: bool,
+    /// When the menu dispatched `vpnt:quit`; the next WebView `RequestQuit`
+    /// answers it, unless the deadline passes first and this disarms.
+    awaiting_since: Option<Instant>,
     pending: HashSet<String>,
 }
 
 impl MenuQuitTracker {
-    pub(super) fn note_menu_quit(&mut self) {
-        self.awaiting = true;
+    pub(super) fn note_menu_quit(&mut self, now: Instant) {
+        self.awaiting_since = Some(now);
     }
 
-    pub(super) fn note_request(&mut self, request: &Request) {
-        if self.awaiting && matches!(request.command, Command::RequestQuit { .. }) {
+    fn expire_awaiting(&mut self, now: Instant) {
+        if self.awaiting_since.is_some_and(|armed_at| {
+            now.saturating_duration_since(armed_at) >= MENU_QUIT_AWAITING_TIMEOUT
+        }) {
+            self.awaiting_since = None;
+        }
+    }
+
+    pub(super) fn note_request(&mut self, request: &Request, now: Instant) {
+        self.expire_awaiting(now);
+        if self.awaiting_since.is_some() && matches!(request.command, Command::RequestQuit { .. }) {
             self.pending.insert(request.id.clone());
-            self.awaiting = false;
+            self.awaiting_since = None;
         }
     }
 
@@ -336,7 +377,7 @@ impl MenuQuitTracker {
     pub(super) fn note_send_failure(&mut self, id: &str) -> bool {
         let was_pending = self.pending.remove(id);
         if was_pending {
-            self.awaiting = false;
+            self.awaiting_since = None;
         }
         was_pending
     }
@@ -355,6 +396,11 @@ pub(super) struct TrayMenuState {
     locale: Locale,
     texts: TrayTexts,
     quit_armed: bool,
+    /// The panel's quit confirmation is on screen (VPT-88). Set when a
+    /// `QuitResult::Confirm` reply is delivered to the WebView, cleared by
+    /// the UI's `quit_dialog_closed` report, by `QuitResult::Exit`, or by a
+    /// WebView navigation/reload (which discards the dialog with the page).
+    quit_dialog_open: bool,
     snapshot: Option<Snapshot>,
 }
 
@@ -370,12 +416,42 @@ impl TrayMenuState {
             locale,
             texts: messages(locale).expect("compiled tray catalogs"),
             quit_armed: false,
+            quit_dialog_open: false,
             snapshot: None,
         }
     }
 
     pub(super) fn model(&self) -> MenuModel {
-        MenuModel::from_snapshot(self.snapshot.as_ref(), &self.texts, self.quit_armed)
+        MenuModel::from_snapshot(
+            self.snapshot.as_ref(),
+            &self.texts,
+            self.quit_armed,
+            self.quit_dialog_open,
+        )
+    }
+
+    /// Marks the confirmation open or closed from the reply about to be
+    /// delivered to the WebView: `Confirm` opens it, `Exit` closes it (the
+    /// app is leaving anyway). Any other reply leaves the mark alone.
+    /// Returns whether the mark changed, so the caller republishes.
+    pub(super) fn note_quit_reply(&mut self, reply: &Reply) -> bool {
+        let was_open = self.quit_dialog_open;
+        match (&reply.quit, reply.error.is_none()) {
+            (Some(QuitResult::Confirm { .. }), true) => self.quit_dialog_open = true,
+            (Some(QuitResult::Exit {}), true) => self.quit_dialog_open = false,
+            _ => {}
+        }
+        self.quit_dialog_open != was_open
+    }
+
+    /// The dialog closed without exiting (the UI's report, or the WebView
+    /// navigated/reloaded and discarded it): the menu returns to normal.
+    /// Idempotent — a duplicate or stray report changes nothing. Returns
+    /// whether the mark changed, so the caller republishes exactly then.
+    pub(super) fn close_quit_dialog(&mut self) -> bool {
+        let was_open = self.quit_dialog_open;
+        self.quit_dialog_open = false;
+        was_open
     }
 
     /// Records the stamped snapshot (the caller stamps the reply's snapshot

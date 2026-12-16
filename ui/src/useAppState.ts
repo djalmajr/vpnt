@@ -366,7 +366,16 @@ export function useAppState() {
     },
     [receive],
   );
-  const closeQuit = useCallback(() => setQuit({ phase: "closed" }), []);
+  // Closing without exiting (cancel, the dialog's X/Esc, the error notice)
+  // tells the host the confirmation is gone, so the Linux tray menu stops
+  // gating the items it disables while the dialog is up (VPT-88). The
+  // local close never waits on the send, and a failed send changes
+  // nothing: the dialog is already closed here. Confirming the exit never
+  // passes through here — `confirmQuit` closes on the exit reply itself.
+  const closeQuit = useCallback(() => {
+    setQuit({ phase: "closed" });
+    void invoke({ type: "quit_dialog_closed" }).catch(() => {});
+  }, []);
   const requestQuit = useCallback(async () => {
     if (quitBusy.current) return;
     quitBusy.current = true;

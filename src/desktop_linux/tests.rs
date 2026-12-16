@@ -1,4 +1,8 @@
-use super::{Route, TrayRoutes, backend::Backend, icon, note_reply_for_menu, placement, tray_menu};
+use super::{
+    Route, TrayRoutes, backend::Backend, dispatch_reply_to_tray, icon, navigation_decision,
+    note_ipc_quit_dialog_closed, note_navigation_for_menu, note_reply_for_menu, placement,
+    tray_menu,
+};
 use crate::bridge::{Command, Reply, Request};
 use std::{
     collections::HashMap,
@@ -2093,6 +2097,7 @@ fn menu_model_of(
         Some(snapshot),
         &tray_menu::messages(locale).unwrap(),
         quit_armed,
+        false,
     )
 }
 
@@ -2241,7 +2246,12 @@ fn menu_model_omits_the_vpn_section_when_there_are_no_profiles() {
     assert!(!model.item("disconnect-all").unwrap().enabled);
     assert!(!model.item("quit").unwrap().enabled);
     // No snapshot yet: the same fixed section, Quit still disarmed.
-    let fresh = MenuModel::from_snapshot(None, &tray_menu::messages(Locale::EnUs).unwrap(), false);
+    let fresh = MenuModel::from_snapshot(
+        None,
+        &tray_menu::messages(Locale::EnUs).unwrap(),
+        false,
+        false,
+    );
     assert_eq!(menu_row_ids(&fresh), menu_row_ids(&model));
 }
 
@@ -2460,16 +2470,17 @@ fn quit_reply_confirm_or_error_from_menu_opens_the_panel() {
         }
     }
     let mut tracker = tray_menu::MenuQuitTracker::default();
+    let t0 = Instant::now();
     // A quit the panel itself started is not a menu quit.
-    tracker.note_request(&quit_request("panel"));
+    tracker.note_request(&quit_request("panel"), t0);
     assert!(!tracker.needs_panel(&quit_reply(
         "panel",
         Some(QuitResult::Confirm { targets: vec![] }),
         None
     )));
     // Menu origin: Confirm opens the panel, exactly once.
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q1"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q1"), t0 + Duration::from_millis(50));
     let confirm = quit_reply("q1", Some(QuitResult::Confirm { targets: vec![] }), None);
     assert!(tracker.needs_panel(&confirm));
     assert!(
@@ -2477,19 +2488,192 @@ fn quit_reply_confirm_or_error_from_menu_opens_the_panel() {
         "consumed: no second opening"
     );
     // Menu origin: an error opens the panel too.
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q2"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q2"), t0 + Duration::from_millis(50));
     assert!(tracker.needs_panel(&quit_reply("q2", None, Some("unavailable"))));
     // Menu origin: the typed Exit never opens anything (the host exits).
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q3"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q3"), t0 + Duration::from_millis(50));
     assert!(!tracker.needs_panel(&quit_reply("q3", Some(QuitResult::Exit {}), None)));
     // Menu origin: a request that never reached the actor opens the panel
     // at once and leaves nothing pending to answer later.
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q4"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q4"), t0 + Duration::from_millis(50));
     assert!(tracker.note_send_failure("q4"));
     assert!(!tracker.needs_panel(&quit_reply("q4", None, Some("backend_unavailable"))));
+}
+
+#[test]
+fn menu_quit_awaiting_expires_without_request_and_next_menu_quit_works() {
+    use crate::bridge::QuitResult;
+    fn quit_request(id: &str) -> Request {
+        Request {
+            id: id.to_owned(),
+            command: Command::RequestQuit {
+                confirmed_ids: None,
+            },
+            locale: None,
+        }
+    }
+    fn confirm_reply(id: &str) -> Reply {
+        Reply {
+            id: id.to_owned(),
+            quit: Some(QuitResult::Confirm { targets: vec![] }),
+            ..Reply::default()
+        }
+    }
+    let t0 = Instant::now();
+    let mut tracker = tray_menu::MenuQuitTracker::default();
+    // Control: a RequestQuit inside the deadline is the menu's.
+    tracker.note_menu_quit(t0);
+    tracker.note_request(
+        &quit_request("fresh"),
+        t0 + tray_menu::MENU_QUIT_AWAITING_TIMEOUT - Duration::from_millis(1),
+    );
+    assert!(tracker.needs_panel(&confirm_reply("fresh")));
+    // The menu dispatched vpnt:quit but no RequestQuit ever arrived (no
+    // listener): after the deadline the tracker must be disarmed, so the
+    // panel's own later quit is not stolen as a menu quit.
+    tracker.note_menu_quit(t0);
+    let stale_at = t0 + tray_menu::MENU_QUIT_AWAITING_TIMEOUT;
+    tracker.note_request(&quit_request("panel-later"), stale_at);
+    assert!(
+        !tracker.needs_panel(&confirm_reply("panel-later")),
+        "an expired awaiting must not claim the panel's quit"
+    );
+    assert!(!tracker.note_send_failure("panel-later"));
+    // And the next menu quit works normally.
+    let t1 = stale_at + Duration::from_secs(1);
+    tracker.note_menu_quit(t1);
+    tracker.note_request(&quit_request("q-next"), t1 + Duration::from_millis(50));
+    assert!(tracker.needs_panel(&confirm_reply("q-next")));
+}
+
+#[test]
+fn menu_dispatch_refuses_disabled_fixed_items() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Off;
+    // Nothing active: "Desligar tudo" publishes disabled; a direct D-Bus
+    // call naming it must be refused, not acted on.
+    let snap = tray_snapshot(vec![tray_view("a", Ssl, Off, &[1])]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    assert!(!model.item("disconnect-all").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("disconnect-all", &model),
+        MenuAction::Ignore
+    );
+    // Quit before the renderer armed it (no first snapshot yet) publishes
+    // disabled and likewise refuses.
+    let disarmed = menu_model_of(&snap, Locale::PtBr, false);
+    assert!(!disarmed.item("quit").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("quit", &disarmed),
+        MenuAction::Ignore
+    );
+    // Enabled fixed items keep acting exactly as before.
+    assert_eq!(
+        tray_menu::resolve_action("open-panel", &model),
+        MenuAction::OpenPanel
+    );
+    assert_eq!(
+        tray_menu::resolve_action("preferences", &model),
+        MenuAction::Preferences
+    );
+    assert_eq!(tray_menu::resolve_action("quit", &model), MenuAction::Quit);
+}
+
+#[test]
+fn quit_confirmation_disables_gated_items_until_the_dialog_closes() {
+    use crate::bridge::QuitResult;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    fn quit_reply(quit: QuitResult, error: Option<&str>) -> Reply {
+        Reply {
+            id: "quit-reply".to_owned(),
+            error: error.map(str::to_owned),
+            quit: Some(quit),
+            ..Reply::default()
+        }
+    }
+    let confirm = || quit_reply(QuitResult::Confirm { targets: vec![] }, None);
+    let mut state = TrayMenuState::default();
+    state.arm_quit();
+    state.note_snapshot(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    // Control: with no dialog the gated items act.
+    let control = state.model();
+    assert!(control.item("toggle:a").unwrap().enabled);
+    assert!(control.item("disconnect-all").unwrap().enabled);
+    assert!(control.item("preferences").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("toggle:a", &control),
+        MenuAction::Toggle("a".to_owned())
+    );
+    assert_eq!(
+        tray_menu::resolve_action("disconnect-all", &control),
+        MenuAction::DisconnectAll
+    );
+    assert_eq!(
+        tray_menu::resolve_action("preferences", &control),
+        MenuAction::Preferences
+    );
+    // A stray close before any confirmation is harmless and changes nothing.
+    assert!(!state.close_quit_dialog());
+    assert!(state.model().item("preferences").unwrap().enabled);
+    // The Confirm reply marks the dialog open: VPN rows, Disconnect all and
+    // Preferences publish disabled and resolve to Ignore (the same enabled
+    // criterion), while Open panel and Quit keep acting.
+    assert!(state.note_quit_reply(&confirm()));
+    assert!(!state.note_quit_reply(&confirm()), "already marked");
+    let gated = state.model();
+    assert!(!gated.item("toggle:a").unwrap().enabled);
+    assert!(!gated.item("disconnect-all").unwrap().enabled);
+    assert!(!gated.item("preferences").unwrap().enabled);
+    assert!(gated.item("open-panel").unwrap().enabled);
+    assert!(gated.item("quit").unwrap().enabled);
+    for id in ["toggle:a", "disconnect-all", "preferences"] {
+        assert_eq!(
+            tray_menu::resolve_action(id, &gated),
+            MenuAction::Ignore,
+            "{id} must not act under the confirmation"
+        );
+    }
+    assert_eq!(
+        tray_menu::resolve_action("open-panel", &gated),
+        MenuAction::OpenPanel
+    );
+    assert_eq!(tray_menu::resolve_action("quit", &gated), MenuAction::Quit);
+    // Closing the dialog (the UI's report; a navigation/reload discards the
+    // page the same way) restores the menu, exactly once.
+    assert!(state.close_quit_dialog());
+    assert!(
+        !state.close_quit_dialog(),
+        "a duplicate close changes nothing"
+    );
+    let restored = state.model();
+    assert!(restored.item("toggle:a").unwrap().enabled);
+    assert!(restored.item("disconnect-all").unwrap().enabled);
+    assert!(restored.item("preferences").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("toggle:a", &restored),
+        MenuAction::Toggle("a".to_owned())
+    );
+    // Exit also clears the mark; a Confirm carrying an error never sets it.
+    assert!(state.note_quit_reply(&confirm()));
+    assert!(
+        state.note_quit_reply(&quit_reply(QuitResult::Exit {}, None)),
+        "Exit unmarks"
+    );
+    assert!(
+        state.model().item("preferences").unwrap().enabled,
+        "Exit unmarked"
+    );
+    let failed = quit_reply(QuitResult::Confirm { targets: vec![] }, Some("unavailable"));
+    assert!(!state.note_quit_reply(&failed));
+    assert!(
+        state.model().item("preferences").unwrap().enabled,
+        "an errored Confirm never marks"
+    );
 }
 
 #[test]
@@ -2587,5 +2771,215 @@ fn tray_catalogs_cover_every_state_and_read_quit_from_menus() {
                 "{locale:?} {state:?} falls back to its key"
             );
         }
+    }
+}
+
+// The host quit-dialog wiring (VPT-88 correction): each step the event loop
+// performs — mark on the Confirm reply, unmark on the IPC report, unmark on
+// an allowed navigation only — exercised through the same helpers the host
+// arms call, with the menu model as the witness for mark and republish.
+fn quit_reply_with(quit: crate::bridge::QuitResult, error: Option<&str>) -> Reply {
+    Reply {
+        id: "quit-reply".to_owned(),
+        error: error.map(str::to_owned),
+        quit: Some(quit),
+        ..Reply::default()
+    }
+}
+
+fn confirm_reply() -> Reply {
+    quit_reply_with(crate::bridge::QuitResult::Confirm { targets: vec![] }, None)
+}
+
+fn marked_menu() -> tray_menu::TrayMenuState {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    let mut menu = tray_menu::TrayMenuState::default();
+    menu.arm_quit();
+    menu.note_snapshot(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    assert!(menu.note_quit_reply(&confirm_reply()));
+    assert!(!menu.model().item("preferences").unwrap().enabled);
+    menu
+}
+
+#[test]
+fn host_reply_confirm_marks_and_republishes_limited_menu() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    // Without a snapshot the mark itself is the only reason to republish:
+    // the reply route keeps the reading, but the menu must sync limited.
+    let mut routes = TrayRoutes::default();
+    let mut menu = tray_menu::TrayMenuState::default();
+    menu.arm_quit();
+    menu.note_snapshot(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    let mut reply = confirm_reply();
+    let (route, sync_menu) = dispatch_reply_to_tray(&mut routes, &mut menu, &mut reply);
+    assert_eq!(route, Route::Keep);
+    assert!(sync_menu, "the mark changed: the menu must republish");
+    let model = menu.model();
+    assert!(!model.item("toggle:a").unwrap().enabled);
+    assert!(!model.item("disconnect-all").unwrap().enabled);
+    assert!(!model.item("preferences").unwrap().enabled);
+    assert!(model.item("open-panel").unwrap().enabled);
+    // The production Confirm carries a snapshot: the sync comes from the
+    // snapshot branch and still publishes the limited menu, once.
+    let mut routes = TrayRoutes::default();
+    let mut menu = tray_menu::TrayMenuState::default();
+    menu.arm_quit();
+    let mut reply = confirm_reply();
+    reply.snapshot = Some(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    let (route, sync_menu) = dispatch_reply_to_tray(&mut routes, &mut menu, &mut reply);
+    assert_eq!(route, Route::Publish(icon::TrayState::Connected));
+    assert!(sync_menu);
+    assert!(!menu.model().item("preferences").unwrap().enabled);
+    assert!(!menu.model().item("toggle:a").unwrap().enabled);
+}
+
+#[test]
+fn host_reply_confirm_with_error_does_not_mark() {
+    use crate::bridge::QuitResult;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    // No snapshot: an errored Confirm neither marks nor republishes.
+    let mut routes = TrayRoutes::default();
+    let mut menu = tray_menu::TrayMenuState::default();
+    menu.arm_quit();
+    menu.note_snapshot(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    let mut reply = quit_reply_with(QuitResult::Confirm { targets: vec![] }, Some("unavailable"));
+    let (route, sync_menu) = dispatch_reply_to_tray(&mut routes, &mut menu, &mut reply);
+    assert_eq!(route, Route::Publish(icon::TrayState::Warning));
+    assert!(!sync_menu, "nothing marked and no snapshot: no republish");
+    assert!(menu.model().item("preferences").unwrap().enabled);
+    // With a snapshot the menu syncs from it, still unmarked.
+    let mut routes = TrayRoutes::default();
+    let mut menu = tray_menu::TrayMenuState::default();
+    menu.arm_quit();
+    let mut reply = quit_reply_with(QuitResult::Confirm { targets: vec![] }, Some("unavailable"));
+    reply.snapshot = Some(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    let (_route, sync_menu) = dispatch_reply_to_tray(&mut routes, &mut menu, &mut reply);
+    assert!(sync_menu, "the snapshot syncs");
+    assert!(
+        menu.model().item("preferences").unwrap().enabled,
+        "an errored Confirm never marks"
+    );
+}
+
+#[test]
+fn host_reply_exit_unmarks_and_republishes() {
+    use crate::bridge::QuitResult;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    // Marked, then the Exit reply: the mark clears and the menu republishes
+    // even without a snapshot to sync from.
+    let mut routes = TrayRoutes::default();
+    let mut menu = marked_menu();
+    let mut reply = quit_reply_with(QuitResult::Exit {}, None);
+    let (route, sync_menu) = dispatch_reply_to_tray(&mut routes, &mut menu, &mut reply);
+    assert_eq!(route, Route::Keep);
+    assert!(sync_menu, "Exit cleared the mark: republish");
+    assert!(menu.model().item("preferences").unwrap().enabled);
+    // The production Exit carries the final snapshot: sync once, unmarked.
+    let mut routes = TrayRoutes::default();
+    let mut menu = marked_menu();
+    let mut reply = quit_reply_with(QuitResult::Exit {}, None);
+    reply.snapshot = Some(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    let (route, sync_menu) = dispatch_reply_to_tray(&mut routes, &mut menu, &mut reply);
+    assert_eq!(route, Route::Publish(icon::TrayState::Connected));
+    assert!(sync_menu);
+    assert!(menu.model().item("preferences").unwrap().enabled);
+}
+
+#[test]
+fn host_ipc_quit_dialog_closed_unmarks_and_republishes() {
+    let mut menu = marked_menu();
+    // Any other command leaves the mark (and the menu) alone.
+    assert!(!note_ipc_quit_dialog_closed(&mut menu, &Command::Hide {}));
+    assert!(!menu.model().item("preferences").unwrap().enabled);
+    // The IPC report unmarks and republishes exactly once.
+    assert!(note_ipc_quit_dialog_closed(
+        &mut menu,
+        &Command::QuitDialogClosed {}
+    ));
+    assert!(menu.model().item("preferences").unwrap().enabled);
+    assert!(
+        !note_ipc_quit_dialog_closed(&mut menu, &Command::QuitDialogClosed {}),
+        "a duplicate report republishes nothing"
+    );
+}
+
+#[test]
+fn host_ipc_close_without_open_confirmation_does_not_republish() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    let mut menu = tray_menu::TrayMenuState::default();
+    menu.arm_quit();
+    menu.note_snapshot(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    assert!(menu.model().item("preferences").unwrap().enabled);
+    assert!(!note_ipc_quit_dialog_closed(
+        &mut menu,
+        &Command::QuitDialogClosed {}
+    ));
+    assert!(menu.model().item("preferences").unwrap().enabled);
+}
+
+#[test]
+fn host_allowed_navigation_unmarks_and_republishes() {
+    let mut menu = marked_menu();
+    assert!(note_navigation_for_menu(&mut menu));
+    assert!(menu.model().item("preferences").unwrap().enabled);
+    assert!(
+        !note_navigation_for_menu(&mut menu),
+        "already clear: nothing to republish"
+    );
+}
+
+#[test]
+fn host_refused_navigation_does_not_unmark() {
+    use std::cell::Cell;
+    // The same trusted-origin criterion as before: empty, about:blank, a
+    // trusted-looking origin with another path, and any foreign origin.
+    for url in [
+        "",
+        "about:blank",
+        "vpnt://localhost/other.html",
+        "https://example.com/index.html",
+    ] {
+        let mut menu = marked_menu();
+        let navigated = Cell::new(false);
+        let allowed = navigation_decision(url, || navigated.set(true));
+        assert!(!allowed, "{url:?} must be refused");
+        assert!(!navigated.get(), "{url:?} must not report a navigation");
+        // The loop unmarks only on the reported event; none arrived, so
+        // the dialog — and its limited menu — survive the refused attempt.
+        if navigated.get() {
+            note_navigation_for_menu(&mut menu);
+        }
+        assert!(
+            !menu.model().item("preferences").unwrap().enabled,
+            "{url:?} left the mark in place"
+        );
+    }
+}
+
+#[test]
+fn allowed_navigation_without_mark_does_not_republish() {
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    use std::cell::Cell;
+    for url in ["vpnt://localhost/index.html", "vpnt://localhost/"] {
+        let mut menu = tray_menu::TrayMenuState::default();
+        menu.arm_quit();
+        menu.note_snapshot(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+        let navigated = Cell::new(false);
+        assert!(
+            navigation_decision(url, || navigated.set(true)),
+            "{url:?} is allowed"
+        );
+        assert!(navigated.get(), "{url:?} reports the navigation");
+        assert!(
+            !note_navigation_for_menu(&mut menu),
+            "{url:?}: nothing marked, no republish"
+        );
+        assert!(menu.model().item("preferences").unwrap().enabled);
     }
 }
