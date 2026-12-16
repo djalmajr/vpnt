@@ -260,8 +260,8 @@ fn an_incompatible_new_session_cannot_turn_installer_exit_into_installation_succ
 #[test]
 fn successful_installer_is_not_confirmed_if_reconnected_build_differs() {
     let mut h = Harness::new("build-different", HELD);
-    // Guard only (see GUARD_SECS): termination is the Quit event below,
-    // fired only after the barriers prove the differing-build snapshot
+    // Guard only (see GUARD_SECS): the operation is expired on purpose
+    // below, only after the barriers prove the differing-build snapshot
     // was processed (helper `outdated`) while Verifying.
     h.begin(Command::InstallHelper {}, GUARD_SECS);
     wait(|| {
@@ -288,14 +288,15 @@ fn successful_installer_is_not_confirmed_if_reconnected_build_differs() {
                 Some(Phase::Verifying)
             ) || h.broker.component.completion.is_some())
     });
-    // Asserted here, at the barrier: the Quit below resets the helper
-    // label, so `outdated` is only observable before it.
-    assert_eq!(h.broker.snapshot().helper, "outdated");
-    h.broker
-        .dispatch(Command::Quit {}, Instant::now() + Duration::from_secs(5))
-        .unwrap();
+    // Expire the operation now that Verifying is proved: the failure in
+    // Verifying must keep the `outdated` label (component.rs, `lost` on
+    // the Verifying term), which the assertion after the result proves.
+    if let Some(op) = h.broker.component.current.as_mut() {
+        op.expires = Instant::now();
+    }
     let (_, result) = h.result();
     assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
+    assert_eq!(h.broker.snapshot().helper, "outdated");
     assert!(h.root.join("finished").exists());
 }
 
