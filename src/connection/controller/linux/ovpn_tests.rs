@@ -121,7 +121,7 @@ impl Tunnel for FakeTunnel {
         let applied = s.configs.len();
         s.holds.push((epoch, applied));
     }
-    fn stop(&mut self) {
+    fn stop(&mut self, _: &Diagnostics) {
         self.state.lock().unwrap().stops += 1;
     }
     fn wait(&mut self, _: Duration) -> bool {
@@ -3305,4 +3305,124 @@ fn linux_session_launch_reads_xdg_data_home_home_and_the_euid_in_order() {
         })
     );
     assert_eq!(launch.dev.as_deref(), Some("tun0"));
+}
+
+static LOG_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A temporary app directory for the VPT-114 round-trip tests: `<root>/vpnt`
+/// is the sink state, exactly as the helper resolves it, and `Drop` removes
+/// the root even when the test panics.
+struct HelperLogFixture {
+    root: std::path::PathBuf,
+    app_dir: std::path::PathBuf,
+}
+impl HelperLogFixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "vpnt-ovpn-helper-log-{}-{}",
+            std::process::id(),
+            LOG_NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let app_dir = root.join("vpnt");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root, app_dir }
+    }
+    fn log(&self) -> std::path::PathBuf {
+        self.app_dir.join("logs").join("helper.log")
+    }
+}
+impl Drop for HelperLogFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The sink drain is asynchronous: poll the file with a short deadline
+/// instead of a fixed long sleep, as `engine/linux_log_tests.rs` does.
+fn poll_helper_log(path: &std::path::Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) || Instant::now() >= deadline {
+            return text;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// VPT-114 E4: the routes-refused line must reach the sink through the same
+/// path the helper uses — `open_helper_sink_writer`, the writer
+/// `prepare_engine_sink` wraps (private to the engine module) — and land
+/// byte-identical in `<app_dir>/logs/helper.log`. The sink is prepared
+/// before the refusal fires: a line recorded before `prepare` is dropped.
+#[test]
+fn routes_refused_line_reaches_helper_log() {
+    let fixture = HelperLogFixture::new();
+    let sink = crate::diagnostic_sink::StderrSink::new("fixture-ovpn");
+    let owner = unsafe { libc::geteuid() };
+    let writer =
+        crate::connection::ssl_output::open_helper_sink_writer(&fixture.app_dir, owner).unwrap();
+    sink.prepare(move || writer);
+    let (mut a, _state) = attempt(profile(), vec![], None);
+    // No interface yet: the precheck refuses with `tun_name_missing`.
+    a.name = None;
+    let mut a = a.with_diagnostics(Diagnostics::Injected(Mutex::new(sink)));
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Up(network()));
+    assert!(a.ready().is_err(), "the refusal must fail the ready step");
+    let expected = "vpnt: ovpn routes refused: tun_name_missing";
+    let text = poll_helper_log(&fixture.log(), expected);
+    // The helper writer frames every sink line with an `HH:MM:SS ` prefix,
+    // as it does for the engine's own lines; the recorded diagnostic text
+    // itself must be byte-identical to what `eprintln!` used to write.
+    let line = text
+        .lines()
+        .find(|line| line.ends_with(expected))
+        .unwrap_or_else(|| panic!("the exact line must reach helper.log: {text:?}"));
+    let bytes = line.as_bytes();
+    assert_eq!(bytes.len(), expected.len() + 9, "{line:?}");
+    assert_eq!(&bytes[2..3], b":", "{line:?}");
+    assert_eq!(&bytes[5..6], b":", "{line:?}");
+    assert_eq!(&bytes[8..9], b" ", "{line:?}");
+    assert_eq!(&line[9..], expected);
+}
+
+/// VPT-114 E4, second point: a helper refusal on `configure` must land the
+/// configuration-failure line byte-identical in helper.log, same round trip.
+#[test]
+fn net_configure_failure_line_reaches_helper_log() {
+    let fixture = HelperLogFixture::new();
+    let sink = crate::diagnostic_sink::StderrSink::new("fixture-ovpn");
+    let owner = unsafe { libc::geteuid() };
+    let writer =
+        crate::connection::ssl_output::open_helper_sink_writer(&fixture.app_dir, owner).unwrap();
+    sink.prepare(move || writer);
+    let (a, state) = attempt(profile(), vec![], None);
+    state.lock().unwrap().configure_error = Some(NetFailure::Backend);
+    let mut a = a.with_diagnostics(Diagnostics::Injected(Mutex::new(sink)));
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Up(network()));
+    assert!(
+        a.ready().is_err(),
+        "the failed configure must fail the ready step"
+    );
+    let expected = "vpnt: ovpn net configure failed: backend";
+    let text = poll_helper_log(&fixture.log(), expected);
+    let line = text
+        .lines()
+        .find(|line| line.ends_with(expected))
+        .unwrap_or_else(|| panic!("the exact line must reach helper.log: {text:?}"));
+    let bytes = line.as_bytes();
+    assert_eq!(bytes.len(), expected.len() + 9, "{line:?}");
+    assert_eq!(&bytes[2..3], b":", "{line:?}");
+    assert_eq!(&bytes[5..6], b":", "{line:?}");
+    assert_eq!(&bytes[8..9], b" ", "{line:?}");
+    assert_eq!(&line[9..], expected);
 }

@@ -58,7 +58,7 @@ trait Network {
 trait Tunnel {
     fn next(&mut self) -> Option<Progress>;
     fn exited(&self) -> Option<Option<Reason>>;
-    fn stop(&mut self);
+    fn stop(&mut self, diagnostics: &Diagnostics);
     fn wait(&mut self, timeout: Duration) -> bool;
     fn release_restart_hold(&self, epoch: u64);
     fn approval_pending(&self) -> Option<bool> {
@@ -89,8 +89,41 @@ fn net_failure_reason(error: &NetFailure) -> String {
         NetFailure::Validation(code) => format!("validation code={}", net_code_reason(*code)),
     }
 }
-fn log_routes_refused(reason: &str) {
-    eprintln!("vpnt: ovpn routes refused: {reason}");
+/// Where the controller's diagnostic lines go. Production records through
+/// the engine's `ENGINE` sink — the same sink the engine prepares for
+/// `<app_dir>/logs/helper.log`, falling back to stderr when the preparation
+/// fails — so the lines arrive in helper.log like the engine's own lines.
+/// Tests inject a sink they prepared, because the global is shared by
+/// parallel tests.
+enum Diagnostics {
+    /// The engine's shared `ENGINE` sink.
+    Engine,
+    /// A prepared sink injected by a test.
+    #[cfg(test)]
+    Injected(Mutex<crate::diagnostic_sink::StderrSink>),
+}
+
+impl Diagnostics {
+    /// Records one diagnostic line, byte-identical to what the controller's
+    /// `eprintln!` used to write. Never blocks: the sink drops a line it
+    /// cannot admit.
+    fn record(&self, line: String) {
+        match self {
+            Self::Engine => {
+                let mut sink = &crate::diagnostic_sink::ENGINE;
+                crate::diagnostic_sink::Sink::record(&mut sink, line);
+            }
+            #[cfg(test)]
+            Self::Injected(sink) => {
+                let sink = sink.lock().unwrap_or_else(|error| error.into_inner());
+                let mut reference: &crate::diagnostic_sink::StderrSink = &sink;
+                crate::diagnostic_sink::Sink::record(&mut reference, line);
+            }
+        }
+    }
+}
+fn log_routes_refused(diagnostics: &Diagnostics, reason: &str) {
+    diagnostics.record(format!("vpnt: ovpn routes refused: {reason}"));
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoutesPrecheck {
@@ -125,8 +158,8 @@ impl ExtraRoutesRefusal {
             Self::RouteLimit(limit) => format!("route_limit {limit}"),
         }
     }
-    fn log(&self) {
-        log_routes_refused(&self.reason());
+    fn log(&self, diagnostics: &Diagnostics) {
+        log_routes_refused(diagnostics, &self.reason());
     }
 }
 fn bad_network_reason(error: NetworkError) -> String {
@@ -191,11 +224,11 @@ impl Tunnel for RealTunnel {
             session.release_restart_hold(epoch);
         }
     }
-    fn stop(&mut self) {
+    fn stop(&mut self, diagnostics: &Diagnostics) {
         if let Some(s) = &self.session
             && s.stop().is_err()
         {
-            eprintln!("openvpn stop request failed");
+            diagnostics.record("openvpn stop request failed".to_owned());
         }
     }
     fn wait(&mut self, timeout: Duration) -> bool {
@@ -469,6 +502,9 @@ pub(super) struct OvpnAttempt<N, T, S = RealStart> {
     /// into the worker's cell before the worker runs; it lives in memory only
     /// while the attempt lives and never crosses the wire as a CIDR list.
     evidence: Arc<Mutex<Observation>>,
+    /// Where the controller's diagnostic lines go: the engine's `ENGINE`
+    /// sink in production, a sink injected by a test.
+    diagnostics: Diagnostics,
 }
 fn probe_connection(host: String, port: u16, deadline: Instant) -> bool {
     let addresses = match (host.as_str(), port).to_socket_addrs() {
@@ -508,6 +544,7 @@ impl<N, T, S> OvpnAttempt<N, T, S> {
             starter,
             config_path,
             evidence,
+            diagnostics: Diagnostics::Engine,
         }
     }
     /// Update the generation's in-memory observation. Nothing recorded here
@@ -600,20 +637,29 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
     }
     fn configure(&mut self, net: NetworkConfig) -> Result<(), Failure> {
         let Some(raw_name) = self.name.as_deref() else {
-            log_routes_refused(routes_precheck_reason(RoutesPrecheck::TunNameMissing));
+            log_routes_refused(
+                &self.diagnostics,
+                routes_precheck_reason(RoutesPrecheck::TunNameMissing),
+            );
             self.record_local_rejection();
             return Err(Failure::at(Step::Routes));
         };
         let name = match TunName::parse(raw_name) {
             Ok(name) => name,
             Err(_) => {
-                log_routes_refused(routes_precheck_reason(RoutesPrecheck::TunNameInvalid));
+                log_routes_refused(
+                    &self.diagnostics,
+                    routes_precheck_reason(RoutesPrecheck::TunNameInvalid),
+                );
                 self.record_local_rejection();
                 return Err(Failure::at(Step::Routes));
             }
         };
         if self.network.is_none() {
-            log_routes_refused(routes_precheck_reason(RoutesPrecheck::NetworkMissing));
+            log_routes_refused(
+                &self.diagnostics,
+                routes_precheck_reason(RoutesPrecheck::NetworkMissing),
+            );
             self.record_local_rejection();
             return Err(Failure::at(Step::Routes));
         }
@@ -680,10 +726,10 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
     fn configuration_failure(&self, error: NetFailure) -> Failure {
         // Not every NetFailure is a routes refusal (DNS, an unreachable
         // helper), so this line names the configuration call instead.
-        eprintln!(
+        self.diagnostics.record(format!(
             "vpnt: ovpn net configure failed: {}",
             net_failure_reason(&error)
-        );
+        ));
         match error {
             NetFailure::Validation(NetCode::InvalidDns) => {
                 self.record_local_rejection();
@@ -724,11 +770,11 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
     ) -> Result<Vec<Route>, Failure> {
         let server = match server {
             None => {
-                ExtraRoutesRefusal::PeerMissing.log();
+                ExtraRoutesRefusal::PeerMissing.log(&self.diagnostics);
                 return Err(Failure::at(Step::Routes));
             }
             Some(peer) if !supported_transport(peer) => {
-                ExtraRoutesRefusal::PeerNotUnicast(peer).log();
+                ExtraRoutesRefusal::PeerNotUnicast(peer).log(&self.diagnostics);
                 return Err(Failure::at(Step::Routes));
             }
             Some(peer) => peer,
@@ -743,7 +789,7 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
         for network in &self.profile.networks {
             macro_rules! refuse_extra_invalid {
                 () => {{
-                    ExtraRoutesRefusal::ExtraInvalid(network.clone()).log();
+                    ExtraRoutesRefusal::ExtraInvalid(network.clone()).log(&self.diagnostics);
                     return Err(Failure::at(Step::Routes));
                 }};
             }
@@ -774,12 +820,12 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                     cidr: network.clone(),
                     peer: server,
                 }
-                .log();
+                .log(&self.diagnostics);
                 return Err(Failure::at(Step::Routes));
             }
             if !routes.contains(&route) {
                 if routes.len() == 256 {
-                    ExtraRoutesRefusal::RouteLimit(routes.len()).log();
+                    ExtraRoutesRefusal::RouteLimit(routes.len()).log(&self.diagnostics);
                     return Err(Failure::at(Step::Routes));
                 }
                 routes.push(route);
@@ -825,7 +871,10 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
             transport: config.transport,
         };
         Self::apply_config(&mut self.network, &withdrawn).map_err(|error| {
-            log_routes_refused(&format!("withdraw {}", net_failure_reason(&error)));
+            log_routes_refused(
+                &self.diagnostics,
+                &format!("withdraw {}", net_failure_reason(&error)),
+            );
             Failure::at(Step::Routes)
         })?;
         self.config_withdrawn = true;
@@ -857,7 +906,7 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                 }
                 Progress::Down => self.down = true,
                 Progress::BadNetwork(error) => {
-                    log_routes_refused(&bad_network_reason(error));
+                    log_routes_refused(&self.diagnostics, &bad_network_reason(error));
                     // The parser rejection eliminates the old coverage too.
                     self.record(|observation| {
                         observation.configuration = Configuration::ParserRejected;
@@ -919,10 +968,13 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                             )
                         };
                         if !eligible {
-                            log_routes_refused(&format!(
-                                "connected_reapply {}",
-                                connected_reapply_reason(s.remote_ipv4, config.transport)
-                            ));
+                            log_routes_refused(
+                                &self.diagnostics,
+                                &format!(
+                                    "connected_reapply {}",
+                                    connected_reapply_reason(s.remote_ipv4, config.transport)
+                                ),
+                            );
                             self.record_local_rejection();
                             return Err(Failure::at(Step::Routes));
                         }
@@ -966,6 +1018,13 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
         result.tunnel = Some(tunnel);
         result.name = Some("vpnt0".into());
         result
+    }
+    /// Replaces the diagnostic sink of a test attempt; the production
+    /// default (`Diagnostics::Engine`) stays the default everywhere else.
+    #[cfg(test)]
+    fn with_diagnostics(mut self, diagnostics: Diagnostics) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 }
 impl<N: Network, T: Tunnel, S: Starter<N, T>> Attempt for OvpnAttempt<N, T, S> {
@@ -1076,7 +1135,7 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> Attempt for OvpnAttempt<N, T, S> {
         });
         if let Some(tunnel) = self.tunnel.as_mut() {
             if !self.stopped {
-                tunnel.stop();
+                tunnel.stop(&self.diagnostics);
                 self.stopped = true;
             }
             if !tunnel.wait(Duration::from_secs(10)) {
