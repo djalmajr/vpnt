@@ -2551,6 +2551,11 @@ struct CurrentProof {
     sequence_at_spawn: u64,
     /// The generation the round was launched for; a mismatch discards it.
     generation: String,
+    /// The instant the worker completed the round, stamped into this slot
+    /// before the verdict byte is written: the reader wakes on the byte and
+    /// must see this round's own completion instant — the slot dies with the
+    /// round, so a new round can never inherit the previous one's instant.
+    completed_at: Arc<Mutex<Option<Instant>>>,
 }
 
 /// The runner of the in-flight proof worker, inert in tests. Production
@@ -2587,8 +2592,17 @@ struct Session<'a, N: NetworkBackend, A: UnitAttestor + Send + Sync> {
 }
 
 /// Write the one-byte verdict for one round: proven, cancelled or failed.
-/// Never logs anything the proof produced.
-fn write_round_verdict(mut write: File, outcome: io::Result<()>) {
+/// Never logs anything the proof produced. The completion instant is stamped
+/// into the round's slot before the byte: the reader wakes on the byte, so
+/// the instant of this round must already be published when it can be read.
+fn write_round_verdict(
+    mut write: File,
+    outcome: io::Result<()>,
+    completed_at: &Mutex<Option<Instant>>,
+) {
+    if let Ok(mut slot) = completed_at.lock() {
+        *slot = Some(Instant::now());
+    }
     let verdict = match outcome {
         Ok(_) => 1u8,
         Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => 2u8,
@@ -2650,6 +2664,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
         }
         let (read, write) = completion_pipe()?;
         let cancel = Arc::new(SetupCancellation::default());
+        // The completion slot of this round: the worker stamps it before its
+        // verdict byte, the completion wake reads it when it applies the
+        // verdict. A fresh slot per round: no instant crosses rounds.
+        let completed_at = Arc::new(Mutex::new(None));
         let deadline = round_deadline(now);
         let cancel_for_worker = cancel.clone();
         // The backend selection is the outer match: the same cadence and
@@ -2659,11 +2677,12 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                 match &self.test_runner {
                     Some(runner) => {
                         let runner = runner.clone();
+                        let completed_for_worker = Arc::clone(&completed_at);
                         // The inert runner records the backend the branch selected.
                         Box::new(move || {
                             let outcome =
                                 runner(Backend::Ipsec, Some(deadline), cancel_for_worker.clone());
-                            write_round_verdict(write, outcome);
+                            write_round_verdict(write, outcome, &completed_for_worker);
                         })
                     }
                     None => {
@@ -2681,6 +2700,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                         // production path carries no fixture at all.
                         #[cfg(test)]
                         let proof_fixture = self.proof_fixture.clone();
+                        let completed_for_worker = Arc::clone(&completed_at);
                         Box::new(move || {
                             #[cfg(test)]
                             let network = proof_network(proof_fixture);
@@ -2693,7 +2713,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                                 Some(deadline),
                                 Some(cancel_for_worker.as_ref()),
                             );
-                            write_round_verdict(write, outcome);
+                            write_round_verdict(write, outcome, &completed_for_worker);
                         })
                     }
                 }
@@ -2702,6 +2722,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                 match &self.test_runner {
                     Some(runner) => {
                         let runner = runner.clone();
+                        let completed_for_worker = Arc::clone(&completed_at);
                         // The inert runner records the backend the branch selected.
                         Box::new(move || {
                             let outcome = runner(
@@ -2709,7 +2730,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                                 Some(deadline),
                                 cancel_for_worker.clone(),
                             );
-                            write_round_verdict(write, outcome);
+                            write_round_verdict(write, outcome, &completed_for_worker);
                         })
                     }
                     None => {
@@ -2721,6 +2742,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                         };
                         // Reuse the network implementation that established this session.
                         let network = self.launcher.fortinet.clone();
+                        let completed_for_worker = Arc::clone(&completed_at);
                         // The sibling's identity is not the one the admission
                         // saw: this round reads it from the claim and the
                         // receipt the sibling holds now, shared and
@@ -2746,7 +2768,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
                                     Some(cancel_for_worker.as_ref()),
                                 )
                             });
-                            write_round_verdict(write, outcome);
+                            write_round_verdict(write, outcome, &completed_for_worker);
                         })
                     }
                 }
@@ -2762,6 +2784,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Session<'_, N, A> {
             join: Some(join),
             sequence_at_spawn,
             generation,
+            completed_at,
         });
         Ok(true)
     }
@@ -2988,10 +3011,25 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
         }
         match verdict {
             1 => {
-                if let Some(tracker) = self.proof_tracker.as_mut() {
-                    tracker.mark_valid_proof(now);
+                // A positive verdict is judged by the instant the worker
+                // completed the round — published into the round's slot
+                // before its verdict byte — never by the post-command clock
+                // the dialogue passes: a completion at or after the window
+                // edge follows the stale-verdict path, and an accepted one
+                // renews the window from the completion instant itself.
+                let completed = proof.completed_at.lock().ok().and_then(|slot| *slot);
+                let Some(tracker) = self.proof_tracker.as_mut() else {
+                    return false;
+                };
+                match completed {
+                    Some(completed) if !tracker.window_expired(completed) => {
+                        tracker.mark_valid_proof(completed);
+                        false
+                    }
+                    // Outside the window, or no completion instant published:
+                    // the same path a stale verdict follows today.
+                    _ => tracker.note_nonconclusive(now),
                 }
-                false
             }
             2 => {
                 // Cancelled: the stop path owns the verdict and the teardown.
@@ -11212,6 +11250,7 @@ printf '%s\n' "$*" >> '{log}'
                     join: Some(handle),
                     sequence_at_spawn: 0,
                     generation: "test-generation".to_owned(),
+                    completed_at: Arc::new(Mutex::new(None)),
                 }),
                 test_runner: None,
                 proof_fixture: None,
@@ -11289,6 +11328,7 @@ printf '%s\n' "$*" >> '{log}'
                     join: Some(handle),
                     sequence_at_spawn: 7,
                     generation: "test-generation".to_owned(),
+                    completed_at: Arc::new(Mutex::new(None)),
                 }),
                 test_runner: None,
                 proof_fixture: None,
@@ -11339,10 +11379,10 @@ printf '%s\n' "$*" >> '{log}'
             );
             let cancel = Arc::new(SetupCancellation::default());
             let (read, write) = completion_pipe().unwrap();
+            let completed_at = Arc::new(Mutex::new(None));
+            let completed_for_worker = Arc::clone(&completed_at);
             let handle = thread::spawn(move || {
-                use std::io::Write as _;
-                let mut write = write;
-                let _ = write.write_all(&[1u8]);
+                write_round_verdict(write, Ok(()), &completed_for_worker);
             });
             let mut session = Session {
                 launcher: &launcher,
@@ -11359,6 +11399,7 @@ printf '%s\n' "$*" >> '{log}'
                     join: Some(handle),
                     sequence_at_spawn: 0,
                     generation: "test-generation".to_owned(),
+                    completed_at,
                 }),
                 test_runner: None,
                 proof_fixture: None,
@@ -11377,6 +11418,189 @@ printf '%s\n' "$*" >> '{log}'
                 "a fresh proof anchors the window at now"
             );
             assert!(session.current_proof.is_none());
+        }
+
+        /// A session with a hand-scripted round in flight: the worker thread
+        /// writes the verdict byte through the real pipe, and the completion
+        /// instant is whatever the test stamps into the round's slot after
+        /// the byte is visible — the decision under test reads the slot, so
+        /// the test controls the instant the worker "completed at". The
+        /// tracker is anchored at `anchor`, the instant the window is judged
+        /// from.
+        fn scripted_round(
+            launcher: &Launcher<FakeNetwork, FakeAttestor>,
+            anchor: Instant,
+            verdict: u8,
+        ) -> (
+            Session<'_, FakeNetwork, FakeAttestor>,
+            Arc<Mutex<Option<Instant>>>,
+        ) {
+            let cancel = Arc::new(SetupCancellation::default());
+            let (read, write) = completion_pipe().unwrap();
+            let completed_at = Arc::new(Mutex::new(None));
+            let handle = thread::spawn(move || {
+                use std::io::Write as _;
+                let mut write = write;
+                let _ = write.write_all(&[verdict]);
+            });
+            let session = Session {
+                launcher,
+                attempt: Attempt::new(Backend::Ipsec, "test-generation".to_owned()),
+                channel: None,
+                peer: None,
+                state: State::NetworkReady,
+                approved: Vec::new(),
+                observer: None,
+                proof_tracker: Some(ProofTracker::new("test-generation", anchor)),
+                current_proof: Some(CurrentProof {
+                    cancel,
+                    reader: read,
+                    join: Some(handle),
+                    sequence_at_spawn: 0,
+                    generation: "test-generation".to_owned(),
+                    completed_at: Arc::clone(&completed_at),
+                }),
+                test_runner: None,
+                proof_fixture: None,
+            };
+            (session, completed_at)
+        }
+
+        #[test]
+        fn a_verdict_completed_after_the_window_never_renews_the_window() {
+            // VPT-54 (a): a positive verdict whose worker completion instant
+            // falls after the window edge is treated like a stale verdict —
+            // it counts toward non-convergence, the window stays expired and
+            // the session tears down. The post-command clock alone never
+            // renews the window.
+            let root = std::env::temp_dir().join(format!(
+                "vpt54-proof-after-window-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root);
+            let anchor = Instant::now();
+            let window = crate::tunneld::observer::WINDOW;
+            let (mut session, completed_at) = scripted_round(&launcher, anchor, 1);
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            // The worker completed one second past the window edge; the
+            // dialogue's post-command clock is one second later still.
+            let completed = anchor + window + Duration::from_secs(1);
+            *completed_at.lock().unwrap() = Some(completed);
+            assert!(
+                session.process_completion_wake(completed + Duration::from_secs(1)),
+                "a completion outside the window must tear the session down like a stale verdict"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "the outside-window verdict must count toward non-convergence"
+            );
+            assert!(
+                tracker.window_expired(completed),
+                "the window must stay expired: a late completion never renews it"
+            );
+            assert!(
+                session.current_proof.is_none(),
+                "the completed round must be retired and reaped"
+            );
+        }
+
+        #[test]
+        fn a_verdict_within_the_window_renews_from_the_worker_completion_instant() {
+            // VPT-54 (a), control: a positive verdict completed inside the
+            // window is accepted, and the renewed window is anchored at the
+            // worker's completion instant — never at the post-command clock
+            // the dialogue passes (here 28 s ahead of the completion).
+            let root = std::env::temp_dir().join(format!(
+                "vpt54-proof-within-window-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root);
+            let anchor = Instant::now();
+            let (mut session, completed_at) = scripted_round(&launcher, anchor, 1);
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            let completed = anchor + Duration::from_secs(1);
+            let now = anchor + Duration::from_secs(29);
+            *completed_at.lock().unwrap() = Some(completed);
+            assert!(
+                !session.process_completion_wake(now),
+                "a completion inside the window must keep the session"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                0,
+                "an accepted verdict is not non-convergence"
+            );
+            assert!(
+                !tracker.window_expired(anchor + Duration::from_secs(30)),
+                "the renewed window must stay open 30 s after the anchor"
+            );
+            assert!(
+                tracker.window_expired(anchor + Duration::from_secs(31)),
+                "the renewed window must expire at the completion instant plus the window: a post-command-clock anchor would still be open here"
+            );
+            assert!(session.current_proof.is_none());
+        }
+
+        #[test]
+        fn a_verdict_completed_exactly_at_the_window_edge_is_treated_as_expired() {
+            // [boundary]: exactly at `last_valid_proof + WINDOW` the window is
+            // expired — the `>=` rule of `window_expired` — so the positive
+            // verdict follows the stale path; one nanosecond inside keeps the
+            // session.
+            let root = std::env::temp_dir().join(format!(
+                "vpt54-proof-window-edge-{}",
+                &generation().unwrap()[..8]
+            ));
+            let launcher = inert_launcher(root);
+            let anchor = Instant::now();
+            let window = crate::tunneld::observer::WINDOW;
+            let (mut session, completed_at) = scripted_round(&launcher, anchor, 1);
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            let edge = anchor + window;
+            *completed_at.lock().unwrap() = Some(edge);
+            assert!(
+                session.process_completion_wake(edge),
+                "exactly at the window edge the verdict must follow the stale path"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                1,
+                "the edge verdict must count toward non-convergence"
+            );
+            // One nanosecond inside the edge: the same round shape accepts.
+            let (mut session, completed_at) = scripted_round(&launcher, anchor, 1);
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(
+                wait_for_verdict(proof, Duration::from_secs(5)),
+                "worker never wrote the verdict"
+            );
+            *completed_at.lock().unwrap() = Some(edge - Duration::from_nanos(1));
+            assert!(
+                !session.process_completion_wake(edge),
+                "one nanosecond inside the window edge must keep the session"
+            );
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.nonconclusive_rounds(),
+                0,
+                "the inside-edge verdict must not count toward non-convergence"
+            );
         }
 
         #[test]
@@ -11404,6 +11628,8 @@ printf '%s\n' "$*" >> '{log}'
             let release = Arc::new(AtomicBool::new(false));
             let release_for_worker = release.clone();
             let cancel_for_worker = cancel.clone();
+            let completed_at = Arc::new(Mutex::new(None));
+            let completed_for_worker = Arc::clone(&completed_at);
             let handle = thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !release_for_worker.load(Ordering::SeqCst)
@@ -11412,9 +11638,7 @@ printf '%s\n' "$*" >> '{log}'
                 {
                     thread::sleep(Duration::from_millis(1));
                 }
-                use std::io::Write as _;
-                let mut write = write;
-                let _ = write.write_all(&[1u8]);
+                write_round_verdict(write, Ok(()), &completed_for_worker);
             });
             let mut session = Session {
                 launcher: &launcher,
@@ -11431,6 +11655,7 @@ printf '%s\n' "$*" >> '{log}'
                     join: Some(handle),
                     sequence_at_spawn: 0,
                     generation: "test-generation".to_owned(),
+                    completed_at,
                 }),
                 test_runner: None,
                 proof_fixture: None,
@@ -11612,6 +11837,14 @@ printf '%s\n' "$*" >> '{log}'
             assert!(
                 wait_for_verdict(proof, Duration::from_secs(5)),
                 "worker never wrote the verdict"
+            );
+            // The completion instant is published before the verdict byte:
+            // the byte is visible, so this round's instant must already be
+            // in the slot — the decision never reads a missing instant and
+            // never inherits the previous round's.
+            assert!(
+                proof.completed_at.lock().unwrap().is_some(),
+                "the completion instant must be stamped before the verdict byte"
             );
             assert!(!session.process_completion_wake(started + window / 2));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
