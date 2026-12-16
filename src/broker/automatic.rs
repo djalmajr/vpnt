@@ -13,7 +13,7 @@ use std::sync::{Arc, atomic::AtomicBool};
     all(target_os = "linux", not(feature = "desktop")),
     allow(
         dead_code,
-        reason = "generation/current are read only by perform_automatic (desktop builds and macOS tests); on Linux without desktop the quit tests still construct them"
+        reason = "generation/current are written by refresh_actions and read only by perform_automatic (desktop builds and macOS tests); on Linux without desktop perform_automatic is gated out, so the fields exist in tests but are never read"
     )
 )]
 pub(super) enum Action {
