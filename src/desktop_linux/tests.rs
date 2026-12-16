@@ -2408,16 +2408,17 @@ fn quit_reply_confirm_or_error_from_menu_opens_the_panel() {
         }
     }
     let mut tracker = tray_menu::MenuQuitTracker::default();
+    let t0 = Instant::now();
     // A quit the panel itself started is not a menu quit.
-    tracker.note_request(&quit_request("panel"));
+    tracker.note_request(&quit_request("panel"), t0);
     assert!(!tracker.needs_panel(&quit_reply(
         "panel",
         Some(QuitResult::Confirm { targets: vec![] }),
         None
     )));
     // Menu origin: Confirm opens the panel, exactly once.
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q1"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q1"), t0 + Duration::from_millis(50));
     let confirm = quit_reply("q1", Some(QuitResult::Confirm { targets: vec![] }), None);
     assert!(tracker.needs_panel(&confirm));
     assert!(
@@ -2425,19 +2426,99 @@ fn quit_reply_confirm_or_error_from_menu_opens_the_panel() {
         "consumed: no second opening"
     );
     // Menu origin: an error opens the panel too.
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q2"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q2"), t0 + Duration::from_millis(50));
     assert!(tracker.needs_panel(&quit_reply("q2", None, Some("unavailable"))));
     // Menu origin: the typed Exit never opens anything (the host exits).
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q3"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q3"), t0 + Duration::from_millis(50));
     assert!(!tracker.needs_panel(&quit_reply("q3", Some(QuitResult::Exit {}), None)));
     // Menu origin: a request that never reached the actor opens the panel
     // at once and leaves nothing pending to answer later.
-    tracker.note_menu_quit();
-    tracker.note_request(&quit_request("q4"));
+    tracker.note_menu_quit(t0);
+    tracker.note_request(&quit_request("q4"), t0 + Duration::from_millis(50));
     assert!(tracker.note_send_failure("q4"));
     assert!(!tracker.needs_panel(&quit_reply("q4", None, Some("backend_unavailable"))));
+}
+
+#[test]
+fn menu_quit_awaiting_expires_without_request_and_next_menu_quit_works() {
+    use crate::bridge::QuitResult;
+    fn quit_request(id: &str) -> Request {
+        Request {
+            id: id.to_owned(),
+            command: Command::RequestQuit {
+                confirmed_ids: None,
+            },
+            locale: None,
+        }
+    }
+    fn confirm_reply(id: &str) -> Reply {
+        Reply {
+            id: id.to_owned(),
+            quit: Some(QuitResult::Confirm { targets: vec![] }),
+            ..Reply::default()
+        }
+    }
+    let t0 = Instant::now();
+    let mut tracker = tray_menu::MenuQuitTracker::default();
+    // Control: a RequestQuit inside the deadline is the menu's.
+    tracker.note_menu_quit(t0);
+    tracker.note_request(
+        &quit_request("fresh"),
+        t0 + tray_menu::MENU_QUIT_AWAITING_TIMEOUT - Duration::from_millis(1),
+    );
+    assert!(tracker.needs_panel(&confirm_reply("fresh")));
+    // The menu dispatched vpnt:quit but no RequestQuit ever arrived (no
+    // listener): after the deadline the tracker must be disarmed, so the
+    // panel's own later quit is not stolen as a menu quit.
+    tracker.note_menu_quit(t0);
+    let stale_at = t0 + tray_menu::MENU_QUIT_AWAITING_TIMEOUT;
+    tracker.note_request(&quit_request("panel-later"), stale_at);
+    assert!(
+        !tracker.needs_panel(&confirm_reply("panel-later")),
+        "an expired awaiting must not claim the panel's quit"
+    );
+    assert!(!tracker.note_send_failure("panel-later"));
+    // And the next menu quit works normally.
+    let t1 = stale_at + Duration::from_secs(1);
+    tracker.note_menu_quit(t1);
+    tracker.note_request(&quit_request("q-next"), t1 + Duration::from_millis(50));
+    assert!(tracker.needs_panel(&confirm_reply("q-next")));
+}
+
+#[test]
+fn menu_dispatch_refuses_disabled_fixed_items() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Off;
+    // Nothing active: "Desligar tudo" publishes disabled; a direct D-Bus
+    // call naming it must be refused, not acted on.
+    let snap = tray_snapshot(vec![tray_view("a", Ssl, Off, &[1])]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    assert!(!model.item("disconnect-all").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("disconnect-all", &model),
+        MenuAction::Ignore
+    );
+    // Quit before the renderer armed it (no first snapshot yet) publishes
+    // disabled and likewise refuses.
+    let disarmed = menu_model_of(&snap, Locale::PtBr, false);
+    assert!(!disarmed.item("quit").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("quit", &disarmed),
+        MenuAction::Ignore
+    );
+    // Enabled fixed items keep acting exactly as before.
+    assert_eq!(
+        tray_menu::resolve_action("open-panel", &model),
+        MenuAction::OpenPanel
+    );
+    assert_eq!(
+        tray_menu::resolve_action("preferences", &model),
+        MenuAction::Preferences
+    );
+    assert_eq!(tray_menu::resolve_action("quit", &model), MenuAction::Quit);
 }
 
 #[test]

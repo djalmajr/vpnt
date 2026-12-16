@@ -339,7 +339,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     },
                     &mut |script: &str| {
                         if script == tray_menu::QUIT_SCRIPT {
-                            menu_quit.note_menu_quit();
+                            menu_quit.note_menu_quit(Instant::now());
                         }
                         let _ = webview.evaluate_script(script);
                     },
@@ -351,7 +351,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     // an automatic confirmation: normalize it before anything
                     // else sees the request.
                     request.command = crate::bridge::normalize_legacy_quit(request.command);
-                    menu_quit.note_request(&request);
+                    menu_quit.note_request(&request, received);
                     // The first valid snapshot request proves the renderer
                     // mounted its quit listener: the menu's Quit arms.
                     if matches!(request.command, Command::GetSnapshot { .. })
