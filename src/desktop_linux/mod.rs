@@ -85,6 +85,9 @@ enum UserEvent {
     Ipc(Zeroizing<String>, Instant),
     /// One `vpnt ctl` request, handed over by the control listener.
     Ctl(crate::ctl::Pending),
+    /// The WebView is navigating (initial load, reload, or a new URL): the
+    /// page state — including any quit confirmation (VPT-88) — is gone.
+    Navigated,
     Reply(Reply),
     Theme(omarchy::Theme),
     Show {
@@ -171,6 +174,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         .with_skip_taskbar(true)
         .with_rgba_visual(true)
         .build(&event_loop)?;
+    // Cloned before the IPC handler below moves `proxy`: a navigation
+    // (initial load, reload) reports itself here so the host can drop the
+    // quit-confirmation mark the discarded page carried (VPT-88).
+    let navigation_proxy = proxy.clone();
     let mut webview_builder = WebViewBuilder::new();
     let omarchy_script = if detected {
         Some(initial_theme.as_ref().map_or_else(
@@ -208,7 +215,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = proxy.send_event(UserEvent::Ipc(body, Instant::now()));
             }
         })
-        .with_navigation_handler(|url| trusted_origin(&url))
+        .with_navigation_handler(move |url| {
+            let _ = navigation_proxy.send_event(UserEvent::Navigated);
+            trusted_origin(&url)
+        })
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .build_gtk(window.default_vbox().expect("default GTK box"))?;
     let reply_proxy = event_loop.create_proxy();
@@ -398,6 +408,15 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                             fix_height(&window, placement::unplaced_height(height));
                         }
                     }
+                    // The UI reports the quit confirmation closed without
+                    // exiting (cancel, X/Esc, the error notice): unmark and
+                    // republish before the command goes to the actor, which
+                    // answers it ok without touching the broker (VPT-88).
+                    if matches!(request.command, Command::QuitDialogClosed {})
+                        && let Some(tray) = &mut tray
+                    {
+                        tray.close_quit_dialog();
+                    }
                     if let Some(tray) = &mut tray {
                         tray.note_request(&request);
                     }
@@ -495,6 +514,14 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     placement::advance(&generation);
                     ctl::stop(&mut ctl_listener);
                     *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::Navigated) => {
+                // A fresh page has no quit dialog: unmark (and republish,
+                // when it was marked) so a reload cannot strand the menu
+                // disabled (VPT-88).
+                if let Some(tray) = &mut tray {
+                    tray.close_quit_dialog();
                 }
             }
             Event::UserEvent(UserEvent::Theme(theme)) => {
@@ -1155,8 +1182,13 @@ impl Tray {
 
     fn note_reply(&mut self, reply: &mut Reply) {
         let (route, snapshot) = note_reply_for_menu(&mut self.routes, reply);
+        // The quit mark follows the reply this same event delivers to the
+        // WebView (VPT-88): Confirm disables the gated items, Exit clears.
+        let dialog_changed = self.menu.note_quit_reply(reply);
         if let Some(snapshot) = snapshot {
             self.menu.note_snapshot(snapshot);
+            self.sync_menu();
+        } else if dialog_changed {
             self.sync_menu();
         }
         if let Route::Publish(state) = route {
@@ -1166,6 +1198,14 @@ impl Tray {
 
     fn menu_model(&self) -> tray_menu::MenuModel {
         self.menu.model()
+    }
+
+    /// Clears the quit-confirmation mark and republishes when it was set
+    /// (VPT-88): the dialog closed without exiting, or the page went away.
+    fn close_quit_dialog(&mut self) {
+        if self.menu.close_quit_dialog() {
+            self.sync_menu();
+        }
     }
 
     /// Rebuilds the context menu from the current model and hands it to the

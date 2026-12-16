@@ -2093,6 +2093,7 @@ fn menu_model_of(
         Some(snapshot),
         &tray_menu::messages(locale).unwrap(),
         quit_armed,
+        false,
     )
 }
 
@@ -2189,7 +2190,12 @@ fn menu_model_omits_the_vpn_section_when_there_are_no_profiles() {
     assert!(!model.item("disconnect-all").unwrap().enabled);
     assert!(!model.item("quit").unwrap().enabled);
     // No snapshot yet: the same fixed section, Quit still disarmed.
-    let fresh = MenuModel::from_snapshot(None, &tray_menu::messages(Locale::EnUs).unwrap(), false);
+    let fresh = MenuModel::from_snapshot(
+        None,
+        &tray_menu::messages(Locale::EnUs).unwrap(),
+        false,
+        false,
+    );
     assert_eq!(menu_row_ids(&fresh), menu_row_ids(&model));
 }
 
@@ -2519,6 +2525,99 @@ fn menu_dispatch_refuses_disabled_fixed_items() {
         MenuAction::Preferences
     );
     assert_eq!(tray_menu::resolve_action("quit", &model), MenuAction::Quit);
+}
+
+#[test]
+fn quit_confirmation_disables_gated_items_until_the_dialog_closes() {
+    use crate::bridge::QuitResult;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Connected;
+    fn quit_reply(quit: QuitResult, error: Option<&str>) -> Reply {
+        Reply {
+            id: "quit-reply".to_owned(),
+            error: error.map(str::to_owned),
+            quit: Some(quit),
+            ..Reply::default()
+        }
+    }
+    let confirm = || quit_reply(QuitResult::Confirm { targets: vec![] }, None);
+    let mut state = TrayMenuState::default();
+    state.arm_quit();
+    state.note_snapshot(tray_snapshot(vec![tray_view("a", Ssl, Connected, &[1])]));
+    // Control: with no dialog the gated items act.
+    let control = state.model();
+    assert!(control.item("toggle:a").unwrap().enabled);
+    assert!(control.item("disconnect-all").unwrap().enabled);
+    assert!(control.item("preferences").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("toggle:a", &control),
+        MenuAction::Toggle("a".to_owned())
+    );
+    assert_eq!(
+        tray_menu::resolve_action("disconnect-all", &control),
+        MenuAction::DisconnectAll
+    );
+    assert_eq!(
+        tray_menu::resolve_action("preferences", &control),
+        MenuAction::Preferences
+    );
+    // A stray close before any confirmation is harmless and changes nothing.
+    assert!(!state.close_quit_dialog());
+    assert!(state.model().item("preferences").unwrap().enabled);
+    // The Confirm reply marks the dialog open: VPN rows, Disconnect all and
+    // Preferences publish disabled and resolve to Ignore (the same enabled
+    // criterion), while Open panel and Quit keep acting.
+    assert!(state.note_quit_reply(&confirm()));
+    assert!(!state.note_quit_reply(&confirm()), "already marked");
+    let gated = state.model();
+    assert!(!gated.item("toggle:a").unwrap().enabled);
+    assert!(!gated.item("disconnect-all").unwrap().enabled);
+    assert!(!gated.item("preferences").unwrap().enabled);
+    assert!(gated.item("open-panel").unwrap().enabled);
+    assert!(gated.item("quit").unwrap().enabled);
+    for id in ["toggle:a", "disconnect-all", "preferences"] {
+        assert_eq!(
+            tray_menu::resolve_action(id, &gated),
+            MenuAction::Ignore,
+            "{id} must not act under the confirmation"
+        );
+    }
+    assert_eq!(
+        tray_menu::resolve_action("open-panel", &gated),
+        MenuAction::OpenPanel
+    );
+    assert_eq!(tray_menu::resolve_action("quit", &gated), MenuAction::Quit);
+    // Closing the dialog (the UI's report; a navigation/reload discards the
+    // page the same way) restores the menu, exactly once.
+    assert!(state.close_quit_dialog());
+    assert!(
+        !state.close_quit_dialog(),
+        "a duplicate close changes nothing"
+    );
+    let restored = state.model();
+    assert!(restored.item("toggle:a").unwrap().enabled);
+    assert!(restored.item("disconnect-all").unwrap().enabled);
+    assert!(restored.item("preferences").unwrap().enabled);
+    assert_eq!(
+        tray_menu::resolve_action("toggle:a", &restored),
+        MenuAction::Toggle("a".to_owned())
+    );
+    // Exit also clears the mark; a Confirm carrying an error never sets it.
+    assert!(state.note_quit_reply(&confirm()));
+    assert!(
+        state.note_quit_reply(&quit_reply(QuitResult::Exit {}, None)),
+        "Exit unmarks"
+    );
+    assert!(
+        state.model().item("preferences").unwrap().enabled,
+        "Exit unmarked"
+    );
+    let failed = quit_reply(QuitResult::Confirm { targets: vec![] }, Some("unavailable"));
+    assert!(!state.note_quit_reply(&failed));
+    assert!(
+        state.model().item("preferences").unwrap().enabled,
+        "an errored Confirm never marks"
+    );
 }
 
 #[test]

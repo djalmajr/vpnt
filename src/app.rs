@@ -145,6 +145,7 @@ impl App {
                 | Command::Hide {}
                 | Command::OpenProject {}
                 | Command::Quit {}
+                | Command::QuitDialogClosed {}
         ) {
             return Ok(self.snapshot_at(now));
         }
@@ -299,6 +300,7 @@ impl App {
             Command::RequestQuit { .. } => return Err("unsupported"),
             Command::GetSnapshot {}
             | Command::Quit {}
+            | Command::QuitDialogClosed {}
             | Command::Hide {}
             | Command::OpenProject {}
             | Command::Resize { .. }
@@ -560,6 +562,34 @@ impl App {
 #[cfg(test)]
 mod explicit_intent_tests {
     use super::*;
+
+    #[test]
+    fn quit_dialog_closed_is_a_no_op_snapshot() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        let before = app.snapshot_at(now);
+        // The closed-dialog report answers ok with the snapshot unchanged:
+        // no disconnect, no state change, demo or not.
+        let after = app.dispatch_at(Command::QuitDialogClosed {}, now).unwrap();
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.vpns.len(), before.vpns.len());
+        for (actual, expected) in after.vpns.iter().zip(&before.vpns) {
+            assert_eq!(actual.profile.id, expected.profile.id);
+            assert_eq!(actual.state, expected.state);
+        }
+        let mut plain = App::new();
+        let snapshot = plain
+            .dispatch_at(Command::QuitDialogClosed {}, now)
+            .unwrap();
+        assert!(snapshot.vpns.is_empty());
+    }
 
     #[test]
     fn demo_connect_preserves_active_and_rejects_disconnecting() {
