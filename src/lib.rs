@@ -47,8 +47,8 @@ pub mod tunnel_policy;
 #[cfg(target_os = "linux")]
 pub mod tunneld;
 // The single fixture-script writer for unit tests, covered by its own
-// fork-concurrency oracle; the integration-test helper includes this same
-// file (tests/common/write_script.rs) instead of copying it.
+// fork-concurrency oracle; the integration-test helper includes the writer's
+// file (src/test_support/writer.rs) instead of copying it.
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod test_support;
 
