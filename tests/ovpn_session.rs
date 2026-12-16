@@ -940,6 +940,91 @@ fn none_target_keeps_openvpn_output_discarded() {
     );
 }
 
+/// True when the text after `openvpn: ` starts with an openvpn timestamp:
+/// `YYYY-MM-DD HH:MM:SS` (non-TTY output) or the weekday form
+/// `Mon Dec 15 21:40:05 2026` other versions emit. A line that merely starts
+/// with digits (a profile name such as `2026-profile`) is not a timestamp.
+#[cfg(target_os = "linux")]
+fn openvpn_line_has_timestamp(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("openvpn: ") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let digit = |index: usize| bytes.get(index).is_some_and(u8::is_ascii_digit);
+    let iso = (0..4).all(digit)
+        && bytes.get(4) == Some(&b'-')
+        && (5..7).all(digit)
+        && bytes.get(7) == Some(&b'-')
+        && (8..10).all(digit)
+        && bytes.get(10) == Some(&b' ')
+        && (11..13).all(digit)
+        && bytes.get(13) == Some(&b':')
+        && (14..16).all(digit)
+        && bytes.get(16) == Some(&b':')
+        && (17..19).all(digit)
+        && bytes.get(19).is_none_or(|byte| *byte == b' ');
+    if iso {
+        return true;
+    }
+    let mut words = rest.split_whitespace();
+    let weekday = matches!(
+        words.next(),
+        Some("Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
+    );
+    let month = matches!(
+        words.next(),
+        Some(
+            "Jan"
+                | "Feb"
+                | "Mar"
+                | "Apr"
+                | "May"
+                | "Jun"
+                | "Jul"
+                | "Aug"
+                | "Sep"
+                | "Oct"
+                | "Nov"
+                | "Dec"
+        )
+    );
+    let day = words.next().is_some_and(|day| {
+        (day.len() == 1 || day.len() == 2) && day.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    let time = words.next().is_some_and(|time| {
+        let parts: Vec<&str> = time.split(':').collect();
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    weekday && month && day && time
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn openvpn_timestamp_pattern_is_precise() {
+    assert!(openvpn_line_has_timestamp(
+        "openvpn: 2026-12-15 21:40:05 Note: x"
+    ));
+    assert!(openvpn_line_has_timestamp(
+        "openvpn: Mon Dec 15 21:40:05 2026 Note: x"
+    ));
+    assert!(openvpn_line_has_timestamp(
+        "openvpn: Tue Jan  5 01:02:03 2027 x"
+    ));
+    assert!(!openvpn_line_has_timestamp(
+        "openvpn: 2026-profile connected"
+    ));
+    assert!(!openvpn_line_has_timestamp("openvpn: 2026-12-15 connected"));
+    assert!(!openvpn_line_has_timestamp(
+        "openvpn: Note: peer 2026-12-15 21:40:05"
+    ));
+    assert!(!openvpn_line_has_timestamp(
+        "openvpn: Initialization Sequence Completed"
+    ));
+}
+
 /// The Linux stderr target with a real openvpn: the re-executed child owns
 /// the session, so the redacted `openvpn: ` lines land on the child's
 /// stderr, which the parent captures. Runs only under VPNT_TEST_OPENVPN.
@@ -973,7 +1058,10 @@ fn stderr_target_reaches_process_stderr_with_a_real_openvpn() {
                 .unwrap();
         wait_for_connected(&session, Duration::from_secs(30));
         session.stop().unwrap();
-        session.wait().unwrap();
+        assert!(
+            session.wait().unwrap().status.success(),
+            "openvpn did not stop cleanly"
+        );
         println!("VPNT_STDERR_DONE");
         return;
     }
@@ -1006,6 +1094,18 @@ fn stderr_target_reaches_process_stderr_with_a_real_openvpn() {
     assert!(
         !prefixed.is_empty(),
         "no `openvpn: ` line on the captured stderr: {stderr}"
+    );
+    // `--suppress-timestamps` for the stderr target: the journal stamps
+    // these lines itself, so no `openvpn: ` line may carry openvpn's own
+    // timestamp. Mutation captured: dropping the flag puts the timestamp
+    // back at the start of these lines and fails here.
+    let stamped: Vec<&&str> = prefixed
+        .iter()
+        .filter(|line| openvpn_line_has_timestamp(line))
+        .collect();
+    assert!(
+        stamped.is_empty(),
+        "openvpn timestamps reached the stderr target: {stamped:?}"
     );
     assert!(
         !stderr.contains("-----BEGIN"),
