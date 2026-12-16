@@ -20,6 +20,7 @@ use crate::{
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 use tray_icon::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 
 /// Shared pt-BR/en-US tray catalog (`ui/src/locales/tray.json`); the
@@ -265,10 +266,10 @@ pub(super) enum MenuAction {
 /// `Toggle`, because the secret dialog lives there.
 pub(super) fn resolve_action(menu_id: &str, model: &MenuModel) -> MenuAction {
     match menu_id {
-        DISCONNECT_ALL_ID => MenuAction::DisconnectAll,
-        OPEN_PANEL_ID => MenuAction::OpenPanel,
-        PREFERENCES_ID => MenuAction::Preferences,
-        QUIT_ID => MenuAction::Quit,
+        DISCONNECT_ALL_ID => fixed_action(model, DISCONNECT_ALL_ID, MenuAction::DisconnectAll),
+        OPEN_PANEL_ID => fixed_action(model, OPEN_PANEL_ID, MenuAction::OpenPanel),
+        PREFERENCES_ID => fixed_action(model, PREFERENCES_ID, MenuAction::Preferences),
+        QUIT_ID => fixed_action(model, QUIT_ID, MenuAction::Quit),
         _ => match menu_id.strip_prefix(TOGGLE_PREFIX) {
             Some(profile_id) => match model.item(menu_id) {
                 Some(item) if item.enabled && item.profile_id.as_deref() == Some(profile_id) => {
@@ -282,6 +283,17 @@ pub(super) fn resolve_action(menu_id: &str, model: &MenuModel) -> MenuAction {
             },
             None => MenuAction::Ignore,
         },
+    }
+}
+
+/// A fixed item acts only when the model publishes it enabled — the same
+/// `enabled` criterion the VPN rows already enforce below. A direct D-Bus
+/// call naming a disabled fixed id resolves to `Ignore`, never to action.
+fn fixed_action(model: &MenuModel, id: &str, action: MenuAction) -> MenuAction {
+    if model.item(id).is_some_and(|item| item.enabled) {
+        action
+    } else {
+        MenuAction::Ignore
     }
 }
 
@@ -307,27 +319,46 @@ pub(super) fn dispatch(
     }
 }
 
+/// How long a menu quit waits for its WebView `RequestQuit` before the
+/// tracker disarms itself (VPT-87). The dispatch-to-request hop is a
+/// listener invocation plus one IPC send, so five seconds is generous.
+/// No new timer: expiry is checked with the `Instant` the event loop
+/// already stamps on menu/IPC events whenever the tracker next hears
+/// from the quit flow (the panel polls `GetSnapshot` every 500 ms while
+/// mounted), and the tracker publishes no menu state of its own, so
+/// disarming lazily is observably the same as disarming on a tick.
+pub(super) const MENU_QUIT_AWAITING_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Tracks quit requests that originated from the tray menu, so their
 /// `Confirm`/error reply opens the panel to show it (the Linux equivalent
 /// of the macOS `quit_reply_needs_panel`). A quit the user started in the
 /// panel is not tracked here: the panel is already in front of them.
 #[derive(Default)]
 pub(super) struct MenuQuitTracker {
-    /// The menu dispatched `vpnt:quit`; the next WebView `RequestQuit`
-    /// answers it.
-    awaiting: bool,
+    /// When the menu dispatched `vpnt:quit`; the next WebView `RequestQuit`
+    /// answers it, unless the deadline passes first and this disarms.
+    awaiting_since: Option<Instant>,
     pending: HashSet<String>,
 }
 
 impl MenuQuitTracker {
-    pub(super) fn note_menu_quit(&mut self) {
-        self.awaiting = true;
+    pub(super) fn note_menu_quit(&mut self, now: Instant) {
+        self.awaiting_since = Some(now);
     }
 
-    pub(super) fn note_request(&mut self, request: &Request) {
-        if self.awaiting && matches!(request.command, Command::RequestQuit { .. }) {
+    fn expire_awaiting(&mut self, now: Instant) {
+        if self.awaiting_since.is_some_and(|armed_at| {
+            now.saturating_duration_since(armed_at) >= MENU_QUIT_AWAITING_TIMEOUT
+        }) {
+            self.awaiting_since = None;
+        }
+    }
+
+    pub(super) fn note_request(&mut self, request: &Request, now: Instant) {
+        self.expire_awaiting(now);
+        if self.awaiting_since.is_some() && matches!(request.command, Command::RequestQuit { .. }) {
             self.pending.insert(request.id.clone());
-            self.awaiting = false;
+            self.awaiting_since = None;
         }
     }
 
@@ -336,7 +367,7 @@ impl MenuQuitTracker {
     pub(super) fn note_send_failure(&mut self, id: &str) -> bool {
         let was_pending = self.pending.remove(id);
         if was_pending {
-            self.awaiting = false;
+            self.awaiting_since = None;
         }
         was_pending
     }
