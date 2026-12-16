@@ -130,12 +130,14 @@ enum RoutesPrecheck {
     TunNameMissing,
     TunNameInvalid,
     NetworkMissing,
+    DeviceMismatch,
 }
 fn routes_precheck_reason(precheck: RoutesPrecheck) -> &'static str {
     match precheck {
         RoutesPrecheck::TunNameMissing => "tun_name_missing",
         RoutesPrecheck::TunNameInvalid => "tun_name_invalid",
         RoutesPrecheck::NetworkMissing => "network_missing",
+        RoutesPrecheck::DeviceMismatch => "device_mismatch",
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -655,6 +657,23 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> OvpnAttempt<N, T, S> {
                 return Err(Failure::at(Step::Routes));
             }
         };
+        // The UP's `dev` names the interface the server expects this
+        // tunnel to own. It arrives already validated as an interface
+        // name, so the comparison against this attempt's own tun is
+        // exact — no case or whitespace normalization — and a mismatch
+        // refuses the UP before any route or DNS is assembled and before
+        // the helper is called. A missing `dev` stays accepted. The
+        // received name never reaches the log.
+        if let Some(device) = net.device.as_deref()
+            && device != raw_name
+        {
+            log_routes_refused(
+                &self.diagnostics,
+                routes_precheck_reason(RoutesPrecheck::DeviceMismatch),
+            );
+            self.record_local_rejection();
+            return Err(Failure::at(Step::Routes));
+        }
         if self.network.is_none() {
             log_routes_refused(
                 &self.diagnostics,
