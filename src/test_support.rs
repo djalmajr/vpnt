@@ -1,4 +1,7 @@
-//! Helpers shared by unit tests.
+// Helpers shared by unit tests. This file is the single fixture-script
+// writer; the integration-test helper includes it
+// (tests/common/write_script.rs) instead of keeping a copy, and inner doc
+// comments do not survive that include, so this header is a plain comment.
 use std::{path::Path, process::Command};
 
 /// Writes `content` to `path` as a 0700 executable, from a child process.

@@ -1,34 +1,26 @@
-//! Writes fixture scripts from a child process: the integration-test
-//! counterpart of the library's `test_support::write_script`, which lives
-//! behind `#[cfg(all(test, target_os = "linux"))]` and so is invisible to
-//! these test binaries.
+//! Writes fixture scripts from a child process.
 //!
-//! Writing a script in this process would hold a write descriptor until it
-//! closes, and a test thread that forks meanwhile copies that descriptor
-//! into a child that keeps it until its own exec. Executing the script in
-//! that window fails with ETXTBSY. The child below holds the only write
-//! descriptor, and it has exited, closing it, when this returns. The content
-//! goes through the shell's argv, bounded to 128 KiB per argument on Linux;
-//! these fixtures are far below that.
+//! The implementation lives once in `src/test_support.rs`; this file includes
+//! that same file so every integration binary gets the identical writer — and
+//! the identical fork-concurrency oracle, which compiles here because these
+//! binaries are test harnesses — instead of a second copy that could regress
+//! unnoticed. The three-argument `write_script` below is the name the test
+//! binaries have always called; it forwards to the included implementation.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
-/// Writes `content` to `path` and sets it executable with Unix mode `mode`.
+// The included file is shared with the library's unit tests: a given binary
+// may not use every item (for instance the two-argument `write_script` where
+// only the oracle calls it), and the shared copy must not fail a `-D
+// warnings` clippy on that account.
+#[allow(dead_code)]
+mod support {
+    include!("../../src/test_support.rs");
+}
+
+/// Writes `content` to `path` as an executable with Unix mode `mode`, from a
+/// child process: the ETXTBSY-safe writer of `src/test_support.rs`, reached
+/// here under the historical three-argument name of the integration helper.
 pub fn write_script(path: &Path, content: &str, mode: u32) {
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"umask 077 && printf '%s' "$3" > "$1" && chmod "$2" "$1""#,
-            "sh",
-        ])
-        .arg(path)
-        .arg(format!("{mode:o}"))
-        .arg(content)
-        .status()
-        .expect("/bin/sh writes the fixture script");
-    assert!(
-        status.success(),
-        "writing {} ended with {status}",
-        path.display()
-    );
+    support::write_script_with_mode(path, content, mode)
 }
