@@ -318,8 +318,8 @@ struct RunOptions {
     sign_replies: Option<Arc<RemoteSigners>>,
     #[cfg(test)]
     sink: Option<std::sync::Arc<crate::diagnostic_sink::StderrSink>>,
-    /// Test fixture for the macOS helper log: `(STATE directory, owner)`
-    /// the ENGINE sink writes to instead of the production `paths::STATE`.
+    /// Test fixture for the helper log: `(state directory, owner)` the
+    /// ENGINE sink writes to instead of the production state/app directory.
     #[cfg(test)]
     helper_log: Option<(std::path::PathBuf, u32)>,
 }
@@ -342,42 +342,48 @@ impl RunOptions {
     }
 }
 
-/// macOS sink destination: `logs/helper.log` under the validated STATE,
-/// rotated once per prepared sink. A refused directory or file (symlink,
-/// foreign owner, open mode) falls back to stderr — the pre-log behavior —
-/// and one fixed-format syslog warning carries only the error kind: no
-/// path, no line text. The helper keeps serving either way.
+/// Helper-log sink destination: `logs/helper.log` under the validated
+/// state directory (macOS `paths::STATE`, Linux per-user app dir), rotated
+/// once per prepared sink. A refused directory or file (symlink, foreign
+/// owner, open mode) falls back to stderr — the pre-log behavior — and on
+/// macOS one fixed-format syslog warning carries only the error kind: no
+/// path, no line text. On Linux the refusal is not announced anywhere.
+/// The helper keeps serving either way.
 ///
-/// A second engine start on an already prepared sink (Active or Disabled)
-/// is a no-op: rotating or reopening here would rename the file the live
-/// drain thread owns and discard the new writer, sending later lines to
-/// `helper.previous.log`.
-#[cfg(target_os = "macos")]
+/// Opening happens inside the `prepare` closure, which `StderrSink` only
+/// invokes on the Pending -> Active transition: a second engine start on
+/// an already prepared sink (Active or Disabled) drops the closure without
+/// rotating or reopening, so it cannot rename the file the live drain
+/// thread owns (which would send later lines to `helper.previous.log`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn prepare_engine_sink(
     sink: &crate::diagnostic_sink::StderrSink,
     state: &std::path::Path,
     owner: u32,
 ) {
-    if sink.is_prepared() {
-        return;
-    }
-    match crate::connection::ssl_output::open_helper_sink_writer(state, owner) {
-        Ok(writer) => sink.prepare(move || writer),
-        Err(error) => {
-            if let Ok(kind) = std::ffi::CString::new(format!("{:?}", error.kind())) {
-                // SAFETY: fixed format with one %s, matched by a
-                // NUL-terminated string that lives until the call returns.
-                unsafe {
-                    libc::syslog(
-                        libc::LOG_WARNING,
-                        c"vpnt: helper log refused: %s".as_ptr(),
-                        kind.as_ptr(),
-                    )
-                };
+    let state = state.to_path_buf();
+    sink.prepare(move || -> Box<dyn std::io::Write + Send> {
+        match crate::connection::ssl_output::open_helper_sink_writer(&state, owner) {
+            Ok(writer) => Box::new(writer),
+            Err(error) => {
+                #[cfg(target_os = "macos")]
+                if let Ok(kind) = std::ffi::CString::new(format!("{:?}", error.kind())) {
+                    // SAFETY: fixed format with one %s, matched by a
+                    // NUL-terminated string that lives until the call returns.
+                    unsafe {
+                        libc::syslog(
+                            libc::LOG_WARNING,
+                            c"vpnt: helper log refused: %s".as_ptr(),
+                            kind.as_ptr(),
+                        )
+                    };
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = &error;
+                Box::new(std::io::stderr())
             }
-            sink.prepare(std::io::stderr);
         }
-    }
+    });
 }
 
 fn run_with_exit<F: Factory>(
@@ -396,10 +402,8 @@ fn run_with_exit<F: Factory>(
         sign_replies,
         #[cfg(test)]
         sink,
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         helper_log,
-        #[cfg(all(test, not(target_os = "macos")))]
-            helper_log: _,
     } = options;
     let exit = &deadline.exit;
     if uid == 0 {
@@ -414,8 +418,7 @@ fn run_with_exit<F: Factory>(
     let sink = &crate::diagnostic_sink::ENGINE;
     // macOS: the ENGINE lines go to STATE/logs/helper.log (rotated once per
     // process); any refusal falls back to stderr with a kind-only syslog
-    // note, never the path or the line text. Linux keeps stderr, which
-    // systemd sends to the journal.
+    // note, never the path or the line text.
     #[cfg(target_os = "macos")]
     {
         #[cfg(not(test))]
@@ -426,7 +429,33 @@ fn run_with_exit<F: Factory>(
             None => sink.prepare(std::io::stderr),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    // Linux: the ENGINE lines go to `<app_dir>/logs/helper.log` under the
+    // per-user XDG/VPNT data dir, resolved with the profile store's rules
+    // and owned by the euid. Any refusal (invalid env, untrusted path,
+    // symlink, foreign owner, open mode) falls back silently to stderr —
+    // no syslog on Linux, and the refusal announces no path or line text.
+    // The helper keeps serving either way; the journal stays for daemons.
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        match &helper_log {
+            Some((state, owner)) => prepare_engine_sink(sink, state, *owner),
+            None => sink.prepare(std::io::stderr),
+        }
+        #[cfg(not(test))]
+        {
+            let owner = unsafe { libc::geteuid() };
+            match crate::storage::linux_app_dir_for_env(
+                std::env::var_os("XDG_DATA_HOME"),
+                std::env::var_os("HOME"),
+                owner,
+            ) {
+                Ok(app_dir) => prepare_engine_sink(sink, &app_dir, owner),
+                Err(_) => sink.prepare(std::io::stderr),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     sink.prepare(std::io::stderr);
     // The controller-wide preference; each slot starts from it and `Connect`
     // may set that generation's clock. `SetProbeInterval` updates the default
@@ -735,6 +764,9 @@ fn run_with_exit<F: Factory>(
 #[cfg(test)]
 #[path = "engine/dispatch_tests.rs"]
 mod dispatch_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "engine/linux_log_tests.rs"]
+mod linux_log_tests;
 #[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]

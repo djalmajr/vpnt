@@ -58,6 +58,19 @@ pub(super) fn verify_runtime_authorization(
     }
 }
 
+/// Stdio of the `vpnt helper runtime` child. Stdout stays null on every
+/// platform. On Linux the child inherits the app's stderr, so its panics
+/// and `eprintln!` reach a terminal instead of vanishing into `/dev/null`
+/// (the ENGINE lines themselves go to the helper log file; see
+/// `connection::controller::engine`). Everywhere else stderr stays null.
+pub(super) fn configure_runtime_stdio(command: &mut Command) {
+    command.stdout(Stdio::null());
+    #[cfg(target_os = "linux")]
+    command.stderr(Stdio::inherit());
+    #[cfg(not(target_os = "linux"))]
+    command.stderr(Stdio::null());
+}
+
 pub(super) fn run(
     mut command: Command,
     requests: Receiver<Request>,
@@ -91,9 +104,8 @@ pub(super) fn run(
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .current_dir("/")
-            .stdin(Stdio::from(OwnedFd::from(capability)))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdin(Stdio::from(OwnedFd::from(capability)));
+        configure_runtime_stdio(&mut command);
         #[cfg(target_os = "linux")]
         super::linux_inherit_session(&mut command);
         if stop.load(Ordering::Acquire) {
@@ -219,5 +231,58 @@ fn pump(
             return Err(Error::Unavailable);
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Runs a shell that records where its fd 1 and fd 2 point, under the
+    /// given stdio configuration, and returns the two recorded targets.
+    fn fd_targets(configure: impl FnOnce(&mut Command)) -> (String, String) {
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let out1 = std::env::temp_dir().join(format!("vpnt-fd1-{}-{unique}", std::process::id()));
+        let out2 = std::env::temp_dir().join(format!("vpnt-fd2-{}-{unique}", std::process::id()));
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            // Save copies of fd 1/2 first: redirecting readlink itself
+            // would change the very fd being probed.
+            "exec 4>&1 5>&2; readlink /proc/self/fd/4 > \"$1\"; readlink /proc/self/fd/5 > \"$2\"; echo e4-marker >&2",
+            "sh",
+        ]);
+        command.arg(&out1).arg(&out2);
+        configure(&mut command);
+        assert!(command.status().unwrap().success());
+        let targets = (
+            std::fs::read_to_string(&out1).unwrap(),
+            std::fs::read_to_string(&out2).unwrap(),
+        );
+        let _ = std::fs::remove_file(&out1);
+        let _ = std::fs::remove_file(&out2);
+        (targets.0.trim().to_owned(), targets.1.trim().to_owned())
+    }
+
+    #[test]
+    fn linux_runtime_child_inherits_stderr_and_keeps_stdout_null() {
+        // Control: the probe discriminates /dev/null from an inherited fd.
+        let (stdout, stderr) = fd_targets(|command| {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        });
+        assert_eq!(stdout, "/dev/null");
+        assert_eq!(stderr, "/dev/null", "control child must have null stderr");
+        // The runtime configuration: stdout null, stderr inherited (never
+        // /dev/null), so panics and eprintln! reach the app's stderr.
+        let (stdout, stderr) = fd_targets(configure_runtime_stdio);
+        assert_eq!(stdout, "/dev/null");
+        assert_ne!(
+            stderr, "/dev/null",
+            "runtime child stderr must be inherited"
+        );
+        assert!(!stderr.is_empty(), "inherited stderr target must resolve");
     }
 }
