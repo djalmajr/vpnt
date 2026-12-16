@@ -59,6 +59,14 @@ pub(crate) const HELPER_LOG_NAMES: LogNames = LogNames {
     current: "helper.log",
     previous: "helper.previous.log",
 };
+/// App BROKER sink pair (`app.log` / `app.previous.log`), Linux only: on
+/// macOS the BROKER sink stays on stderr, so nothing here may compile into
+/// the macOS library build.
+#[cfg(target_os = "linux")]
+pub(crate) const APP_LOG_NAMES: LogNames = LogNames {
+    current: "app.log",
+    previous: "app.previous.log",
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Observation {
@@ -246,24 +254,37 @@ pub(crate) fn prepare_openvpn_log(state: &Path, owner: u32) -> io::Result<()> {
     prepare_named_log(state, owner, OPENVPN_LOG_NAMES)
 }
 
-/// `prepare_log` for the helper's own ENGINE diagnostic sink (`helper.log` /
-/// `helper.previous.log`): same directory, modes, owner and refusal rules.
-/// Rotation happens once per helper process, when the sink is prepared.
-pub(crate) fn prepare_helper_log(state: &Path, owner: u32) -> io::Result<()> {
-    prepare_named_log(state, owner, HELPER_LOG_NAMES)
-}
-
 /// Open `helper.log` for the ENGINE sink after rotating it: the previous
 /// run's file moves to `helper.previous.log` and the new file starts empty.
 /// Any refusal (symlink, foreign owner, open mode, ACL) is an error so the
 /// caller falls back to stderr; nothing at the configured path is adopted.
 pub(crate) fn open_helper_sink_writer(state: &Path, owner: u32) -> io::Result<SinkLogWriter> {
-    prepare_helper_log(state, owner)?;
-    let log = DiagnosticLog::open_named(state, owner, HELPER_LOG_NAMES);
+    open_named_sink_writer(state, owner, HELPER_LOG_NAMES)
+}
+
+/// `open_helper_sink_writer` for the app's BROKER sink pair (`app.log` /
+/// `app.previous.log`): same rotation, modes, owner and refusal rules.
+/// Linux only, matching its sole production caller.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_app_sink_writer(state: &Path, owner: u32) -> io::Result<SinkLogWriter> {
+    open_named_sink_writer(state, owner, APP_LOG_NAMES)
+}
+
+/// Open the named sink pair after rotating it: the previous run's file
+/// moves to the previous name and the new file starts empty. Any refusal
+/// (symlink, foreign owner, open mode, ACL) is an error so the caller
+/// falls back to stderr; nothing at the configured path is adopted.
+pub(crate) fn open_named_sink_writer(
+    state: &Path,
+    owner: u32,
+    names: LogNames,
+) -> io::Result<SinkLogWriter> {
+    prepare_named_log(state, owner, names)?;
+    let log = DiagnosticLog::open_named(state, owner, names);
     if log.file.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "helper log refused",
+            "sink log refused",
         ));
     }
     Ok(SinkLogWriter {
@@ -1853,7 +1874,7 @@ mod tests {
     #[test]
     fn helper_sink_writer_stops_at_the_eight_mib_ceiling_without_error() {
         let state = State::new();
-        prepare_helper_log(&state.directory, State::owner()).unwrap();
+        prepare_named_log(&state.directory, State::owner(), HELPER_LOG_NAMES).unwrap();
         let path = paths::helper_log(&state.directory);
         OpenOptions::new()
             .write(true)
@@ -1876,6 +1897,34 @@ mod tests {
         assert!(
             len <= OPENFORTIVPN_LOG_MAX_BYTES,
             "log grew past the ceiling: {len}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn app_sink_writer_rotates_redacts_and_refuses_wrong_owner() {
+        let state = State::new();
+        let logs = state.directory.join("logs");
+        fs::create_dir(&logs).unwrap();
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+        let current = logs.join(APP_LOG_NAMES.current);
+        fs::write(&current, b"previous run\n").unwrap();
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut writer = open_app_sink_writer(&state.directory, State::owner()).unwrap();
+        writer.write_all(b"plain broker line\n").unwrap();
+        writer.write_all(b"token=abcdef secret\n").unwrap();
+        writer.flush().unwrap();
+        let text = fs::read_to_string(&current).unwrap();
+        assert!(text.contains("plain broker line"), "{text}");
+        assert!(text.contains(REDACTED_LINE), "{text}");
+        assert!(!text.contains("abcdef"), "{text}");
+        assert_eq!(
+            fs::read_to_string(logs.join(APP_LOG_NAMES.previous)).unwrap(),
+            "previous run\n"
+        );
+        assert!(
+            open_app_sink_writer(&state.directory, State::owner().wrapping_add(1)).is_err(),
+            "a foreign owner must be refused"
         );
     }
 
