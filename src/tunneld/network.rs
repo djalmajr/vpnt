@@ -337,6 +337,16 @@ type Run = dyn Fn(&str, &[&str], Option<&SetupCancellation>, Option<Instant>) ->
     + Send
     + Sync;
 
+/// One recorded read attempt of the test fixtures: command and deadline.
+#[cfg(test)]
+type RecordedRead = (String, Option<Instant>);
+/// The recorder shared with the fake runners in tests.
+#[cfg(test)]
+type RecordedReads = Arc<Mutex<Vec<RecordedRead>>>;
+/// A fake-runner command executed by the read-only fixture network.
+#[cfg(test)]
+type FixtureRun = dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync;
+
 pub(super) struct Network(Box<Run>);
 
 impl Default for Network {
@@ -1635,6 +1645,10 @@ impl Network {
         self.policy_inventory_until(requested, vip, approved, remote, egress, None, None)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the inventory threads deadline and cancellation to its reads; the policy inputs stay explicit at each call site"
+    )]
     fn policy_inventory_until(
         &self,
         requested: &[(u32, u8)],
@@ -4330,7 +4344,7 @@ mod post_install_proof_tests {
         _guard: NetworkGuard,
         _root: FixtureRoot,
         kernel: Arc<Mutex<SessionKernel>>,
-        reads: Arc<Mutex<Vec<(String, Option<Instant>)>>>,
+        reads: RecordedReads,
         spawned: Arc<Mutex<Vec<String>>>,
         cancels: Arc<Mutex<Vec<bool>>>,
         blocked: Arc<AtomicBool>,
@@ -4837,7 +4851,7 @@ pub(super) fn refuted_fixture(
 
 #[cfg(test)]
 pub(super) struct FixtureNetwork {
-    pub(super) run: Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>,
+    pub(super) run: Arc<FixtureRun>,
     pub(super) calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -5271,8 +5285,7 @@ mod marked_route_proof_tests {
     struct ProofFixture {
         network: Network,
         receipt: Receipt,
-        kernel: Arc<Mutex<ProofKernel>>,
-        reads: Arc<Mutex<Vec<(String, Option<Instant>)>>>,
+        reads: RecordedReads,
         spawned: Arc<Mutex<Vec<String>>>,
     }
 
@@ -5360,7 +5373,6 @@ mod marked_route_proof_tests {
             Self {
                 network,
                 receipt,
-                kernel,
                 reads,
                 spawned,
             }
@@ -5372,10 +5384,6 @@ mod marked_route_proof_tests {
 
         fn spawned_since(&self, mark: usize) -> Vec<String> {
             self.spawned.lock().unwrap()[mark..].to_vec()
-        }
-
-        fn spawned_ops(&self) -> Vec<String> {
-            self.spawned.lock().unwrap().clone()
         }
     }
 
@@ -6182,12 +6190,14 @@ mod marked_route_proof_tests {
             }))
             .unwrap(),
         ];
-        let error_main = protected_others(&named_rows, route_path, interface)
-            .err()
-            .expect("named main must refuse the non-connected shadow");
-        let error_numeric = protected_others(&numeric_rows, route_path, interface)
-            .err()
-            .expect("numeric 254 must refuse the non-connected shadow");
+        let error_main = match protected_others(&named_rows, route_path, interface) {
+            Err(error) => error,
+            Ok(_) => panic!("named main must refuse the non-connected shadow"),
+        };
+        let error_numeric = match protected_others(&numeric_rows, route_path, interface) {
+            Err(error) => error,
+            Ok(_) => panic!("numeric 254 must refuse the non-connected shadow"),
+        };
         assert_eq!(error_main.to_string(), error_numeric.to_string());
 
         // A connected pair (named/numeric) passes the same shadow check.
