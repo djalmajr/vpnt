@@ -2,6 +2,7 @@
 //! scripted openvpn over a socket pair, with a fake token.
 use super::*;
 use crate::connection::ovpn::signing::Hash;
+use crate::test_support::write_script_with_mode;
 use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(not(target_os = "linux"))]
 use std::os::unix::fs::MetadataExt;
@@ -461,28 +462,20 @@ fn scripted_openvpn(directory: &Path, lines: &str, linger: f32) -> PathBuf {
          s = socket.socket(socket.AF_UNIX)\ns.connect(path)\n\
          s.sendall({lines:?}.encode())\ntime.sleep({linger})\n"
     );
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script_with_mode(&path, &script, 0o755);
     path
 }
 
-/// Starts a session on a script written moments ago. Another test thread that
-/// forks while the script was open for writing can make exec fail with
-/// "Text file busy" until that child execs; that error is retried.
+/// Starts a session on a script written by a child process
+/// (`write_script_with_mode`): no test thread can hold a write descriptor
+/// into it, so the exec cannot fail with "Text file busy" and there is
+/// nothing to retry.
 fn start_scripted(openvpn: &Path, token: FakeToken) -> Session {
     start_scripted_with_policy(openvpn, token, test_policy())
 }
 
 fn start_scripted_with_policy(openvpn: &Path, token: FakeToken, policy: RestartPolicy) -> Session {
-    for _ in 0..50 {
-        match Session::start_with(launch(openvpn), token.clone(), &session_base(), policy) {
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            result => return result.unwrap(),
-        }
-    }
-    panic!("scripted openvpn stayed busy");
+    Session::start_with(launch(openvpn), token.clone(), &session_base(), policy).unwrap()
 }
 
 /// Scripted openvpn that also prints on stdout/stderr and records in
@@ -511,8 +504,7 @@ fn scripted_openvpn_with_output(
          \tmarker_file.write(str(stat.S_ISFIFO(os.fstat(1).st_mode)) + ' ' + str(stat.S_ISFIFO(os.fstat(2).st_mode)))\n\
          time.sleep(0.2)\n"
     );
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script_with_mode(&path, &script, 0o755);
     path
 }
 
@@ -535,23 +527,14 @@ fn scripted_openvpn_exiting_immediately(
          with open({marker:?}, 'w') as marker_file:\n\
          \tmarker_file.write(str(stat.S_ISFIFO(os.fstat(1).st_mode)) + ' ' + str(stat.S_ISFIFO(os.fstat(2).st_mode)))\n"
     );
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script_with_mode(&path, &script, 0o755);
     path
 }
 
 fn start_scripted_with_log(openvpn: &Path, token: FakeToken, log: Option<LogTarget>) -> Session {
-    for _ in 0..50 {
-        let mut settings = launch(openvpn);
-        settings.log = log.clone();
-        match Session::start_with(settings, token.clone(), &session_base(), test_policy()) {
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            result => return result.unwrap(),
-        }
-    }
-    panic!("scripted openvpn stayed busy");
+    let mut settings = launch(openvpn);
+    settings.log = log.clone();
+    Session::start_with(settings, token.clone(), &session_base(), test_policy()).unwrap()
 }
 
 #[test]
@@ -680,8 +663,11 @@ fn oversized_network_stops_and_reports() {
 fn launch_passes_device_and_management_up_down() {
     let directory = PrivateDir::create(&std::env::temp_dir()).unwrap();
     let executable = directory.path.join("openvpn");
-    fs::write(&executable, "#!/usr/bin/env python3\nimport socket,sys,time\na=sys.argv\nif '--version' in a: print('OpenVPN 2.6.19'); sys.exit(0)\ni=a.index('--dev')\nassert a[i:i+5] == ['--dev','vpnt0','--dev-type','tun','--disable-dco']\nassert '--management-up-down' in a\nc=a.index('--config')\nr=a.index('--remote-cert-tls')\nassert r > c+1 and a[r+1] == 'server'\ns=socket.socket(socket.AF_UNIX)\ns.connect(a[a.index('--management')+1])\ntime.sleep(.2)\n").unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script_with_mode(
+        &executable,
+        "#!/usr/bin/env python3\nimport socket,sys,time\na=sys.argv\nif '--version' in a: print('OpenVPN 2.6.19'); sys.exit(0)\ni=a.index('--dev')\nassert a[i:i+5] == ['--dev','vpnt0','--dev-type','tun','--disable-dco']\nassert '--management-up-down' in a\nc=a.index('--config')\nr=a.index('--remote-cert-tls')\nassert r > c+1 and a[r+1] == 'server'\ns=socket.socket(socket.AF_UNIX)\ns.connect(a[a.index('--management')+1])\ntime.sleep(.2)\n",
+        0o755,
+    );
     let mut settings = launch(&executable);
     settings.dev = Some("vpnt0".into());
     let session = Session::start(settings, FakeToken::default()).unwrap();
@@ -769,21 +755,19 @@ fn version_detection_caches_and_times_out() {
     let dir = PrivateDir::create(&std::env::temp_dir()).unwrap();
     let executable = dir.path.join("version");
     let marker = dir.path.join("calls");
-    fs::write(
+    write_script_with_mode(
         &executable,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf x >> '{}'\nprintf 'OpenVPN 2.7.8 test\\n'\n",
             marker.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     assert_eq!(version_for(&executable).unwrap(), Some((2, 7)));
     assert_eq!(version_for(&executable).unwrap(), Some((2, 7)));
     assert_eq!(fs::read(&marker).unwrap(), b"x");
     let slow = dir.path.join("slow");
-    fs::write(&slow, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script_with_mode(&slow, "#!/bin/sh\nexec /bin/sleep 30\n", 0o755);
     let start = Instant::now();
     assert_eq!(
         version_for(&slow).unwrap_err().kind(),
@@ -831,8 +815,11 @@ fn malformed_environment_outside_up_and_in_down_is_ignored() {
 fn stop_times_out_when_management_does_not_read() {
     let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
     let executable = scratch.path.join("openvpn");
-    fs::write(&executable, "#!/usr/bin/python3\nimport socket,sys,time\nif '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[sys.argv.index('--management')+1])\nb=b''\nwhile b.count(b'\\n') < 2: b+=s.recv(1024)\ns.sendall(b'>STATE:1,CONNECTING,,,,,,,\\n')\ntime.sleep(20)\n").unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script_with_mode(
+        &executable,
+        "#!/usr/bin/python3\nimport socket,sys,time\nif '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[sys.argv.index('--management')+1])\nb=b''\nwhile b.count(b'\\n') < 2: b+=s.recv(1024)\ns.sendall(b'>STATE:1,CONNECTING,,,,,,,\\n')\ntime.sleep(20)\n",
+        0o755,
+    );
     let session = start_scripted(&executable, FakeToken::default());
     assert!(matches!(
         session
@@ -970,7 +957,7 @@ impl RestartPeer {
         let listener = UnixListener::bind(&relay).unwrap();
         listener.set_nonblocking(true).unwrap();
         let executable = scratch.path.join("openvpn");
-        fs::write(
+        write_script_with_mode(
             &executable,
             r#"#!/usr/bin/env python3
 import select, socket, sys
@@ -990,9 +977,8 @@ with socket.socket(socket.AF_UNIX) as management, socket.socket(socket.AF_UNIX) 
                 sys.exit(0)
             peers[source].sendall(data)
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let session = start_scripted_with_policy(&executable, token, policy);
         let until = Instant::now() + Duration::from_secs(2);
         let wire = loop {
@@ -1466,9 +1452,9 @@ fn session_start_passes_the_private_config_to_openvpn() {
     let bytes = b"dev null\n";
     let marker = scratch.path.join("config-evidence");
     let executable = scratch.path.join("openvpn");
-    fs::write(
+    write_script_with_mode(
         &executable,
-        format!(
+        &format!(
             "#!/usr/bin/env python3\nimport os, socket, sys, time\n\
              if '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\n\
              a=sys.argv\np=a[a.index('--config')+1]\n\
@@ -1480,9 +1466,8 @@ fn session_start_passes_the_private_config_to_openvpn() {
             bytes.to_vec(),
             marker.display().to_string()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let mut settings = launch(&executable);
     settings.config = ConfigSource::private(bytes);
     let session = Session::start_with(
@@ -1606,9 +1591,9 @@ impl Drop for TestDir {
 #[cfg(not(target_os = "linux"))]
 fn recording_openvpn(directory: &Path, marker: &Path) -> PathBuf {
     let executable = directory.join("openvpn");
-    fs::write(
+    write_script_with_mode(
         &executable,
-        format!(
+        &format!(
             "#!/usr/bin/env python3\nimport socket, sys, time\n\
              if '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\n\
              a=sys.argv\nopen({:?},'w').write(a[a.index('--config')+1])\n\
@@ -1616,9 +1601,8 @@ fn recording_openvpn(directory: &Path, marker: &Path) -> PathBuf {
              time.sleep(.2)\n",
             marker.display().to_string()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     executable
 }
 

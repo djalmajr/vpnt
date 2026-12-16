@@ -10,6 +10,8 @@
 
 #[path = "ovpn_session/fixture.rs"]
 mod fixture;
+#[path = "common/write_script.rs"]
+mod write_script;
 
 use fixture::{Fixture, free_udp_ports};
 #[cfg(not(target_os = "linux"))]
@@ -54,9 +56,9 @@ fn session_base() -> PathBuf {
     }
 }
 
-/// Only the shared-base test gets its own Linux base, so a mutant that ignores
-/// the caller's base cannot hide behind the /tmp default. Other Linux
-/// integration tests keep using /tmp.
+/// The shared-base and pdeathsig tests get their own Linux base, so a mutant
+/// that ignores the caller's base cannot hide behind the /tmp default. Other
+/// Linux integration tests keep using /tmp.
 struct TestBase(PathBuf);
 
 impl TestBase {
@@ -152,9 +154,9 @@ fn session_uses_the_shared_base_for_its_private_directory() {
     let scratch = Scratch::new();
     let marker = scratch.path().join("config-evidence");
     let executable = scratch.path().join("openvpn");
-    fs::write(
+    write_script::write_script(
         &executable,
-        format!(
+        &format!(
             "#!/usr/bin/env python3\nimport socket, sys, time\n\
              if '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\n\
              a=sys.argv\n\
@@ -163,9 +165,8 @@ fn session_uses_the_shared_base_for_its_private_directory() {
              time.sleep(.2)\n",
             marker.display().to_string()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let launch = || {
         #[cfg(target_os = "linux")]
         let config = ConfigSource::Path(PathBuf::from("/dev/null"));
@@ -183,22 +184,10 @@ fn session_uses_the_shared_base_for_its_private_directory() {
     };
     let base = TestBase::new();
     let expected = base.path().canonicalize().unwrap();
-    // The script was written moments ago: another test thread that forks while
-    // it was open for writing makes exec fail with "Text file busy" until that
-    // child execs, as `start_scripted` in session_tests.rs also retries.
-    let mut started = None;
-    for _ in 0..50 {
-        match Session::start_with(launch(), NoSign, base.path(), restart_policy()) {
-            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            result => {
-                started = Some(result.unwrap());
-                break;
-            }
-        }
-    }
-    let session = started.expect("scripted openvpn stayed busy");
+    // The script was written by a child process that exits before returning
+    // (write_script): no test thread can hold a write descriptor into it, so
+    // the exec cannot fail with "Text file busy" and there is nothing to retry.
+    let session = Session::start_with(launch(), NoSign, base.path(), restart_policy()).unwrap();
     session.wait().unwrap();
     let evidence = fs::read_to_string(&marker).unwrap();
     let mut management = "";
@@ -573,7 +562,20 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
             env: Vec::new(),
             log: None,
         };
-        let _session = Session::start(launch, signer).unwrap();
+        // This child ends with process::exit(0) while still holding the
+        // session — PDEATHSIG needs the session alive at exit — and exit
+        // skips Drop, so the session's `vpnt-ovpn-<this-pid>-*` directory
+        // outlives the child. It is written under the base the parent passes
+        // in VPNT_PDEATH_BASE: the parent's TestBase Drop removes that base,
+        // and with it this child's directory, once the child and openvpn
+        // have finished. The short `/tmp/vb<pid>-<salt>` base keeps the
+        // management socket path at 68 bytes worst case (base 24 + '/' +
+        // session directory at most 32 + '/' + "management" 10), below the
+        // 108-byte Linux sun_path limit; a base under a long TMPDIR could
+        // overflow it.
+        println!("VPNT_SESSION_OWNER_PID={}", std::process::id());
+        let base = PathBuf::from(std::env::var_os("VPNT_PDEATH_BASE").unwrap());
+        let _session = Session::start_with(launch, signer, &base, RestartPolicy::Caller).unwrap();
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
         let children = fs::read_to_string(format!("/proc/self/task/{tid}/children")).unwrap();
         println!("VPNT_CHILD_PID={}", children.trim());
@@ -584,6 +586,10 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
         return;
     };
     fixture.client_config(free_udp_ports(), "");
+    // The child writes its session directory under this base; the base's
+    // Drop, at the end of this test, removes it and the child's directory
+    // once the child and openvpn have finished.
+    let base = TestBase::new();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -591,6 +597,7 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
             "--nocapture",
         ])
         .env("VPNT_PDEATH_CHILD", &fixture.directory)
+        .env("VPNT_PDEATH_BASE", base.path())
         .output()
         .unwrap();
     assert!(
@@ -605,6 +612,13 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
         .expect("missing pid")
         .parse()
         .unwrap();
+    let owner_pid: u32 = text
+        .lines()
+        .find_map(|s| s.strip_prefix("VPNT_SESSION_OWNER_PID="))
+        .expect("missing session owner pid")
+        .parse()
+        .unwrap();
+    println!("VPNT_SESSION_OWNER_PID={owner_pid}");
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let state = fs::read_to_string(format!("/proc/{pid}/stat"));
@@ -621,6 +635,22 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    // The base is gone with its Drop, and nothing named after the child's
+    // pid remains in /tmp.
+    let base_path = base.path().to_path_buf();
+    drop(base);
+    assert!(!base_path.exists(), "the test base outlived its Drop");
+    let left = fs::read_dir("/tmp")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("vpnt-ovpn-{owner_pid}-"))
+        })
+        .count();
+    assert_eq!(left, 0, "the child left a session directory in /tmp");
 }
 
 #[cfg(target_os = "macos")]
@@ -775,15 +805,22 @@ fn management_disconnect_stops_openvpn_after_starting_process_is_killed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
-    use std::{os::unix::fs::PermissionsExt, process::Command, thread};
+    use std::{process::Command, thread};
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let Some(fixture) = Fixture::new("pdeath-independent") else {
         return;
     };
     fixture.client_config(free_udp_ports(), "");
+    // The child writes its session directory under this base; the base's
+    // Drop, at the end of this test, removes it and the child's directory
+    // once the child and openvpn have finished.
+    let base = TestBase::new();
     let fake = fixture.path("fake-openvpn");
-    fs::write(&fake, "#!/usr/bin/env python3\nimport socket,sys,time\nif '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[sys.argv.index('--management')+1])\ntime.sleep(30)\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script::write_script(
+        &fake,
+        "#!/usr/bin/env python3\nimport socket,sys,time\nif '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[sys.argv.index('--management')+1])\ntime.sleep(30)\n",
+        0o755,
+    );
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -791,6 +828,7 @@ fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
             "--nocapture",
         ])
         .env("VPNT_PDEATH_CHILD", &fixture.directory)
+        .env("VPNT_PDEATH_BASE", base.path())
         .env("VPNT_TEST_OPENVPN", &fake)
         .output()
         .unwrap();
@@ -806,6 +844,13 @@ fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
         .expect("missing pid")
         .parse()
         .unwrap();
+    let owner_pid: u32 = text
+        .lines()
+        .find_map(|s| s.strip_prefix("VPNT_SESSION_OWNER_PID="))
+        .expect("missing session owner pid")
+        .parse()
+        .unwrap();
+    println!("VPNT_SESSION_OWNER_PID={owner_pid}");
     let proc = format!("/proc/{pid}/stat");
     let initial = fs::read_to_string(&proc).ok().and_then(|s| {
         s.rsplit_once(") ")
@@ -841,6 +886,22 @@ fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
         exited,
         "independent management peer pid {pid} survived for two seconds"
     );
+    // The base is gone with its Drop, and nothing named after the child's
+    // pid remains in /tmp.
+    let base_path = base.path().to_path_buf();
+    drop(base);
+    assert!(!base_path.exists(), "the test base outlived its Drop");
+    let left = fs::read_dir("/tmp")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("vpnt-ovpn-{owner_pid}-"))
+        })
+        .count();
+    assert_eq!(left, 0, "the child left a session directory in /tmp");
 }
 
 #[cfg(target_os = "linux")]
@@ -905,7 +966,7 @@ fn none_target_keeps_openvpn_output_discarded() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let scratch = Scratch::new();
     let executable = scratch.path().join("openvpn");
-    fs::write(
+    write_script::write_script(
         &executable,
         "#!/usr/bin/env python3\nimport socket,sys,time\n\
          if '--version' in sys.argv: print('OpenVPN 2.6.19'); sys.exit(0)\n\
@@ -913,9 +974,8 @@ fn none_target_keeps_openvpn_output_discarded() {
          print('fictional-none-marker-out', flush=True)\n\
          print('fictional-none-marker-err', file=sys.stderr, flush=True)\n\
          time.sleep(.3)\n",
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
