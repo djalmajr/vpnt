@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from unittest.mock import patch
 
@@ -398,6 +399,20 @@ class Notarization(unittest.TestCase):
         self.assertNotIn(str(self.key), message)
         self.assertNotIn(str(below), message)
         self.assertEqual(self.tools_used(tools), ['codesign'])
+        # The chain is cut, so a caller that prints the traceback cannot show
+        # the original OSError and the key path it carried.
+        self.assertTrue(raised.exception.__suppress_context__)
+        printed = ''.join(traceback.format_exception(raised.exception))
+        self.assertNotIn('During handling', printed)
+        self.assertNotIn(str(self.key), printed)
+
+    def test_local_filesystem_failure_names_no_path_outside_the_key(self):
+        blocker = self.root / 'blocker'  # a regular file unrelated to any secret
+        blocker.write_bytes(b'')
+        below = blocker / 'work'
+        with self.assertRaises(RuntimeError) as raised:
+            self.notarize(work_dir=below)
+        self.assertEqual(str(raised.exception), 'Local filesystem failure: Not a directory')
 
     def test_one_character_credentials_are_refused_without_echoing_the_value(self):
         # A one-character secret used to survive inside the [redacted] marker
