@@ -56,9 +56,9 @@ fn session_base() -> PathBuf {
     }
 }
 
-/// Only the shared-base test gets its own Linux base, so a mutant that ignores
-/// the caller's base cannot hide behind the /tmp default. Other Linux
-/// integration tests keep using /tmp.
+/// The shared-base and pdeathsig tests get their own Linux base, so a mutant
+/// that ignores the caller's base cannot hide behind the /tmp default. Other
+/// Linux integration tests keep using /tmp.
 struct TestBase(PathBuf);
 
 impl TestBase {
@@ -562,16 +562,20 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
             env: Vec::new(),
             log: None,
         };
-        // VPT-33 leftover, accepted by the card: this child ends with
-        // process::exit(0) while still holding the session — PDEATHSIG needs
-        // the session alive at exit — and exit skips Drop, so the session's
-        // `vpnt-ovpn-<this-pid>-*` directory in the start base (/tmp on
-        // Linux) is left behind. Removing it after the fact would mean
-        // deleting in /tmp by pid glob; a session base under the fixture
-        // directory instead would overflow the 108-byte socket path limit
-        // whenever TMPDIR is long. The parent verifies openvpn's death via
-        // /proc, not via the directory.
-        let _session = Session::start(launch, signer).unwrap();
+        // This child ends with process::exit(0) while still holding the
+        // session — PDEATHSIG needs the session alive at exit — and exit
+        // skips Drop, so the session's `vpnt-ovpn-<this-pid>-*` directory
+        // outlives the child. It is written under the base the parent passes
+        // in VPNT_PDEATH_BASE: the parent's TestBase Drop removes that base,
+        // and with it this child's directory, once the child and openvpn
+        // have finished. The short `/tmp/vb<pid>-<salt>` base keeps the
+        // management socket path at 68 bytes worst case (base 24 + '/' +
+        // session directory at most 32 + '/' + "management" 10), below the
+        // 108-byte Linux sun_path limit; a base under a long TMPDIR could
+        // overflow it.
+        println!("VPNT_SESSION_OWNER_PID={}", std::process::id());
+        let base = PathBuf::from(std::env::var_os("VPNT_PDEATH_BASE").unwrap());
+        let _session = Session::start_with(launch, signer, &base, RestartPolicy::Caller).unwrap();
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
         let children = fs::read_to_string(format!("/proc/self/task/{tid}/children")).unwrap();
         println!("VPNT_CHILD_PID={}", children.trim());
@@ -582,6 +586,10 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
         return;
     };
     fixture.client_config(free_udp_ports(), "");
+    // The child writes its session directory under this base; the base's
+    // Drop, at the end of this test, removes it and the child's directory
+    // once the child and openvpn have finished.
+    let base = TestBase::new();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -589,6 +597,7 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
             "--nocapture",
         ])
         .env("VPNT_PDEATH_CHILD", &fixture.directory)
+        .env("VPNT_PDEATH_BASE", base.path())
         .output()
         .unwrap();
     assert!(
@@ -603,6 +612,13 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
         .expect("missing pid")
         .parse()
         .unwrap();
+    let owner_pid: u32 = text
+        .lines()
+        .find_map(|s| s.strip_prefix("VPNT_SESSION_OWNER_PID="))
+        .expect("missing session owner pid")
+        .parse()
+        .unwrap();
+    println!("VPNT_SESSION_OWNER_PID={owner_pid}");
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let state = fs::read_to_string(format!("/proc/{pid}/stat"));
@@ -619,6 +635,22 @@ fn pdeathsig_stops_openvpn_when_starting_process_exits() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    // The base is gone with its Drop, and nothing named after the child's
+    // pid remains in /tmp.
+    let base_path = base.path().to_path_buf();
+    drop(base);
+    assert!(!base_path.exists(), "the test base outlived its Drop");
+    let left = fs::read_dir("/tmp")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("vpnt-ovpn-{owner_pid}-"))
+        })
+        .count();
+    assert_eq!(left, 0, "the child left a session directory in /tmp");
 }
 
 #[cfg(target_os = "macos")]
@@ -779,6 +811,10 @@ fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
         return;
     };
     fixture.client_config(free_udp_ports(), "");
+    // The child writes its session directory under this base; the base's
+    // Drop, at the end of this test, removes it and the child's directory
+    // once the child and openvpn have finished.
+    let base = TestBase::new();
     let fake = fixture.path("fake-openvpn");
     write_script::write_script(
         &fake,
@@ -792,6 +828,7 @@ fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
             "--nocapture",
         ])
         .env("VPNT_PDEATH_CHILD", &fixture.directory)
+        .env("VPNT_PDEATH_BASE", base.path())
         .env("VPNT_TEST_OPENVPN", &fake)
         .output()
         .unwrap();
@@ -807,6 +844,13 @@ fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
         .expect("missing pid")
         .parse()
         .unwrap();
+    let owner_pid: u32 = text
+        .lines()
+        .find_map(|s| s.strip_prefix("VPNT_SESSION_OWNER_PID="))
+        .expect("missing session owner pid")
+        .parse()
+        .unwrap();
+    println!("VPNT_SESSION_OWNER_PID={owner_pid}");
     let proc = format!("/proc/{pid}/stat");
     let initial = fs::read_to_string(&proc).ok().and_then(|s| {
         s.rsplit_once(") ")
@@ -842,6 +886,22 @@ fn pdeathsig_stops_peer_that_ignores_management_disconnect() {
         exited,
         "independent management peer pid {pid} survived for two seconds"
     );
+    // The base is gone with its Drop, and nothing named after the child's
+    // pid remains in /tmp.
+    let base_path = base.path().to_path_buf();
+    drop(base);
+    assert!(!base_path.exists(), "the test base outlived its Drop");
+    let left = fs::read_dir("/tmp")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("vpnt-ovpn-{owner_pid}-"))
+        })
+        .count();
+    assert_eq!(left, 0, "the child left a session directory in /tmp");
 }
 
 #[cfg(target_os = "linux")]
