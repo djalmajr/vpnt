@@ -309,15 +309,28 @@ fn launch_for(
     }
 }
 
-/// The environment values `RealStart::session` feeds `launch_for` for the
-/// openvpn log path: `$XDG_DATA_HOME`, `$HOME` and the euid, read through
-/// an injected variable reader so the mapping is unit-testable without
-/// touching the test process environment (VPT-110).
-fn log_environment(
+/// The launch `RealStart::session` hands the session: `launch_for` with
+/// `$XDG_DATA_HOME`, `$HOME` and the euid for the openvpn log path, read
+/// through an injected variable reader so the whole call, argument order
+/// included, is unit-testable without touching the test process
+/// environment (VPT-110).
+fn launch_from_environment(
     get: impl Fn(&str) -> Option<OsString>,
     euid: u32,
-) -> (Option<OsString>, Option<OsString>, u32) {
-    (get("XDG_DATA_HOME"), get("HOME"), euid)
+    program: PathBuf,
+    config: ConfigSource,
+    settings: &OvpnSettings,
+    name: String,
+) -> Launch<ConfigSource> {
+    launch_for(
+        program,
+        config,
+        settings,
+        name,
+        get("XDG_DATA_HOME"),
+        get("HOME"),
+        euid,
+    )
 }
 
 pub(super) struct RealStart;
@@ -368,17 +381,14 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
         }
         // Linux keeps its existing /tmp directories and the controller-owned
         // acknowledgement of each restart.
-        let (xdg_data_home, home, euid) =
-            log_environment(|name| std::env::var_os(name), unsafe { libc::geteuid() });
         let session = Session::start_with(
-            launch_for(
+            launch_from_environment(
+                |name| std::env::var_os(name),
+                unsafe { libc::geteuid() },
                 program.into(),
                 config,
                 settings,
                 name,
-                xdg_data_home,
-                home,
-                euid,
             ),
             key,
             Path::new("/tmp"),
