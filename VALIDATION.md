@@ -133,7 +133,7 @@ python3 scripts/macos/check-*.py
 ```
 
 [PASS, gates estáticos] Nesta fatia, as três suítes Python passaram: 12 testes
-do workflow, 23 da notarização e 11 do disco. A do workflow confere o gatilho e
+do workflow, 28 da notarização e 11 do disco. A do workflow confere o gatilho e
 checkout da tag `v*`, a origem da tag contra `origin/main`, os pins de ação e as
 permissões, o escopo dos secrets, a pré-checagem de todos os insumos, a ordem
 assinar → notarizar → validar → enviar, os caminhos do material de assinatura, a
