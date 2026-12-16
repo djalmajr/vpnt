@@ -73,7 +73,7 @@ impl StderrSink {
     /// `prepare` is a no-op in both states, so callers must not perform
     /// per-preparation side effects (file rotation, reopening) when this
     /// holds — the live writer still owns the original destination.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub(crate) fn is_prepared(&self) -> bool {
         matches!(
             *self.queue.lock().unwrap_or_else(|error| error.into_inner()),

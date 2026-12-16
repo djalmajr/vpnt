@@ -47,6 +47,14 @@ thread_local! {
     static TEST_STARTUP: std::cell::RefCell<Option<(std::sync::Arc<diagnostic_sink::StderrSink>, retry::Retry)>> =
         const { std::cell::RefCell::new(None) };
 }
+// Linux tests inject the app-log directory and owner here; without an
+// injection a test `runtime` keeps stderr and never touches the real
+// user data directory.
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_APP_LOG: std::cell::RefCell<Option<(std::path::PathBuf, u32)>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 pub use quit::{PendingQuit, QuitProgress, QuitTarget};
 use std::{
@@ -156,7 +164,32 @@ impl<S: SecretStore> Broker<S> {
         #[cfg(not(test))]
         let sink = &diagnostic_sink::BROKER;
         // Prepare the diagnostic sink before the broker fires the retry/resume
-        // path; record never spawns or allocates the queue.
+        // path; record never spawns or allocates the queue. On Linux the
+        // BROKER lines go to `<app_dir>/logs/app.log` (rotated once per
+        // process); any refusal — invalid env, untrusted path, symlink,
+        // foreign owner, open mode — falls back silently to stderr and the
+        // app keeps starting. macOS keeps stderr, unchanged.
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(test)]
+            match TEST_APP_LOG.with(|log| log.borrow_mut().take()) {
+                Some((state, owner)) => Self::prepare_broker_log_sink(sink, &state, owner),
+                None => sink.prepare(std::io::stderr),
+            }
+            #[cfg(not(test))]
+            {
+                let owner = unsafe { libc::geteuid() };
+                match crate::storage::linux_app_dir_for_env(
+                    std::env::var_os("XDG_DATA_HOME"),
+                    std::env::var_os("HOME"),
+                    owner,
+                ) {
+                    Ok(app_dir) => Self::prepare_broker_log_sink(sink, &app_dir, owner),
+                    Err(_) => sink.prepare(std::io::stderr),
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         sink.prepare(std::io::stderr);
         #[cfg(test)]
         let retry = startup
@@ -165,6 +198,25 @@ impl<S: SecretStore> Broker<S> {
         #[cfg(not(test))]
         let retry = retry::Retry::runtime();
         Self::reconnecting(retry, secrets)
+    }
+    /// Linux: open `app.log` for the BROKER sink, eagerly and before
+    /// `prepare`, so a refusal also settles before the retry path. A sink
+    /// that is already prepared (Active or Disabled) is a no-op: rotating
+    /// or reopening would rename the file the live drain thread owns. Any
+    /// refusal falls back silently to stderr; the app keeps starting.
+    #[cfg(target_os = "linux")]
+    fn prepare_broker_log_sink(
+        sink: &diagnostic_sink::StderrSink,
+        state: &std::path::Path,
+        owner: u32,
+    ) {
+        if sink.is_prepared() {
+            return;
+        }
+        match crate::connection::ssl_output::open_app_sink_writer(state, owner) {
+            Ok(writer) => sink.prepare(move || writer),
+            Err(_) => sink.prepare(std::io::stderr),
+        }
     }
     pub fn with_preferences_host(mut self, host: Box<dyn crate::preferences::host::Host>) -> Self {
         self.preferences = host.current();
@@ -732,6 +784,8 @@ fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod linux_log_tests;
 #[cfg(test)]
 mod preferences_tests;
 #[cfg(all(test, target_os = "macos"))]
