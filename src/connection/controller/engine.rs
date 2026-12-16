@@ -350,40 +350,42 @@ impl RunOptions {
 /// path, no line text. On Linux the refusal is not announced anywhere.
 /// The helper keeps serving either way.
 ///
-/// Opening happens inside the `prepare` closure, which `StderrSink` only
-/// invokes on the Pending -> Active transition: a second engine start on
-/// an already prepared sink (Active or Disabled) drops the closure without
-/// rotating or reopening, so it cannot rename the file the live drain
-/// thread owns (which would send later lines to `helper.previous.log`).
+/// The file is opened (and rotated) eagerly, before `prepare`, so the
+/// refusal fallback also settles before startup on both platforms.
+///
+/// A second engine start on an already prepared sink (Active or Disabled)
+/// is a no-op: rotating or reopening here would rename the file the live
+/// drain thread owns and discard the new writer, sending later lines to
+/// `helper.previous.log`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn prepare_engine_sink(
     sink: &crate::diagnostic_sink::StderrSink,
     state: &std::path::Path,
     owner: u32,
 ) {
-    let state = state.to_path_buf();
-    sink.prepare(move || -> Box<dyn std::io::Write + Send> {
-        match crate::connection::ssl_output::open_helper_sink_writer(&state, owner) {
-            Ok(writer) => Box::new(writer),
-            Err(error) => {
-                #[cfg(target_os = "macos")]
-                if let Ok(kind) = std::ffi::CString::new(format!("{:?}", error.kind())) {
-                    // SAFETY: fixed format with one %s, matched by a
-                    // NUL-terminated string that lives until the call returns.
-                    unsafe {
-                        libc::syslog(
-                            libc::LOG_WARNING,
-                            c"vpnt: helper log refused: %s".as_ptr(),
-                            kind.as_ptr(),
-                        )
-                    };
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = &error;
-                Box::new(std::io::stderr())
+    if sink.is_prepared() {
+        return;
+    }
+    match crate::connection::ssl_output::open_helper_sink_writer(state, owner) {
+        Ok(writer) => sink.prepare(move || writer),
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            if let Ok(kind) = std::ffi::CString::new(format!("{:?}", error.kind())) {
+                // SAFETY: fixed format with one %s, matched by a
+                // NUL-terminated string that lives until the call returns.
+                unsafe {
+                    libc::syslog(
+                        libc::LOG_WARNING,
+                        c"vpnt: helper log refused: %s".as_ptr(),
+                        kind.as_ptr(),
+                    )
+                };
             }
+            #[cfg(not(target_os = "macos"))]
+            let _ = &error;
+            sink.prepare(std::io::stderr);
         }
-    });
+    }
 }
 
 fn run_with_exit<F: Factory>(
