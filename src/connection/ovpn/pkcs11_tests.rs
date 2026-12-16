@@ -303,7 +303,7 @@ where
     T: Send,
 {
     use std::{
-        io::{Read, Write},
+        io::{ErrorKind, Read, Write},
         os::{fd::AsRawFd, unix::net::UnixStream},
     };
 
@@ -311,10 +311,16 @@ where
     let source = fixture.path.join("login.c");
     let module = fixture.path.join("login.so");
     let hold_enumeration = step == b'E';
-    let (mut operator, provider) = UnixStream::pair().unwrap();
+    let (operator, provider) = UnixStream::pair().unwrap();
     let budget = Duration::from_secs(5);
+    // The operator's read timeout is only a poll interval for read_marker
+    // below, never the deadline for the worker to reach the provider call:
+    // under load the worker may take longer than the budget just to be
+    // scheduled, admit the module and load it. The provider end has no
+    // read timeout at all: its blocking read waits for the resume byte
+    // however long the operator thread takes to send it, and ends with
+    // EOF when the operator end drops during scope unwind after a panic.
     operator.set_read_timeout(Some(budget)).unwrap();
-    provider.set_read_timeout(Some(budget)).unwrap();
     std::fs::write(
         &source,
         r#"
@@ -425,23 +431,57 @@ Ulong C_GetFunctionList(struct FunctionList **list) { *list = &functions; return
     );
 
     let canceled = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let canceled = &canceled;
+    let canceled_ref = &canceled;
+    // The operator end moves into the scope closure, so a panic there drops
+    // it during unwind, before the scope joins the worker: the provider's
+    // blocking resume read then sees EOF instead of waiting forever.
+    thread::scope(move |scope| {
+        let mut operator = operator;
+        let canceled = canceled_ref;
+        let expires = Instant::now() + budget * 2;
         let worker = scope.spawn(move || {
             let _provider = provider;
-            run(&module, canceled, Instant::now() + budget * 2)
+            run(&module, canceled, expires)
         });
-        let mut reached = [0];
+        // Wait for the marker by event, not by the socket timeout: a
+        // WouldBlock only means the worker has not reached the provider
+        // call within one poll interval, so keep waiting while it runs.
+        // The wait ends when the marker arrives, when the worker exits
+        // (EOF once it drops the provider end, or is_finished after a
+        // poll interval), or — if a worker ever wedges before the call —
+        // one budget past the expiry the worker itself works to.
+        let read_marker = |operator: &mut UnixStream, worker: &thread::ScopedJoinHandle<'_, T>| {
+            let mut reached = [0];
+            loop {
+                match operator.read_exact(&mut reached) {
+                    Ok(()) => return reached[0],
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                    {
+                        assert!(
+                            !worker.is_finished(),
+                            "the worker exited before writing the provider marker"
+                        );
+                        assert!(
+                            Instant::now() < expires + budget,
+                            "the worker is still running but wrote no provider marker"
+                        );
+                    }
+                    Err(error) => {
+                        panic!("reading the provider marker failed (worker exited?): {error}")
+                    }
+                }
+            }
+        };
         let mut events = Vec::new();
         if step == b'R' {
-            operator.read_exact(&mut reached).unwrap();
-            assert_eq!(reached, [b'L'], "the first C_Login must force a retry");
-            events.push(reached[0]);
+            let reached = read_marker(&mut operator, &worker);
+            assert_eq!(reached, b'L', "the first C_Login must force a retry");
+            events.push(reached);
         }
-        operator.read_exact(&mut reached).unwrap();
+        let reached = read_marker(&mut operator, &worker);
         assert_eq!(
-            reached,
-            [step],
+            reached, step,
             "the fixture must reach the blocked provider call"
         );
         canceled.store(true, Ordering::Release);
