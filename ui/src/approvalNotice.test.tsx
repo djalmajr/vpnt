@@ -5,11 +5,12 @@ import { translate } from "./i18n";
 import type { Command, VpnView } from "./model";
 import type { Run } from "./navigation";
 
-/* The approval terminal (`approval_not_received` on a dropped attempt)
-   renders the native catalog's terminal title and body with the profile
-   name, and offers the same "try again" action as the other terminal
-   failures. Texts are asserted as literals in both languages so mapping
-   the code back to the generic dropped reason fails here. The tray
+/* The approval terminal (`approval_not_received` on a credentials_rejected
+   attempt — the pair the producer in native/ovpn.rs emits) renders the
+   native catalog's terminal title and body with the profile name, and
+   offers the same "try again" action as the other terminal failures.
+   Texts are asserted as literals in both languages so mapping the code
+   back to the generic dropped or credential reason fails here. The tray
    catalog parity for the approval-wait state lives in tray.test.ts. */
 
 const profile: VpnView["profile"] = {
@@ -26,9 +27,9 @@ const profile: VpnView["profile"] = {
   probeMethod: "ping_tcp",
 };
 
-const droppedApproval: VpnView = {
+const approvalTerminal: VpnView = {
   profile,
-  state: "dropped",
+  state: "credentials_rejected",
   cleaning: false,
   cleanupVerifying: false,
   hasPassword: true,
@@ -94,7 +95,7 @@ function actionsButton(tree: ReactNode, label: string): ReactElement {
 
 describe("aprovação não recebida no card", () => {
   test("pt-BR: título e corpo do catálogo nativo com o nome do perfil e Tentar de novo", () => {
-    const { tree, commands } = card(droppedApproval, "pt-BR");
+    const { tree, commands } = card(approvalTerminal, "pt-BR");
     const text = textOf(tree);
     expect(text).toContain("Aprovação não recebida");
     expect(text).toContain(
@@ -108,7 +109,7 @@ describe("aprovação não recebida no card", () => {
   });
 
   test("en-US: native terminal title and body with the profile name and Try again", () => {
-    const { tree, commands } = card(droppedApproval, "en-US");
+    const { tree, commands } = card(approvalTerminal, "en-US");
     const text = textOf(tree);
     expect(text).toContain("Approval not received");
     expect(text).toContain(
@@ -124,7 +125,8 @@ describe("aprovação não recebida no card", () => {
   test("outra falha dropped segue o texto genérico e Reconectar", () => {
     const { tree } = card(
       {
-        ...droppedApproval,
+        ...approvalTerminal,
+        state: "dropped",
         failure: { code: "backend_failure", step: "tunnel" },
       },
       "en-US",
@@ -133,5 +135,20 @@ describe("aprovação não recebida no card", () => {
     expect(text).toContain("Could not connect: failed at tunnel. See the Log.");
     expect(text).not.toContain("Approval not received");
     actionsButton(tree, "Reconnect");
+  });
+
+  test("credentials_rejected com invalid_secret mantém o texto de credencial recusada", () => {
+    const { tree } = card(
+      {
+        ...approvalTerminal,
+        failure: { code: "invalid_secret", step: "tunnel" },
+      },
+      "en-US",
+    );
+    const text = textOf(tree);
+    expect(text).toContain("Certificate authentication was rejected.");
+    expect(text).not.toContain("Approval not received");
+    expect(text).not.toContain("No approval was received");
+    actionsButton(tree, "Try again");
   });
 });
