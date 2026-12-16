@@ -32,8 +32,10 @@ def load(path, name):
 notarize = load(NOTARIZE, 'notarize_under_test')
 
 TEAM = 'ABCDE12345'
-KEY_ID = 'KEYID-FIXTURE-123'
-ISSUER = 'ISSUER-FIXTURE-456'
+# Same shapes App Store Connect publishes: a 10-character uppercase
+# alphanumeric key id and a UUID issuer.
+KEY_ID = 'FIXTUREKEY'
+ISSUER = 'd4f3c2b1-a9e8-47f6-85d3-c2b1a9e8f706'
 
 
 class FakeTools:
@@ -98,11 +100,12 @@ class Notarization(unittest.TestCase):
         self.environment = {'APPLE_API_KEY_PATH': str(self.key),
                             'APPLE_API_KEY': KEY_ID, 'APPLE_API_ISSUER': ISSUER}
 
-    def notarize(self, artifact=None, dry_run=False, environment=None, tools=None):
+    def notarize(self, artifact=None, dry_run=False, environment=None, tools=None, work_dir=None):
         tools = tools or FakeTools()
         environment = self.environment if environment is None else environment
         with patch.object(notarize.subprocess, 'run', tools.run):
-            result = notarize.notarize(artifact or self.app, TEAM, self.work,
+            result = notarize.notarize(artifact or self.app, TEAM,
+                                       self.work if work_dir is None else work_dir,
                                        dry_run=dry_run, environment=environment)
         return tools, result
 
@@ -365,6 +368,58 @@ class Notarization(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, 'not accepted'):
             self.notarize(tools=tools)
         self.assertIn('Fetching the notary log', printed.getvalue())
+
+    def test_work_dir_below_the_key_file_is_refused_without_a_traceback(self):
+        below = self.key / 'work'  # a directory below a regular file: mkdir fails
+        tools = FakeTools()
+        error = io.StringIO()
+        with patch.dict(os.environ, self.environment), \
+                patch.object(notarize.subprocess, 'run', tools.run), \
+                contextlib.redirect_stderr(error):
+            with self.assertRaises(SystemExit) as exited:
+                notarize.main(['--artifact', str(self.app), '--team', TEAM,
+                               '--work-dir', str(below)])
+        self.assertNotEqual(exited.exception.code, 0)
+        text = error.getvalue()
+        self.assertIn('Not a directory', text)
+        self.assertNotIn('Traceback', text)
+        self.assertNotIn('During handling', text)
+        self.assertNotIn(str(self.key), text)
+        self.assertNotIn(str(below), text)
+        self.assertEqual(self.tools_used(tools), ['codesign'])  # refused before any zip tool ran
+
+    def test_local_filesystem_failure_is_a_redacted_runtime_error(self):
+        below = self.key / 'work'
+        tools = FakeTools()
+        with self.assertRaises(RuntimeError) as raised:
+            self.notarize(tools=tools, work_dir=below)
+        message = str(raised.exception)
+        self.assertIn('Not a directory', message)
+        self.assertNotIn(str(self.key), message)
+        self.assertNotIn(str(below), message)
+        self.assertEqual(self.tools_used(tools), ['codesign'])
+
+    def test_one_character_credentials_are_refused_without_echoing_the_value(self):
+        # A one-character secret used to survive inside the [redacted] marker
+        # itself, because redact replaced every occurrence of the value after
+        # the marker already contained it. The format check refuses it earlier,
+        # with a message that never repeats the value.
+        cases = (('APPLE_API_KEY', 'a'), ('APPLE_API_KEY', '@'),
+                 ('APPLE_API_KEY', 'abcde12345'),
+                 ('APPLE_API_ISSUER', 'a'), ('APPLE_API_ISSUER', '@'),
+                 ('APPLE_API_ISSUER', 'ISSUER-FIXTURE-456'))
+        for name, value in cases:
+            with self.subTest(name=name, value=value):
+                environment = dict(self.environment)
+                environment[name] = value
+                tools = FakeTools()
+                with self.assertRaises(RuntimeError) as raised:
+                    self.notarize(environment=environment, tools=tools)
+                message = str(raised.exception)
+                self.assertEqual(tools.events, [])
+                self.assertNotIn(value, message)
+                self.assertNotIn('[red[', message)
+                self.assertNotIn('[redacted]', message)
 
 
 if __name__ == '__main__':

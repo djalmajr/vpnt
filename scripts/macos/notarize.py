@@ -14,6 +14,7 @@ replaced by [redacted] in anything this script prints.
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import subprocess
@@ -26,6 +27,11 @@ TIMEOUT = 600
 NOTARY_TIMEOUT = 32 * 60
 CREDENTIALS = ('APPLE_API_KEY_PATH', 'APPLE_API_KEY', 'APPLE_API_ISSUER')
 REDACTED = '[redacted]'
+# App Store Connect publishes key ids as 10 uppercase alphanumerics and the
+# issuer as a UUID; credentials() refuses any other shape before it is used.
+KEY_ID_FORMAT = re.compile(r'[A-Z0-9]{10}')
+ISSUER_FORMAT = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-'
+                           r'[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
 
 
 def argument_parser():
@@ -44,6 +50,13 @@ def credentials(environment=None):
     missing = [name for name, value in values.items() if not value]
     if missing:
         raise RuntimeError('Notarization credentials are missing: ' + ', '.join(missing))
+    # The format check keeps short values away from redact, where a
+    # one-character secret would be replaced inside its own [redacted]
+    # marker and survive there literally. The message never repeats a value.
+    if not KEY_ID_FORMAT.fullmatch(values['APPLE_API_KEY']):
+        raise RuntimeError('APPLE_API_KEY must be 10 letters (A-Z) or digits (0-9)')
+    if not ISSUER_FORMAT.fullmatch(values['APPLE_API_ISSUER']):
+        raise RuntimeError('APPLE_API_ISSUER must be one UUID')
     key = Path(values['APPLE_API_KEY_PATH'])
     if not key.is_file():
         raise RuntimeError('APPLE_API_KEY_PATH must name a regular file')
@@ -194,16 +207,23 @@ def planned_commands(artifact, work_dir, secrets):
 
 def notarize(artifact, team, work_dir, dry_run=False, environment=None):
     secrets = credentials(environment)
-    require_signature(artifact, team, secrets)
-    if dry_run:
-        for command in planned_commands(artifact, work_dir, secrets):
-            print(redact(shlex.join(command), secrets))
-        return None
-    submitted = archive(artifact, work_dir, secrets) if artifact.suffix == '.app' else artifact
-    submission = submit(submitted, secrets)
-    staple(artifact, secrets)
-    assess(artifact, secrets)
-    return submission
+    try:
+        require_signature(artifact, team, secrets)
+        if dry_run:
+            for command in planned_commands(artifact, work_dir, secrets):
+                print(redact(shlex.join(command), secrets))
+            return None
+        submitted = archive(artifact, work_dir, secrets) if artifact.suffix == '.app' else artifact
+        submission = submit(submitted, secrets)
+        staple(artifact, secrets)
+        assess(artifact, secrets)
+        return submission
+    except OSError as failure:
+        # A local filesystem failure can name the work dir or a file below
+        # the API key; report the failure kind, never the paths it carried,
+        # and drop the exception chain so no traceback is printed.
+        detail = failure.strerror or type(failure).__name__
+        raise RuntimeError(redact(f'Local filesystem failure: {detail}', secrets)) from None
 
 
 def main(argv=None):
