@@ -489,6 +489,7 @@ impl ProofTracker {
         &self.generation
     }
 
+    #[cfg(test)]
     pub(super) fn nonconclusive_rounds(&self) -> u32 {
         self.nonconclusive_rounds
     }
@@ -497,6 +498,7 @@ impl ProofTracker {
         self.capacity_losses
     }
 
+    #[cfg(test)]
     pub(super) fn reopen_used(&self) -> bool {
         self.reopen_used
     }

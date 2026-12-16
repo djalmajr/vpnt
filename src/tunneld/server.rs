@@ -790,11 +790,11 @@ fn dialogue_with_budget(
         }
         // The command was serviced first; the observation below runs in the
         // same wake, and the tick is never re-anchored by the command.
-        if result.observer_ready || result.observer_bad {
-            if session.process_observer_wake(now, result.observer_bad) {
-                session.stop();
-                return Ok(());
-            }
+        if (result.observer_ready || result.observer_bad)
+            && session.process_observer_wake(now, result.observer_bad)
+        {
+            session.stop();
+            return Ok(());
         }
         if result.completion_ready {
             if session.process_completion_wake(now) {
@@ -974,11 +974,11 @@ fn dialogue_v2_with_budget(
             // completion and the tick.
             let now = Instant::now();
             // Only then observation: an already-pending wake keeps its queue.
-            if result.observer_ready || result.observer_bad {
-                if session.process_observer_wake(now, result.observer_bad) {
-                    session.stop();
-                    return Ok(());
-                }
+            if (result.observer_ready || result.observer_bad)
+                && session.process_observer_wake(now, result.observer_bad)
+            {
+                session.stop();
+                return Ok(());
             }
             if result.completion_ready {
                 if session.process_completion_wake(now) {
@@ -2084,16 +2084,15 @@ mod cadence_fixture_tests {
         }
     }
 
-    fn manual_fake(
-        window_expired: bool,
-        watch_fd: Option<UnixStream>,
-    ) -> (
+    type ManualFakeParts = (
         Box<dyn Running>,
         Arc<AtomicUsize>,
         Arc<AtomicBool>,
         Arc<AtomicUsize>,
         Arc<AtomicBool>,
-    ) {
+    );
+
+    fn manual_fake(window_expired: bool, watch_fd: Option<UnixStream>) -> ManualFakeParts {
         let stops = Arc::new(AtomicUsize::new(0));
         let observer_processed = Arc::new(AtomicBool::new(false));
         let launches = Arc::new(AtomicUsize::new(0));
@@ -2294,7 +2293,7 @@ mod cadence_fixture_tests {
 
     #[test]
     fn a_window_expiry_tears_down_without_an_unsolicited_frame() {
-        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
         // The test holds its own clone so it can close the server side once
         // the worker has exited, delivering EOF to the client.
         let test_side = stream.try_clone().unwrap();
@@ -2722,6 +2721,10 @@ mod cadence_fixture_tests {
     }
 
     impl DialogueFake {
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "the test fixture constructor mirrors the fake's fields"
+        )]
         fn new(
             state: State,
             binding: Option<ProbeBinding>,

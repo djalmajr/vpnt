@@ -534,6 +534,10 @@ impl<A: UnitAttestor> UnitAttestor for CapturePeer<'_, A> {
 }
 
 impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "admission threads attempt, setup, entry, authorization, channel, cancel and reservation through bring_up"
+    )]
     fn bring_up(
         &self,
         attempt: &mut Attempt,
@@ -1223,7 +1227,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             witness::build(receipt, vip).map_err(|e| Failure::io("witness publication", &e))?;
         attempt.witness = Some(retained);
         let publication = self.write_witness(
-            &directory,
+            directory,
             attempt.witness.as_ref().expect("retained evidence"),
             witness_deadline,
             cancel,
@@ -1522,14 +1526,13 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
             let Some(generation) = filename.to_str().filter(|name| valid_generation(name)) else {
                 continue;
             };
-            match self.recover_generation(guard, &entry.path(), generation, cleanup, None)? {
-                // Startup stays fail-closed: a deferred publication is not a
-                // ready outcome, so the recovery is retried instead of
-                // admitting the generation.
-                Some(PublicationOutcome::Deferred) => {
-                    return Err(io::Error::other("cleanup publication is deferred"));
-                }
-                _ => {}
+            // Startup stays fail-closed: a deferred publication is not a
+            // ready outcome, so the recovery is retried instead of
+            // admitting the generation.
+            if let Some(PublicationOutcome::Deferred) =
+                self.recover_generation(guard, &entry.path(), generation, cleanup, None)?
+            {
+                return Err(io::Error::other("cleanup publication is deferred"));
             }
         }
         if let Some(cleanup) = cleanup {
@@ -1674,13 +1677,13 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         // prune pass.
         if is_ipsec {
             for name in [witness::WITNESS, witness::WITNESS_TEMP] {
-                if let Err(error) = fs::remove_file(directory.join(name)) {
-                    if error.kind() != io::ErrorKind::NotFound {
-                        eprintln!(
-                            "vpnt-tunneld: could not prune witness {name} for {generation}: {error}"
-                        );
-                        return;
-                    }
+                if let Err(error) = fs::remove_file(directory.join(name))
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "vpnt-tunneld: could not prune witness {name} for {generation}: {error}"
+                    );
+                    return;
                 }
             }
         }
@@ -1690,12 +1693,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
         }
         match fs::read_dir(directory) {
             Ok(mut entries) => {
-                if entries.next().is_none() {
-                    if let Err(error) = fs::remove_dir(directory) {
-                        eprintln!(
-                            "vpnt-tunneld: could not prune directory for {generation}: {error}"
-                        );
-                    }
+                if entries.next().is_none()
+                    && let Err(error) = fs::remove_dir(directory)
+                {
+                    eprintln!("vpnt-tunneld: could not prune directory for {generation}: {error}");
                 }
             }
             Err(error) => {
@@ -2519,15 +2520,16 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Launcher<N, A> {
     }
 }
 
+#[cfg(test)]
+type ProofFixture = Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>;
+
 /// The network the proof worker proves against in the fixture tests: this
 /// instance's fixture, cloned before the spawn, or the real read-only
 /// network when no fixture is installed. The field does not exist in the
 /// production binary; the production path always falls back to the real
 /// network.
 #[cfg(test)]
-fn proof_network(
-    fixture: Option<Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>>,
-) -> Network {
+fn proof_network(fixture: Option<ProofFixture>) -> Network {
     match fixture {
         Some(run) => Network::fake(move |program, args| run(program, args)),
         None => Network::default(),
@@ -2581,7 +2583,7 @@ struct Session<'a, N: NetworkBackend, A: UnitAttestor + Send + Sync> {
     /// production fallback is always the real read-only network, and no other
     /// context can see this fixture.
     #[cfg(test)]
-    proof_fixture: Option<Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>>,
+    proof_fixture: Option<ProofFixture>,
 }
 
 /// Write the one-byte verdict for one round: proven, cancelled or failed.
@@ -2857,10 +2859,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
             };
             observer.drain()
         };
-        if outcome.capacity_loss() {
-            if let Some(tracker) = self.proof_tracker.as_mut() {
-                tracker.note_loss(true);
-            }
+        if outcome.capacity_loss()
+            && let Some(tracker) = self.proof_tracker.as_mut()
+        {
+            tracker.note_loss(true);
         }
         // Bad descriptor or loss: reopen once per period, then the session
         // risks teardown. A bad descriptor (POLLNVAL/POLLERR/POLLHUP) or a
@@ -2903,10 +2905,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
         // A fresh round is launched when anything invalidated the scope. A
         // spawn or pipe failure is explicit: the session cannot prove the
         // scope, so it tears down on the conservative no-authorization path.
-        if outcome.invalidated() && !self.proof_pending() && self.launch_proof(now).is_err() {
-            return true;
-        }
-        false
+        outcome.invalidated() && !self.proof_pending() && self.launch_proof(now).is_err()
     }
 
     fn process_completion_wake(&mut self, now: Instant) -> bool {
@@ -2966,10 +2965,10 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
             },
         };
         let drained_sequence = self.observer.as_ref().map(|o| o.sequence()).unwrap_or(0);
-        if drain.capacity_loss() {
-            if let Some(tracker) = self.proof_tracker.as_mut() {
-                tracker.note_loss(true);
-            }
+        if drain.capacity_loss()
+            && let Some(tracker) = self.proof_tracker.as_mut()
+        {
+            tracker.note_loss(true);
         }
         let exhausted = !drain.invalidated() && !drain.capped;
         let tracker_current = self
@@ -11558,7 +11557,7 @@ printf '%s\n' "$*" >> '{log}'
             script: std::collections::VecDeque<io::Result<(u32, i32)>>,
             tracker_generation: &str,
             launcher: &'a Launcher<FakeNetwork, FakeAttestor>,
-            fixture: Option<Arc<dyn Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync>>,
+            fixture: Option<ProofFixture>,
         ) -> Session<'a, FakeNetwork, FakeAttestor> {
             let mut attempt = Attempt::new(Backend::Ipsec, generation.to_owned());
             attempt.receipt = Some(receipt);

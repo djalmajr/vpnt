@@ -5,6 +5,10 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Instant,
 };
+#[allow(
+    clippy::duplicate_mod,
+    reason = "on Linux config loads this module again as linux_backend"
+)]
 mod backend;
 mod io;
 use io::Call;

@@ -200,10 +200,10 @@ fn from_file(
         return Err(invalid("witness identity does not match the plan"));
     }
     validate_vip(file.vip)?;
-    if let Some(planned_vip) = plan.vip {
-        if file.vip != planned_vip {
-            return Err(invalid("witness vip does not match the plan"));
-        }
+    if let Some(planned_vip) = plan.vip
+        && file.vip != planned_vip
+    {
+        return Err(invalid("witness vip does not match the plan"));
     }
     validate_selectors(&file.selectors)?;
     if !file
@@ -399,6 +399,7 @@ pub fn write(
 /// Publish the evidence for `receipt` in the same private directory as the
 /// receipt: build once, write once, then hand back the validated evidence so
 /// the owner can retain it for the cleanup path after the producer stops.
+#[cfg(test)]
 pub fn publish(
     directory: &Path,
     receipt: &Receipt,
