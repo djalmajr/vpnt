@@ -397,7 +397,7 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
     }
     let caller = Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) })
         .map_err(|_| ErrorCode::PermissionDenied)?;
-    let sudo_uid = std::env::var_os("SUDO_UID");
+    let sudo_uid = caller::sudo_uid_from(|key| std::env::var_os(key));
     let admitted = run_admitted(
         mode,
         caller,
