@@ -132,7 +132,7 @@ fn covers(route: &Route, address: Ipv4Addr) -> bool {
         return true;
     }
     let mask = u32::MAX << (32 - length);
-    (u32::from(network) & mask) == (u32::from(address) & mask)
+    (network & mask) == (u32::from(address) & mask)
 }
 
 /// The separate arguments of one lookup — never a shell string — with the
@@ -172,10 +172,7 @@ pub(super) fn lookup_args(
 /// alone; a default-table row of any kind never gains the exception, and a
 /// row claiming local or broadcast kind is not a candidate unless the
 /// kernel-eligibility check proves the line.
-pub(super) fn candidate_for<'a>(
-    dump: &'a [Route],
-    address: Ipv4Addr,
-) -> Option<(&'a Route, CandidateKind)> {
+pub(super) fn candidate_for(dump: &[Route], address: Ipv4Addr) -> Option<(&Route, CandidateKind)> {
     let mut best: Option<(&Route, CandidateKind, u8)> = None;
     for route in dump {
         if !carried(route) || !covers(route, address) {
@@ -194,6 +191,9 @@ pub(super) fn candidate_for<'a>(
     }
     best.map(|(route, kind, _)| (route, kind))
 }
+
+/// One protected-prefix list (the `others` facts or the `attached` ones).
+pub(super) type ProtectedPrefixes = Vec<(u32, u8)>;
 
 /// The query form of a candidate, from its nature in the dump.
 pub(super) fn form_for(kind: CandidateKind) -> QueryForm {
@@ -228,7 +228,7 @@ pub(super) fn protected_others(
     dump: &[Route],
     routes: &[CidrV4],
     interface: &str,
-) -> io::Result<(Vec<(u32, u8)>, Vec<(u32, u8)>)> {
+) -> io::Result<(ProtectedPrefixes, ProtectedPrefixes)> {
     let mut others = Vec::new();
     let mut attached = Vec::new();
     for row in dump {
