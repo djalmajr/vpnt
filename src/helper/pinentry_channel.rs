@@ -70,6 +70,7 @@ impl PinentryChild {
         )
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn spawn_private_runtime(
         command: Command,
         password: Secret,

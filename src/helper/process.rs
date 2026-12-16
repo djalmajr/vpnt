@@ -37,6 +37,13 @@ impl Authority {
     }
 }
 
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "PrivateVpn and Charon spawns are macOS-only (private pinentry runtime and charon_channel); System is the shared variant"
+    )
+)]
 pub(crate) enum Environment {
     System,
     PrivateVpn,
@@ -56,7 +63,7 @@ impl ManagedChild {
     ) -> io::Result<Self> {
         Self::spawn_configured(command, environment, false)
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn spawn_charon(command: &mut Command, configuration: &Path) -> io::Result<Self> {
         Self::spawn_configured(
             command,

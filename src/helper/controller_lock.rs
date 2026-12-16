@@ -32,6 +32,7 @@ pub struct ControllerLock {
 }
 
 impl ControllerLock {
+    #[cfg(target_os = "macos")]
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
     }

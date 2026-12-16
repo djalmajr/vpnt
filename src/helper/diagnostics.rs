@@ -1,18 +1,20 @@
 //! Fixed-path, bounded and redacted diagnostic reading after receipt admission.
-use super::{
-    paths,
-    redaction::{REDACTED_LINE, contains_secret_keyword},
-};
+#[cfg(any(target_os = "macos", test))]
+use super::paths;
+#[cfg(any(target_os = "macos", test))]
+use super::redaction::{REDACTED_LINE, contains_secret_keyword};
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
-    path::{Path, PathBuf},
-};
+#[cfg(any(target_os = "macos", test))]
+use std::fs::{File, OpenOptions};
+#[cfg(any(target_os = "macos", test))]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(any(target_os = "macos", test))]
+use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(any(target_os = "macos", test))]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(any(target_os = "macos", test))]
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
 use zeroize::Zeroizing;
 
 /// Single source for the per-log limits: the collector reads at most this
@@ -55,6 +57,7 @@ pub enum Status {
     Unavailable,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn unavailable(name: &str, status: Status) -> Log {
     Log {
         name: name.into(),
@@ -64,11 +67,13 @@ fn unavailable(name: &str, status: Status) -> Log {
         text: String::new(),
     }
 }
+#[cfg(any(target_os = "macos", test))]
 fn directory(file: &File, owner: u32) -> bool {
     file.metadata()
         .is_ok_and(|meta| meta.is_dir() && meta.uid() == owner && meta.mode() & 0o7777 == 0o700)
         && crate::fs_permissions::check_file(file, true).is_ok()
 }
+#[cfg(any(target_os = "macos", test))]
 fn open_at(parent: &File, name: &std::ffi::CStr, flags: i32) -> std::io::Result<File> {
     // SAFETY: parent owns a live descriptor and name is NUL-terminated.
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
@@ -81,6 +86,7 @@ fn open_at(parent: &File, name: &std::ffi::CStr, flags: i32) -> std::io::Result<
 
 /// The closure is called before any diagnostic path is opened. It must verify
 /// the installed receipt and return true only for its sole registered UID.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn collect(state: &Path, owner: u32, admit: impl FnOnce() -> bool) -> Option<Vec<Log>> {
     if !admit() {
         return None;
@@ -136,6 +142,7 @@ pub(crate) fn collect(state: &Path, owner: u32, admit: impl FnOnce() -> bool) ->
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn read_log(directory: &File, owner: u32, name: &str) -> Log {
     let Ok(component) = std::ffi::CString::new(name) else {
         return unavailable(name, Status::Unavailable);

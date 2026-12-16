@@ -35,7 +35,9 @@ use zeroize::{Zeroize, Zeroizing};
 /// connection continues without its diagnostic tail.
 pub(crate) const OPENFORTIVPN_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const LONG_LINE: &str = "[linha longa descartada]";
+#[cfg(any(target_os = "macos", test))]
 const CURRENT_NAME: &str = "openfortivpn.log";
+#[cfg(any(target_os = "macos", test))]
 const PREVIOUS_NAME: &str = "openfortivpn.previous.log";
 
 /// File names of one diagnostic log pair inside `logs/`: the current
@@ -47,6 +49,7 @@ pub(crate) struct LogNames {
     pub previous: &'static str,
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const OPENFORTIVPN_LOG_NAMES: LogNames = LogNames {
     current: CURRENT_NAME,
     previous: PREVIOUS_NAME,
@@ -102,6 +105,7 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    #[cfg(target_os = "macos")]
     pub fn note_no_dns_servers(&self) {
         if let Some(log) = &self.log {
             log.push_line(
@@ -111,6 +115,7 @@ impl Output {
             );
         }
     }
+    #[cfg(target_os = "macos")]
     pub fn note_no_dns_domain(&self) {
         if let Some(log) = &self.log {
             log.push_line(
@@ -119,6 +124,7 @@ impl Output {
             );
         }
     }
+    #[cfg(target_os = "macos")]
     pub fn note_invalid_split(&self) {
         if let Some(log) = &self.log {
             log.push_line(
@@ -156,10 +162,12 @@ impl Output {
     }
     /// Enable per-attempt diagnostic logging. Never fails: any failure leaves
     /// logging disabled and the connection proceeds without it.
+    #[cfg(any(target_os = "macos", test))]
     pub fn open_log(&mut self, state: &Path, owner: u32) {
         self.open_log_named(state, owner, OPENFORTIVPN_LOG_NAMES);
     }
     /// `open_log` for the pair of files named by `names` (openvpn).
+    #[cfg(any(target_os = "macos", test))]
     pub fn open_log_named(&mut self, state: &Path, owner: u32, names: LogNames) {
         let mut log = DiagnosticLog::open_named(state, owner, names);
         if log.file.is_some()
@@ -244,6 +252,7 @@ impl Drop for Output {
 /// `logs/` 0700 owned by `owner`, no symlink followed, no link target
 /// touched. Production callers ignore the error: a missing log never fails
 /// the connection.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn prepare_log(state: &Path, owner: u32) -> io::Result<()> {
     prepare_named_log(state, owner, OPENFORTIVPN_LOG_NAMES)
 }

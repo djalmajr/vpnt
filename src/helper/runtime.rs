@@ -184,6 +184,7 @@ impl FileStamp {
 }
 
 impl Runtime {
+    #[cfg(target_os = "macos")]
     pub(crate) fn owner(&self) -> u32 {
         self.owner
     }

@@ -114,7 +114,7 @@ pub struct Coordinator<B: Backend> {
     claims: BTreeMap<u64, Claim>,
 }
 impl<B: Backend> Coordinator<B> {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn fixture_borrowed_claim(&mut self, owner: Owner, route: Route) {
         assert!(self.entries.is_empty() && self.claims.is_empty());
         self.next += 1;

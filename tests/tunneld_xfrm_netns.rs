@@ -368,10 +368,10 @@ fn ip_bytes(args: &[&str]) -> io::Result<Vec<u8>> {
         .env_clear()
         .output()?;
     if !output.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("ip {args:?}: {}", String::from_utf8_lossy(&output.stderr)),
-        ));
+        return Err(io::Error::other(format!(
+            "ip {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
     }
     Ok(output.stdout)
 }
@@ -708,7 +708,7 @@ fn isolated_ipsec_marked_path_positive_control() {
     let dump = ip_bytes(&["-4", "-j", "-d", "route", "show", "table", "all"]).unwrap();
     // The admission gate's protected scope is only consulted for auxiliary
     // tables; this namespace has none, so the empty scope is the exact input.
-    let inventory = network::check_ipv4_rules(|args| ip_bytes(args), &[]).unwrap();
+    let inventory = network::check_ipv4_rules(ip_bytes, &[]).unwrap();
     assert_eq!(
         inventory.marked_rules(),
         &[(u32::MAX, 0x80000)],

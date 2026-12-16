@@ -1,6 +1,7 @@
 use super::super::local_socket::peer_uid;
+#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
 use std::{
-    ffi::OsStr,
     io,
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -14,6 +15,7 @@ use std::{
 /// decimal spelling of the peer UID also rejects a missing value and
 /// signed, zero-padded, space-padded, newline-terminated, overflowing and
 /// non-UTF-8 values.
+#[cfg(target_os = "macos")]
 pub(crate) fn sudo_uid_matches_peer(peer_uid: u32, sudo_uid: Option<&OsStr>) -> bool {
     sudo_uid == Some(OsStr::new(&peer_uid.to_string()))
 }

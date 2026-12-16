@@ -85,7 +85,7 @@ pub struct SslDriver {
 }
 
 impl SslDriver {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn fixture_child_id(&self) -> u32 {
         self.child.id()
     }

@@ -219,7 +219,7 @@ fn blocked_state(identity: &ThreadIdentity) -> Result<ThreadState, String> {
             .map_err(|error| format!("syscall number {first}: {error}"))?;
         #[cfg(target_arch = "x86_64")]
         {
-            number == libc::SYS_poll as i64 || number == libc::SYS_ppoll as i64
+            number == libc::SYS_poll || number == libc::SYS_ppoll
         }
         #[cfg(target_arch = "aarch64")]
         {
