@@ -1,15 +1,21 @@
 //! Deferred host work runs only while the desktop actor has no user request.
 use super::*;
-#[cfg(any(test, feature = "desktop"))]
+#[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
 use crate::{localization::Locale, notifications::Notice};
 use crate::{notifications::Notifier, preferences::ProbeInterval};
 use std::collections::VecDeque;
+#[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
+use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "desktop"))]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::AtomicBool};
 
+#[cfg_attr(
+    all(target_os = "linux", not(feature = "desktop")),
+    allow(
+        dead_code,
+        reason = "generation/current are read only by perform_automatic (desktop builds and macOS tests); on Linux without desktop the quit tests still construct them"
+    )
+)]
 pub(super) enum Action {
     Notify {
         id: String,
@@ -55,7 +61,7 @@ impl<S: SecretStore> Broker<S> {
         self.notifier = notifier;
         self
     }
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub(crate) fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
     }
@@ -193,7 +199,7 @@ impl<S: SecretStore> Broker<S> {
         self.next = next;
         self.sent_interval = Some(self.preferences.interval);
     }
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub(crate) fn perform_automatic(&mut self, current: impl Fn() -> bool) {
         self.poll();
         if !current() || !self.ready || self.component.busy() {

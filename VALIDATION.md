@@ -97,8 +97,9 @@ python3 scripts/macos/check-askpass.py
 python3 scripts/macos/check-charon-config.py
 ```
 
-O clippy sem a feature `desktop` roda só no job macOS: no Linux, os módulos
-do helper e do broker são exclusivos do macOS e ainda deixam código morto.
+O clippy roda no macOS e no Linux (job `linux-desktop`), nas variantes
+`--all-features` e `--no-default-features`; os itens usados só no macOS ou
+só com `desktop` têm o gate de cfg correspondente.
 O oráculo do charon lê o runtime preparado: rode antes
 `python3 scripts/macos/build-runtime.py` (seção do runtime, mais abaixo). No CI
 ele roda no job `runtime-handoff`, depois desse build.
@@ -172,9 +173,9 @@ cargo test --locked --all-targets --all-features
 cargo test --locked --no-default-features
 ```
 
-Os gates verificam UI, formatação e testes Rust; não provam uma VPN real. No
-Linux, o clippy pode apontar código morto usado no macOS; examine os demais
-avisos separadamente.
+Os gates verificam UI, formatação e testes Rust; não provam uma VPN real. O
+clippy roda também no Linux, no job `linux-desktop`, nas variantes
+`--all-features` e `--no-default-features`.
 
 ### Testes opt-in
 
