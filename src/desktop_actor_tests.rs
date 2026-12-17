@@ -140,6 +140,23 @@ impl Runtime for FixtureRuntime {
         Ok(QuitBeginOutcome::Waiting(QuitHandle::fixture()))
     }
 
+    fn begin_external_quit(&mut self, _expires: Instant) -> Result<QuitBeginOutcome, &'static str> {
+        let mut state = self.quit.lock().unwrap();
+        state.calls.push("begin_external_quit");
+        if let Some(code) = state.error {
+            return Err(code);
+        }
+        // The external entry never returns NeedsConfirmation: the live
+        // selection is the confirmation.
+        if state.targets.is_empty() {
+            return Ok(QuitBeginOutcome::Ready);
+        }
+        state.pending = true;
+        state.concluded = false;
+        state.finalized = false;
+        Ok(QuitBeginOutcome::Waiting(QuitHandle::fixture()))
+    }
+
     fn poll_quit(
         &mut self,
         _pending: &QuitHandle,
@@ -279,6 +296,14 @@ impl Fixture {
 
     fn quit_request(&self, id: &str, confirmed_ids: Option<Vec<String>>) {
         self.send(id, Command::RequestQuit { confirmed_ids });
+    }
+
+    fn external_quit(&self, id: &str, received: Instant) {
+        self.actor
+            .as_ref()
+            .unwrap()
+            .send_external_quit(id.into(), received)
+            .unwrap();
     }
 
     fn reply(&self) -> Reply {
@@ -1022,6 +1047,152 @@ fn a_confirmed_request_quit_error_preserves_the_actor() {
     assert_eq!(fixture.reply().id, "snapshot");
 }
 
+// ── External quit entry: the host-only applicationShouldTerminate: path ────
+
+#[test]
+fn the_production_external_quit_deadline_is_twenty_five_seconds() {
+    // The external entry answers the system's termination sequence inside
+    // the logout grace period; the menu path keeps the 119 s budget.
+    assert_eq!(EXTERNAL_QUIT_TIMEOUT, Duration::from_secs(25));
+}
+
+#[test]
+fn the_external_quit_stops_every_active_vpn_without_confirmation_and_exits() {
+    // [E1] The live selection is the confirmation: no NeedsConfirmation
+    // reply ever, the teardown runs to proof, then the exit reply.
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One"), ("two", "Two")]));
+    fixture.external_quit("external-quit", Instant::now());
+    assert!(
+        fixture.replies.try_recv().is_err(),
+        "the external entry must not reply before the proof"
+    );
+    wait_for_pending(&fixture);
+    fixture.conclude_quit();
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert!(reply.error.is_none());
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+    assert!(reply.snapshot.is_some());
+    assert!(fixture.quit_finalized());
+    let calls = fixture.quit_calls();
+    assert!(
+        calls.contains(&"begin_external_quit"),
+        "the external entry must use its own begin: {calls:?}"
+    );
+    assert!(
+        !calls.contains(&"begin_quit"),
+        "the external entry must never reach the typed begin_quit: {calls:?}"
+    );
+}
+
+#[test]
+fn the_external_quit_with_no_vpn_exits_at_once() {
+    // [E2]
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(vec![]);
+    fixture.external_quit("external-quit", Instant::now());
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert!(reply.error.is_none());
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+    assert!(reply.snapshot.is_some());
+    assert!(fixture.quit_finalized());
+    assert!(fixture.quit_calls().contains(&"begin_external_quit"));
+}
+
+#[test]
+fn the_external_quit_error_keeps_the_app_open_and_preserves_the_actor() {
+    // [E3]
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.set_quit_error(Some("backend_unavailable"));
+    fixture.external_quit("external-quit", Instant::now());
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+    assert!(reply.quit.is_none(), "an error is never an exit");
+    // The actor is still responsive after the error.
+    fixture.set_quit_error(None);
+    fixture.set_quit_targets(vec![]);
+    fixture.send("snapshot", Command::GetSnapshot {});
+    let snapshot = fixture.reply();
+    assert_eq!(snapshot.id, "snapshot");
+    assert!(snapshot.error.is_none());
+}
+
+#[test]
+fn the_external_quit_error_mid_teardown_keeps_the_app_open() {
+    // [E3] helper lost / proof missing while the teardown is in flight.
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.external_quit("external-quit", Instant::now());
+    wait_for_pending(&fixture);
+    fixture.set_quit_error(Some("backend_unavailable"));
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+    assert!(reply.quit.is_none());
+    assert!(!fixture.quit_pending());
+    // The actor still answers after the wait was torn down.
+    fixture.send("snapshot", Command::GetSnapshot {});
+    assert_eq!(fixture.reply().id, "snapshot");
+}
+
+#[test]
+fn the_external_quit_is_refused_while_a_quit_is_pending() {
+    // The external entry is a mutation: the pending-quit guard covers it.
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.quit_request("quit", Some(vec!["one".into()]));
+    wait_for_pending(&fixture);
+    fixture.external_quit("external-quit", Instant::now());
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert_eq!(reply.error.as_deref(), Some("unavailable"));
+    assert!(reply.quit.is_none());
+    fixture.conclude_quit();
+    let exit = fixture.reply();
+    assert_eq!(exit.id, "quit");
+    assert!(matches!(
+        exit.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+}
+
+#[test]
+fn the_external_quit_is_refused_while_admin_is_in_progress() {
+    let fixture = Fixture::new();
+    fixture.set_admin_in_progress(true);
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.external_quit("external-quit", Instant::now());
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert_eq!(reply.error.as_deref(), Some("admin_busy"));
+    assert!(reply.quit.is_none());
+    assert!(!fixture.quit_pending());
+}
+
+#[test]
+fn the_external_quit_is_refused_after_its_deadline() {
+    // [E4] Older than the actor's 25-second external budget: the entry is
+    // refused before the runtime is touched.
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.external_quit("external-quit", Instant::now() - Duration::from_secs(26));
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+    assert!(reply.quit.is_none());
+    assert!(!fixture.quit_pending());
+}
+
 // ── Demo path through the actor ─────────────────────────────────────────────
 
 /// A demo-mode actor: the simulated App, driven through the real actor thread
@@ -1058,6 +1229,12 @@ impl DemoActor {
 
     fn quit_request(&self, id: &str, confirmed_ids: Option<Vec<String>>) {
         self.send(id, Command::RequestQuit { confirmed_ids });
+    }
+
+    fn external_quit(&self, id: &str) {
+        self.actor
+            .send_external_quit(id.into(), Instant::now())
+            .unwrap();
     }
 
     fn reply(&self) -> Reply {
@@ -1123,6 +1300,47 @@ fn the_demo_quit_confirms_and_exits_after_the_simulated_teardown() {
         .snapshot
         .expect("an exit reply must carry the snapshot");
     assert_eq!(snapshot.vpns[0].state, crate::session::ConnectionState::Off);
+}
+
+#[test]
+fn the_demo_external_quit_exits_after_the_simulated_teardown_without_confirmation() {
+    let fixture = DemoActor::new();
+    // Fictional state: one session active in the demo.
+    fixture.send(
+        "activate",
+        Command::SetDemoState {
+            id: "cluster".into(),
+            state: crate::session::ConnectionState::Connected,
+        },
+    );
+    assert_eq!(fixture.reply().id, "activate");
+    fixture.external_quit("external-quit");
+    // No confirmation reply: the simulated teardown runs to proof and the
+    // exit reply is the first and only one.
+    let exit = fixture.reply();
+    assert_eq!(exit.id, "external-quit");
+    assert!(exit.error.is_none());
+    assert!(matches!(
+        exit.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
+    let snapshot = exit
+        .snapshot
+        .expect("an exit reply must carry the snapshot");
+    assert_eq!(snapshot.vpns[0].state, crate::session::ConnectionState::Off);
+}
+
+#[test]
+fn the_demo_external_quit_with_no_session_exits_at_once() {
+    let fixture = DemoActor::new();
+    fixture.external_quit("external-quit");
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert!(reply.error.is_none());
+    assert!(matches!(
+        reply.quit,
+        Some(crate::bridge::QuitResult::Exit {})
+    ));
 }
 
 #[test]
