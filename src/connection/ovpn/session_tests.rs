@@ -197,12 +197,13 @@ fn observed_sink() -> (Arc<Mutex<String>>, Diagnostics) {
 }
 
 /// The drain is asynchronous: poll the buffer with a short deadline instead
-/// of a fixed long sleep.
+/// of a fixed long sleep. The whole line must match, so a value appended to
+/// it (raw UP pairs, for instance) fails the test.
 fn wait_for_sink_line(log: &Arc<Mutex<String>>, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let text = log.lock().unwrap().clone();
-        if text.contains(needle) {
+        if text.lines().any(|line| line == needle) {
             return;
         }
         assert!(
