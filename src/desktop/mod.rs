@@ -182,12 +182,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut native_edit = None;
     let mut open = false;
     let mut pending_quit = HashSet::new();
-    // The pending external quit (VPT-79): the request id the actor echoes
-    // back and the guard that answers AppKit's `NSTerminateLater` exactly
-    // once, on every path. The WebView never sees this exchange, and the id
-    // never joins `pending_quit`: the typed flow and the external flow
-    // cannot consume the same reply.
-    let mut pending_external: Option<(String, external_quit::TerminateGuard)> = None;
+    // The pending external quit (VPT-79) lives in the shared
+    // `external_quit::PendingExternalQuit` — the single source of truth the
+    // IMP reads — not here: the host drives it through `begin`,
+    // `handle_reply` and `send_failed`, and every answer releases it.
     // Cursor at the last open, and the height the web UI last asked for.
     let mut anchor = None;
     let mut height = placement::DEFAULT_HEIGHT;
@@ -262,30 +260,34 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::ExternalQuit) => {
                 // The hook posted only while no external quit was pending,
                 // so this arm starts exactly one teardown per
-                // `NSTerminateLater`. The pending state carries the id the
-                // actor echoes back and the guard that answers AppKit once,
-                // on every path.
-                if pending_external.is_none()
+                // `NSTerminateLater`: thin wiring over the shared pending
+                // state, which holds the id the actor echoes back and the
+                // guard that answers AppKit once, on every path, and
+                // releases on every answer. The WebView never sees this
+                // exchange, and the id never joins `pending_quit`: the
+                // typed flow and the external flow cannot consume the same
+                // reply.
+                if let Some(state) = external_quit::pending_state()
+                    && !state.is_begun()
                     && let Some(app) = &external_app
                 {
                     let id = external_quit::external_quit_request_id();
-                    pending_external = Some((
+                    state.begin(
                         id.clone(),
                         external_quit::TerminateGuard::new(external_quit::AppKitSink::new(
                             app.clone(),
                         )),
-                    ));
+                    );
                     if application
                         .send_external_quit(id, std::time::Instant::now())
                         .is_err()
                     {
-                        // The request never reached the actor: answer AppKit
-                        // at once and keep the app open. The system's
-                        // force-quit is the backstop; the proof discipline is
-                        // never violated.
-                        if let Some((_, mut guard)) = pending_external.take() {
-                            guard.answer(false);
-                        }
+                        // The request never reached the actor: answer
+                        // AppKit `false` and release, so the next
+                        // `terminate:` starts a fresh teardown. The
+                        // system's force-quit is the backstop; the proof
+                        // discipline is never violated.
+                        state.send_failed();
                         external_quit::diagnostic(
                             "external quit could not reach the actor: staying open".into(),
                         );
@@ -473,30 +475,31 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // The external quit's answer never reaches the webview, the
-                // tray or the ctl sockets: the pending id is answered here
-                // and nowhere else, and an unrelated reply never answers it.
-                if let Some((pending_id, mut guard)) = pending_external.take() {
-                    if let Some(terminate) = external_quit::reply_answer(&reply, &pending_id) {
-                        if terminate {
-                            // The teardown is proven: stop the control socket,
-                            // let AppKit complete termination, and keep the
-                            // exit idempotent.
+                // tray or the ctl sockets: the shared pending state answers
+                // it here and nowhere else, and an unrelated reply leaves the
+                // pending state untouched and takes the normal path below.
+                if let Some(state) = external_quit::pending_state() {
+                    match state.handle_reply(&reply) {
+                        external_quit::ReplyOutcome::Unrelated => {}
+                        external_quit::ReplyOutcome::Terminate => {
+                            // The teardown is proven: the pending state has
+                            // already answered AppKit `true` and released.
+                            // Stop the control socket, let AppKit complete
+                            // termination, and keep the exit idempotent.
                             ctl::stop(&mut ctl_listener);
-                            guard.answer(true);
                             *control_flow = ControlFlow::Exit;
-                        } else {
-                            guard.answer(false);
+                            return;
+                        }
+                        external_quit::ReplyOutcome::Refuse => {
+                            // Answered `false`: the app stays open and
+                            // readable.
                             external_quit::diagnostic(format!(
                                 "external quit refused ({}): staying open",
                                 reply.error.as_deref().unwrap_or("malformed reply")
                             ));
+                            return;
                         }
-                        return;
                     }
-                    // An unrelated reply must never answer the external
-                    // quit: put the pending state back and take the normal
-                    // path below.
-                    pending_external = Some((pending_id, guard));
                 }
                 // A ctl answer belongs to the socket that asked: `deliver`
                 // consumes it there, so it never reaches the webview or the

@@ -8,14 +8,17 @@
 //! class, installed after the event loop is built (tao installed its delegate
 //! there) and before the loop runs, so no quit can arrive unhooked. The IMP
 //! is a plain function, so the hook state — the event-loop proxy that
-//! receives the delivery and the pending flag — lives in a process-wide
-//! `OnceLock`; the class is process-private to this app and the hook is
-//! installed once.
+//! receives the delivery and the pending external quit — lives in a
+//! process-wide `OnceLock`; the class is process-private to this app and the
+//! hook is installed once.
 //!
-//! The host side (in `super`) handles `UserEvent::ExternalQuit` by starting
-//! the actor's external quit and answering AppKit through a [`TerminateGuard`]
-//! when the reply arrives: the reply is answered exactly once, on every path,
-//! and never reaches the WebView, the tray or the ctl sockets.
+//! The pending state has one source of truth: [`PendingExternalQuit`] holds
+//! the flag the IMP reads, the request id and the guard. The host side (in
+//! `super`) handles `UserEvent::ExternalQuit` by beginning a teardown in it,
+//! and every answer — `true`, `false`, or the guard's drop — releases the
+//! state before or at the moment it answers, so a refused or failed external
+//! quit never strands the next `terminate:` delivery. The reply is answered
+//! exactly once and never reaches the WebView, the tray or the ctl sockets.
 //!
 //! Cmd+Q and the menu Quit are a custom `MenuEvent`, not `terminate:`: they
 //! keep the typed flow with confirmation and never come through this module.
@@ -24,7 +27,7 @@ use std::{
     ffi::CStr,
     fmt,
     sync::{
-        OnceLock,
+        Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -52,15 +55,22 @@ use super::UserEvent;
 const TYPES: &CStr = c"Q@:@";
 
 /// The hook state the IMP reads: the event-loop proxy that receives the
-/// delivery and the flag that keeps a second `terminate:` from starting a
-/// second teardown. Installed once at startup; the app is single-instance
-/// and the delegate class is process-private.
+/// delivery and the single source of truth for the pending external quit.
+/// Installed once at startup; the app is single-instance and the delegate
+/// class is process-private.
 struct HookState {
     proxy: EventLoopProxy<UserEvent>,
-    pending: AtomicBool,
+    pending: PendingExternalQuit,
 }
 
 static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
+
+/// The host's view of the pending state the IMP reads: `None` until
+/// [`install`] succeeds — the hook unavailable means no delivery ever posts,
+/// so the host never answers one either.
+pub fn pending_state() -> Option<&'static PendingExternalQuit> {
+    HOOK_STATE.get().map(|state| &state.pending)
+}
 
 /// Why the hook could not be installed. The caller records one diagnostic
 /// line and continues without it: the app keeps its previous behaviour.
@@ -121,7 +131,7 @@ pub fn reply_answer(reply: &Reply, pending_id: &str) -> Option<bool> {
 
 /// The AppKit answer channel. Production calls
 /// `replyToApplicationShouldTerminate:`; tests fake it.
-pub trait TerminateSink {
+pub trait TerminateSink: Send {
     fn answer(&mut self, terminate: bool);
 }
 
@@ -142,12 +152,25 @@ impl TerminateSink for AppKitSink {
     }
 }
 
+// SAFETY: `Retained<NSApplication>` is `!Send` only because it holds raw
+// pointers. This sink is created on the main thread (the event-loop
+// handler's `ExternalQuit` arm) and answered only on the main thread:
+// AppKit delivers `terminate:` there, and every answer path —
+// `handle_reply`, `send_failed` and the guard's drop — runs in the
+// event-loop handler; in production the process-wide static is never
+// dropped, and the tests answer through the `Send` fake sink. The `Send`
+// bound exists only so the guard can live in the `Sync` static the IMP
+// reads; the main-thread discipline is what makes it sound.
+unsafe impl Send for AppKitSink {}
+
 /// Answers the pending `NSTerminateLater` exactly once, on every path.
 ///
 /// A second answer is a no-op; dropping an unanswered guard answers `false`,
 /// so a panic or an early return never leaves AppKit waiting.
 pub struct TerminateGuard {
-    sink: Box<dyn TerminateSink>,
+    /// `Send` because the guard travels inside [`PendingExternalQuit`], which
+    /// lives in the process-wide static the IMP reads.
+    sink: Box<dyn TerminateSink + Send>,
     answered: bool,
 }
 
@@ -173,6 +196,166 @@ impl Drop for TerminateGuard {
     fn drop(&mut self) {
         if !self.answered {
             self.sink.answer(false);
+        }
+    }
+}
+
+/// What one actor reply does to a pending external quit — the host's only
+/// decision over the reply. [`ReplyOutcome::Unrelated`] leaves the pending
+/// state untouched and returns the reply to its normal path; the other two
+/// have answered AppKit and released the pending state.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplyOutcome {
+    /// The reply is not the pending external quit's: nothing answered,
+    /// nothing released.
+    Unrelated,
+    /// The pending quit's exit mark: AppKit answered `true`, the teardown is
+    /// proven, and the host exits.
+    Terminate,
+    /// The pending quit answered `false` — a refusal, an error or a
+    /// malformed shape: the app stays open.
+    Refuse,
+}
+
+/// The payload of one pending external quit: the request id the actor echoes
+/// back and the guard that answers AppKit's `NSTerminateLater` exactly once,
+/// on every path.
+struct PendingPayload {
+    id: String,
+    guard: TerminateGuard,
+}
+
+/// The single source of truth for an external quit that is pending: the flag
+/// the IMP reads, the request id and the guard, in one type, so no path can
+/// answer AppKit without releasing the state.
+///
+/// Every answer — [`Self::handle_reply`] (`true` or `false`),
+/// [`Self::send_failed`] (`false`) or the guard's drop — releases the flag
+/// before or at the moment it answers, so the next `terminate:` delivery
+/// claims again and starts a fresh teardown instead of hanging AppKit.
+///
+/// Threading: the IMP and the host's event-loop handler both run on the main
+/// thread (AppKit delivers `terminate:` there; tao runs the loop there), so
+/// the mutex is never actually contended. The state still lives in the
+/// process-wide [`HOOK_STATE`] static the IMP reads, so it must be `Sync`:
+/// the flag is atomic (the claim is a single CAS, no ordering question) and
+/// the payload requires a `Send` sink — [`TerminateSink`] carries the bound,
+/// and the production sink's `Send` is the documented main-thread-only
+/// contract on [`AppKitSink`].
+pub struct PendingExternalQuit {
+    /// The flag: claimed by the first `terminate:` delivery, released by
+    /// every answer. The IMP reads it through [`Self::is_claimed`].
+    claimed: AtomicBool,
+    /// The id and guard of the teardown in flight, if any.
+    payload: Mutex<Option<PendingPayload>>,
+}
+
+impl PendingExternalQuit {
+    /// An idle state: no delivery claimed, no teardown in flight.
+    pub fn new() -> Self {
+        Self {
+            claimed: AtomicBool::new(false),
+            payload: Mutex::new(None),
+        }
+    }
+
+    /// The flag for one `terminate:` delivery: `true` while a teardown is
+    /// claimed, so a second delivery must not post again.
+    pub fn is_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Relaxed)
+    }
+
+    /// The IMP's claim for one delivery: the CAS `false → true`, `true`
+    /// exactly for the first delivery of a teardown. While it returns
+    /// `false`, the delivery posts nothing.
+    pub fn claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether a teardown is in flight: the host's gate before it begins one
+    /// (the hook posts only while no teardown is pending).
+    pub fn is_begun(&self) -> bool {
+        self.payload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// The host begins the teardown for a claimed delivery: stores the id
+    /// the actor echoes back and the guard. Called only while
+    /// [`Self::is_begun`] is `false`; defensively, a second `begin` replaces
+    /// the payload — the replaced guard answers `false`, so even that path
+    /// releases AppKit.
+    pub fn begin(&self, id: String, guard: TerminateGuard) {
+        *self.payload.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(PendingPayload { id, guard });
+    }
+
+    /// One actor reply against the pending state: unrelated → untouched;
+    /// ours → answer AppKit and release. The matching reply releases the
+    /// flag before the guard answers, so the next `terminate:` delivery can
+    /// claim again.
+    pub fn handle_reply(&self, reply: &Reply) -> ReplyOutcome {
+        let pending = {
+            let mut payload = self.payload.lock().unwrap_or_else(PoisonError::into_inner);
+            let ours = payload
+                .as_ref()
+                .is_some_and(|pending| reply.id == pending.id);
+            if !ours {
+                // Nothing in flight, or the reply belongs to another flow:
+                // the pending state stays untouched and the reply returns to
+                // its normal path.
+                return ReplyOutcome::Unrelated;
+            }
+            payload.take()
+        };
+        let Some(PendingPayload { id, mut guard }) = pending else {
+            // Unreachable: only the `Some` arm above reaches past the match.
+            return ReplyOutcome::Unrelated;
+        };
+        // Ours: release the pending state before the answer — the next
+        // `terminate:` delivery must be able to claim again.
+        self.claimed.store(false, Ordering::Relaxed);
+        // The id matched, so the answer is always `Some`; `None` is the
+        // defensive default: never leave AppKit waiting.
+        let terminate = reply_answer(reply, &id).unwrap_or(false);
+        guard.answer(terminate);
+        if terminate {
+            ReplyOutcome::Terminate
+        } else {
+            ReplyOutcome::Refuse
+        }
+    }
+
+    /// The request never reached the actor: answer `false` and release, so
+    /// the next `terminate:` delivery starts a fresh teardown.
+    pub fn send_failed(&self) {
+        let pending = self
+            .payload
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(PendingPayload { mut guard, .. }) = pending {
+            // Release before the answer, like every other answer.
+            self.claimed.store(false, Ordering::Relaxed);
+            guard.answer(false);
+        }
+    }
+}
+
+impl Drop for PendingExternalQuit {
+    fn drop(&mut self) {
+        // Dropping the state while a teardown is pending is one of the
+        // answers: release the flag, then let the guard's drop answer
+        // `false` — AppKit is never left waiting.
+        self.claimed.store(false, Ordering::Relaxed);
+        if let Some(PendingPayload { guard, .. }) = self
+            .payload
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            drop(guard);
         }
     }
 }
@@ -228,7 +411,7 @@ pub fn install(proxy: EventLoopProxy<UserEvent>) -> Result<Retained<NSApplicatio
     // proxy; the host installs once, at startup.
     let _ = HOOK_STATE.set(HookState {
         proxy,
-        pending: AtomicBool::new(false),
+        pending: PendingExternalQuit::new(),
     });
     // SAFETY: `class` outlives the call — it is the class of the delegate
     // `app` retains, and the app is process-wide.
@@ -258,8 +441,11 @@ unsafe extern "C-unwind" fn application_should_terminate(
         // method is added. Never terminate blindly if it is somehow unset.
         return NSApplicationTerminateReply::TerminateLater;
     };
-    let (reply, post) = hook_decision(state.pending.load(Ordering::Relaxed));
-    if post && !state.pending.swap(true, Ordering::Relaxed) {
+    // The single source of truth reads the same state the host drives:
+    // `claim` is the CAS that gates the post, and every answer releases it,
+    // so a refused or failed external quit never strands this delivery.
+    let (reply, post) = hook_decision(state.pending.is_claimed());
+    if post && state.pending.claim() {
         // A closed loop means the app is already going down; the Later
         // still holds termination until the host's guard answers.
         let _ = state.proxy.send_event(UserEvent::ExternalQuit);
@@ -423,5 +609,190 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.starts_with("external-quit-"));
         assert!(first.contains(&format!("-{}", std::process::id())));
+    }
+
+    /// The IMP's decision for one `terminate:` delivery, through the same
+    /// state the host drives: the pure [`hook_decision`] on the flag, then
+    /// the claim CAS that gates the post. Returns whether the delivery
+    /// posts `UserEvent::ExternalQuit`.
+    fn deliver(state: &PendingExternalQuit) -> bool {
+        let (_reply, post) = hook_decision(state.is_claimed());
+        post && state.claim()
+    }
+
+    /// E1: quit → refused (`false`) → quit again. The refusal answers
+    /// AppKit `false` and releases the pending state, so the second
+    /// delivery posts a new `ExternalQuit` and gets its own answer.
+    #[test]
+    fn a_refused_external_quit_releases_the_state_so_the_next_delivery_answers_again() {
+        let state = PendingExternalQuit::new();
+
+        // The first delivery: claims, posts, and the host begins the
+        // teardown with the id the actor echoes back.
+        assert!(deliver(&state), "the first delivery posts");
+        let first_id = external_quit_request_id();
+        let first_log = Arc::new(Mutex::new(Vec::new()));
+        state.begin(
+            first_id.clone(),
+            TerminateGuard::new(RecordingSink {
+                log: Arc::clone(&first_log),
+            }),
+        );
+        assert!(state.is_begun());
+
+        // The actor refuses (`admin_busy`): the reply answers `false` and
+        // releases the pending state — the stuck flag the review found.
+        let refused = Reply::error(first_id, "admin_busy");
+        assert_eq!(state.handle_reply(&refused), ReplyOutcome::Refuse);
+        assert_eq!(*first_log.lock().unwrap(), vec![false]);
+        assert!(!state.is_begun(), "the refusal releases the state");
+
+        // The second `terminate:` delivery: the released state claims
+        // again, so it posts a new `ExternalQuit`...
+        assert!(
+            deliver(&state),
+            "the second delivery must post after a refusal"
+        );
+
+        // ...and gets its own answer, through its own id and guard.
+        let second_id = external_quit_request_id();
+        let second_log = Arc::new(Mutex::new(Vec::new()));
+        state.begin(
+            second_id.clone(),
+            TerminateGuard::new(RecordingSink {
+                log: Arc::clone(&second_log),
+            }),
+        );
+        let exit = Reply::exit_quit(second_id, App::demo().snapshot());
+        assert_eq!(state.handle_reply(&exit), ReplyOutcome::Terminate);
+        assert_eq!(*second_log.lock().unwrap(), vec![true]);
+        // The first cycle answered exactly once: the refusal, not twice.
+        assert_eq!(*first_log.lock().unwrap(), vec![false]);
+    }
+
+    /// E2: quit → send failure → quit again. The failed send answers
+    /// AppKit `false` and releases, so the next delivery posts and gets
+    /// its own answer.
+    #[test]
+    fn a_failed_send_releases_the_state_so_the_next_delivery_answers_again() {
+        let state = PendingExternalQuit::new();
+
+        // The first delivery claims and posts; the host begins the
+        // teardown...
+        assert!(deliver(&state));
+        let first_log = Arc::new(Mutex::new(Vec::new()));
+        state.begin(
+            external_quit_request_id(),
+            TerminateGuard::new(RecordingSink {
+                log: Arc::clone(&first_log),
+            }),
+        );
+
+        // ...and the request never reaches the actor: the host reports
+        // the failure, which answers `false` and releases the state.
+        state.send_failed();
+        assert_eq!(*first_log.lock().unwrap(), vec![false]);
+        assert!(!state.is_begun(), "the failed send releases the state");
+
+        // The second delivery posts again, and its own teardown is
+        // answered.
+        assert!(
+            deliver(&state),
+            "the second delivery must post after a failure"
+        );
+        let second_id = external_quit_request_id();
+        let second_log = Arc::new(Mutex::new(Vec::new()));
+        state.begin(
+            second_id.clone(),
+            TerminateGuard::new(RecordingSink {
+                log: Arc::clone(&second_log),
+            }),
+        );
+        let exit = Reply::exit_quit(second_id, App::demo().snapshot());
+        assert_eq!(state.handle_reply(&exit), ReplyOutcome::Terminate);
+        assert_eq!(*second_log.lock().unwrap(), vec![true]);
+    }
+
+    /// E3: an unrelated reply while pending leaves the pending state
+    /// intact, and the later matching reply answers it. A second delivery
+    /// inside the window posts nothing (E5 in the window).
+    #[test]
+    fn an_unrelated_reply_leaves_the_pending_state_intact_until_the_matching_reply() {
+        let state = PendingExternalQuit::new();
+        assert!(deliver(&state));
+        let pending_id = external_quit_request_id();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        state.begin(
+            pending_id.clone(),
+            TerminateGuard::new(RecordingSink {
+                log: Arc::clone(&log),
+            }),
+        );
+
+        // An unrelated reply — a WebView poll's error — must not answer
+        // AppKit nor consume the pending state.
+        let unrelated = Reply::error("ui-1".into(), "backend_unavailable");
+        assert_eq!(state.handle_reply(&unrelated), ReplyOutcome::Unrelated);
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "an unrelated reply must not answer AppKit"
+        );
+        assert!(state.is_begun(), "the pending state must stay");
+        assert!(state.is_claimed());
+        assert!(
+            !deliver(&state),
+            "a second delivery while pending posts nothing"
+        );
+
+        // The later matching reply answers it: exit mark `true`, then
+        // released.
+        let exit = Reply::exit_quit(pending_id, App::demo().snapshot());
+        assert_eq!(state.handle_reply(&exit), ReplyOutcome::Terminate);
+        assert_eq!(*log.lock().unwrap(), vec![true]);
+        assert!(!state.is_begun());
+    }
+
+    /// E4: dropping the state while pending answers `false` once — a
+    /// panic or an early return never leaves AppKit waiting.
+    #[test]
+    fn dropping_the_pending_state_answers_false_once() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        {
+            let state = PendingExternalQuit::new();
+            assert!(deliver(&state));
+            state.begin(
+                external_quit_request_id(),
+                TerminateGuard::new(RecordingSink {
+                    log: Arc::clone(&log),
+                }),
+            );
+            // Dropped while pending, unanswered: the state's drop
+            // releases the flag and the guard's drop answers.
+        }
+        // Answered exactly once: the guard's drop, not a second answer.
+        assert_eq!(*log.lock().unwrap(), vec![false]);
+    }
+
+    /// E5: a second (and third) delivery while one teardown is truly
+    /// pending posts nothing — unchanged from before — and only an answer
+    /// releases the state for the next delivery.
+    #[test]
+    fn a_second_delivery_while_pending_posts_nothing_until_an_answer_releases() {
+        let state = PendingExternalQuit::new();
+        assert!(deliver(&state), "the first delivery posts");
+        let pending_id = external_quit_request_id();
+        state.begin(
+            pending_id.clone(),
+            TerminateGuard::new(RecordingSink {
+                log: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        assert!(!deliver(&state), "the second delivery posts nothing");
+        assert!(!deliver(&state), "and neither does a third");
+
+        // The answer releases: only then does the next delivery post.
+        let refused = Reply::error(pending_id, "admin_busy");
+        assert_eq!(state.handle_reply(&refused), ReplyOutcome::Refuse);
+        assert!(deliver(&state), "after the release the next delivery posts");
     }
 }
