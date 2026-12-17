@@ -682,6 +682,106 @@ fn an_extra_that_covers_the_peer_refuses_before_configure() {
     }
 }
 
+/// A UP network carrying (or not carrying) the `dev` identity the server
+/// pushed; everything else stays as the plain `network()` fixture.
+fn device_network(device: Option<&str>) -> NetworkConfig {
+    NetworkConfig {
+        device: device.map(str::to_owned),
+        ..network()
+    }
+}
+
+/// VPT-31 E4: a `dev` equal to this attempt's tun is accepted and the
+/// helper receives the configuration.
+#[test]
+fn up_device_matching_the_attempt_tun_is_configured() {
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("vpnt0")))],
+        None,
+    );
+    assert!(a.ready().unwrap());
+    let s = observed.lock().unwrap();
+    assert_eq!(s.configs.len(), 1);
+    assert_eq!(s.configs[0].name.as_str(), "vpnt0");
+}
+
+/// VPT-31 E4: a `dev` naming another interface refuses at Step::Routes,
+/// records the local rejection and never reaches the helper.
+#[test]
+fn up_device_of_another_interface_refuses_before_configure() {
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("tun9")))],
+        None,
+    );
+    let failure = a.ready().unwrap_err();
+    assert_eq!(failure.step, Step::Routes);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::LocalRejected
+    );
+    let s = observed.lock().unwrap();
+    assert!(
+        s.configs.is_empty(),
+        "the helper never receives the configure"
+    );
+    assert!(s.applied.is_none());
+}
+
+/// VPT-31 E3: a missing `dev` stays accepted, exactly as before.
+#[test]
+fn up_without_device_stays_accepted() {
+    let (mut a, observed) = attempt(profile(), vec![Progress::Up(device_network(None))], None);
+    assert!(a.ready().unwrap());
+    let s = observed.lock().unwrap();
+    assert_eq!(s.configs.len(), 1);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Applied
+    );
+}
+
+/// VPT-31 E3 and the identity marker: the comparison is exact — a
+/// different case or a different, still-valid name refuses — and it is
+/// against this attempt's own tun name, never another tun's.
+#[test]
+fn up_device_comparison_is_exact_and_per_attempt() {
+    for device in ["VPNT0", "vpnt00", "tun9"] {
+        let (mut a, observed) = attempt(
+            profile(),
+            vec![Progress::Up(device_network(Some(device)))],
+            None,
+        );
+        let failure = a.ready().unwrap_err();
+        assert_eq!(failure.step, Step::Routes, "{device}");
+        assert_eq!(
+            observed_route_evidence(&a).configuration,
+            Configuration::LocalRejected,
+            "{device}"
+        );
+        assert!(observed.lock().unwrap().configs.is_empty(), "{device}");
+    }
+    // The attempt renamed to vpnt1 accepts its own name and refuses the
+    // fixture's default name: the comparison uses this attempt's `name`.
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("vpnt1")))],
+        None,
+    );
+    a.name = Some("vpnt1".into());
+    assert!(a.ready().unwrap());
+    assert_eq!(observed.lock().unwrap().configs.len(), 1);
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("vpnt0")))],
+        None,
+    );
+    a.name = Some("vpnt1".into());
+    assert_eq!(a.ready().unwrap_err().step, Step::Routes);
+    assert!(observed.lock().unwrap().configs.is_empty());
+}
+
 #[test]
 fn routes_refusal_reasons_name_each_precheck() {
     assert_eq!(
@@ -695,6 +795,10 @@ fn routes_refusal_reasons_name_each_precheck() {
     assert_eq!(
         routes_precheck_reason(RoutesPrecheck::NetworkMissing),
         "network_missing"
+    );
+    assert_eq!(
+        routes_precheck_reason(RoutesPrecheck::DeviceMismatch),
+        "device_mismatch"
     );
 }
 
@@ -3389,6 +3493,44 @@ fn routes_refused_line_reaches_helper_log() {
     assert_eq!(&bytes[5..6], b":", "{line:?}");
     assert_eq!(&bytes[8..9], b" ", "{line:?}");
     assert_eq!(&line[9..], expected);
+}
+
+/// VPT-31 E2: the device-mismatch refusal must log the exact
+/// `device_mismatch` line — without the received name — through the same
+/// helper-sink round trip as the other routes refusals.
+#[test]
+fn device_mismatch_line_reaches_helper_log() {
+    let fixture = HelperLogFixture::new();
+    let sink = crate::diagnostic_sink::StderrSink::new("fixture-ovpn");
+    let owner = unsafe { libc::geteuid() };
+    let writer =
+        crate::connection::ssl_output::open_helper_sink_writer(&fixture.app_dir, owner).unwrap();
+    sink.prepare(move || writer);
+    let (a, _state) = attempt(profile(), vec![], None);
+    let mut a = a.with_diagnostics(Diagnostics::Injected(Mutex::new(sink)));
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Up(device_network(Some("tun9"))));
+    assert!(a.ready().is_err(), "the refusal must fail the ready step");
+    let expected = "vpnt: ovpn routes refused: device_mismatch";
+    let text = poll_helper_log(&fixture.log(), expected);
+    let line = text
+        .lines()
+        .find(|line| line.ends_with(expected))
+        .unwrap_or_else(|| panic!("the exact line must reach helper.log: {text:?}"));
+    let bytes = line.as_bytes();
+    assert_eq!(bytes.len(), expected.len() + 9, "{line:?}");
+    assert_eq!(&bytes[2..3], b":", "{line:?}");
+    assert_eq!(&bytes[5..6], b":", "{line:?}");
+    assert_eq!(&bytes[8..9], b" ", "{line:?}");
+    assert_eq!(&line[9..], expected);
+    // The hostile marker: the received interface name never reaches the log.
+    assert!(
+        !text.contains("tun9"),
+        "the received name must not be logged: {text:?}"
+    );
 }
 
 /// VPT-114 E4, second point: a helper refusal on `configure` must land the
