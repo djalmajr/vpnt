@@ -398,6 +398,28 @@ mod explicit_intent_tests {
     }
 
     #[test]
+    fn parser_refuses_the_external_quit_like_an_unknown_action() {
+        // [E5] The external quit entry (the macOS applicationShouldTerminate:
+        // hook) is host-only: it is not part of the IPC grammar — it is an
+        // actor-internal message, not a bridge command — and the parser
+        // refuses every shape the WebView could use to ask for it, exactly
+        // like an unknown action.
+        let unknown = parse_request(r#"{"id":"request-1","command":{"type":"no_such_action"}}"#);
+        assert_eq!(unknown.err().unwrap(), "invalid_request");
+        for command in [
+            r#"{"type":"external_quit"}"#,
+            r#"{"type":"ExternalQuit"}"#,
+            r#"{"type":"externalQuit"}"#,
+            r#"{"type":"external_quit","confirmed_ids":["one"]}"#,
+            r#"{"type":"external_quit","confirmed_ids":[]}"#,
+            r#"{"type":"external_quit","extra":1}"#,
+        ] {
+            let refused = parse_request(&format!(r#"{{"id":"request-1","command":{command}}}"#));
+            assert_eq!(refused.err().unwrap(), "invalid_request", "{command}");
+        }
+    }
+
+    #[test]
     fn quit_replies_carry_typed_confirm_and_exit_with_snapshots() {
         let snapshot = crate::app::App::demo().snapshot();
         let targets = vec![QuitTargetView {

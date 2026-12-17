@@ -21,6 +21,12 @@ type ResultSnapshot = Result<Snapshot, &'static str>;
 /// must not keep every later listing out forever.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The external quit deadline: 25 s from receipt. The external entry
+/// (the macOS `applicationShouldTerminate:` hook) must answer the
+/// system's termination sequence inside the logout grace period, so it
+/// gets a shorter budget than the menu path's 119 s interactive one.
+const EXTERNAL_QUIT_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Refuses a listing request that needs no provider, before the caller takes
 /// the single listing slot: a malformed module path is not a busy token.
 fn listing_refusal(id: &str, module: &str) -> Option<Reply> {
@@ -129,6 +135,25 @@ pub enum QuitBeginOutcome {
     Waiting(QuitHandle),
 }
 
+/// Maps the broker's external-quit progress to the actor outcome. The
+/// external entry proceeds as if exactly confirmed and never asks for
+/// confirmation; a confirmation outcome here would mean the entry
+/// regressed to the typed path, so it is refused instead. A pure function
+/// so the refusal is testable without a broker.
+fn external_quit_outcome(
+    progress: crate::broker::QuitProgress,
+) -> Result<QuitBeginOutcome, &'static str> {
+    match progress {
+        crate::broker::QuitProgress::Ready => Ok(QuitBeginOutcome::Ready),
+        crate::broker::QuitProgress::Waiting(pending) => {
+            Ok(QuitBeginOutcome::Waiting(QuitHandle {
+                kind: QuitHandleKind::Broker(pending),
+            }))
+        }
+        crate::broker::QuitProgress::NeedsConfirmation(_) => Err("backend_unavailable"),
+    }
+}
+
 /// The quit wait the actor keeps in a local while a request pends. The
 /// broker path holds the broker's own pending quit; the demo path holds the
 /// simulated teardown state — the actor never builds either outside the
@@ -217,6 +242,10 @@ trait Runtime {
         confirmed: Option<&[String]>,
         expires: Instant,
     ) -> Result<QuitBeginOutcome, &'static str>;
+    /// The external quit entry: the live selection is taken as the
+    /// confirmation. Implementations must never return
+    /// `QuitBeginOutcome::NeedsConfirmation`.
+    fn begin_external_quit(&mut self, expires: Instant) -> Result<QuitBeginOutcome, &'static str>;
     fn poll_quit(&mut self, pending: &QuitHandle, expires: Instant) -> Result<bool, &'static str>;
     fn finalize_quit(&mut self) -> Snapshot;
 }
@@ -226,6 +255,13 @@ pub(crate) struct Work {
     pub(crate) expires: Instant,
     #[cfg(target_os = "linux")]
     received: Instant,
+    /// Set only by [`Actor::send_external_quit`] for the host-only
+    /// external quit entry (the macOS `applicationShouldTerminate:` hook);
+    /// never by a bridge request. The actor answers the entry and routes
+    /// it to the external quit before any bridge path reads `request`;
+    /// the request it carries is a placeholder (the typed quit query that
+    /// confirms nothing).
+    pub(crate) external_quit: bool,
 }
 
 pub(crate) struct Actor {
@@ -327,6 +363,10 @@ impl<S: SecretStore> Runtime for Broker<S> {
                 })
             }
         })
+    }
+
+    fn begin_external_quit(&mut self, expires: Instant) -> Result<QuitBeginOutcome, &'static str> {
+        external_quit_outcome(Broker::begin_external_quit(self, expires)?)
     }
 
     fn poll_quit(&mut self, pending: &QuitHandle, expires: Instant) -> Result<bool, &'static str> {
@@ -486,6 +526,112 @@ impl Actor {
                     let observed_intent = actor_intent.load(Ordering::Acquire);
                     match requests.recv_timeout(Duration::from_millis(20)) {
                         Ok(work) => {
+                            // The host-only external quit entry: the live
+                            // selection is the confirmation, under the
+                            // external deadline. It is a mutation: like any
+                            // new mutable request it is refused while a quit
+                            // is pending, and it never asks for confirmation.
+                            // It is answered and routed here, before any
+                            // bridge path reads the placeholder request.
+                            if work.external_quit {
+                                let id = work.request.id.clone();
+                                let expires = work.expires;
+                                if quit.is_some() {
+                                    reply(Reply::error(id, "unavailable"));
+                                    continue;
+                                }
+                                if Instant::now() >= expires {
+                                    reply(Reply::error(id, "backend_unavailable"));
+                                    continue;
+                                }
+                                if normal.as_ref().is_some_and(|n| n.admin_in_progress()) {
+                                    reply(Reply::error(id, "admin_busy"));
+                                    continue;
+                                }
+                                if let Some(demo) = &mut demo {
+                                    #[cfg(target_os = "macos")]
+                                    let now = Instant::now();
+                                    #[cfg(target_os = "linux")]
+                                    let now = work.received;
+                                    match demo.begin_quit(None, now, expires) {
+                                        Ok(DemoQuitProgress::Ready) => {
+                                            let snapshot = demo.snapshot_at(now);
+                                            reply(Reply::exit_quit(id, snapshot));
+                                        }
+                                        Ok(DemoQuitProgress::Waiting(pending)) => {
+                                            quit = Some(QuitWait::Demo {
+                                                id,
+                                                expires,
+                                                pending,
+                                            });
+                                        }
+                                        Ok(DemoQuitProgress::NeedsConfirmation(targets)) => {
+                                            // The external entry proceeds as
+                                            // if exactly confirmed: the live
+                                            // selection, recomputed by the
+                                            // same runtime in the same
+                                            // iteration, is the confirmation.
+                                            let ids: Vec<String> = targets
+                                                .iter()
+                                                .map(|target| target.id.clone())
+                                                .collect();
+                                            match demo.begin_quit(Some(&ids), now, expires) {
+                                                Ok(DemoQuitProgress::Ready) => {
+                                                    let snapshot = demo.snapshot_at(now);
+                                                    reply(Reply::exit_quit(id, snapshot));
+                                                }
+                                                Ok(DemoQuitProgress::Waiting(pending)) => {
+                                                    quit = Some(QuitWait::Demo {
+                                                        id,
+                                                        expires,
+                                                        pending,
+                                                    });
+                                                }
+                                                Ok(DemoQuitProgress::NeedsConfirmation(_)) => {
+                                                    // The selection cannot
+                                                    // change between the two
+                                                    // calls (same clock, same
+                                                    // iteration); refuse
+                                                    // instead of guessing.
+                                                    reply(Reply::error(id, "backend_unavailable"));
+                                                }
+                                                Err(code) => {
+                                                    reply(Reply::error(id, code));
+                                                }
+                                            }
+                                        }
+                                        Err(code) => {
+                                            reply(Reply::error(id, code));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let normal = normal.as_mut().unwrap();
+                                match normal.begin_external_quit(expires) {
+                                    Ok(QuitBeginOutcome::Ready) => {
+                                        let snapshot = normal.finalize_quit();
+                                        reply(Reply::exit_quit(id, snapshot));
+                                    }
+                                    Ok(QuitBeginOutcome::Waiting(pending)) => {
+                                        quit = Some(QuitWait::Broker {
+                                            id,
+                                            expires,
+                                            pending,
+                                        });
+                                    }
+                                    // The external entry proceeds as if
+                                    // exactly confirmed; a confirmation here
+                                    // would mean the entry regressed to the
+                                    // typed path.
+                                    Ok(QuitBeginOutcome::NeedsConfirmation(_)) => {
+                                        reply(Reply::error(id, "backend_unavailable"));
+                                    }
+                                    Err(code) => {
+                                        reply(Reply::error(id, code));
+                                    }
+                                }
+                                continue;
+                            }
                             // A pending quit suspends background work and
                             // refuses new mutable requests with the same
                             // unavailability code the bridge uses.
@@ -695,6 +841,42 @@ impl Actor {
             idle_cycles,
         })
     }
+    /// The external quit entry the macOS host calls from its
+    /// `applicationShouldTerminate:` hook: the actor proceeds as if the
+    /// live selection were exactly confirmed, under
+    /// `EXTERNAL_QUIT_TIMEOUT` from receipt. The exit or error reply
+    /// carries `request_id` back through the host's reply handler; on
+    /// error or expiry the app stays open.
+    #[allow(dead_code)] // The macOS host wires the hook in the next slice.
+    pub(crate) fn send_external_quit(
+        &self,
+        request_id: String,
+        received: Instant,
+    ) -> Result<(), ()> {
+        // The external quit is a mutation: like every queued manual
+        // action it interrupts background reconnect before it can
+        // submit credentials.
+        self.intent.fetch_add(1, Ordering::AcqRel);
+        self.input
+            .try_send(Work {
+                request: Request {
+                    id: request_id,
+                    // Placeholder: the external arm answers the entry and
+                    // routes it before any bridge path reads it. The typed
+                    // quit query is the closest honest shape: a quit that
+                    // confirms nothing.
+                    command: Command::RequestQuit {
+                        confirmed_ids: None,
+                    },
+                    locale: None,
+                },
+                expires: received + EXTERNAL_QUIT_TIMEOUT,
+                #[cfg(target_os = "linux")]
+                received,
+                external_quit: true,
+            })
+            .map_err(|_| ())
+    }
     pub(crate) fn send(&self, request: Request, received: Instant) -> Result<(), ()> {
         // A queued manual action interrupts background reconnect before it can
         // submit credentials after a blocking keychain read. The actor processes
@@ -748,6 +930,7 @@ impl Actor {
                 expires: received + Duration::from_secs(seconds),
                 #[cfg(target_os = "linux")]
                 received,
+                external_quit: false,
             })
             .map_err(|_| ())
     }
