@@ -732,9 +732,18 @@ fn dialogue_with_budget(
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         if !ended && session.proof_window_expired(now) {
-            // Teardown without authorization and without an unsolicited frame.
-            session.stop();
-            return Ok(());
+            // Before tearing down, harvest without blocking any verdict that
+            // is already ready: a completion that finished inside the window
+            // renews it and keeps the session alive, exactly as the regular
+            // collection point would judge it. The wake is non-blocking — no
+            // byte, no change — so the teardown below is the same as before
+            // when there is nothing to harvest.
+            let teardown = session.proof_pending() && session.process_completion_wake(now);
+            if teardown || session.proof_window_expired(now) {
+                // Teardown without authorization and without an unsolicited frame.
+                session.stop();
+                return Ok(());
+            }
         }
         let idle_left = idle_deadline.saturating_duration_since(now);
         let fallback_left = fallback_due.saturating_duration_since(now);
@@ -878,9 +887,19 @@ fn dialogue_v2_with_budget(
                 return Ok(());
             }
             if session.proof_window_expired(now) {
-                // Teardown without authorization and without an unsolicited frame.
-                session.stop();
-                return Ok(());
+                // Before tearing down, harvest without blocking any verdict
+                // that is already ready: a completion that finished inside
+                // the window renews it and keeps the session alive, exactly
+                // as the regular collection point would judge it. The wake
+                // is non-blocking — no byte, no change — so the teardown
+                // below is the same as before when there is nothing to
+                // harvest.
+                let teardown = session.proof_pending() && session.process_completion_wake(now);
+                if teardown || session.proof_window_expired(now) {
+                    // Teardown without authorization and without an unsolicited frame.
+                    session.stop();
+                    return Ok(());
+                }
             }
             let idle_left = idle_deadline.saturating_duration_since(now);
             let fallback_left = fallback_due.saturating_duration_since(now);
@@ -2331,6 +2350,113 @@ mod cadence_fixture_tests {
         );
     }
 
+    /// VPT-54 (b): the window expired while a round was in flight and the
+    /// completion finished inside it. The top-of-loop check harvests the
+    /// ready verdict before it tears down: the valid verdict (byte 1)
+    /// renews the window and the session lives — the queued Status is
+    /// serviced.
+    #[test]
+    fn a_ready_completion_inside_the_window_is_harvested_before_the_v1_teardown() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // A valid verdict is ready before the dialogue starts.
+        completion_write.write_all(b"\x01").unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let window_expired = Arc::new(AtomicBool::new(true));
+        let session = Box::new(DialogueFake::new(
+            State::NetworkReady,
+            None,
+            None,
+            Some(completion_read),
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&window_expired),
+            counters.clone(),
+            event_tx,
+            false,
+            false,
+        ));
+        let (active_rx, _done_rx, worker) =
+            spawn_v1_dialogue(stream, session, Duration::from_secs(5), QUIET_FALLBACK);
+        handshake_client(&mut client, None);
+        active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        // The first top-of-loop check harvests the ready completion and the
+        // session lives: a queued Status is serviced.
+        client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+        assert!(matches!(
+            receive_response(&client, Instant::now() + FRAME_TIMEOUT),
+            Response::Status {
+                state: State::NetworkReady
+            }
+        ));
+        assert!(
+            !window_expired.load(Ordering::SeqCst),
+            "the harvested valid verdict must renew the window"
+        );
+        assert_eq!(
+            counters.completion_processed.load(Ordering::SeqCst),
+            1,
+            "the completion must be harvested before the teardown check"
+        );
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    /// VPT-54 (b) control: the ready completion does not renew the window (a
+    /// non-valid verdict — the fake's mirror of a completion outside the
+    /// window). The dialogue must still tear down: harvesting must not turn
+    /// an expired window into life on its own.
+    #[test]
+    fn a_ready_completion_that_does_not_renew_the_window_still_tears_down_in_v1() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // A failed verdict is ready: it never renews the window.
+        completion_write.write_all(b"\x00").unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let session = Box::new(DialogueFake::new(
+            State::NetworkReady,
+            None,
+            None,
+            Some(completion_read),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            counters.clone(),
+            event_tx,
+            false,
+            false,
+        ));
+        let (_active_rx, done_rx, worker) =
+            spawn_v1_dialogue(stream, session, Duration::from_secs(5), QUIET_FALLBACK);
+        handshake_client(&mut client, None);
+        // The teardown must happen at the window check — promptly — not at
+        // the idle deadline: a dialogue that ignored the expired window would
+        // only end at the 5 s idle budget.
+        let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            result.is_ok(),
+            "the window-expiry teardown must end the dialogue cleanly, got {result:?}"
+        );
+        assert_eq!(
+            counters.completion_processed.load(Ordering::SeqCst),
+            1,
+            "the harvest still consumed the ready completion"
+        );
+        assert_eq!(
+            counters.stops.load(Ordering::SeqCst),
+            1,
+            "the session must stop exactly once"
+        );
+        worker.join().unwrap();
+        let mut client_read = timed(&client, Instant::now() + FRAME_TIMEOUT).unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            client_read.read(&mut byte).unwrap(),
+            0,
+            "the teardown writes no unsolicited frame"
+        );
+    }
+
     #[test]
     fn a_queued_command_is_serviced_before_the_private_observer_wake() {
         let (mut client, stream) = UnixStream::pair().unwrap();
@@ -2714,6 +2840,10 @@ mod cadence_fixture_tests {
         watch: Option<UnixStream>,
         completion: Option<UnixStream>,
         proof_pending: Arc<AtomicBool>,
+        /// The window-expiry flag the dialogue's top-of-loop check reads. A
+        /// ready completion judged valid (verdict byte 1) clears it, mirroring
+        /// the backend renewal.
+        window_expired: Arc<AtomicBool>,
         counters: Arc<DialogueCounters>,
         events: mpsc::SyncSender<DialogueEvent>,
         completion_teardown: bool,
@@ -2731,6 +2861,7 @@ mod cadence_fixture_tests {
             watch: Option<UnixStream>,
             completion: Option<UnixStream>,
             proof_pending: Arc<AtomicBool>,
+            window_expired: Arc<AtomicBool>,
             counters: Arc<DialogueCounters>,
             events: mpsc::SyncSender<DialogueEvent>,
             completion_teardown: bool,
@@ -2748,6 +2879,7 @@ mod cadence_fixture_tests {
                 watch,
                 completion,
                 proof_pending,
+                window_expired,
                 counters,
                 events,
                 completion_teardown,
@@ -2789,6 +2921,10 @@ mod cadence_fixture_tests {
             self.proof_pending.load(Ordering::SeqCst)
         }
 
+        fn proof_window_expired(&self, _now: Instant) -> bool {
+            self.window_expired.load(Ordering::SeqCst)
+        }
+
         fn launch_proof(&mut self, now: Instant) -> io::Result<bool> {
             self.counters.launches.fetch_add(1, Ordering::SeqCst);
             self.send_event(DialogueEvent::Launched(now));
@@ -2827,8 +2963,13 @@ mod cadence_fixture_tests {
                 .fetch_add(1, Ordering::SeqCst);
             self.send_event(DialogueEvent::CompletionProcessed(now));
             if let Some(completion) = self.completion.as_mut() {
-                let mut sink = [0u8; 256];
-                let _ = completion.read(&mut sink);
+                // Mirror the backend's decision: a valid verdict (byte 1)
+                // renews the window; any other byte — or no byte at all —
+                // leaves it as it is.
+                let mut byte = [0u8; 1];
+                if completion.read(&mut byte).unwrap_or(0) == 1 && byte[0] == 1 {
+                    self.window_expired.store(false, Ordering::SeqCst);
+                }
             }
             self.proof_pending.store(false, Ordering::SeqCst);
             self.completion_teardown
@@ -2888,6 +3029,134 @@ mod cadence_fixture_tests {
             });
             (worker, active_rx, done_rx)
         }};
+    }
+
+    /// VPT-54 (b) over the v2 dialogue: the window expired while a round was
+    /// in flight and the completion finished inside it. The top-of-loop check
+    /// harvests the ready verdict before it tears down: the valid verdict
+    /// (byte 1) renews the window and the session lives — the queued Status
+    /// is serviced.
+    #[test]
+    fn a_ready_completion_inside_the_window_is_harvested_before_the_v2_teardown() {
+        let tick = Duration::from_secs(5);
+        let budget = Duration::from_secs(5);
+        let root = test_root("v2-harvest");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // A valid verdict is ready before the dialogue starts.
+        completion_write.write_all(b"\x01").unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let window_expired = Arc::new(AtomicBool::new(true));
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                None,
+                Some(completion_read),
+                Arc::new(AtomicBool::new(true)),
+                Arc::clone(&window_expired),
+                counters.clone(),
+                event_tx,
+                false,
+                false,
+            ));
+            let (worker, active_rx, _done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            // The first top-of-loop check harvests the ready completion and
+            // the session lives: a queued Status is serviced.
+            client.write_all(STATUS_FRAME.as_bytes()).unwrap();
+            let reply = receive_response(&client, Instant::now() + FRAME_TIMEOUT);
+            assert!(
+                matches!(reply, Response::NetworkReady { .. }),
+                "a completion ready inside the window must keep the session alive, got {reply:?}"
+            );
+            assert!(
+                !window_expired.load(Ordering::SeqCst),
+                "the harvested valid verdict must renew the window"
+            );
+            assert_eq!(
+                counters.completion_processed.load(Ordering::SeqCst),
+                1,
+                "the completion must be harvested before the teardown check"
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// VPT-54 (b) control over the v2 dialogue: the ready completion does not
+    /// renew the window (a non-valid verdict — the fake's mirror of a
+    /// completion outside the window). The dialogue must still tear down:
+    /// harvesting must not turn an expired window into life on its own.
+    #[test]
+    fn a_ready_completion_that_does_not_renew_the_window_still_tears_down_in_v2() {
+        let tick = Duration::from_secs(5);
+        let budget = Duration::from_secs(5);
+        let root = test_root("v2-harvest-control");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        // A failed verdict is ready: it never renews the window.
+        completion_write.write_all(b"\x00").unwrap();
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(DialogueFake::new(
+                State::NetworkReady,
+                Some(v2_binding(record_ref.generation())),
+                None,
+                Some(completion_read),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                counters.clone(),
+                event_tx,
+                false,
+                false,
+            ));
+            let (worker, active_rx, done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            // The teardown must happen at the window check — promptly — not
+            // at the idle deadline: a dialogue that ignored the expired
+            // window would only end at the 5 s idle budget.
+            let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                result.is_ok(),
+                "the window-expiry teardown must end the dialogue cleanly, got {result:?}"
+            );
+            assert_eq!(
+                counters.completion_processed.load(Ordering::SeqCst),
+                1,
+                "the harvest still consumed the ready completion"
+            );
+            assert!(
+                counters.stops.load(Ordering::SeqCst) >= 1,
+                "the session must stop"
+            );
+            worker.join().unwrap();
+            let mut client_read = timed(&client, Instant::now() + FRAME_TIMEOUT).unwrap();
+            let mut byte = [0u8; 1];
+            assert_eq!(
+                client_read.read(&mut byte).unwrap(),
+                0,
+                "the teardown writes no unsolicited frame"
+            );
+        });
+        drop(record);
+        cleanup_root(&root);
     }
 
     /// Run the v1 handshake and report the active dialogue's result.
@@ -2996,6 +3265,7 @@ mod cadence_fixture_tests {
                 None,
                 Some(completion_read),
                 proof_pending.clone(),
+                Arc::new(AtomicBool::new(false)),
                 counters.clone(),
                 event_tx,
                 false,
@@ -3075,6 +3345,7 @@ mod cadence_fixture_tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(DialogueCounters::new()),
                 event_tx,
                 false,
@@ -3145,6 +3416,7 @@ mod cadence_fixture_tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(DialogueCounters::new()),
                 event_tx,
                 false,
@@ -3205,6 +3477,7 @@ mod cadence_fixture_tests {
                 None,
                 Some(completion_read),
                 proof_pending.clone(),
+                Arc::new(AtomicBool::new(false)),
                 counters.clone(),
                 event_tx,
                 false,
@@ -3251,6 +3524,7 @@ mod cadence_fixture_tests {
             None,
             Some(completion_read),
             proof_pending,
+            Arc::new(AtomicBool::new(false)),
             counters.clone(),
             event_tx,
             false,
@@ -3307,6 +3581,7 @@ mod cadence_fixture_tests {
                 Some(watch_read),
                 Some(completion_read),
                 Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
                 counters.clone(),
                 event_tx,
                 false,
@@ -3412,6 +3687,7 @@ mod cadence_fixture_tests {
             Some(watch_read),
             Some(completion_read),
             Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
             counters.clone(),
             event_tx,
             false,
@@ -3461,6 +3737,7 @@ mod cadence_fixture_tests {
                 None,
                 Some(completion_read),
                 Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
                 counters.clone(),
                 event_tx,
                 true,
@@ -3504,6 +3781,7 @@ mod cadence_fixture_tests {
             None,
             Some(completion_read),
             Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
             counters.clone(),
             event_tx,
             true,
@@ -3550,6 +3828,7 @@ mod cadence_fixture_tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
                 counters.clone(),
                 event_tx,
                 false,
@@ -3594,6 +3873,7 @@ mod cadence_fixture_tests {
             None,
             None,
             None,
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             counters.clone(),
             event_tx,
@@ -3656,6 +3936,7 @@ mod cadence_fixture_tests {
                 Some(v2_binding(record_ref.generation())),
                 None,
                 Some(completion_read),
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
                 counters.clone(),
                 event_tx,
