@@ -182,11 +182,7 @@ impl Runtime for FixtureRuntime {
         Ok(QuitBeginOutcome::Waiting(QuitHandle::fixture()))
     }
 
-    fn poll_quit(
-        &mut self,
-        _pending: &QuitHandle,
-        expires: Instant,
-    ) -> Result<bool, &'static str> {
+    fn poll_quit(&mut self, _pending: &QuitHandle, expires: Instant) -> Result<bool, &'static str> {
         let mut state = self.quit.lock().unwrap();
         state.calls.push("poll_quit");
         // Mirrors the broker's quit_guard: an expired deadline ends the wait

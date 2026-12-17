@@ -802,14 +802,23 @@ mod tests {
 
         // An unrelated reply — a WebView poll's error — must not answer
         // AppKit nor consume the pending state.
+        // Nor run the host's cleanup: the ctl socket stays up while the app
+        // stays open.
+        let cleanups = Arc::new(Mutex::new(0_u32));
         let unrelated = Reply::error("ui-1".into(), "backend_unavailable");
+        let counter = Arc::clone(&cleanups);
         assert_eq!(
-            state.handle_reply(&unrelated, || {}),
+            state.handle_reply(&unrelated, || *counter.lock().unwrap() += 1),
             ReplyOutcome::Unrelated
         );
         assert!(
             log.lock().unwrap().is_empty(),
             "an unrelated reply must not answer AppKit"
+        );
+        assert_eq!(
+            *cleanups.lock().unwrap(),
+            0,
+            "an unrelated reply must not run the host's cleanup"
         );
         assert!(state.is_begun(), "the pending state must stay");
         assert!(state.is_claimed());
@@ -821,8 +830,17 @@ mod tests {
         // The later matching reply answers it: exit mark `true`, then
         // released.
         let exit = Reply::exit_quit(pending_id, App::demo().snapshot());
-        assert_eq!(state.handle_reply(&exit, || {}), ReplyOutcome::Terminate);
+        let counter = Arc::clone(&cleanups);
+        assert_eq!(
+            state.handle_reply(&exit, || *counter.lock().unwrap() += 1),
+            ReplyOutcome::Terminate
+        );
         assert_eq!(*log.lock().unwrap(), vec![true]);
+        assert_eq!(
+            *cleanups.lock().unwrap(),
+            1,
+            "the matching exit cleans up once"
+        );
         assert!(!state.is_begun());
     }
 
