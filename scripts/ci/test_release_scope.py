@@ -221,6 +221,11 @@ class ReleaseScopeTests(unittest.TestCase):
                               macos_full_lib=True, macos=True)
         self.assert_selection([b"Cargo.lock"], rust_check=True,
                               macos_full_lib=True, macos=True)
+        # The fixture writer and its fork oracle compile on macOS too.
+        self.assert_selection([b"src/test_support.rs"], rust_check=True,
+                              macos_full_lib=True, macos=True)
+        self.assert_selection([b"src/test_support/writer.rs"], rust_check=True,
+                              macos_full_lib=True, macos=True)
         # ...unless it belongs to a Linux-only module.
         self.assert_selection([b"src/netd/x.rs"], rust_check=True, macos=False)
         self.assert_selection([b"src/netd.rs"], rust_check=True, macos=False)

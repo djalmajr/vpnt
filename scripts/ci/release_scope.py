@@ -77,7 +77,6 @@ LINUX_ONLY_MODULES = {
     "netlease",
     "secret_service",
     "tunnel_policy",
-    "test_support",
 }
 
 # Manifests, the lock and the build script change Rust typing: the same
