@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { translate } from "./i18n";
 import type { Snapshot } from "./model";
 import { profileOriginRoute, type Route } from "./navigation";
 
@@ -9,8 +10,12 @@ import { profileOriginRoute, type Route } from "./navigation";
 const scope = globalThis as unknown as { window?: unknown };
 const previousWindow = scope.window;
 scope.window = {};
-const { reconcileRoute, reconcileComponentError, componentBlocked } =
-  await import("./useAppState");
+const {
+  reconcileRoute,
+  reconcileComponentError,
+  componentBlocked,
+  actionErrorKeys,
+} = await import("./useAppState");
 if (previousWindow === undefined) delete scope.window;
 else scope.window = previousWindow;
 
@@ -104,4 +109,16 @@ test("sessão anterior não é ausência nem permite operação de componente", 
   });
   expect(componentBlocked(finishing)).toBe(true);
   expect(componentBlocked(snapshot({ helper: "missing" }))).toBe(false);
+});
+
+// A refused keychain read carries its own `secret_denied` code so the panel can
+// ask for access instead of blaming the backend. The code must map to a real
+// catalog key in both languages; an unknown code would fall back to `error`.
+test("secret_denied mapeia para secretDenied nos dois idiomas", () => {
+  expect(actionErrorKeys.secret_denied).toBe("secretDenied");
+  for (const locale of ["pt-BR", "en-US"] as const) {
+    const text = translate(locale, actionErrorKeys.secret_denied);
+    expect(text.length).toBeGreaterThan(0);
+    expect(text).not.toBe("secretDenied");
+  }
 });
