@@ -285,6 +285,11 @@ LIB_FILTER_RE = re.compile(rb"^[a-z0-9_]+(::[a-z0-9_]+)*$")
 # directories select `tests/<dir>.rs` when that target exists.
 TESTS_SUPPORT_DIRS = {b"common", b"browser", b"fixtures"}
 
+# Files under src/ that integration tests pull in with a literal include!: a
+# change to one also runs the whole integration suite, like the shared support
+# under tests/. test_release_scope.py keeps this set in sync with tests/.
+SRC_INCLUDED_BY_INTEGRATION = {b"src/test_support/writer.rs"}
+
 
 def changed_paths(data):
     if not data:
@@ -569,6 +574,8 @@ def select_checks(paths, manifests_dir=None):
             flags["rust_check"] = True
             macos_full = True
         elif path.startswith(b"src/"):
+            if path in SRC_INCLUDED_BY_INTEGRATION:
+                all_integration = True
             derived = derive_lib_filter(path)
             if derived is None:
                 flags["rust_check"] = True
