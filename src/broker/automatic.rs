@@ -67,8 +67,24 @@ impl<S: SecretStore> Broker<S> {
     }
     /// A superseding user action abandons pending background reconnects even
     /// when the action itself is later refused or expires. Other profiles keep
-    /// their work when the action addresses only one profile.
+    /// their work when the action addresses only one profile. On Linux the
+    /// install/remove helper commands are the exception: they end in
+    /// `unsupported` without doing any work, so they abandon nothing.
     pub(crate) fn interrupt_automatic(&mut self, command: &Command) {
+        // Linux: install/remove end in `unsupported` before doing any work —
+        // the same command set the Linux guards in `Broker::dispatch` and the
+        // desktop actor's `begin_change` refuse — so they address no profile
+        // and must not abandon a pending automatic reconnect either.
+        // `EnrollHelper` needs no arm: it falls through to `_ => return`
+        // below. On macOS the component operation is real work and keeps
+        // interrupting through the `None` arm.
+        #[cfg(target_os = "linux")]
+        if matches!(
+            command,
+            Command::InstallHelper {} | Command::RemoveHelper {}
+        ) {
+            return;
+        }
         let target = match command {
             Command::Connect { id }
             | Command::Disconnect { id }
@@ -331,4 +347,175 @@ impl<S: SecretStore> Broker<S> {
 
 pub(super) fn queue() -> VecDeque<Action> {
     VecDeque::new()
+}
+
+// VPT-84: the Linux interrupt guard and its control. The macOS reconnect
+// suite (src/broker/tests/automatic_reconnect.rs) builds through the helper
+// Peer, which is a macOS test module only; on Linux the broker has no helper
+// client, so the fixture constructs the connections the snapshot path would
+// carry (src/broker/snapshot.rs) and queues the action `refresh_actions`
+// would queue from the `observe` effect (automatic.rs below).
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::super::{
+        Broker, Command, Connection, Credentials, Preferences, SecretStore, State, VpnKind,
+        VpnView, behavior,
+    };
+    use super::*;
+    use crate::{model::Profile, preferences::ProbeInterval, secrets::SecretError};
+
+    /// The fixture never connects, so no credential may be touched.
+    struct NoSecrets;
+    impl SecretStore for NoSecrets {
+        fn contains(&self, _: &str, _: VpnKind) -> Result<bool, SecretError> {
+            Ok(true)
+        }
+        fn load(&self, _: &str, _: VpnKind) -> Result<Credentials, SecretError> {
+            panic!("this fixture never connects")
+        }
+        fn save(&self, _: &str, _: VpnKind, _: &Credentials) -> Result<(), SecretError> {
+            panic!("this fixture never saves")
+        }
+        fn remove(&self, _: &str, _: VpnKind) -> Result<(), SecretError> {
+            panic!("this fixture never removes")
+        }
+    }
+
+    fn profile(id: &str) -> Profile {
+        Profile {
+            id: id.to_string(),
+            name: id.to_string(),
+            kind: VpnKind::Ssl,
+            gateway: "vpn.example.test".to_string(),
+            username: "user".to_string(),
+            networks: vec![],
+            dns_domains: vec![],
+            port: 443,
+            certificate: String::new(),
+            probe_host: "198.51.100.1".to_string(),
+            probe_port: 443,
+            probe_method: "ping_tcp".to_string(),
+            ovpn: None,
+        }
+    }
+
+    fn reconnect_preferences() -> Preferences {
+        Preferences {
+            interval: ProbeInterval::TEN,
+            notify: false,
+            reconnect: true,
+            startup: false,
+        }
+    }
+
+    /// Two Unresponsive connections at failures 3 with the reconnect
+    /// preference on: the state in which `refresh_actions` queues one
+    /// automatic attempt per profile. Two profiles because the `None` target
+    /// of the interrupting commands addresses every profile at once.
+    fn pending_reconnect_pair() -> Broker<NoSecrets> {
+        let mut broker = Broker::new(None, NoSecrets);
+        // The production trigger, proven on a throwaway policy so the tested
+        // connections keep a clean policy: the probe in the tests can tell
+        // `tried` (which blocks a re-queue) from untouched.
+        let mut trigger = behavior::Policy::default();
+        assert!(
+            trigger
+                .observe(1, State::Unresponsive, 3, reconnect_preferences())
+                .reconnect,
+            "the fixture precondition: failures 3 on an Unresponsive connection must queue an automatic attempt"
+        );
+        for id in ["one", "two"] {
+            broker.connections.insert(
+                id.to_string(),
+                Connection {
+                    view: VpnView {
+                        cleaning: false,
+                        cleanup_verifying: false,
+                        profile: profile(id),
+                        state: State::Unresponsive,
+                        failure: None,
+                        notice_dismissed: false,
+                        has_password: true,
+                        has_psk: false,
+                        log: vec![],
+                    },
+                    generation: 1,
+                    pending: None,
+                    failures: 3,
+                    policy: behavior::Policy::default(),
+                    transitions: 0,
+                },
+            );
+            broker.automatic.push_back(Action::Reconnect {
+                id: id.to_string(),
+                generation: 1,
+            });
+        }
+        broker
+    }
+
+    fn reconnect_queued(broker: &Broker<NoSecrets>, id: &str) -> bool {
+        broker
+            .automatic
+            .iter()
+            .any(|action| matches!(action, Action::Reconnect { id: queued, .. } if queued == id))
+    }
+
+    /// The helper commands that end in `unsupported` on Linux leave a pending
+    /// automatic reconnect pending: neither the queued actions nor the
+    /// policies of the Unresponsive connections change.
+    #[test]
+    fn linux_helper_commands_leave_a_pending_reconnect_pending() {
+        let mut broker = pending_reconnect_pair();
+        assert!(reconnect_queued(&broker, "one"), "fixture precondition");
+        assert!(reconnect_queued(&broker, "two"), "fixture precondition");
+        broker.interrupt_automatic(&Command::InstallHelper {});
+        assert!(
+            reconnect_queued(&broker, "one") && reconnect_queued(&broker, "two"),
+            "InstallHelper abandoned the pending automatic reconnect"
+        );
+        broker.interrupt_automatic(&Command::RemoveHelper {});
+        assert!(
+            reconnect_queued(&broker, "one") && reconnect_queued(&broker, "two"),
+            "RemoveHelper abandoned the pending automatic reconnect"
+        );
+        // The policies were not marked tried either: with a clean policy the
+        // next observe still queues the attempt for both profiles.
+        for id in ["one", "two"] {
+            let effects = broker
+                .connections
+                .get_mut(id)
+                .expect("the fixture inserts both profiles")
+                .policy
+                .observe(1, State::Unresponsive, 3, reconnect_preferences());
+            assert!(
+                effects.reconnect,
+                "InstallHelper/RemoveHelper marked {id}'s policy as tried"
+            );
+        }
+    }
+
+    /// Control: a command that really supersedes the background work still
+    /// interrupts, so the test above does not pass vacuously.
+    #[test]
+    fn linux_disconnect_all_still_interrupts_the_pending_reconnect() {
+        let mut broker = pending_reconnect_pair();
+        broker.interrupt_automatic(&Command::DisconnectAll {});
+        assert!(
+            !reconnect_queued(&broker, "one") && !reconnect_queued(&broker, "two"),
+            "DisconnectAll must still abandon the pending automatic reconnect"
+        );
+        for id in ["one", "two"] {
+            let effects = broker
+                .connections
+                .get_mut(id)
+                .expect("the fixture inserts both profiles")
+                .policy
+                .observe(1, State::Unresponsive, 3, reconnect_preferences());
+            assert!(
+                !effects.reconnect,
+                "DisconnectAll did not mark {id}'s policy as tried"
+            );
+        }
+    }
 }
