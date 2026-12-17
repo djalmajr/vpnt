@@ -82,7 +82,9 @@ jobs:
           export VPNT_CI_MANIFESTS_DIR="$manifests_dir"
           selection=$(git diff --name-only --no-renames -z "$BASE_SHA...$HEAD_SHA" -- |
             python3 scripts/ci/release_scope.py)
-          if ! git diff --quiet "$BASE_SHA...$HEAD_SHA" -- scripts/ci/; then
+          # The scripts/ci tests read these paths: run them when any changes.
+          if ! git diff --quiet "$BASE_SHA...$HEAD_SHA" -- scripts/ci/ src/lib.rs tests/ \
+              .github/workflows/check.yml .github/workflows/check-ready-oracles.yml; then
             for test in scripts/ci/test_*.py; do
               python3 "$test" || exit 1
             done

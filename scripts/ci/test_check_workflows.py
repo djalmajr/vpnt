@@ -296,6 +296,23 @@ class CheckWorkflowsTests(unittest.TestCase):
         self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
                       block)
 
+    def test_release_scope_runs_ci_script_tests_when_their_inputs_change(self):
+        # The scripts/ci tests read src/lib.rs (Linux-only module list),
+        # tests/ (include! literals) and both workflow files; a change to
+        # any of them must run the tests, not only a change to scripts/ci/.
+        block = job_block(self.check, "release-scope")
+        match = re.search(
+            r'if ! git diff --quiet "\$BASE_SHA\.\.\.\$HEAD_SHA" -- '
+            r'((?:[^;\n]|\\\n)+);\s*then\n\s*for test in scripts/ci/test_\*\.py',
+            block)
+        self.assertIsNotNone(match, "the scripts/ci test gate is missing")
+        paths = set(match.group(1).replace("\\\n", " ").split())
+        self.assertEqual(paths, {
+            "scripts/ci/", "src/lib.rs", "tests/",
+            ".github/workflows/check.yml",
+            ".github/workflows/check-ready-oracles.yml",
+        })
+
     def test_release_scope_exports_manifest_versions_for_classification(self):
         block = job_block(self.check, "release-scope")
         self.assertIn("mktemp -d", block)
