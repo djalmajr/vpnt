@@ -196,12 +196,13 @@ fn directive_name(name: &str) -> bool {
 }
 
 /// A word taken from the profile only reaches the `Forbidden` detail when it
-/// is directive-shaped — lowercase ASCII `[a-z0-9-]`, at most 32 bytes — so
-/// it can never carry key material: a stray PEM or base64 fragment, an
-/// uppercase or over-long token becomes the fixed `forbidden` detail. Every
-/// known OpenVPN directive name (the `allowed` list, the inline block tags
-/// and the refused directive names) is directive-shaped, so the shape rule
-/// alone keeps real directive names and hides everything else.
+/// is directive-shaped — lowercase ASCII `[a-z0-9-]`, at most 32 bytes. A
+/// stray PEM or base64 fragment, an uppercase or over-long token becomes the
+/// fixed `forbidden` detail. The rule is a shape check, not a list of known
+/// names: a short lowercase word that is not a directive (a line of a static
+/// key body in lowercase hex, say) is still shown. Every known OpenVPN
+/// directive name (the `allowed` list, the inline block tags and the refused
+/// directive names) is directive-shaped, so real directive names are kept.
 fn forbidden_detail(word: &str) -> String {
     let directive_shaped = !word.is_empty()
         && word.len() <= 32
