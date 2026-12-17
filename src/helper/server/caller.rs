@@ -1,4 +1,6 @@
 use super::super::local_socket::peer_uid;
+#[cfg(target_os = "macos")]
+use std::ffi::{OsStr, OsString};
 use std::{
     io,
     os::{
@@ -6,6 +8,23 @@ use std::{
         unix::net::UnixStream,
     },
 };
+
+/// The single sudo-identity rule for every macOS helper mode: `SUDO_UID`,
+/// set by sudo for the account that authenticated, must name exactly the
+/// kernel peer UID of the inherited socket. Comparing with the canonical
+/// decimal spelling of the peer UID also rejects a missing value and
+/// signed, zero-padded, space-padded, newline-terminated, overflowing and
+/// non-UTF-8 values.
+#[cfg(target_os = "macos")]
+pub(crate) fn sudo_uid_matches_peer(peer_uid: u32, sudo_uid: Option<&OsStr>) -> bool {
+    sudo_uid == Some(OsStr::new(&peer_uid.to_string()))
+}
+
+/// Testable read point shared by the two entrypoints that read `SUDO_UID` from the environment: the injected reader is the seam their tests fake.
+#[cfg(target_os = "macos")]
+pub(crate) fn sudo_uid_from(read: impl FnOnce(&str) -> Option<OsString>) -> Option<OsString> {
+    read("SUDO_UID")
+}
 
 pub(crate) struct Caller {
     pub uid: u32,

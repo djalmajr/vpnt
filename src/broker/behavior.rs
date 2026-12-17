@@ -66,14 +66,14 @@ impl Policy {
         self.attempted = Some(generation);
         self.queued = false;
     }
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub fn defer(&mut self, generation: u64) {
         if self.attempted == Some(generation) {
             self.attempted = None;
         }
         self.queued = true;
     }
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub fn unqueue(&mut self) {
         self.queued = false;
     }

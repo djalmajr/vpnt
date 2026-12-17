@@ -42,7 +42,9 @@ while True:
         break
     if os.path.exists(marker+".stale"):
         with open(marker+".stale") as data:stale=json.load(data)
-        send(dict(type="changed",profile_id=stale["id"],generation=stale["generation"],state=stale.get("state","unresponsive"),failures=stale.get("failures",3)))
+        changed_msg=dict(type="changed",profile_id=stale["id"],generation=stale["generation"],state=stale.get("state","unresponsive"),failures=stale.get("failures",3))
+        if "failure" in stale:changed_msg["failure"]=stale["failure"]
+        send(changed_msg)
         os.replace(marker+".stale",marker+".stale.sent")
     if not select.select([s],[],[],0.01)[0]:
         continue
@@ -67,11 +69,21 @@ while True:
                     current=states.get(p["id"],dict(generation=0))
                     states[p["id"]]=dict(id=p["id"],generation=current["generation"]+1,state="off",failures=0)
             profiles=new_profiles
-        snapshot=dict(type="snapshot",id=request["id"],protocol_version=999 if mode=="protocol" else (2 if mode=="old" else 3),version="old" if mode=="version" else ("0.1.0" if mode in ["old","protocol"] else peer_version),profiles=profiles,connections=[dict(id=p["id"],generation=0,state="connected",failures=0) if mode=="unearned" else states.get(p["id"],dict(id=p["id"],generation=0,state="off",failures=0)) for p in profiles])
+        with open(marker+".snapshots","a") as record:
+            record.write(request["id"]+"\n")
+        # Failure-note probes: the approval-note modes ack like a current
+        # helper; approval-note-v1 predates v2, so it echoes the v2 probe
+        # and acks only v1. Every other mode echoes every probe ID.
+        reply_id=request["id"]
+        if mode=="approval-note":
+            reply_id={"failure-note-v2":"failure-note-ack-v2","failure-note-v1":"failure-note-ack-v1"}.get(reply_id,reply_id)
+        elif mode=="approval-note-v1":
+            reply_id={"failure-note-v1":"failure-note-ack-v1"}.get(reply_id,reply_id)
+        snapshot=dict(type="snapshot",id=reply_id,protocol_version=999 if mode=="protocol" else (2 if mode=="old" else 3),version="old" if mode=="version" else ("0.1.0" if mode in ["old","protocol"] else peer_version),profiles=profiles,connections=[dict(id=p["id"],generation=0,state="connected",failures=0) if mode=="unearned" else states.get(p["id"],dict(id=p["id"],generation=0,state="off",failures=0)) for p in profiles])
         if mode!="build-missing":snapshot["build"]=("b" if mode=="build-different" else "a")*64
         send(snapshot)
     elif command["type"]=="diagnostics":
-        names=["openfortivpn.log","openfortivpn.previous.log","charon.log","charon.previous.log"]
+        names=["openfortivpn.log","openfortivpn.previous.log","charon.log","charon.previous.log","openvpn.log","openvpn.previous.log","helper.log","helper.previous.log"]
         send(dict(type="diagnostics",id=request["id"],status="ready",logs=[dict(name=name,status="missing",modified=None,lines=0,text="") for name in names]))
     elif command["type"]=="connect":
         assert command["credentials"]["password"]=="fictional-client-secret"

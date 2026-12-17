@@ -39,6 +39,12 @@ pub const CLEANUP_ACK_SNAPSHOT_ID: &str = "snapshot-cleanup-ack-v1";
 /// predates it echoes the probe ID and never sends a note.
 pub const FAILURE_NOTE_PROBE_SNAPSHOT_ID: &str = "failure-note-v1";
 pub const FAILURE_NOTE_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v1";
+/// Same probe/ack pattern, carrying the v2 note category: only an app that
+/// sends this snapshot ID receives failure notes that may carry the new
+/// category; the helper answers with the v2 ack ID. A helper that predates
+/// it echoes the probe ID and never sends a note.
+pub const FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID: &str = "failure-note-v2";
+pub const FAILURE_NOTE_V2_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v2";
 /// Same probe/ack pattern as cleanup, limited to the Linux runtime: only an
 /// app that sends this snapshot ID to a helper that answers with the ack ID
 /// may send the private route-evidence command. A helper that predates it
@@ -180,6 +186,7 @@ pub enum ErrorCode {
     ProfileNotFound,
     ProfileBusy,
     InvalidSecret,
+    ApprovalNotReceived,
     MissingProgram,
     PermissionDenied,
     Unavailable,
@@ -211,6 +218,44 @@ pub enum Step {
 pub struct FailureNote {
     pub code: ErrorCode,
     pub step: Step,
+}
+
+/// Internal emission level for failure notes on the wire. Not serialized; it
+/// tracks a single helper connection. A successful acknowledgement can raise
+/// the level for that connection.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum FailureNoteLevel {
+    None,
+    V1,
+    V2,
+}
+
+#[cfg(unix)]
+impl FailureNoteLevel {
+    /// At frame formation, not when the note is stored: `None` omits the note,
+    /// `V1` delivers every note with the new category translated to
+    /// `BackendFailure` (step preserved), and `V2` delivers the whole value.
+    pub(crate) fn project_note(self, note: FailureNote) -> Option<FailureNote> {
+        match self {
+            FailureNoteLevel::None => None,
+            FailureNoteLevel::V1 => Some(FailureNote {
+                code: self.project_error(note.code),
+                step: note.step,
+            }),
+            FailureNoteLevel::V2 => Some(note),
+        }
+    }
+    /// The new category never leaves a peer that has not negotiated v2,
+    /// including without any note capability at all; every other code
+    /// passes through unchanged at any level.
+    pub(crate) fn project_error(self, error: ErrorCode) -> ErrorCode {
+        if self < FailureNoteLevel::V2 && error == ErrorCode::ApprovalNotReceived {
+            ErrorCode::BackendFailure
+        } else {
+            error
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -740,21 +785,16 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Option<Message>, Protoc
         }
         #[cfg(unix)]
         Message::Diagnostics { id, status, logs } => {
-            use super::diagnostics::Status;
-            let names = [
-                "openfortivpn.log",
-                "openfortivpn.previous.log",
-                "charon.log",
-                "charon.previous.log",
-            ];
+            use super::diagnostics::{LOG_NAMES, MAX_LOG_BYTES, MAX_LOG_LINES, Status};
+            let names = LOG_NAMES;
             if !valid_profile_id(id)
                 || (*status != DiagnosticsStatus::Ready && !logs.is_empty())
                 || (*status == DiagnosticsStatus::Ready
                     && (logs.len() != names.len()
                         || logs.iter().zip(names).any(|(log, name)| {
                             log.name != name
-                                || log.text.len() > 65_536
-                                || log.lines > 200
+                                || log.text.len() > MAX_LOG_BYTES as usize
+                                || log.lines > MAX_LOG_LINES
                                 || log.text.lines().count() != log.lines
                                 || (log.status != Status::Present
                                     && (!log.text.is_empty()
@@ -917,6 +957,126 @@ fn write_frame(
 mod cleanup_tests {
     use super::*;
     #[test]
+    fn approval_not_received_serializes_as_the_closed_key() {
+        assert_eq!(
+            serde_json::to_value(ErrorCode::ApprovalNotReceived).unwrap(),
+            serde_json::json!("approval_not_received")
+        );
+        assert_eq!(
+            serde_json::from_value::<ErrorCode>(serde_json::json!("approval_not_received"))
+                .unwrap(),
+            ErrorCode::ApprovalNotReceived
+        );
+        let note = FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Tunnel,
+        };
+        assert_eq!(
+            serde_json::to_value(note).unwrap(),
+            serde_json::json!({"code":"approval_not_received","step":"tunnel"})
+        );
+        assert_eq!(
+            serde_json::from_value::<FailureNote>(serde_json::json!({
+                "code": "approval_not_received",
+                "step": "tunnel"
+            }))
+            .unwrap(),
+            note
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn failure_note_level_projects_only_the_new_category() {
+        let note = FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        };
+        assert_eq!(FailureNoteLevel::None.project_note(note), None);
+        assert_eq!(
+            FailureNoteLevel::V1.project_note(note),
+            Some(FailureNote {
+                code: ErrorCode::BackendFailure,
+                step: Step::Health,
+            })
+        );
+        assert_eq!(FailureNoteLevel::V2.project_note(note), Some(note));
+        for level in [
+            FailureNoteLevel::None,
+            FailureNoteLevel::V1,
+            FailureNoteLevel::V2,
+        ] {
+            assert_eq!(
+                level.project_error(ErrorCode::ProfileBusy),
+                ErrorCode::ProfileBusy,
+                "legacy codes pass through at {level:?}"
+            );
+        }
+        assert_eq!(
+            FailureNoteLevel::None.project_error(ErrorCode::ApprovalNotReceived),
+            ErrorCode::BackendFailure
+        );
+        assert_eq!(
+            FailureNoteLevel::V1.project_error(ErrorCode::ApprovalNotReceived),
+            ErrorCode::BackendFailure
+        );
+        assert_eq!(
+            FailureNoteLevel::V2.project_error(ErrorCode::ApprovalNotReceived),
+            ErrorCode::ApprovalNotReceived
+        );
+    }
+    #[test]
+    fn hostile_failure_note_frames_are_refused() {
+        let changed = |failure: &str| {
+            format!(
+                "{{\"type\":\"changed\",\"profile_id\":\"one\",\"generation\":1,\"state\":\"dropped\",\"failures\":0,\"failure\":{failure}}}\n"
+            )
+        };
+        // The closed key itself is accepted at the current version.
+        assert!(
+            read_message(
+                &mut changed("{\"code\":\"approval_not_received\",\"step\":\"tunnel\"}").as_bytes()
+            )
+            .is_ok()
+        );
+        for hostile in [
+            // Unknown code: the closed enum refuses it, never filters it.
+            changed("{\"code\":\"approval_pending_forever\",\"step\":\"tunnel\"}"),
+            // Invalid step (the note's level-like discriminator).
+            changed("{\"code\":\"approval_not_received\",\"step\":\"tunnel_forever\"}"),
+            // A free-text field on the closed note object.
+            changed(
+                "{\"code\":\"approval_not_received\",\"step\":\"tunnel\",\"comment\":\"see logs\"}",
+            ),
+            // The code as a non-string shape.
+            changed("{\"code\":7,\"step\":\"tunnel\"}"),
+        ] {
+            assert_eq!(
+                read_message(&mut hostile.as_bytes()).err(),
+                Some(ProtocolError::InvalidRequest),
+                "hostile frame must be refused: {hostile}"
+            );
+        }
+        // Text beyond the frame ceiling is refused before parsing.
+        let oversized = format!(
+            "{{\"type\":\"changed\",\"profile_id\":\"{}\",\"generation\":1,\"state\":\"dropped\",\"failures\":0}}\n",
+            "a".repeat(MAX_MESSAGE_BYTES)
+        );
+        assert_eq!(
+            read_message(&mut oversized.as_bytes()).err(),
+            Some(ProtocolError::TooLarge)
+        );
+        // A known-shape snapshot carrying the note but an overlong version
+        // string is refused like every other overlong identity text.
+        let long_version = format!(
+            "{{\"type\":\"snapshot\",\"id\":\"x\",\"protocol_version\":{VERSION},\"version\":\"{}\",\"profiles\":[],\"connections\":[]}}\n",
+            "v".repeat(65)
+        );
+        assert_eq!(
+            read_message(&mut long_version.as_bytes()).err(),
+            Some(ProtocolError::InvalidRequest)
+        );
+    }
+    #[test]
     fn previous_session_finishing_requires_a_compatible_protocol_version() {
         let frame = format!(
             "{{\"type\":\"previous_session_finishing\",\"protocol_version\":{VERSION},\"version\":\"0.1.0\"}}\n"
@@ -967,6 +1127,10 @@ mod cleanup_tests {
             "openfortivpn.previous.log",
             "charon.log",
             "charon.previous.log",
+            "openvpn.log",
+            "openvpn.previous.log",
+            "helper.log",
+            "helper.previous.log",
         ];
         let logs: Vec<_> = names
             .iter()
@@ -991,12 +1155,40 @@ mod cleanup_tests {
             read_message(&mut &bytes[..])
         }
         assert!(roundtrip(logs.clone()).is_ok());
+        for count in [4, 6, 7] {
+            assert!(
+                roundtrip(logs[..count].to_vec()).is_err(),
+                "{count} entries must be refused"
+            );
+        }
+        let mut nine = logs.clone();
+        nine.push(logs[logs.len() - 1].clone());
+        assert!(roundtrip(nine).is_err(), "9 entries must be refused");
+        let mut wrong_order = logs.clone();
+        wrong_order.swap(0, 2);
+        assert!(roundtrip(wrong_order).is_err());
         let mut duplicate = logs.clone();
         duplicate[1].name = duplicate[0].name.clone();
         assert!(roundtrip(duplicate).is_err());
         let mut oversize = logs.clone();
-        oversize[0].text = "x".repeat(65_537);
+        oversize[0].text = "x".repeat(super::super::diagnostics::MAX_LOG_BYTES as usize + 1);
+        oversize[0].lines = 1;
         assert!(roundtrip(oversize).is_err());
+        // Boundary derived from the source constants: exactly the
+        // collector's per-log maxima must still be accepted, so raising
+        // those constants moves the validator with them.
+        let mut at_bytes_max = logs.clone();
+        at_bytes_max[0].text = "x".repeat(super::super::diagnostics::MAX_LOG_BYTES as usize);
+        at_bytes_max[0].lines = 1;
+        assert!(roundtrip(at_bytes_max).is_ok());
+        let mut at_lines_max = logs.clone();
+        at_lines_max[0].text = "a\n".repeat(super::super::diagnostics::MAX_LOG_LINES);
+        at_lines_max[0].lines = super::super::diagnostics::MAX_LOG_LINES;
+        assert!(roundtrip(at_lines_max).is_ok());
+        let mut over_lines_max = logs.clone();
+        over_lines_max[0].text = "a\n".repeat(super::super::diagnostics::MAX_LOG_LINES + 1);
+        over_lines_max[0].lines = super::super::diagnostics::MAX_LOG_LINES + 1;
+        assert!(roundtrip(over_lines_max).is_err());
         let mut missing = logs;
         missing[0].status = super::super::diagnostics::Status::Missing;
         assert!(roundtrip(missing).is_err());

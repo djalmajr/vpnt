@@ -11,7 +11,11 @@ use super::{
 #[cfg(test)]
 use crate::model::VpnKind;
 use crate::{
-    helper::protocol::{Command, FailureNote, Message, Request, TunnelStatus, VERSION},
+    helper::protocol::{
+        Command, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+        FailureNoteLevel, Message, Request, TunnelStatus, VERSION,
+    },
     model::valid_profile_id,
 };
 use dispatch::dispatch;
@@ -189,15 +193,16 @@ impl Slot<'_> {
             && self.pending.is_none();
         (current || disconnect_cleanup).then_some(progress)
     }
-    /// `notes`: the peer announced `FAILURE_NOTE_PROBE_SNAPSHOT_ID`.
-    fn changed(&self, notes: bool) -> Message {
+    /// `level`: the emission level announced by the peer's probe acks; the
+    /// stored note is projected here, never when it was stored.
+    fn changed(&self, level: FailureNoteLevel) -> Message {
         Message::Changed {
             profile_id: self.profile.id.clone(),
             generation: self.generation,
             state: self.state,
             failures: self.failures,
             cleaning: self.cleaning,
-            failure: self.failure.filter(|_| notes),
+            failure: self.failure.and_then(|note| level.project_note(note)),
         }
     }
 }
@@ -313,6 +318,10 @@ struct RunOptions {
     sign_replies: Option<Arc<RemoteSigners>>,
     #[cfg(test)]
     sink: Option<std::sync::Arc<crate::diagnostic_sink::StderrSink>>,
+    /// Test fixture for the helper log: `(state directory, owner)` the
+    /// ENGINE sink writes to instead of the production state/app directory.
+    #[cfg(test)]
+    helper_log: Option<(std::path::PathBuf, u32)>,
 }
 
 impl RunOptions {
@@ -327,6 +336,54 @@ impl RunOptions {
             sign_replies: None,
             #[cfg(test)]
             sink: None,
+            #[cfg(test)]
+            helper_log: None,
+        }
+    }
+}
+
+/// Helper-log sink destination: `logs/helper.log` under the validated
+/// state directory (macOS `paths::STATE`, Linux per-user app dir), rotated
+/// once per prepared sink. A refused directory or file (symlink, foreign
+/// owner, open mode) falls back to stderr — the pre-log behavior — and on
+/// macOS one fixed-format syslog warning carries only the error kind: no
+/// path, no line text. On Linux the refusal is not announced anywhere.
+/// The helper keeps serving either way.
+///
+/// The file is opened (and rotated) eagerly, before `prepare`, so the
+/// refusal fallback also settles before startup on both platforms.
+///
+/// A second engine start on an already prepared sink (Active or Disabled)
+/// is a no-op: rotating or reopening here would rename the file the live
+/// drain thread owns and discard the new writer, sending later lines to
+/// `helper.previous.log`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn prepare_engine_sink(
+    sink: &crate::diagnostic_sink::StderrSink,
+    state: &std::path::Path,
+    owner: u32,
+) {
+    if sink.is_prepared() {
+        return;
+    }
+    match crate::connection::ssl_output::open_helper_sink_writer(state, owner) {
+        Ok(writer) => sink.prepare(move || writer),
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            if let Ok(kind) = std::ffi::CString::new(format!("{:?}", error.kind())) {
+                // SAFETY: fixed format with one %s, matched by a
+                // NUL-terminated string that lives until the call returns.
+                unsafe {
+                    libc::syslog(
+                        libc::LOG_WARNING,
+                        c"vpnt: helper log refused: %s".as_ptr(),
+                        kind.as_ptr(),
+                    )
+                };
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = &error;
+            sink.prepare(std::io::stderr);
         }
     }
 }
@@ -347,6 +404,8 @@ fn run_with_exit<F: Factory>(
         sign_replies,
         #[cfg(test)]
         sink,
+        #[cfg(test)]
+        helper_log,
     } = options;
     let exit = &deadline.exit;
     if uid == 0 {
@@ -359,6 +418,46 @@ fn run_with_exit<F: Factory>(
     let sink = sink.as_deref().unwrap_or(&crate::diagnostic_sink::ENGINE);
     #[cfg(not(test))]
     let sink = &crate::diagnostic_sink::ENGINE;
+    // macOS: the ENGINE lines go to STATE/logs/helper.log (rotated once per
+    // process); any refusal falls back to stderr with a kind-only syslog
+    // note, never the path or the line text.
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(not(test))]
+        prepare_engine_sink(sink, std::path::Path::new(crate::helper::paths::STATE), 0);
+        #[cfg(test)]
+        match &helper_log {
+            Some((state, owner)) => prepare_engine_sink(sink, state, *owner),
+            None => sink.prepare(std::io::stderr),
+        }
+    }
+    // Linux: the ENGINE lines go to `<app_dir>/logs/helper.log` under the
+    // per-user XDG/VPNT data dir, resolved with the profile store's rules
+    // and owned by the euid. Any refusal (invalid env, untrusted path,
+    // symlink, foreign owner, open mode) falls back silently to stderr —
+    // no syslog on Linux, and the refusal announces no path or line text.
+    // The helper keeps serving either way; the journal stays for daemons.
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        match &helper_log {
+            Some((state, owner)) => prepare_engine_sink(sink, state, *owner),
+            None => sink.prepare(std::io::stderr),
+        }
+        #[cfg(not(test))]
+        {
+            let owner = unsafe { libc::geteuid() };
+            match crate::storage::linux_app_dir_for_env(
+                std::env::var_os("XDG_DATA_HOME"),
+                std::env::var_os("HOME"),
+                owner,
+            ) {
+                Ok(app_dir) => prepare_engine_sink(sink, &app_dir, owner),
+                Err(_) => sink.prepare(std::io::stderr),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     sink.prepare(std::io::stderr);
     // The controller-wide preference; each slot starts from it and `Connect`
     // may set that generation's clock. `SetProbeInterval` updates the default
@@ -392,7 +491,7 @@ fn run_with_exit<F: Factory>(
         let mut outgoing = VecDeque::new();
         let mut closing = false;
         let mut cleanup_capable = false;
-        let mut failure_capable = false;
+        let mut note_level = FailureNoteLevel::None;
         // The route-evidence capability exists only on the Linux runtime; the
         // probe recognition below is the only way to set it.
         #[allow(unused_mut, reason = "the Linux capability gate mutates it")]
@@ -433,12 +532,21 @@ fn run_with_exit<F: Factory>(
                             request.id =
                                 crate::helper::protocol::OVPN_ROUTE_EVIDENCE_ACK_SNAPSHOT_ID.into();
                         }
-                        let note_probe = matches!(request.command, Command::Snapshot {})
-                            && request.id
-                                == crate::helper::protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID;
-                        if note_probe {
-                            request.id =
-                                crate::helper::protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID.into();
+                        let note_probe = if matches!(request.command, Command::Snapshot {}) {
+                            match request.id.as_str() {
+                                FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID => {
+                                    Some((FailureNoteLevel::V2, FAILURE_NOTE_V2_ACK_SNAPSHOT_ID))
+                                }
+                                FAILURE_NOTE_PROBE_SNAPSHOT_ID => {
+                                    Some((FailureNoteLevel::V1, FAILURE_NOTE_ACK_SNAPSHOT_ID))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((_, ack)) = note_probe {
+                            request.id = ack.into();
                         }
                         let refreshed = if matches!(request.command, Command::Snapshot {}) {
                             factory.profiles().and_then(|profiles| {
@@ -451,16 +559,20 @@ fn run_with_exit<F: Factory>(
                             Ok(())
                         };
                         if let Err(error) = refreshed {
+                            // The failure must not raise the level: no ack was
+                            // sent, and the note capability stays at its previous
+                            // level for the rest of the connection.
                             outgoing.push_back(Message::Failed {
                                 id: request.id,
-                                error,
+                                error: note_level.project_error(error),
                             });
                         } else {
                             // The broker turns the note on only when the ack
                             // snapshot arrives; a `Failed` keeps it off on
-                            // both sides, so only a successful ack enables it.
-                            if note_probe {
-                                failure_capable = true;
+                            // both sides, so only a successful ack raises it.
+                            // The level is monotonic within the connection.
+                            if let Some((level, _)) = note_probe {
+                                note_level = note_level.max(level);
                             }
                             #[cfg(target_os = "linux")]
                             if route_evidence_probe {
@@ -473,7 +585,7 @@ fn run_with_exit<F: Factory>(
                                 &mut outgoing,
                                 &interval,
                                 cleanup_capable,
-                                failure_capable,
+                                note_level,
                                 route_evidence_capable,
                             );
                         }
@@ -505,7 +617,7 @@ fn run_with_exit<F: Factory>(
                     slot.failure = progress
                         .failure
                         .filter(|_| progress.state != ConnectionState::CleanupUnconfirmed);
-                    outgoing.push_back(slot.changed(failure_capable));
+                    outgoing.push_back(slot.changed(note_level));
                 }
                 if closing {
                     slot.pending = None; // drops queued secrets before waiting
@@ -568,7 +680,7 @@ fn run_with_exit<F: Factory>(
                             .filter(|_| current)
                             .map(|(code, step)| FailureNote { code, step });
                         if !closing {
-                            outgoing.push_back(slot.changed(failure_capable));
+                            outgoing.push_back(slot.changed(note_level));
                         }
                     }
                     if slot.generation == worker.generation
@@ -577,7 +689,7 @@ fn run_with_exit<F: Factory>(
                     {
                         outgoing.push_back(Message::Failed {
                             id: worker.request,
-                            error,
+                            error: note_level.project_error(error),
                         });
                     }
                 }
@@ -654,6 +766,9 @@ fn run_with_exit<F: Factory>(
 #[cfg(test)]
 #[path = "engine/dispatch_tests.rs"]
 mod dispatch_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "engine/linux_log_tests.rs"]
+mod linux_log_tests;
 #[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]

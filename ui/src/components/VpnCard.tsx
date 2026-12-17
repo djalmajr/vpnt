@@ -61,6 +61,7 @@ export type VpnCardProps = {
   run: Run;
   navigate: Navigate;
   secrets: () => void;
+  enrollmentBlocked?: boolean;
   dismissed?: boolean;
   dismiss?: () => void;
 };
@@ -78,6 +79,7 @@ export function VpnCardBody({
   run,
   navigate,
   secrets,
+  enrollmentBlocked = false,
   dismissed = false,
   dismiss,
 }: VpnCardProps) {
@@ -114,6 +116,7 @@ export function VpnCardBody({
     "verifying",
   ].includes(state);
   const disabled =
+    enrollmentBlocked ||
     cleaning ||
     [
       "offline",
@@ -155,6 +158,12 @@ export function VpnCardBody({
     LINUX_DROPPED_CODES.has(vpn.failure.code)
       ? vpn.failure.code
       : undefined;
+  // The approval terminal is the producer's credentials_rejected attempt
+  // with its own native catalog title/body, not the generic credential
+  // reason.
+  const approvalNotReceived =
+    state === "credentials_rejected" &&
+    vpn.failure?.code === "approval_not_received";
   const hint: MessageKey | null =
     linuxCode === "policy_reapproval_required"
       ? "reaprovalHint"
@@ -168,24 +177,28 @@ export function VpnCardBody({
               ? "cleanupUnconfirmedHint"
               : state === "unresponsive"
                 ? "staleHint"
-                : state === "dropped"
-                  ? vpn.failure && vpn.failure.step !== "health"
-                    ? "failedAtHint"
-                    : "droppedHint"
-                  : state === "credentials_rejected"
-                    ? isOvpn
-                      ? "ovpnRejected"
-                      : "credentialsHint"
-                    : state === "gateway_timeout"
-                      ? "timeoutHint"
-                      : state === "missing_program"
-                        ? "programHint"
-                        : null;
-  const hintValues: Record<string, string | number> = linuxCode
-    ? {}
-    : vpn.failure
-      ? { step: t(`step.${vpn.failure.step}`) }
-      : {};
+                : approvalNotReceived
+                  ? "approvalTerminalBody"
+                  : state === "dropped"
+                    ? vpn.failure && vpn.failure.step !== "health"
+                      ? "failedAtHint"
+                      : "droppedHint"
+                    : state === "credentials_rejected"
+                      ? isOvpn
+                        ? "ovpnRejected"
+                        : "credentialsHint"
+                      : state === "gateway_timeout"
+                        ? "timeoutHint"
+                        : state === "missing_program"
+                          ? "programHint"
+                          : null;
+  const hintValues: Record<string, string | number> = approvalNotReceived
+    ? { profile: profile.name }
+    : linuxCode
+      ? {}
+      : vpn.failure
+        ? { step: t(`step.${vpn.failure.step}`) }
+        : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {
@@ -216,7 +229,8 @@ export function VpnCardBody({
               type="button"
               onClick={toggle}
               disabled={
-                (!!disabled || cancelable) && !(dismissed && dismissible)
+                enrollmentBlocked ||
+                ((!!disabled || cancelable) && !(dismissed && dismissible))
               }
               aria-disabled={
                 dismissed && dismissible && disabled ? true : undefined
@@ -232,6 +246,7 @@ export function VpnCardBody({
               className="icon-button"
               aria-label={t("profileDetails", { name: profile.name })}
               title={t("profileDetails", { name: profile.name })}
+              disabled={enrollmentBlocked}
               onClick={() =>
                 navigate({ page: "profile", id: profile.id, origin: "home" })
               }
@@ -280,6 +295,7 @@ export function VpnCardBody({
           {state === "cleanup_unconfirmed" && (
             <strong>{t("state.cleanup_unconfirmed")}</strong>
           )}
+          {approvalNotReceived && <strong>{t("approvalTerminalTitle")}</strong>}
           <p>
             {t(hint, hintValues)}
             {linuxCode === "policy_reapproval_required" && (
@@ -318,15 +334,17 @@ export function VpnCardBody({
                 <button
                   type="button"
                   className="primary"
+                  disabled={enrollmentBlocked}
                   {...pending}
                   onClick={() => {
-                    if (!cleaning)
+                    if (!cleaning && !enrollmentBlocked)
                       void run({ type: "reconnect", id: profile.id });
                   }}
                 >
                   {t(
                     state === "credentials_rejected" ||
-                      state === "gateway_timeout"
+                      state === "gateway_timeout" ||
+                      approvalNotReceived
                       ? "tryAgain"
                       : "reconnect",
                   )}
@@ -341,7 +359,11 @@ export function VpnCardBody({
                     {t("disconnect")}
                   </button>
                 ) : state === "credentials_rejected" && !isOvpn ? (
-                  <button type="button" onClick={secrets}>
+                  <button
+                    type="button"
+                    disabled={enrollmentBlocked}
+                    onClick={secrets}
+                  >
                     {t("changePassword")}
                   </button>
                 ) : (

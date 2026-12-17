@@ -33,9 +33,51 @@ Defaults!{runtime},{admin},{remove} !use_pty, !log_input, !log_output, !log_stdi
     ))
 }
 
+pub fn sudoers_enroll(helper: &str) -> Result<String, Error> {
+    if !valid_hash(helper) {
+        return Err(Error::InvalidManifest);
+    }
+    let enroll = format!("{}_ENROLL", crate::identifiers::POLICY_ALIAS);
+    Ok(format!(
+        "# Managed by vpnt for enrollment. No other command is authorized.\n\
+Cmnd_Alias {enroll} = sha256:{helper} {} enroll\n\
+Defaults!{enroll} !use_pty, !log_input, !log_output, !log_stdin, !log_stdout, !log_stderr, !log_ttyin, !log_ttyout, !log_subcmds, !intercept\n\
+%admin ALL=(root) PASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: NOINTERCEPT: EXEC: {enroll}\n",
+        paths::HELPER
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrollment_is_one_digest_pinned_command_with_password_for_local_admins() {
+        let helper = "a".repeat(64);
+        let alias = format!("{}_ENROLL", crate::identifiers::POLICY_ALIAS);
+        let text = sudoers_enroll(&helper).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "# Managed by vpnt for enrollment. No other command is authorized.",
+                &format!(
+                    "Cmnd_Alias {alias} = sha256:{helper} {} enroll",
+                    paths::HELPER
+                ),
+                &format!(
+                    "Defaults!{alias} !use_pty, !log_input, !log_output, !log_stdin, !log_stdout, !log_stderr, !log_ttyin, !log_ttyout, !log_subcmds, !intercept"
+                ),
+                &format!(
+                    "%admin ALL=(root) PASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: NOINTERCEPT: EXEC: {alias}"
+                ),
+            ]
+        );
+        for value in ["*", "a\nALL", &"A".repeat(64)] {
+            assert!(matches!(sudoers_enroll(value), Err(Error::InvalidManifest)));
+        }
+    }
+
     #[test]
     fn only_runtime_is_passwordless_and_all_commands_have_fixed_paths_arguments_and_digests() {
         let helper = "a".repeat(64);

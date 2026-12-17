@@ -1,6 +1,7 @@
 """Build-time channel selection shared with Cargo; never inspect live state."""
 import os
 from pathlib import Path
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,20 +21,48 @@ def tool(suffix):
     return f'/Library/PrivilegedHelperTools/{identifier(suffix)}'
 
 
-def require_binary_channel(binary):
-    """Read only the dedicated Mach-O section, without executing the binary."""
+def text_sections(binary, sectname):
+    """Every __TEXT section with this name as (offset, size); reads otool only."""
     result = subprocess.run(['/usr/bin/otool', '-l', str(binary)],
                             check=True, capture_output=True, text=True)
     sections = []
     for section in result.stdout.split('Section\n')[1:]:
         fields = dict(line.strip().split(maxsplit=1) for line in section.split('Load command', 1)[0].splitlines()
                       if len(line.strip().split(maxsplit=1)) == 2)
-        if fields.get('sectname') == '__vpnt_channel' and fields.get('segname') == '__TEXT':
+        if fields.get('sectname') == sectname and fields.get('segname') == '__TEXT':
             sections.append((int(fields['offset']), int(fields['size'], 16)))
+    return sections
+
+
+def read_text_section(binary, section):
+    with Path(binary).open('rb') as source:
+        source.seek(section[0])
+        return source.read(section[1])
+
+
+def require_binary_channel(binary):
+    """Read only the dedicated Mach-O section, without executing the binary."""
+    sections = text_sections(binary, '__vpnt_channel')
     wanted = f'vpnt-channel:{CHANNEL}:{BASE}\0'.encode()
     if len(sections) != 1 or sections[0][1] != len(wanted):
         raise RuntimeError(f'Binary build channel does not match VPNT_CHANNEL={CHANNEL}: {binary}')
-    with Path(binary).open('rb') as source:
-        source.seek(sections[0][0])
-        if source.read(len(wanted)) != wanted:
-            raise RuntimeError(f'Binary build channel does not match VPNT_CHANNEL={CHANNEL}: {binary}')
+    if read_text_section(binary, sections[0]) != wanted:
+        raise RuntimeError(f'Binary build channel does not match VPNT_CHANNEL={CHANNEL}: {binary}')
+
+
+def require_developer_team(team):
+    """A direct-distribution Apple Team ID is exactly ten uppercase letters/digits."""
+    if not isinstance(team, str) or re.fullmatch(r'[A-Z0-9]{10}', team) is None:
+        raise RuntimeError('Team identifier must be ten uppercase letters or digits')
+    return team
+
+
+def require_binary_team(binary, team):
+    """Validate the exact signed-distribution team marker without executing."""
+    require_developer_team(team)
+    sections = text_sections(binary, '__vpnt_team')
+    wanted = f'vpnt-team:{team}\0'.encode()
+    if len(sections) != 1 or sections[0][1] != len(wanted):
+        raise RuntimeError(f'Binary team marker does not match Team {team}: {binary}')
+    if read_text_section(binary, sections[0]) != wanted:
+        raise RuntimeError(f'Binary team marker does not match Team {team}: {binary}')

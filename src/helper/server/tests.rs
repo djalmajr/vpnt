@@ -223,6 +223,208 @@ fn only_closed_modes_and_connected_unix_stream_capabilities_are_admitted() {
     let tcp = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     assert!(Caller::from_fd(tcp.into()).is_err());
 }
+
+#[test]
+fn enrollment_mode_requires_one_exact_argument() {
+    assert_eq!(Mode::parse(&["enroll".into()]), Some(Mode::Enroll));
+    assert_eq!(Mode::parse(&["enroll".into(), "501".into()]), None);
+    assert_eq!(Mode::parse(&["Enroll".into()]), None);
+}
+#[test]
+fn sudo_uid_from_reads_only_the_sudo_uid_key_once_and_unchanged() {
+    use std::{
+        cell::Cell,
+        ffi::OsString,
+        os::unix::ffi::{OsStrExt, OsStringExt},
+    };
+
+    // Absent: the reader is asked once, exactly for "SUDO_UID", and the
+    // absence stays None.
+    let reads = Cell::new(0);
+    let mut asked = String::new();
+    let absent = caller::sudo_uid_from(|key| {
+        reads.set(reads.get() + 1);
+        asked = key.to_owned();
+        None
+    });
+    assert_eq!(absent, None, "an absent SUDO_UID must stay None");
+    assert_eq!(reads.get(), 1, "the reader must be called exactly once");
+    assert_eq!(asked, "SUDO_UID", "the key asked must be exactly SUDO_UID");
+
+    // Present: a non-UTF-8 value comes back byte for byte unchanged.
+    let hostile = OsString::from_vec(vec![0xff, 0xfe]);
+    let reads = Cell::new(0);
+    let mut asked = String::new();
+    let present = caller::sudo_uid_from(|key| {
+        reads.set(reads.get() + 1);
+        asked = key.to_owned();
+        Some(hostile.clone())
+    });
+    assert_eq!(reads.get(), 1, "the reader must be called exactly once");
+    assert_eq!(asked, "SUDO_UID", "the key asked must be exactly SUDO_UID");
+    let returned = present.expect("a present SUDO_UID must not be dropped");
+    assert_eq!(
+        returned.as_bytes(),
+        hostile.as_bytes(),
+        "a present SUDO_UID must return byte for byte, non-UTF-8 included"
+    );
+}
+#[test]
+fn admin_and_runtime_require_sudo_uid_to_name_the_kernel_peer() {
+    use std::{
+        ffi::{OsStr, OsString},
+        os::unix::ffi::OsStringExt,
+    };
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0);
+    let different = if uid == 601 { 602 } else { 601 };
+    let hostile: Vec<Option<OsString>> = vec![
+        None,
+        Some(OsString::new()),
+        Some(format!("+{uid}").into()),
+        Some(format!("0{uid}").into()),
+        Some(format!(" {uid}").into()),
+        Some(format!("{uid} ").into()),
+        Some(format!("{uid}\n").into()),
+        Some(format!("{uid}0").into()),
+        Some(different.to_string().into()),
+        Some("0".into()),
+        Some(OsString::from_vec(vec![0xff])),
+    ];
+    for mode in [Mode::Admin, Mode::Runtime] {
+        assert_eq!(
+            verify_sudo_uid_for_mode(mode, uid, Some(OsStr::new(&uid.to_string()))),
+            Ok(()),
+            "{mode:?}: the peer's own canonical UID must be admitted"
+        );
+        for sudo_uid in &hostile {
+            assert_eq!(
+                verify_sudo_uid_for_mode(mode, uid, sudo_uid.as_deref()),
+                Err(ErrorCode::PermissionDenied),
+                "{mode:?}: {sudo_uid:?} must be refused"
+            );
+        }
+    }
+    // Enrollment answers on the installation channel instead; the same
+    // rule is enforced there before the executor runs.
+    assert_eq!(verify_sudo_uid_for_mode(Mode::Enroll, uid, None), Ok(()));
+}
+#[test]
+fn admin_and_runtime_admission_refuses_before_opening() {
+    use std::{
+        ffi::OsString,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0);
+    let different = if uid == 601 { 602 } else { 601 };
+    for mode in [Mode::Admin, Mode::Runtime] {
+        for sudo_uid in [None, Some(OsString::from(different.to_string()))] {
+            let (a, _b) = UnixStream::pair().unwrap();
+            let opened = Arc::new(AtomicUsize::new(0));
+            let observed = opened.clone();
+            let result = run_admitted(
+                mode,
+                caller(a),
+                sudo_uid.clone(),
+                move |caller| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Ok((caller, ()))
+                },
+                |_, _| panic!("enrollment delegate must not run in {mode:?} mode"),
+            );
+            assert_eq!(
+                result.err(),
+                Some(ErrorCode::PermissionDenied),
+                "{mode:?} with SUDO_UID={sudo_uid:?} must be refused"
+            );
+            assert_eq!(
+                opened.load(Ordering::SeqCst),
+                0,
+                "{mode:?} with SUDO_UID={sudo_uid:?} must not open the store"
+            );
+        }
+        let (a, _b) = UnixStream::pair().unwrap();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let observed = opened.clone();
+        let result = run_admitted(
+            mode,
+            caller(a),
+            Some(OsString::from(uid.to_string())),
+            move |caller| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok((caller, ()))
+            },
+            |_, _| panic!("enrollment delegate must not run in {mode:?} mode"),
+        );
+        assert!(
+            matches!(result, Ok(Admitted::Opened(_, ()))),
+            "{mode:?} with the peer's canonical SUDO_UID must be admitted"
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+    }
+}
+#[test]
+fn enroll_admission_delegates_sudo_uid_unchanged_without_opening() {
+    use std::{
+        ffi::OsString,
+        sync::{Arc, Mutex},
+    };
+    let uid = unsafe { libc::geteuid() };
+    assert_ne!(uid, 0);
+    let different = if uid == 601 { 602 } else { 601 };
+    for sudo_uid in [
+        None,
+        Some(OsString::from(uid.to_string())),
+        Some(OsString::from(different.to_string())),
+        Some(OsString::from(format!("+{uid}"))),
+    ] {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let delegated: Arc<Mutex<Option<Option<OsString>>>> = Arc::new(Mutex::new(None));
+        let observed = delegated.clone();
+        let result: Result<Admitted<()>, ErrorCode> = run_admitted(
+            Mode::Enroll,
+            caller(a),
+            sudo_uid.clone(),
+            |_| panic!("store opening must not run for enrollment"),
+            move |_caller, received| {
+                *observed.lock().unwrap() = Some(received);
+                Ok::<(), crate::install::Error>(())
+            },
+        );
+        assert!(
+            matches!(result, Ok(Admitted::Enrolled)),
+            "enrollment must delegate and answer on the installation channel"
+        );
+        assert_eq!(
+            *delegated.lock().unwrap(),
+            Some(sudo_uid.clone()),
+            "the received SUDO_UID must reach the delegation unchanged"
+        );
+    }
+    // The channel's permission refusal keeps its wire meaning, and any other
+    // enrollment failure stays unavailable, as before the extraction.
+    for (failure, expected) in [
+        (
+            crate::install::Error::PermissionDenied,
+            ErrorCode::PermissionDenied,
+        ),
+        (crate::install::Error::Integrity, ErrorCode::Unavailable),
+    ] {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let result: Result<Admitted<()>, ErrorCode> = run_admitted(
+            Mode::Enroll,
+            caller(a),
+            None,
+            |_| panic!("store opening must not run for enrollment"),
+            move |_, _| Err(failure),
+        );
+        assert_eq!(result.err(), Some(expected));
+    }
+}
 #[test]
 fn runtime_attaches_admitted_build_to_controller_snapshots() {
     let (a, b) = UnixStream::pair().unwrap();

@@ -204,6 +204,15 @@ impl ConfigSource {
     }
 }
 
+/// Opt-in destination for the redacted openvpn diagnostic log.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LogTarget {
+    /// `state/logs/openvpn.log` (rotated to `openvpn.previous.log` per
+    /// attempt), written only when the directory and file match `owner`
+    /// exactly.
+    File { state: PathBuf, owner: u32 },
+}
+
 pub struct Launch<C = PathBuf> {
     pub openvpn: PathBuf,
     pub config: C,
@@ -211,6 +220,9 @@ pub struct Launch<C = PathBuf> {
     pub signatures: Signatures,
     pub extra: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// `Some` pipes openvpn's stdout/stderr through the bounded redacted
+    /// diagnostic writer; `None` keeps them discarded (`Stdio::null()`).
+    pub log: Option<LogTarget>,
 }
 
 /// Signature schemes the token may be asked for in the TLS handshake.
@@ -432,6 +444,7 @@ pub struct Session {
     finished: mpsc::Receiver<()>,
     progress: mpsc::Receiver<Progress>,
     approval_pending: Arc<AtomicBool>,
+    log_pipe: Option<crate::connection::ssl_output::DiagnosticPipe>,
     restart_hold: RestartHoldOwner,
     _directory: PrivateDir,
     exit_observed: Mutex<Option<Instant>>,
@@ -536,6 +549,7 @@ impl Session {
         restart_policy: RestartPolicy,
     ) -> io::Result<Self> {
         let config = launch.config.into();
+        let log_target = launch.log.clone();
         #[cfg(not(target_os = "linux"))]
         let base = {
             let canonical = super::private_dir::validate_base(base)?;
@@ -589,8 +603,16 @@ impl Session {
             .args(["--route-noexec", "--ifconfig-noexec"])
             .envs(launch.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(if log_target.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(if log_target.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         add_extra_options(&mut command, &launch.extra, version);
         command.args(["--remote-cert-tls", "server"]);
         match launch.signatures {
@@ -649,7 +671,26 @@ impl Session {
         }
         // No PDEATHSIG outside Linux: the macOS controller owns the Child and
         // supervises it; this session only spawns and keeps it (VPT-19).
+        // Logging never fails setup: a refused log keeps the pipes drained
+        // and discarded, and the session proceeds exactly as without a log.
+        let mut log_pipe = log_target.as_ref().map(|target| {
+            let LogTarget::File { state, owner } = target;
+            let _ = crate::connection::ssl_output::prepare_openvpn_log(state, *owner);
+            crate::connection::ssl_output::DiagnosticPipe::open(
+                state,
+                *owner,
+                crate::connection::ssl_output::OPENVPN_LOG_NAMES,
+            )
+        });
         let mut openvpn = Openvpn::new(command.spawn()?);
+        if let Some(pipe) = &mut log_pipe {
+            if let Some(stdout) = openvpn.child.stdout.take() {
+                let _ = pipe.attach(stdout);
+            }
+            if let Some(stderr) = openvpn.child.stderr.take() {
+                let _ = pipe.attach(stderr);
+            }
+        }
         let pid = Arc::clone(&openvpn.identity);
         let stream = accept(&listener, &mut openvpn)?;
         drop(listener);
@@ -695,6 +736,7 @@ impl Session {
             finished,
             progress,
             approval_pending,
+            log_pipe,
             restart_hold,
             _directory: directory,
             exit_observed: Mutex::new(None),
@@ -820,6 +862,9 @@ impl Session {
             _ => {
                 let _ = self.worker.join();
             }
+        }
+        if let Some(log) = self.log_pipe.as_mut() {
+            log.finish();
         }
         let reason = *lock(&self.reason);
         Ok(Outcome { reason, status })

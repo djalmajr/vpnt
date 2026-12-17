@@ -67,6 +67,7 @@ export type VpnView = {
   profile: Profile;
   state: ConnectionState;
   failure?: FailureView;
+  noticeDismissed?: boolean;
   hasPassword: boolean;
   hasPsk: boolean;
   log: { timestamp: number; state: ConnectionState; failure?: FailureView }[];
@@ -100,7 +101,8 @@ export type Snapshot = {
   version: string;
   demo: boolean;
   helper: "installed" | "missing" | "outdated" | "previous_session_finishing";
-  componentOperation?: "installing" | "removing" | "settling";
+  componentOperation?: "installing" | "enrolling" | "removing" | "settling";
+  enrollment?: "required" | "pending";
   // Required: the backend that ships inside this app always produces it. The
   // UI only falls back to documented defaults before the first snapshot (or a
   // poll) has arrived; it never caches or replays a native choice.
@@ -126,6 +128,7 @@ export type Command =
         | "get_snapshot"
         | "disconnect_all"
         | "install_helper"
+        | "enroll_helper"
         | "remove_helper"
         | "hide"
         | "open_project"
@@ -135,6 +138,10 @@ export type Command =
   // app asks for the current selection; the presence carries the dialog's exact
   // ids. The legacy `quit` stays until the footer is wired.
   | { type: "request_quit"; confirmed_ids?: string[] }
+  // The quit confirmation (or its error) closed without exiting: the host
+  // answers ok before the broker; on Linux it unmarks the dialog so the
+  // tray menu returns to normal.
+  | { type: "quit_dialog_closed" }
   | { type: "toggle" | "reconnect" | "probe" | "remove_profile"; id: string }
   // Explicit direction for the manual card action. `toggle` stays typed only as
   // the legacy contract: a toggle derives the command from the latest snapshot,

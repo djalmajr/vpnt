@@ -22,16 +22,43 @@ manual no PR da release para a `main`.
 Os PRs usam lint, tipagem e testes focados nos caminhos alterados. Mudanças
 em testes executam os testes de integração afetados (apoio compartilhado roda
 todos), um módulo de teste incluído pelo pai roda o filtro do módulo pai, e
-Rust fora do mapa roda a suíte portátil da biblioteca. A CI
-reserva a matriz completa, os oráculos nativos por host e os gates de
-runtime para o PR de release pronto para revisão. Esse PR é o último
-gate: o push na `main` e a tag não rodam testes. Cada execução valida o
-SHA do head correspondente, e o merge na `main` exige que esse head
-contenha a `main` atual. Enquanto a `main` não tiver proteção de branch,
+Rust fora do mapa roda a suíte portátil da biblioteca. A CI de PR tem dois
+workflows. O `check.yml` dispara em `opened`, `synchronize`,
+`ready_for_review` e `reopened` — não em `converted_to_draft`, que não muda
+head nem base. No PR de fatia (`release/*`), o `ready_for_review` não roda
+nenhum job do `check.yml`, porque o run em rascunho já testou o mesmo head;
+esse run sem jobs fica num grupo de concorrência próprio
+(`checks-<PR>-ready-noop`) para não cancelar o run em rascunho em andamento.
+No PR de release (`release/*` para `main`), aberto em rascunho, o
+`ready_for_review` roda todos os jobs do `check.yml` — os pesados inclusive,
+como na baseline — porque em rascunho eles não rodaram nesse head.
+Os PRs deste repositório para um branch `release/*` (PRs de fatia) também rodam nele a matriz completa e os
+gates de runtime, inclusive em rascunho, para que a suíte inteira rode na CI
+(sob o grupo de concorrência `checks-<PR>`) enquanto a revisão acontece. O
+workflow `check-ready-oracles.yml` roda só o job `macos-oracles` (grupos
+`installation`, `control` e `network`), só quando o PR está pronto para
+revisão (`draft == false`), é do próprio repositório e vai para um branch
+`release/*` — ou é o PR de release (`release/*` para `main`) —, sob o grupo
+próprio `checks-ready-<PR>`, para o ready não cancelar o run do `check.yml` nem
+repetir a suíte inteira num PR de fatia. Um `synchronize` depois do ready
+dispara os dois workflows no head novo. Não há `needs` entre os workflows: o merge exige todos os checks
+verdes nos dois, lidos pelo orquestrador. O PR de release pronto para
+revisão roda tudo nos dois e é o último gate: o push na `main` e a tag não
+rodam testes. Os jobs que executam scripts ou código do repositório
+(`release-scope`, `light-checks`, `light-macos`, `linux-desktop`,
+`linux-openfortivpn`, `macos`, `runtime-handoff`, `core` e `macos-oracles`)
+fazem checkout do merge ref do PR (`refs/pull/<N>/merge`) e voltam para o
+head quando o merge ref falha ou quando qualquer dos dois pais não confere
+com o evento — `HEAD^1` não é o SHA da base ou `HEAD^2` não é o SHA do head
+do evento; a árvore testada é, portanto, a mesclada (base + head) quando o
+merge ref está disponível, e o head puro no fallback. O `release-scope`
+mantém o diff `BASE...HEAD` por SHAs explícitos com `fetch-depth: 0`. O
+merge na `main` exige que o head da release contenha a `main` atual.
+Enquanto a `main` não tiver proteção de branch,
 confira com `git merge-base --is-ancestor origin/main <head>` antes do
 merge; se falhar, atualize o branch da release e espere a CI do head
-novo. A geração automática do pacote Arch segue o mesmo gatilho quando os
-caminhos de empacotamento mudam. O workflow também gera artefatos sob
+novo. A geração automática do pacote Arch roda só no PR de release pronto,
+quando os caminhos de empacotamento mudam. O workflow também gera artefatos sob
 demanda.
 
 Abra o PR de release para a `main` em draft enquanto as issues entram.
@@ -70,8 +97,9 @@ python3 scripts/macos/check-askpass.py
 python3 scripts/macos/check-charon-config.py
 ```
 
-O clippy sem a feature `desktop` roda só no job macOS: no Linux, os módulos
-do helper e do broker são exclusivos do macOS e ainda deixam código morto.
+O clippy roda no macOS e no Linux (job `linux-desktop`), nas variantes
+`--all-features` e `--no-default-features`; os itens usados só no macOS ou
+só com `desktop` têm o gate de cfg correspondente.
 O oráculo do charon lê o runtime preparado: rode antes
 `python3 scripts/macos/build-runtime.py` (seção do runtime, mais abaixo). No CI
 ele roda no job `runtime-handoff`, depois desse build.
@@ -83,8 +111,9 @@ variáveis, que podem anular medidas mesmo quando os nomes coincidem.
 
 O workflow mantém a validação nativa, o pacote e o askpass no job `macos`,
 seguidos por pinentry, PPP, mutações de PPP e transporte, em série no mesmo
-checkout. Depois desse gate, `macos-oracles` distribui as campanhas em três
-runners isolados: instalação, controle e rede. Todos preparam o registry Rust
+checkout. Em workflow próprio (`check-ready-oracles.yml`, sem `needs:
+macos`), `macos-oracles` distribui as campanhas em três runners isolados:
+instalação, controle e rede. Todos preparam o registry Rust
 com `cargo +1.99.0 fetch --locked`; controle e rede também compilam `ui/dist`.
 As 20 campanhas originais permanecem, com os mesmos comandos, versões,
 permissões, timeouts e quatro threads de teste; `fail-fast: false` preserva as
@@ -93,6 +122,44 @@ detectaram a omissão de uma campanha e a retirada de `needs: macos`. A revisão
 estrutural passou. O CI9 concluiu os três grupos com sucesso no head `f7f5314`;
 o CI8 histórico parou na pré-checagem do namespace IPsec, conforme registrado abaixo.
 O CI7 usava a distribuição serial anterior e foi supersedido pelo envio do CI8.
+
+## Distribuição macOS: componente sem UID, notarização e release
+
+```bash
+python3 scripts/macos/tests/test_release_workflow.py
+python3 scripts/macos/tests/test_notarization.py
+python3 scripts/macos/tests/test_build_dmg.py
+python3 scripts/macos/check-*.py
+```
+
+[PASS, gates estáticos] Nesta fatia, as três suítes Python passaram: 12 testes
+do workflow, 29 da notarização e 11 do disco. A do workflow confere o gatilho e
+checkout da tag `v*`, a origem da tag contra `origin/main`, os pins de ação e as
+permissões, o escopo dos secrets, a pré-checagem de todos os insumos, a ordem
+assinar → notarizar → validar → enviar, os caminhos do material de assinatura, a
+limpeza incondicional, o release somente draft e a reconferência do draft após
+o upload; também valida a sintaxe bash de cada passo. A da notarização exige as
+credenciais somente do ambiente, um `.p8` regular e um artefato assinado pela
+equipe, e cobre app zipado com `ditto` e disco enviado direto, submissão,
+`stapler`, avaliação do Gatekeeper, prazos, modo dry-run e
+redação de segredos em todo erro. A do disco cobre o staging, a assinatura e
+verificação, a recusa antes do staging (inclusive de app sem grampo), a limpeza
+em cada falha e o nome do volume.
+
+[NOT RUN, campanhas de mutação] As campanhas continuam sob
+`python3 scripts/macos/check-*.py`, uma por campanha, como no job
+`macos-oracles`; esta fatia de documentação não as reexecutou.
+
+[NOT RUN, identidade real] A prova com identidade Developer ID real, hardened
+runtime, serviço de notarização e grampo do ticket não existe neste ambiente
+(sem certificados, rede ou `sudo`).
+
+[NOT RUN, execução com tag] Nenhuma execução do workflow com tag produziu um
+`.dmg` grampeado; só os gates estáticos do workflow rodaram.
+
+[NOT RUN, E2E em Mac limpo] A prova de duas contas (autorizar A, B recusada,
+autorizar B, atualizar, remover A mantendo B, remover B limpando o componente),
+com VPN real e Gatekeeper offline, continua pendente.
 
 ## Linux: helper de rede, OVPN e pacote do Arch
 
@@ -106,9 +173,9 @@ cargo test --locked --all-targets --all-features
 cargo test --locked --no-default-features
 ```
 
-Os gates verificam UI, formatação e testes Rust; não provam uma VPN real. No
-Linux, o clippy pode apontar código morto usado no macOS; examine os demais
-avisos separadamente.
+Os gates verificam UI, formatação e testes Rust; não provam uma VPN real. O
+clippy roda também no Linux, no job `linux-desktop`, nas variantes
+`--all-features` e `--no-default-features`.
 
 ### Testes opt-in
 
@@ -324,6 +391,19 @@ O `vpnt-tunneld.service`, ativado por `vpnt-tunneld.socket`
 `vpnt-tunneld`: a interface `vpntiN` (XFRM) ou `vpntpN` (PPP), as rotas e, no
 Fortinet, o DNS por link. A política root `/etc/vpnt/tunnel-policy.json` guarda
 as aprovações. O pacote não instala sudoers.
+
+Identidade de quem conecta (netd e tunneld). Os dois serviços leem a conta do
+cliente uma única vez, no `accept` (`SO_PEERCRED`, `peer_uid` em
+`src/helper/local_socket.rs`). A conta vale para a conexão inteira: escolhe o
+dono da tun no netd e a entrada da política no tunneld. Recusam a conta root e
+limitam a duas conexões por conta. Só membros do grupo `vpnt` conectam (sockets
+`0660 root:vpnt`). Diferente do helper do macOS, não há sudo nesse caminho. Uma
+conta que passa o próprio socket já conectado a outro processo (`SCM_RIGHTS`)
+delega a ele a conexão: o outro processo age como essa conta até a conexão
+fechar e não ganha nada que ela já não pudesse fazer. Isso faz parte do
+contrato. Reler a credencial a cada mensagem não mudaria o resultado, porque o
+kernel continua informando quem conectou (decisão do Djalma, 16/12/2026,
+VPT-113).
 
 ### Gates
 

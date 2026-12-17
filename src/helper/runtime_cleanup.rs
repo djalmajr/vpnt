@@ -1,5 +1,11 @@
 //! Bounded, secret-free diagnostics; never grants cleanup authority.
-use crate::{connection::routes::Owner, helper::paths, model::valid_profile_id};
+#[cfg(any(target_os = "macos", test))]
+use crate::connection::routes::Owner;
+use crate::helper::paths;
+#[cfg(any(target_os = "macos", test))]
+use crate::model::valid_profile_id;
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
@@ -7,16 +13,24 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 // Same ceiling as producer::diagnostic::CHARON_LOG_MAX_BYTES. The helper has
 // no child RLIMIT; enforce it before each append, across all worker threads.
 const CLEANUP_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+#[cfg(any(target_os = "macos", test))]
 const REPEAT_AFTER: Duration = Duration::from_secs(30);
 static WRITER: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(
+        dead_code,
+        reason = "most cleanup reasons are constructed only by the macOS native/producer cleanup paths; the shared enum also carries the reasons Linux constructs"
+    )
+)]
 pub(crate) enum Reason {
     ProducerNotStopped,
     FenceIncomplete,
@@ -47,6 +61,7 @@ pub(crate) enum Reason {
     Journal,
 }
 impl Reason {
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::ProducerNotStopped => "producer_not_stopped",
@@ -79,6 +94,13 @@ impl Reason {
     }
 }
 #[derive(Default)]
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    allow(
+        dead_code,
+        reason = "attempts, last, journal and journal_last are read and written only by the macOS/test finish path; the shared Linux worker reads only `reason` via current_reason"
+    )
+)]
 struct Diagnostic {
     reason: Option<Reason>,
     attempts: u64,
@@ -87,6 +109,7 @@ struct Diagnostic {
     journal_last: Option<Instant>,
 }
 thread_local! { static DIAGNOSTIC: RefCell<Diagnostic> = RefCell::default(); }
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn begin() {
     DIAGNOSTIC.with(|d| {
         let mut d = d.borrow_mut();
@@ -96,6 +119,7 @@ pub(crate) fn begin() {
 }
 /// A preventive journal write failed. `finish` logs it on its own line and
 /// never lets it replace the refusal reason, which also names an abandonment.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn journal_failed() {
     DIAGNOSTIC.with(|d| d.borrow_mut().journal = true);
 }
@@ -106,6 +130,7 @@ pub(crate) fn journal_failure() -> bool {
 pub(crate) fn current_reason() -> Option<Reason> {
     DIAGNOSTIC.with(|d| d.borrow().reason)
 }
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn mark(reason: Reason) {
     DIAGNOSTIC.with(|d| {
         let mut d = d.borrow_mut();
@@ -114,13 +139,16 @@ pub(crate) fn mark(reason: Reason) {
         }
     });
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn refuse(reason: Reason) -> bool {
     mark(reason);
     false
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn finish(state: &Path, owner: &Owner, complete: bool) {
     finish_at(state, 0, owner, complete, Instant::now());
 }
+#[cfg(any(target_os = "macos", test))]
 fn finish_at(state: &Path, uid: u32, owner: &Owner, complete: bool, now: Instant) {
     DIAGNOSTIC.with(|d| {
         let mut d = d.borrow_mut();
@@ -167,6 +195,7 @@ pub(crate) fn deadline_at(state: &Path, uid: u32, unjournaled: bool) -> io::Resu
         ),
     )
 }
+#[cfg(any(target_os = "macos", test))]
 fn due(last: Option<(Reason, Instant)>, reason: Reason, now: Instant) -> bool {
     last.is_none_or(|(previous, at)| {
         previous != reason || now.saturating_duration_since(at) >= REPEAT_AFTER
@@ -181,6 +210,7 @@ fn private(meta: &fs::Metadata, owner: u32, directory: bool) -> bool {
             meta.is_file() && meta.nlink() == 1
         }
 }
+#[cfg(any(target_os = "macos", test))]
 fn append(state: &Path, uid: u32, owner: &Owner, attempt: u64, reason: Reason) -> io::Result<()> {
     if !valid_profile_id(&owner.profile) {
         return Err(io::ErrorKind::InvalidInput.into());

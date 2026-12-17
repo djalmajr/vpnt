@@ -1,13 +1,21 @@
 use super::*;
+use crate::helper::server::caller::sudo_uid_matches_peer;
 use crate::install::protocol::{FORMAT, Reply, Request};
 use std::{
+    ffi::OsString,
     io::{Read, Write},
     time::{Duration, Instant},
 };
 
+pub(in crate::install::engine) enum Action {
+    Remove { sudo_uid: Option<OsString> },
+    Enroll { sudo_uid: Option<OsString> },
+}
+
 pub(in crate::install::engine) fn serve(
     mut caller: Caller,
     executor: &mut Executor,
+    action: Action,
 ) -> Result<(), Error> {
     caller.stream.set_nonblocking(true).map_err(|_| Error::Io)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -45,7 +53,9 @@ pub(in crate::install::engine) fn serve(
                 Err(_) => return Err(Error::InvalidRequest),
             }
         }
-        if bytes.last() != Some(&b'\n') {
+        if bytes.last() != Some(&b'\n')
+            || (matches!(action, Action::Enroll { .. }) && !bytes.ends_with(b"}\n"))
+        {
             return Err(Error::InvalidRequest);
         }
         let request: Request = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidRequest)?;
@@ -60,21 +70,40 @@ pub(in crate::install::engine) fn serve(
         }
         Ok(request)
     })();
-    let reply = match &request {
-        Ok(request) => match executor.remove(caller.uid) {
-            Ok(outcome) => Reply::Removed {
-                id: request.id.clone(),
-                component_present: !outcome.users.is_empty(),
-            },
-            Err(error) => Reply::Failed {
-                id: Some(request.id.clone()),
-                error,
-            },
-        },
-        Err(error) => Reply::Failed {
-            id: None,
-            error: *error,
-        },
+    let reply = match request {
+        Ok(Request { id }) => {
+            let uid = caller.uid;
+            // Refuse before the executor opens the store, the controller
+            // lock or any privileged program: the account sudo authenticated
+            // must be the account that created this socket.
+            let identity_matches = match &action {
+                Action::Remove { sudo_uid } | Action::Enroll { sudo_uid } => {
+                    sudo_uid_matches_peer(uid, sudo_uid.as_deref())
+                }
+            };
+            let result = if !identity_matches {
+                Err(Error::PermissionDenied)
+            } else {
+                match &action {
+                    Action::Remove { .. } => executor.remove(uid),
+                    Action::Enroll { .. } => executor.enroll(uid),
+                }
+            };
+            match result {
+                Ok(outcome) => match action {
+                    Action::Remove { .. } => Reply::Removed {
+                        id,
+                        component_present: outcome.files != 0,
+                    },
+                    Action::Enroll { .. } => Reply::Enrolled { id, uid },
+                },
+                Err(error) => Reply::Failed {
+                    id: Some(id),
+                    error,
+                },
+            }
+        }
+        Err(error) => Reply::Failed { id: None, error },
     };
     write(
         &mut caller.stream,

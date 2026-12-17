@@ -73,8 +73,13 @@ impl Harness {
         wait("initial installed snapshot", || {
             broker.snapshot().helper == "installed"
         });
+        // Publish atomically: the Python peer opens this file whenever it
+        // exists (peer.py snapshot handling) and dies on a partial read, so
+        // the catalog must never be observable empty or half-written while
+        // this harness is descheduled between create and write.
+        let catalog_tmp = peer.marker.with_extension("catalog.tmp");
         fs::write(
-            peer.marker.with_extension("catalog"),
+            &catalog_tmp,
             serde_json::to_vec(
                 &broker
                     .snapshot()
@@ -86,6 +91,7 @@ impl Harness {
             .unwrap(),
         )
         .unwrap();
+        fs::rename(&catalog_tmp, peer.marker.with_extension("catalog")).unwrap();
         let marker = peer.marker.clone();
         let starts = Arc::new(AtomicUsize::new(0));
         let calls = starts.clone();

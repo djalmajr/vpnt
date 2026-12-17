@@ -1,5 +1,6 @@
 //! Root entrypoint with closed modes and a private inherited Unix channel.
-//! The socket's kernel peer UID, not IPC or sudo environment, selects storage.
+//! The socket's kernel peer UID selects storage, and `SUDO_UID` must name
+//! that same peer in every mode; neither IPC nor the environment alone grants it.
 pub(crate) mod caller;
 mod io;
 #[cfg(target_os = "macos")]
@@ -41,12 +42,14 @@ const OVPN_RECOVERY_WITHOUT_NOTICE: Duration = Duration::from_secs(3);
 pub enum Mode {
     Runtime,
     Admin,
+    Enroll,
 }
 impl Mode {
     pub fn parse(arguments: &[std::ffi::OsString]) -> Option<Self> {
         match arguments {
             [arg] if arg == "runtime" => Some(Self::Runtime),
             [arg] if arg == "admin" => Some(Self::Admin),
+            [arg] if arg == "enroll" => Some(Self::Enroll),
             _ => None,
         }
     }
@@ -321,6 +324,61 @@ mod ovpn_startup_tests {
     }
 }
 
+/// Admission for the runtime and admin modes: the account sudo
+/// authenticated must be the kernel peer that created the inherited socket.
+/// Enrollment is excluded because its identity refusal is answered on the
+/// installation channel, with the request ID echoed; the same rule is
+/// enforced there before the executor runs.
+#[cfg(target_os = "macos")]
+fn verify_sudo_uid_for_mode(
+    mode: Mode,
+    peer_uid: u32,
+    sudo_uid: Option<&std::ffi::OsStr>,
+) -> Result<(), ErrorCode> {
+    if mode == Mode::Enroll || caller::sudo_uid_matches_peer(peer_uid, sudo_uid) {
+        Ok(())
+    } else {
+        Err(ErrorCode::PermissionDenied)
+    }
+}
+
+/// Outcome of [`run_admitted`]: enrollment was answered on the installation
+/// channel, or the store/lock/build were opened for the admitted caller.
+#[cfg(target_os = "macos")]
+enum Admitted<T> {
+    Enrolled,
+    Opened(Caller, T),
+}
+
+/// Admission seam for `inherited_run`: enrollment delegates to the
+/// installation channel with the `SUDO_UID` sudo set, unchanged; admin and
+/// runtime are refused before `open` (signals, store, lock, admitted build)
+/// unless `SUDO_UID` names the kernel peer. The root and descriptor checks
+/// stay in `inherited_run`, before this seam.
+#[cfg(target_os = "macos")]
+fn run_admitted<T>(
+    mode: Mode,
+    caller: Caller,
+    sudo_uid: Option<std::ffi::OsString>,
+    open: impl FnOnce(Caller) -> Result<(Caller, T), ErrorCode>,
+    enroll: impl FnOnce(Caller, Option<std::ffi::OsString>) -> Result<(), crate::install::Error>,
+) -> Result<Admitted<T>, ErrorCode> {
+    if mode == Mode::Enroll {
+        enroll(caller, sudo_uid).map_err(|error| match error {
+            crate::install::Error::PermissionDenied | crate::install::Error::UntrustedPath => {
+                ErrorCode::PermissionDenied
+            }
+            _ => ErrorCode::Unavailable,
+        })?;
+        return Ok(Admitted::Enrolled);
+    }
+    // Before signals, store, lock or any privileged program: a socketpair
+    // handed over by another account must not select that account's store.
+    verify_sudo_uid_for_mode(mode, caller.uid, sudo_uid.as_deref())?;
+    let (caller, opened) = open(caller)?;
+    Ok(Admitted::Opened(caller, opened))
+}
+
 /// Only for the standalone helper process, before it starts any threads.
 /// No path, target UID or ownership override is accepted.
 ///
@@ -337,30 +395,45 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
     if unsafe { libc::fcntl(0, libc::F_GETFD) } < 0 {
         return Err(ErrorCode::PermissionDenied);
     }
-    let mut caller = Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) })
+    let caller = Caller::from_fd(unsafe { OwnedFd::from_raw_fd(0) })
         .map_err(|_| ErrorCode::PermissionDenied)?;
-    let _signals = signals::Guard::install().map_err(|_| ErrorCode::Unavailable)?;
-    let mut announced = None;
-    let admitted = (|| {
-        let store = ProfileStore::for_user(caller.uid).map_err(store_error)?;
-        store.load().map_err(store_error)?;
-        let lock = wait_for_mode_lock_recording_notice(
-            mode,
-            &mut caller.stream,
-            PREVIOUS_SESSION_WAIT,
-            &mut announced,
-            ControllerLock::acquire,
-        )?;
-        let (build, _) = crate::install::engine::admit_uid(caller.uid)
-            .map_err(|_| ErrorCode::UntrustedConfiguration)?;
-        Ok((store, lock, build))
-    })();
-    let (store, lock, build) = match admitted {
-        Ok(value) => value,
-        Err(error) => {
-            send_admission_error(&mut caller.stream, announced.is_some(), error);
-            return Err(error);
-        }
+    let sudo_uid = caller::sudo_uid_from(|key| std::env::var_os(key));
+    let admitted = run_admitted(
+        mode,
+        caller,
+        sudo_uid,
+        |mut caller| {
+            let signals_guard = signals::Guard::install().map_err(|_| ErrorCode::Unavailable)?;
+            let mut announced = None;
+            let admitted = (|| {
+                let store = ProfileStore::for_user(caller.uid).map_err(store_error)?;
+                store.load().map_err(store_error)?;
+                let lock = wait_for_mode_lock_recording_notice(
+                    mode,
+                    &mut caller.stream,
+                    PREVIOUS_SESSION_WAIT,
+                    &mut announced,
+                    ControllerLock::acquire,
+                )?;
+                let (build, _) = crate::install::engine::admit_uid(caller.uid)
+                    .map_err(|_| ErrorCode::UntrustedConfiguration)?;
+                Ok((store, lock, build))
+            })();
+            match admitted {
+                Ok((store, lock, build)) => {
+                    Ok((caller, (store, lock, build, signals_guard, announced)))
+                }
+                Err(error) => {
+                    send_admission_error(&mut caller.stream, announced.is_some(), error);
+                    Err(error)
+                }
+            }
+        },
+        crate::install::engine::enroll_inherited,
+    )?;
+    let (mut caller, (store, lock, build, _signals, mut announced)) = match admitted {
+        Admitted::Enrolled => return Ok(()),
+        Admitted::Opened(caller, opened) => (caller, opened),
     };
     if mode == Mode::Runtime
         && let Some(controller) = lock.as_ref()
@@ -406,6 +479,7 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
             )
         }),
         Mode::Admin => admin(caller, |_, request| apply_admin(&store, request)),
+        Mode::Enroll => unreachable!("enrollment uses the installation channel"),
     }
 }
 
@@ -416,6 +490,9 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
 /// duplex protocol channel and never uses stdout/stderr for protocol data.
 #[cfg(target_os = "linux")]
 pub unsafe fn linux_run(mode: Mode) -> Result<(), ErrorCode> {
+    if mode == Mode::Enroll {
+        return Err(ErrorCode::PermissionDenied);
+    }
     let uid = unsafe { libc::getuid() };
     let effective = unsafe { libc::geteuid() };
     check_process_uid(uid, effective)?;
@@ -455,6 +532,7 @@ pub unsafe fn linux_run(mode: Mode) -> Result<(), ErrorCode> {
             crate::connection::controller::run_linux,
         ),
         Mode::Admin => admin(caller, |_, request| apply_admin(&store, request)),
+        Mode::Enroll => Err(ErrorCode::PermissionDenied),
     }
 }
 

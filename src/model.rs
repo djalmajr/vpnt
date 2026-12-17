@@ -264,6 +264,12 @@ pub struct VpnView {
     pub state: ConnectionState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureView>,
+    /// Host-stamped shared dismissal verdict (VPT-83): true only when the
+    /// host's dismissal entry still matches this view. Serialized only when
+    /// true, mirroring `failure`; builders emit false and the host
+    /// overwrites whatever arrives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice_dismissed: bool,
     pub has_password: bool,
     pub has_psk: bool,
     pub log: Vec<LogEntry>,
@@ -285,6 +291,8 @@ pub struct Snapshot {
     pub helper: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component_operation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<Enrollment>,
     pub preferences: Preferences,
     pub vpns: Vec<VpnView>,
     /// Linux-only OpenVPN route diagnostics, decided by the broker: the UI
@@ -296,6 +304,13 @@ pub struct Snapshot {
     /// event carries; serde serializes the inner value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ovpn_route_diagnostic: Option<Box<OvpnRouteDiagnostic>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Enrollment {
+    Required,
+    Pending,
 }
 
 /// `OvpnRouteDiagnostic` in `ui/src/model.ts`: the broker's answer to one
@@ -547,6 +562,7 @@ mod failure_tests {
             profile: profile(),
             state: ConnectionState::Dropped,
             failure,
+            notice_dismissed: false,
             has_password: true,
             has_psk: false,
             log: vec![LogEntry {
@@ -600,6 +616,13 @@ mod failure_tests {
         }
         let plain = serde_json::to_value(view(None)).unwrap();
         assert!(plain.as_object().unwrap().get("failure").is_none());
+        // VPT-83: `noticeDismissed` is absent when false (and the key is
+        // present with true when the host verdict is true).
+        assert!(plain.as_object().unwrap().get("noticeDismissed").is_none());
+        let mut dismissed = view(None);
+        dismissed.notice_dismissed = true;
+        let stamped = serde_json::to_value(dismissed).unwrap();
+        assert_eq!(stamped["noticeDismissed"], serde_json::json!(true));
         assert_eq!(
             plain["log"][0],
             serde_json::json!({"timestamp":7,"state":"dropped"})

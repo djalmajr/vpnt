@@ -556,9 +556,12 @@ struct Control {
     restart_epoch: u64,
     invalidate_after_probe: bool,
     invalid: bool,
+    invalid_code: Option<ErrorCode>,
     cleanup_allowed: bool,
     cleanup_calls: usize,
     cleanup_unconfirmed: bool,
+    /// The factory is holding this attempt's creation at the gate (VPT-70).
+    create_held: bool,
     abandon_result: Option<Result<(), AbandonError>>,
     stopped: bool,
     finished: bool,
@@ -578,6 +581,11 @@ struct Kernel {
     start_refusals: BTreeMap<String, Option<Receiver<()>>>,
     /// Profiles whose attempt thread is lost inside `start` (VPT-56).
     start_panics: Vec<String>,
+    /// Attempts whose factory creation is held until the test drops the
+    /// matching sender (VPT-70). Creation runs inside the worker thread
+    /// before the connection budget starts, so a held attempt cannot expire
+    /// while the test observes the queue; the wait in `create` is bounded.
+    hold_creates: BTreeMap<(String, u64), Option<Receiver<()>>>,
 }
 type Shared = Arc<Mutex<Kernel>>;
 struct Table(Shared);
@@ -635,6 +643,7 @@ impl Factory for Fixture {
     ) -> Self::Attempt {
         assert_eq!(uid, self.uid);
         assert!(generation > 0);
+        let key = (profile.id.clone(), generation);
         let mut kernel = self.kernel.lock().unwrap();
         let index = 3 + kernel.attempts.len() as u16;
         let cleanup_allowed = kernel.test_shutdown;
@@ -642,7 +651,7 @@ impl Factory for Fixture {
             kernel
                 .attempts
                 .insert(
-                    (profile.id.clone(), generation),
+                    key.clone(),
                     Control {
                         index,
                         cleanup_allowed,
@@ -651,7 +660,25 @@ impl Factory for Fixture {
                 )
                 .is_none()
         );
+        let hold = kernel
+            .hold_creates
+            .get_mut(&key)
+            .and_then(|held| held.take());
+        if hold.is_some() {
+            kernel.attempts.get_mut(&key).unwrap().create_held = true;
+        }
         drop(kernel);
+        if let Some(hold) = hold {
+            // Bounded gate (VPT-70): the test drops its sender after the
+            // assertions, and dropping it also disconnects on unwind, so
+            // this never waits forever; a timeout is a loud failure.
+            match hold.recv_timeout(Duration::from_secs(60)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("create gate timed out for {key:?}")
+                }
+            }
+        }
         FixtureAttempt {
             kernel: self.kernel.clone(),
             routes: self.routes.clone(),
@@ -766,8 +793,20 @@ impl Attempt for FixtureAttempt {
         Ok(true)
     }
     fn healthy(&mut self) -> Result<(), Failure> {
-        if self.kernel.lock().unwrap().attempts[&self.key()].invalid {
-            return Err(Failure::at(Step::Health));
+        let (invalid, invalid_code) = {
+            let kernel = self.kernel.lock().unwrap();
+            let control = &kernel.attempts[&self.key()];
+            (control.invalid, control.invalid_code)
+        };
+        if invalid {
+            return Err(match invalid_code {
+                Some(code) => Failure {
+                    state: ConnectionState::Dropped,
+                    error: code,
+                    step: Step::Health,
+                },
+                None => Failure::at(Step::Health),
+            });
         }
         self.routes
             .lock()
@@ -1095,6 +1134,19 @@ impl Harness {
                 .attempts
                 .get(&(id.into(), generation))
                 .is_some_and(|c| c.started)
+        });
+    }
+    /// Wait until the factory is holding that attempt's creation at its
+    /// gate (VPT-70): the attempt exists but its worker has not started, so
+    /// its connection budget has not begun and the queue cannot move.
+    fn create_held(&mut self, id: &str, generation: u64) {
+        self.wait(|h| {
+            h.kernel
+                .lock()
+                .unwrap()
+                .attempts
+                .get(&(id.into(), generation))
+                .is_some_and(|c| c.create_held)
         });
     }
     /// Whether the engine created that attempt, which is what consumes the
@@ -1501,9 +1553,20 @@ fn a_second_profile_waits_while_a_sibling_holds_the_pending_marker() {
         64,
         Duration::from_secs(5),
     );
-    h.kernel.lock().unwrap().test_shutdown = true;
+    // Declared after the harness so unwinding drops the sender (and thus
+    // opens the gate) before Harness::drop joins the worker (VPT-70).
+    let (release_one, hold_one) = mpsc::channel();
+    {
+        let mut kernel = h.kernel.lock().unwrap();
+        kernel.test_shutdown = true;
+        kernel
+            .hold_creates
+            .insert(("one".into(), 1), Some(hold_one));
+    }
     h.connect("one", 1);
-    h.started("one", 1);
+    // Held in factory creation, before its 5 s budget starts: observing the
+    // queue below cannot race that budget (VPT-70).
+    h.create_held("one", 1);
     h.connect("two", 1);
     // Both clicks were answered in dispatch; the second one now sits in its own
     // slot's queue.
@@ -1531,6 +1594,7 @@ fn a_second_profile_waits_while_a_sibling_holds_the_pending_marker() {
         c.ready = true;
         c.responsive = true;
     });
+    drop(release_one);
     h.wait(|h| h.published("one", 1));
     h.started("two", 1);
     assert_eq!(h.attempt_count(), 2, "neither click was retried");
@@ -1556,9 +1620,26 @@ fn three_profiles_connect_in_every_order_with_overlapping_requests() {
             64,
             Duration::from_secs(5),
         );
-        h.kernel.lock().unwrap().test_shutdown = true;
+        // The first two attempts are held in factory creation, before
+        // their 5 s budgets start, so the snapshot assertions below cannot
+        // race a budget expiry (VPT-70). Senders are declared after the
+        // harness so unwinding opens both gates before its Drop joins.
+        let (release_first, hold_first) = mpsc::channel();
+        let (release_second, hold_second) = mpsc::channel();
+        let mut release_first = Some(release_first);
+        let mut release_second = Some(release_second);
+        {
+            let mut kernel = h.kernel.lock().unwrap();
+            kernel.test_shutdown = true;
+            kernel
+                .hold_creates
+                .insert((first.into(), 1), Some(hold_first));
+            kernel
+                .hold_creates
+                .insert((second.into(), 1), Some(hold_second));
+        }
         h.connect(first, 1);
-        h.started(first, 1);
+        h.create_held(first, 1);
 
         for (active, queued) in [(first, second), (second, third)] {
             h.connect(queued, 1);
@@ -1571,7 +1652,17 @@ fn three_profiles_connect_in_every_order_with_overlapping_requests() {
                 control.ready = true;
                 control.responsive = true;
             });
-            h.started(queued, 1);
+            // Open the active attempt's gate only after the assertions.
+            if active == first {
+                drop(release_first.take());
+            } else {
+                drop(release_second.take());
+            }
+            if queued == second {
+                h.create_held(queued, 1);
+            } else {
+                h.started(queued, 1);
+            }
         }
         h.control(third, 1, |control| {
             control.ready = true;
@@ -1725,12 +1816,24 @@ fn an_exhausted_budget_releases_the_queued_launch() {
         64,
         Duration::from_millis(300),
     );
-    h.kernel.lock().unwrap().test_shutdown = true;
+    // Declared after the harness so unwinding opens the gate before
+    // Harness::drop joins the worker (VPT-70).
+    let (release_one, hold_one) = mpsc::channel();
+    {
+        let mut kernel = h.kernel.lock().unwrap();
+        kernel.test_shutdown = true;
+        kernel
+            .hold_creates
+            .insert(("one".into(), 1), Some(hold_one));
+    }
     h.connect("one", 1);
-    h.started("one", 1);
+    // Held before its 300 ms budget starts: the assertion below cannot race
+    // that budget expiring and releasing the queue (VPT-70).
+    h.create_held("one", 1);
     h.connect("two", 1);
     h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
     assert!(!h.created("two", 1));
+    drop(release_one);
     // The first attempt never becomes ready. Its own connection budget is the
     // only timer in play, and expiring it releases the queue on its own.
     h.wait(|h| h.state("one", 1, ConnectionState::GatewayTimeout));
@@ -1793,9 +1896,19 @@ fn a_replaced_attempt_holds_the_queue_of_its_sibling() {
     h.wait(|h| h.state("one", 1, ConnectionState::Connected));
     // The same profile is clicked again while connected: the live worker is
     // replaced, and the new attempt reopens the preflight window.
+    // Held in factory creation, before the replacement's 5 s budget
+    // starts, so the assertion below cannot race that budget (VPT-70).
+    // Declared after the harness so unwinding opens the gate first.
+    let (release_replacement, hold_replacement) = mpsc::channel();
+    h.kernel
+        .lock()
+        .unwrap()
+        .hold_creates
+        .insert(("one".into(), 2), Some(hold_replacement));
     h.connect("one", 2);
     h.wait(|h| h.state("one", 2, ConnectionState::Reconnecting));
     h.wait(|h| h.created("one", 2));
+    h.create_held("one", 2);
     h.connect("two", 1);
     h.wait(|h| h.state("two", 1, ConnectionState::Connecting));
     assert!(
@@ -1803,6 +1916,7 @@ fn a_replaced_attempt_holds_the_queue_of_its_sibling() {
         "the replacement preflight holds the queue"
     );
     h.control("one", 2, |c| c.ready = true);
+    drop(release_replacement);
     h.wait(|h| h.published("one", 2));
     h.started("two", 1);
     assert_eq!(h.attempt_count(), 3);
@@ -2169,6 +2283,187 @@ fn engine_prepares_the_diagnostic_sink_at_startup() {
     assert_eq!(result, Ok(()));
 }
 
+#[cfg(target_os = "macos")]
+struct HelperLogFixture {
+    root: std::path::PathBuf,
+    owner: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl HelperLogFixture {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "vpnt-helper-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self {
+            root,
+            // SAFETY: UID queries have no memory preconditions.
+            owner: unsafe { libc::geteuid() },
+        }
+    }
+    fn log(&self) -> std::path::PathBuf {
+        crate::helper::paths::helper_log(&self.root)
+    }
+    fn previous(&self) -> std::path::PathBuf {
+        self.root.join("logs").join("helper.previous.log")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HelperLogFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_engine_with_helper_log(
+    sink: &Arc<crate::diagnostic_sink::StderrSink>,
+    fixture: &HelperLogFixture,
+) {
+    let (input, requests) = mpsc::sync_channel(1);
+    let (output, _replies) = mpsc::sync_channel(1);
+    drop(input);
+    let mut options = RunOptions::new(Timing::default());
+    options.sink = Some(Arc::clone(sink));
+    options.helper_log = Some((fixture.root.clone(), fixture.owner));
+    let result = run_with_exit(
+        StartupFactory(Arc::clone(sink)),
+        501,
+        Vec::new(),
+        requests,
+        output,
+        options,
+    );
+    assert_eq!(result, Ok(()));
+}
+
+#[cfg(target_os = "macos")]
+fn record_engine_line(sink: &Arc<crate::diagnostic_sink::StderrSink>, line: &str) {
+    let mut reference: &crate::diagnostic_sink::StderrSink = sink;
+    crate::diagnostic_sink::Sink::record(&mut reference, line.to_owned());
+}
+
+#[cfg(target_os = "macos")]
+fn poll_log_contains(path: &std::path::Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) || Instant::now() >= deadline {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_log_receives_engine_lines_with_timestamp_and_redaction() {
+    let fixture = HelperLogFixture::new();
+    let sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&sink, &fixture);
+    record_engine_line(&sink, "engine plain line");
+    record_engine_line(&sink, "token=abcdef");
+    let _ = poll_log_contains(&fixture.log(), "engine plain line");
+    let text = poll_log_contains(&fixture.log(), "[linha redigida]");
+    assert!(text.contains("engine plain line"), "{text}");
+    assert!(!text.contains("abcdef"), "{text}");
+    let first = text.lines().next().unwrap();
+    let bytes = first.as_bytes();
+    assert!(
+        bytes.len() > 9 && bytes[2] == b':' && bytes[5] == b':' && bytes[8] == b' ',
+        "{first}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_log_rotates_on_the_second_engine_start() {
+    let fixture = HelperLogFixture::new();
+    let first_sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&first_sink, &fixture);
+    record_engine_line(&first_sink, "first engine run");
+    let text = poll_log_contains(&fixture.log(), "first engine run");
+    assert!(text.contains("first engine run"), "{text}");
+    drop(first_sink);
+    let second_sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&second_sink, &fixture);
+    let previous = poll_log_contains(&fixture.previous(), "first engine run");
+    assert!(previous.contains("first engine run"), "{previous}");
+    record_engine_line(&second_sink, "second engine run");
+    let current = poll_log_contains(&fixture.log(), "second engine run");
+    assert!(current.contains("second engine run"), "{current}");
+    assert!(!current.contains("first engine run"), "{current}");
+    let previous = std::fs::read_to_string(fixture.previous()).unwrap();
+    assert!(!previous.contains("second engine run"), "{previous}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_log_second_start_on_the_same_sink_does_not_rotate() {
+    let fixture = HelperLogFixture::new();
+    let sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&sink, &fixture);
+    record_engine_line(&sink, "first engine run");
+    let text = poll_log_contains(&fixture.log(), "first engine run");
+    assert!(text.contains("first engine run"), "{text}");
+    // A second engine start on the same (already prepared) sink must not
+    // rotate: the live drain still owns helper.log.
+    run_engine_with_helper_log(&sink, &fixture);
+    assert!(
+        !fixture.previous().exists(),
+        "second start on the same sink must not create helper.previous.log"
+    );
+    let text = std::fs::read_to_string(fixture.log()).unwrap();
+    assert!(
+        text.contains("first engine run"),
+        "first run content must stay in helper.log: {text}"
+    );
+    record_engine_line(&sink, "second engine run");
+    let text = poll_log_contains(&fixture.log(), "second engine run");
+    assert!(text.contains("first engine run"), "{text}");
+    assert!(text.contains("second engine run"), "{text}");
+    assert!(
+        !fixture.previous().exists(),
+        "later lines must still land in helper.log, not the rotated file"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_log_symlink_falls_back_to_stderr_and_leaves_the_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let fixture = HelperLogFixture::new();
+    let logs = fixture.root.join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = fixture.root.join("sentinel");
+    std::fs::write(&sentinel, b"unchanged").unwrap();
+    symlink(&sentinel, logs.join("helper.log")).unwrap();
+    let sink = Arc::new(crate::diagnostic_sink::StderrSink::new("fixture-engine"));
+    run_engine_with_helper_log(&sink, &fixture);
+    assert!(
+        sink.is_prepared(),
+        "fallback sink must be prepared on stderr"
+    );
+    record_engine_line(&sink, "still received without error");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged");
+    assert!(
+        std::fs::symlink_metadata(logs.join("helper.log"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[path = "engine/capabilities_tests.rs"]
 mod capabilities_tests;
 
@@ -2466,6 +2761,7 @@ fn in_flight_engine(budget: Duration, margin: Duration) -> InFlightEngine {
                 #[cfg(target_os = "macos")]
                 sign_replies: None,
                 sink: None,
+                helper_log: None,
             },
         );
         let _ = drain.join();
@@ -2626,6 +2922,16 @@ fn stuck_helper_process_fixture() {
         }
         fn abandon(&mut self, reason: Reason) -> Result<(), AbandonError> {
             std::fs::write(self.root.join("abandoned"), format!("{reason:?}")).unwrap();
+            // Held until the parent observed the attempt (or the fixture's
+            // Drop released cleanup): while held, the worker cannot finish
+            // cleanup or exit, so the parent's lock/aliveness checks below
+            // race no deadline. The `allow-cleanup` exit keeps a panicking
+            // parent from stranding this thread.
+            while !self.root.join("abandon-seen").exists()
+                && !self.root.join("allow-cleanup").exists()
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
             if self.persist_fails {
                 return Err(AbandonError::Persist);
             }
@@ -2694,6 +3000,7 @@ fn stuck_helper_process_fixture() {
                 queue_launches: false,
                 sign_replies: None,
                 sink: None,
+                helper_log: None,
             },
         )
     });
@@ -2825,7 +3132,11 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             command.env("VPNT_STUCK_PERSIST", "1");
         }
         if stuck {
-            command.env("VPNT_STUCK_DEADLINE_MS", "400");
+            // The production margin (engine.rs DEADLINE_MARGIN): the
+            // watchdog may fire only after the budget, by enough that the
+            // parent's marker observation and checks (held by the
+            // fixture's abandon) cannot cross its kill under load.
+            command.env("VPNT_STUCK_DEADLINE_MS", "5000");
         }
         let child = command.spawn().unwrap();
         let recorded = identity(child.id()).expect("ps must capture the fixture child identity");
@@ -2876,7 +3187,8 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
         } else {
             f.client.shutdown(Shutdown::Write).unwrap();
         }
-        let abandoned = f.wait_marker("abandoned", Duration::from_secs(3));
+        // Guard only: the watchdog kills the child at request + budget + 5 s.
+        let abandoned = f.wait_marker("abandoned", Duration::from_secs(10));
         assert_eq!(
             abandoned,
             if persist_fails {
@@ -2896,10 +3208,15 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             );
             assert!(f.lock_busy(), "write failure released the lock");
         }
+        // Release the held abandon only after the checks above observed
+        // it; until this write the worker cannot finish or exit.
+        std::fs::write(f.root.join("abandon-seen"), b"1").unwrap();
         if stuck {
             // The cleanup never finishes: only the watchdog ends the helper,
-            // at request + 300 ms budget + 400 ms margin.
-            let until = Instant::now() + Duration::from_secs(3);
+            // at request + 300 ms budget + 5000 ms margin (the production
+            // DEADLINE_MARGIN). The 10 s bound below is a guard on the exit
+            // event, not a window the assertions race.
+            let until = Instant::now() + Duration::from_secs(10);
             let status = loop {
                 if let Some(status) = f.child.try_wait().unwrap() {
                     break status;
@@ -2913,7 +3230,7 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             let elapsed = start.elapsed();
             eprintln!("stuck_exit={:?} elapsed={elapsed:?}", status.code());
             assert_eq!(status.code(), Some(crate::helper::fd_guard::DEADLINE_EXIT));
-            assert!(elapsed >= Duration::from_millis(700), "{elapsed:?}");
+            assert!(elapsed >= Duration::from_millis(5300), "{elapsed:?}");
             let log = std::fs::read_to_string(crate::helper::paths::cleanup_log(&f.root)).unwrap();
             assert!(log.ends_with(" exit=deadline unjournaled=no\n"), "{log}");
         } else if persist_fails {
@@ -2924,7 +3241,7 @@ fn stuck_helper_exit_budget_preserves_lock_on_write_failure() {
             "helper did not exit after {}",
             if signal { "SIGTERM" } else { "EOF" }
         );
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(10));
         let uid = unsafe { libc::geteuid() };
         assert!(crate::helper::controller_lock::ControllerLock::fixture(&f.root, uid).is_ok());
     }
@@ -3075,4 +3392,476 @@ fn sign_reply_is_refused_with_invalid_request_and_the_engine_keeps_serving() {
     });
     assert!(harness.kernel.lock().unwrap().attempts.is_empty());
     harness.finish();
+}
+/// Run a connect until the worker reports Connected, fail it with the given
+/// code and wait for the engine to emit the new `Failed` frame for it.
+/// Returns the count of `Failed` frames already seen before the attempt.
+fn failed_attempt(h: &mut Harness, id: &str, generation: u64, code: ErrorCode) -> usize {
+    let failed_before = h
+        .seen
+        .iter()
+        .filter(|m| matches!(m, Message::Failed { .. }))
+        .count();
+    h.connect(id, generation);
+    h.started(id, generation);
+    h.control(id, generation, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.state(id, generation, ConnectionState::Connected));
+    h.control(id, generation, |c| {
+        c.invalid = true;
+        c.invalid_code = Some(code);
+    });
+    h.wait(|h| h.state(id, generation, ConnectionState::Dropped));
+    h.control(id, generation, |c| c.cleanup_allowed = true);
+    h.wait(|h| {
+        h.seen
+            .iter()
+            .filter(|m| matches!(m, Message::Failed { .. }))
+            .count()
+            > failed_before
+    });
+    failed_before
+}
+
+#[test]
+fn verify_cleanup_and_capability_ack_project_the_retained_note() {
+    use crate::helper::protocol::{
+        CLEANUP_ACK_SNAPSHOT_ID, CLEANUP_PROBE_SNAPSHOT_ID, FAILURE_NOTE_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_PROBE_SNAPSHOT_ID, FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+
+    let mut h = Harness::new(vec![profile("one")], 64);
+    failed_attempt(&mut h, "one", 1, ErrorCode::ApprovalNotReceived);
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: CLEANUP_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen
+            .iter()
+            .any(|m| matches!(m, Message::Snapshot { id, .. } if id == CLEANUP_ACK_SNAPSHOT_ID))
+    });
+
+    for (probe, ack, expected_code) in [
+        (
+            FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+            FAILURE_NOTE_ACK_SNAPSHOT_ID,
+            ErrorCode::BackendFailure,
+        ),
+        (
+            FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+            FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+            ErrorCode::ApprovalNotReceived,
+        ),
+    ] {
+        let note = Some(FailureNote {
+            code: expected_code,
+            step: Step::Health,
+        });
+        let assert_snapshot = |h: &mut Harness, expected_id: &str| {
+            h.wait(|h| {
+                h.seen
+                    .iter()
+                    .any(|m| matches!(m, Message::Snapshot { id, .. } if id == expected_id))
+            });
+            let statuses = h
+                .seen
+                .iter()
+                .find_map(|m| match m {
+                    Message::Snapshot {
+                        id, connections, ..
+                    } if id == expected_id => Some(connections.as_slice()),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(statuses.len(), 1);
+            assert_eq!(statuses[0].failure, note, "note on {expected_id}");
+        };
+        h.input
+            .as_ref()
+            .unwrap()
+            .send(Request {
+                id: probe.into(),
+                command: Command::Snapshot {},
+            })
+            .unwrap();
+        assert_snapshot(&mut h, ack);
+        let verification = h.command(Command::VerifyCleanup {
+            profile: "one".into(),
+        });
+        assert_snapshot(&mut h, &verification);
+    }
+}
+
+/// The synthetic `ApprovalNotReceived` note: omitted without the capability,
+/// projected to the old contract at V1 and delivered whole at V2 — in Changed,
+/// in Snapshot and in Failed.
+#[test]
+fn approval_note_is_projected_for_all_capability_levels() {
+    use crate::helper::protocol::{
+        FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let note = FailureNote {
+        code: ErrorCode::ApprovalNotReceived,
+        step: Step::Health,
+    };
+    let projected_old = FailureNote {
+        code: ErrorCode::BackendFailure,
+        step: Step::Health,
+    };
+    let mut h = Harness::new(vec![profile("one")], 64);
+
+    // Level None: no capability — no note in any Changed or Snapshot, and the
+    // Failed frame carries the known code.
+    failed_attempt(&mut h, "one", 1, ErrorCode::ApprovalNotReceived);
+    assert!(
+        !h.seen.iter().any(|m| matches!(
+            m,
+            Message::Changed {
+                generation: 1,
+                failure: Some(_),
+                ..
+            }
+        )),
+        "no Changed frame may carry a note without the capability"
+    );
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, None);
+    let last_failed = h.seen.iter().rev().find_map(|message| match message {
+        Message::Failed { error, .. } => Some(*error),
+        _ => None,
+    });
+    assert_eq!(
+        last_failed,
+        Some(ErrorCode::BackendFailure),
+        "a peer without note capability gets its known error code"
+    );
+
+    // V1: the retained note is delivered at V1 in Changed, Snapshot and Failed.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID),
+        )
+    });
+    failed_attempt(&mut h, "one", 2, ErrorCode::ApprovalNotReceived);
+    let dropped = h
+        .seen
+        .iter()
+        .filter_map(|m| match m {
+            Message::Changed {
+                generation: 2,
+                state: ConnectionState::Dropped,
+                cleaning,
+                failure,
+                ..
+            } => Some((*cleaning, *failure)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!dropped.is_empty());
+    assert!(
+        dropped
+            .iter()
+            .all(|(_, failure)| *failure == Some(projected_old)),
+        "V1 must project the new category to the old contract: {dropped:?}"
+    );
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, Some(projected_old));
+    let last_failed = h
+        .seen
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Failed { error, .. } => Some(*error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_failed, ErrorCode::BackendFailure);
+
+    // V2: the retained note is delivered whole at V2 — Changed, Snapshot and
+    // Failed — including the new category.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+    failed_attempt(&mut h, "one", 3, ErrorCode::ApprovalNotReceived);
+    let dropped = h
+        .seen
+        .iter()
+        .filter_map(|m| match m {
+            Message::Changed {
+                generation: 3,
+                state: ConnectionState::Dropped,
+                cleaning,
+                failure,
+                ..
+            } => Some((*cleaning, *failure)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!dropped.is_empty());
+    assert!(
+        dropped.iter().all(|(_, failure)| *failure == Some(note)),
+        "V2 must deliver the new category whole: {dropped:?}"
+    );
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, Some(note));
+    let last_failed = h
+        .seen
+        .iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Failed { error, .. } => Some(*error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_failed, ErrorCode::ApprovalNotReceived);
+}
+
+/// The ack snapshot confirming v2 already carries the retained note, so the
+/// first frame a v2 peer sees is the whole value, including the new category.
+#[test]
+fn v2_ack_projects_the_original_retained_note() {
+    use crate::helper::protocol::{
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let mut h = Harness::new(vec![profile("one")], 64);
+    failed_attempt(&mut h, "one", 1, ErrorCode::ApprovalNotReceived);
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+    let ack = h
+        .seen
+        .iter()
+        .find(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+        .unwrap();
+    let Message::Snapshot { connections, .. } = ack else {
+        panic!("the v2 ack is a snapshot")
+    };
+    assert_eq!(connections.len(), 1);
+    assert_eq!(
+        connections[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        })
+    );
+}
+
+/// A fixture whose first `profiles()` call fails, so a v2 probe's prep can
+/// fail while later requests succeed.
+struct FailingPrepFactory {
+    fixture: Fixture,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl Factory for FailingPrepFactory {
+    type Attempt = FixtureAttempt;
+    fn create(
+        &self,
+        profile: Profile,
+        uid: u32,
+        generation: u64,
+        credentials: Credentials,
+        canceled: Arc<AtomicBool>,
+    ) -> Self::Attempt {
+        self.fixture
+            .create(profile, uid, generation, credentials, canceled)
+    }
+    fn profiles(&self) -> Result<Option<Vec<Profile>>, ErrorCode> {
+        if self.calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            Err(ErrorCode::UntrustedConfiguration)
+        } else {
+            Ok(None)
+        }
+    }
+    fn idle(&self) -> bool {
+        self.fixture.idle()
+    }
+}
+
+/// The level is enabled only after a successful prep and is monotonic: a v2
+/// probe whose prep fails raises nothing, and a v1 probe after a v2 ack does
+/// not downgrade.
+#[test]
+fn v2_is_monotonic_and_only_enabled_after_successful_snapshot() {
+    use crate::helper::protocol::{
+        FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let kernel = Arc::new(Mutex::new(Kernel::default()));
+    let routes = Arc::new(Mutex::new(Coordinator::new(Table(kernel.clone())).unwrap()));
+    let factory = FailingPrepFactory {
+        fixture: Fixture {
+            uid: 501,
+            kernel: kernel.clone(),
+            routes,
+        },
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let (input, requests) = mpsc::sync_channel(64);
+    let (output, receiver) = mpsc::sync_channel(64);
+    let timing = Timing {
+        connect: Duration::from_secs(5),
+        probe: Duration::from_secs(1),
+        interval: Duration::from_secs(60),
+        health: Duration::from_millis(2),
+        poll: Duration::from_millis(2),
+    };
+    let worker =
+        thread::spawn(move || run(factory, 501, vec![profile("one")], requests, output, timing));
+    let mut h = Harness {
+        input: Some(input),
+        output: receiver,
+        kernel,
+        worker: Some(worker),
+        seen: vec![],
+        next_request: 0,
+    };
+
+    h.connect("one", 1);
+    h.started("one", 1);
+    h.control("one", 1, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.state("one", 1, ConnectionState::Connected));
+    h.control("one", 1, |c| {
+        c.invalid = true;
+        c.invalid_code = Some(ErrorCode::ApprovalNotReceived);
+    });
+    h.wait(|h| h.state("one", 1, ConnectionState::Dropped));
+
+    // A failed v2 prep raises nothing: no ack, a Failed correlated to the ack id.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Failed { id, error: ErrorCode::UntrustedConfiguration } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+
+    // Level still None: a fresh snapshot carries no note.
+    let states = h.snapshot_states();
+    assert_eq!(states[0].failure, None);
+
+    // A successful v1 probe raises the level to V1.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID),
+        )
+    });
+    let states = h.snapshot_states();
+    assert_eq!(
+        states[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Health,
+        })
+    );
+
+    // A successful v2 probe raises the level to V2.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V2_ACK_SNAPSHOT_ID),
+        )
+    });
+    let states = h.snapshot_states();
+    assert_eq!(
+        states[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        })
+    );
+
+    // A later v1 probe does not downgrade.
+    let v1_acks_before = h
+        .seen
+        .iter()
+        .filter(|m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID))
+        .count();
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen
+            .iter()
+            .filter(
+                |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_ACK_SNAPSHOT_ID),
+            )
+            .count()
+            > v1_acks_before
+    });
+    let states = h.snapshot_states();
+    assert_eq!(
+        states[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::ApprovalNotReceived,
+            step: Step::Health,
+        })
+    );
 }

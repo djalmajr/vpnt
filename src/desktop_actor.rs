@@ -187,6 +187,7 @@ fn is_mutable_request(command: &Command) -> bool {
             | Command::RemoveProfile { .. }
             | Command::SaveSecrets { .. }
             | Command::InstallHelper {}
+            | Command::EnrollHelper {}
             | Command::RemoveHelper {}
             | Command::Quit {}
             | Command::RequestQuit { .. }
@@ -275,7 +276,7 @@ impl<S: SecretStore> Runtime for Broker<S> {
     ) -> Result<u64, &'static str> {
         if matches!(
             &command,
-            Command::InstallHelper {} | Command::RemoveHelper {}
+            Command::InstallHelper {} | Command::EnrollHelper {} | Command::RemoveHelper {}
         ) {
             #[cfg(target_os = "macos")]
             return self.begin_component(command, locale, expires);
@@ -492,6 +493,25 @@ impl Actor {
                                 reply(Reply::error(work.request.id.clone(), "unavailable"));
                                 continue;
                             }
+                            // The closed-dialog report is answered here, before
+                            // the broker: ok with the current snapshot, no
+                            // broker queue entry, no snapshot change. Hosts
+                            // already intercept it for their own bookkeeping
+                            // (the Linux menu unmark); this arm is the shared
+                            // floor both hosts' replies rest on.
+                            if matches!(work.request.command, Command::QuitDialogClosed {}) {
+                                let id = work.request.id.clone();
+                                if let Some(demo) = &mut demo {
+                                    #[cfg(target_os = "macos")]
+                                    let now = Instant::now();
+                                    #[cfg(target_os = "linux")]
+                                    let now = work.received;
+                                    reply(Reply::from_result(id, Ok(demo.snapshot_at(now))));
+                                } else if let Some(normal) = &mut normal {
+                                    reply(Reply::from_result(id, Ok(normal.snapshot())));
+                                }
+                                continue;
+                            }
                             if let Command::RequestQuit { confirmed_ids } = &work.request.command {
                                 let id = work.request.id.clone();
                                 // The locale is applied like for any request,
@@ -628,6 +648,7 @@ impl Actor {
                                     crate::bridge::Command::SaveProfile { .. }
                                         | crate::bridge::Command::RemoveProfile { .. }
                                         | crate::bridge::Command::InstallHelper {}
+                                        | crate::bridge::Command::EnrollHelper {}
                                         | crate::bridge::Command::RemoveHelper {}
                                 ) {
                                     let normal = normal.as_mut().unwrap();
@@ -689,6 +710,7 @@ impl Actor {
                 | crate::bridge::Command::RemoveProfile { .. }
                 | crate::bridge::Command::SaveSecrets { .. }
                 | crate::bridge::Command::InstallHelper {}
+                | crate::bridge::Command::EnrollHelper {}
                 | crate::bridge::Command::RemoveHelper {}
                 | crate::bridge::Command::Quit {}
         ) || matches!(&request.command, crate::bridge::Command::SetPreferences { preferences } if !preferences.reconnect)
@@ -700,7 +722,9 @@ impl Actor {
         // second to deliver its reply before the 120-second client timeout.
         let seconds = if matches!(
             request.command,
-            crate::bridge::Command::InstallHelper {} | crate::bridge::Command::RemoveHelper {}
+            crate::bridge::Command::InstallHelper {}
+                | crate::bridge::Command::EnrollHelper {}
+                | crate::bridge::Command::RemoveHelper {}
         ) {
             599
         } else if matches!(

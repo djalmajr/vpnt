@@ -1,40 +1,11 @@
-//! Helpers shared by unit tests.
-use std::{path::Path, process::Command};
+// Helpers shared by unit tests. The fixture-script writer lives in
+// test_support/writer.rs so that the integration-test helper can include it
+// without this file's fork-concurrency oracle: the oracle forks continuously
+// for its whole run and only needs to run once, here, against the same
+// source the integration binaries include.
+mod writer;
 
-/// Writes `content` to `path` as a 0700 executable, from a child process.
-///
-/// Writing it in this process would hold a write descriptor until it closes,
-/// and a test thread that forks meanwhile copies that descriptor into a child
-/// that keeps it until its own exec. Executing the script in that window fails
-/// with ETXTBSY. The child below holds the only write descriptor, and it has
-/// exited, closing it, when this returns.
-pub(crate) fn write_script(path: &Path, content: &str) {
-    write_script_with_mode(path, content, 0o700);
-}
-
-/// Like [`write_script`], but sets explicit Unix mode bits on the fixture.
-///
-/// The `chmod` runs in the same short-lived child as the write, so the caller
-/// still has no write descriptor when it executes the script. Fixtures that
-/// assert or require a mode other than 0700 use this variant.
-pub(crate) fn write_script_with_mode(path: &Path, content: &str, mode: u32) {
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"umask 077 && printf '%s' "$3" > "$1" && chmod "$2" "$1""#,
-            "sh",
-        ])
-        .arg(path)
-        .arg(format!("{mode:o}"))
-        .arg(content)
-        .status()
-        .expect("/bin/sh writes the fixture script");
-    assert!(
-        status.success(),
-        "writing {} ended with {status}",
-        path.display()
-    );
-}
+pub(crate) use writer::{write_script, write_script_with_mode};
 
 #[cfg(test)]
 mod oracle_tests {

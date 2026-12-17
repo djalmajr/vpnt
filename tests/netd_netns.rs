@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 //! Kernel integration isolated in a new user/network namespace; never touches host links.
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, time::Duration};
+use std::{fs, path::PathBuf, process::Command, time::Duration};
+#[path = "common/write_script.rs"]
+mod write_script;
 use vpnt::netd::{
     iproute::{Backend, IpRoute},
     protocol::{Config, Request, TunName, parse_request},
@@ -83,12 +85,11 @@ fn isolated_network_replacement_and_cleanup() {
     fs::create_dir(&root).unwrap();
     let fake = root.join("resolvectl");
     let log = root.join("dns.log");
-    fs::write(
+    write_script::write_script(
         &fake,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+        0o700,
+    );
     let fixture = Fixture {
         root,
         backend: IpRoute::with_paths("/usr/bin/ip".into(), fake, Duration::from_secs(5)),

@@ -104,6 +104,7 @@ impl App {
             demo: self.demo,
             helper: if self.demo { "installed" } else { "missing" },
             component_operation: None,
+            enrollment: None,
             preferences: self.preferences,
             vpns: self
                 .connections
@@ -115,6 +116,7 @@ impl App {
                     state: connection.session.state(),
                     // The demo schedule simulates states; it carries no helper note.
                     failure: None,
+                    notice_dismissed: false,
                     has_password: connection.has_password,
                     has_psk: connection.has_psk,
                     log: connection.log.clone(),
@@ -143,6 +145,7 @@ impl App {
                 | Command::Hide {}
                 | Command::OpenProject {}
                 | Command::Quit {}
+                | Command::QuitDialogClosed {}
         ) {
             return Ok(self.snapshot_at(now));
         }
@@ -281,7 +284,9 @@ impl App {
                 self.scheduled.retain(|scheduled| scheduled.id != id);
             }
             Command::SetPreferences { preferences } => self.preferences = preferences,
-            Command::InstallHelper {} | Command::RemoveHelper {} => return Err("not_implemented"),
+            Command::InstallHelper {} | Command::RemoveHelper {} | Command::EnrollHelper {} => {
+                return Err("not_implemented");
+            }
             Command::InspectOvpn { .. } | Command::ListCertificates { .. } => {
                 return Err("unsupported");
             }
@@ -295,6 +300,7 @@ impl App {
             Command::RequestQuit { .. } => return Err("unsupported"),
             Command::GetSnapshot {}
             | Command::Quit {}
+            | Command::QuitDialogClosed {}
             | Command::Hide {}
             | Command::OpenProject {}
             | Command::Resize { .. }
@@ -556,6 +562,34 @@ impl App {
 #[cfg(test)]
 mod explicit_intent_tests {
     use super::*;
+
+    #[test]
+    fn quit_dialog_closed_is_a_no_op_snapshot() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        let before = app.snapshot_at(now);
+        // The closed-dialog report answers ok with the snapshot unchanged:
+        // no disconnect, no state change, demo or not.
+        let after = app.dispatch_at(Command::QuitDialogClosed {}, now).unwrap();
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.vpns.len(), before.vpns.len());
+        for (actual, expected) in after.vpns.iter().zip(&before.vpns) {
+            assert_eq!(actual.profile.id, expected.profile.id);
+            assert_eq!(actual.state, expected.state);
+        }
+        let mut plain = App::new();
+        let snapshot = plain
+            .dispatch_at(Command::QuitDialogClosed {}, now)
+            .unwrap();
+        assert!(snapshot.vpns.is_empty());
+    }
 
     #[test]
     fn demo_connect_preserves_active_and_rejects_disconnecting() {

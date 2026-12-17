@@ -25,6 +25,9 @@ pub enum Error {
     RecoveryRequired,
     PolicyRejected,
     InvalidRequest,
+    AlreadyEnrolled,
+    IdentityMismatch,
+    AccountLookup,
 }
 
 pub(crate) fn valid_hash(value: &str) -> bool {

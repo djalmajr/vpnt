@@ -1,18 +1,32 @@
 //! Deferred host work runs only while the desktop actor has no user request.
 use super::*;
-#[cfg(any(test, feature = "desktop"))]
+#[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
 use crate::{localization::Locale, notifications::Notice};
 use crate::{notifications::Notifier, preferences::ProbeInterval};
 use std::collections::VecDeque;
+#[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
+use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "desktop"))]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::AtomicBool};
 
+#[cfg_attr(
+    all(target_os = "linux", not(feature = "desktop")),
+    allow(
+        dead_code,
+        reason = "generation/current are written by refresh_actions and read only by perform_automatic (desktop builds and macOS tests); on Linux without desktop perform_automatic is gated out, so the fields exist in tests but are never read"
+    )
+)]
 pub(super) enum Action {
     Notify {
         id: String,
+        #[cfg(any(test, feature = "desktop"))]
+        generation: u64,
+        #[cfg(any(test, feature = "desktop"))]
+        current: Arc<AtomicBool>,
+    },
+    Approval {
+        id: String,
+        kind: super::approval_notice::ApprovalKind,
         #[cfg(any(test, feature = "desktop"))]
         generation: u64,
         #[cfg(any(test, feature = "desktop"))]
@@ -25,10 +39,20 @@ pub(super) enum Action {
     },
 }
 impl Action {
-    fn key(&self) -> (&str, bool) {
+    fn key(&self) -> (&str, u8) {
         match self {
-            Self::Notify { id, .. } => (id, true),
-            Self::Reconnect { id, .. } => (id, false),
+            Self::Notify { id, .. } => (id, 0),
+            Self::Approval {
+                id,
+                kind: super::approval_notice::ApprovalKind::Start,
+                ..
+            } => (id, 1),
+            Self::Approval {
+                id,
+                kind: super::approval_notice::ApprovalKind::Terminal,
+                ..
+            } => (id, 2),
+            Self::Reconnect { id, .. } => (id, 3),
         }
     }
 }
@@ -37,7 +61,7 @@ impl<S: SecretStore> Broker<S> {
         self.notifier = notifier;
         self
     }
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub(crate) fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
     }
@@ -58,6 +82,9 @@ impl<S: SecretStore> Broker<S> {
             | Command::InstallHelper {}
             | Command::RemoveHelper {} => None,
             Command::SetPreferences { preferences } if !preferences.reconnect => None,
+            // The closed-dialog report never interrupts automatic work:
+            // unlike Quit it addresses no profile and abandons nothing.
+            Command::QuitDialogClosed {} => return,
             _ => return,
         };
         for (id, connection) in &mut self.connections {
@@ -69,10 +96,21 @@ impl<S: SecretStore> Broker<S> {
         }
         self.automatic.retain(|action| match action {
             Action::Reconnect { id, .. } => target.is_some_and(|target| target != id),
-            Action::Notify { .. } => true,
+            Action::Notify { .. } | Action::Approval { .. } => true,
         });
     }
     pub(super) fn refresh_actions(&mut self) {
+        // A removed profile takes its tracker (and its live tokens, via
+        // `Drop`) with it; the broker map must not outlive the connection.
+        let gone: Vec<String> = self
+            .approval_notices
+            .keys()
+            .filter(|id| !self.connections.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        for id in gone {
+            self.approval_notices.remove(&id);
+        }
         let mut pending = Vec::new();
         for (id, c) in &mut self.connections {
             let effects =
@@ -88,6 +126,28 @@ impl<S: SecretStore> Broker<S> {
                 });
                 // Only `perform_automatic` reads the token; without it the
                 // queued key alone keeps refresh and interruption unchanged.
+                #[cfg(not(any(test, feature = "desktop")))]
+                drop(current);
+            }
+            if let Some((kind, current)) = self
+                .approval_notices
+                .entry(id.clone())
+                .or_default()
+                .observe(
+                    c.generation,
+                    c.view.state,
+                    c.view.failure,
+                    self.preferences.notify,
+                )
+            {
+                pending.push(Action::Approval {
+                    id: id.clone(),
+                    kind,
+                    #[cfg(any(test, feature = "desktop"))]
+                    generation: c.generation,
+                    #[cfg(any(test, feature = "desktop"))]
+                    current,
+                });
                 #[cfg(not(any(test, feature = "desktop")))]
                 drop(current);
             }
@@ -139,7 +199,7 @@ impl<S: SecretStore> Broker<S> {
         self.next = next;
         self.sent_interval = Some(self.preferences.interval);
     }
-    #[cfg(any(test, feature = "desktop"))]
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub(crate) fn perform_automatic(&mut self, current: impl Fn() -> bool) {
         self.poll();
         if !current() || !self.ready || self.component.busy() {
@@ -169,6 +229,54 @@ impl<S: SecretStore> Broker<S> {
                         body: messages
                             .unresponsive_body
                             .replace("{profile}", &c.view.profile.name),
+                        current: token,
+                    });
+                    return;
+                }
+                Action::Approval {
+                    id,
+                    kind,
+                    generation,
+                    current: token,
+                } => {
+                    let Some(c) = self.connections.get(&id) else {
+                        continue;
+                    };
+                    // The token is the preference gate: `observe` revokes
+                    // it when the preference is off (the SetPreferences
+                    // dispatch refreshes actions before returning), and the
+                    // kernel rechecks it before delivery.
+                    let episode_current = match kind {
+                        super::approval_notice::ApprovalKind::Start => {
+                            c.view.state == State::AwaitingApproval
+                        }
+                        super::approval_notice::ApprovalKind::Terminal => {
+                            c.view.state == State::CredentialsRejected
+                                && c.view.failure.is_some_and(|failure| {
+                                    failure.code == protocol::ErrorCode::ApprovalNotReceived
+                                })
+                        }
+                    };
+                    if c.generation != generation
+                        || !episode_current
+                        || !token.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    let messages = self.locale.native();
+                    let (title, body) = match kind {
+                        super::approval_notice::ApprovalKind::Start => {
+                            (messages.approval_start_title, messages.approval_start_body)
+                        }
+                        super::approval_notice::ApprovalKind::Terminal => (
+                            messages.approval_terminal_title,
+                            messages.approval_terminal_body,
+                        ),
+                    };
+                    self.notifier.send(Notice {
+                        id: format!("{id}-{generation}-{}", kind.suffix()),
+                        title,
+                        body: body.replace("{profile}", &c.view.profile.name),
                         current: token,
                     });
                     return;

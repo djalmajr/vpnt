@@ -71,6 +71,7 @@ fn main() -> Result<(), String> {
         signatures,
         extra,
         env: Vec::new(),
+        log: None,
     };
     let session = Session::start(launch, token).map_err(|error| format!("start: {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(180);

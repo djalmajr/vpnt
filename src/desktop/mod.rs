@@ -1,6 +1,9 @@
 /// Product name shown in the window title and the tray tooltip.
 const PRODUCT_NAME: &str = "VPN Tray";
 
+/// The local control channel shared with the Linux host: the same file,
+/// included so both hosts route a `vpnt ctl` request into the same actor.
+mod ctl;
 mod dismissed;
 mod edit_menu;
 mod icon;
@@ -40,6 +43,8 @@ enum UserEvent {
     /// confirmation or error that opens at it.
     MenuQuit(placement::Anchor),
     Ipc(Zeroizing<String>, std::time::Instant),
+    /// One `vpnt ctl` request, handed over by the control listener.
+    Ctl(crate::ctl::Pending),
     /// A reply that may carry the authoritative snapshot.
     Reply(Reply),
     /// A reply to a metadata request: the webview receives it, the tray keeps
@@ -138,6 +143,14 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let application = worker::Worker::new(demo, move |reply| {
         let _ = reply_proxy.send_event(reply_event(reply, &reply_metadata));
     })?;
+    // The local control socket lives as long as the event loop: bound after the
+    // actor exists and unlinked on the way out. A bind failure never stops the
+    // app, so a second instance or an unwritable home only prints one line.
+    let ctl_proxy = event_loop.create_proxy();
+    let mut ctl_listener = ctl::start(move |pending| {
+        let _ = ctl_proxy.send_event(UserEvent::Ctl(pending));
+    });
+    let mut ctl_router = ctl::Router::new();
     let mut icons = None;
     let mut native_edit = None;
     let mut open = false;
@@ -168,6 +181,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|menu| menu.take_context_menu());
                 if let Err(error) = create_tray(&mut icons, context_menu) {
                     eprintln!("Could not create tray icon: {error}");
+                    ctl::stop(&mut ctl_listener);
                     *control_flow = ControlFlow::Exit;
                 }
                 if show {
@@ -240,6 +254,22 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                                 webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
                         }
                         // Metadata replies do not change the authoritative tray snapshot.
+                        return;
+                    }
+                    // The closed-dialog report has no macOS effect: answer ok
+                    // here, before the actor/broker, with the snapshot the
+                    // tray already holds. It never enters the broker queue
+                    // and never changes the snapshot.
+                    if matches!(request.command, Command::QuitDialogClosed {}) {
+                        let reply = Reply {
+                            id: request.id.clone(),
+                            snapshot: last_snapshot.clone(),
+                            ..Reply::default()
+                        };
+                        if let Ok(json) = serde_json::to_string(&reply) {
+                            let _ =
+                                webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                        }
                         return;
                     }
                     if matches!(request.command, Command::Hide {}) {
@@ -327,46 +357,122 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            Event::UserEvent(UserEvent::Reply(reply)) => {
-                // The tray follows the same reply the webview receives, before
-                // it is serialized. The snapshot is kept so a dismiss can
-                // re-apply the icon before the next reply, and the closed
-                // notices are pruned against it.
-                if let Some(snapshot) = &reply.snapshot {
-                    last_snapshot = Some(snapshot.clone());
-                    dismissed::prune(&mut dismissed_notices, snapshot);
-                }
-                show_icon(
-                    &mut icons,
-                    reply.snapshot.as_ref(),
-                    reply.error.is_some(),
-                    &dismissed_notices,
+            Event::UserEvent(UserEvent::Ctl(pending)) => {
+                // The listener allowlist already refused everything a client may
+                // not do; the router re-checks it, keeps the answer on its own
+                // socket and feeds the same actor the WebView uses. Metadata
+                // the WebView handler answers synchronously (`InspectOvpn`)
+                // is answered here too, from the same source, instead of
+                // reaching the actor's `unsupported` arm; everything else,
+                // `SaveProfile` with its `ovpn_config` included, follows to
+                // the actor exactly as a WebView save does.
+                ctl_router.submit_with_metadata(
+                    pending,
+                    |request| {
+                        // A dismiss over the socket records and re-applies
+                        // the icon before it is forwarded, exactly like the
+                        // WebView dismiss arm above; the request then
+                        // follows to the actor as a no-op there.
+                        if let Command::Dismiss {
+                            id,
+                            state,
+                            log_len,
+                            last_timestamp,
+                        } = &request.command
+                        {
+                            dismissed::record(
+                                &mut dismissed_notices,
+                                id,
+                                *state,
+                                *log_len,
+                                *last_timestamp,
+                            );
+                            show_icon(
+                                &mut icons,
+                                last_snapshot.as_ref(),
+                                false,
+                                &dismissed_notices,
+                            );
+                        }
+                        application.send(request, std::time::Instant::now())
+                    },
+                    |request| {
+                        if synchronous_metadata(&request.command) {
+                            crate::bridge::ovpn::reply(&request.id, &request.command)
+                        } else {
+                            None
+                        }
+                    },
                 );
-                // A typed confirmation, or a quit request that errored, is
-                // readable in the panel: when the window is closed, open it
-                // first — the reply is never delivered silently to a hidden
-                // webview. A metadata answer or an unrelated reply keeps the
-                // window hidden.
-                let readable = quit_reply_needs_panel(&reply, &mut pending_quit);
-                if readable && !open {
-                    reposition(&window, anchor, height);
-                    window.set_visible(true);
-                    window.set_focus();
-                    open = true;
-                }
-                if let Ok(json) = serde_json::to_string(&reply) {
-                    let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
-                }
-                // The reply is delivered first; only the typed exit mark,
-                // with no error, authorizes the close.
-                if crate::bridge::exit_authorized(&reply) {
+            }
+            Event::UserEvent(UserEvent::Reply(reply)) => {
+                // A ctl answer belongs to the socket that asked: `deliver`
+                // consumes it there, so it never reaches the webview or the
+                // tray. Everything in the closure is the WebView reply's own
+                // handling, unchanged and in the same order; an
+                // exit-authorized ctl reply reports `true` after delivery
+                // and runs the same exit steps below.
+                let ctl_exit = ctl_router.deliver(reply, |mut reply| {
+                    // The tray follows the same reply the webview receives, before
+                    // it is serialized. The snapshot is kept so a dismiss can
+                    // re-apply the icon before the next reply, and the closed
+                    // notices are pruned against it. After pruning, the
+                    // snapshot is stamped with the shared dismissal verdict
+                    // (VPT-83) so the panel reads the same dismissal as the
+                    // tray; the stamped reply is the one serialized below.
+                    if let Some(snapshot) = &reply.snapshot {
+                        last_snapshot = Some(snapshot.clone());
+                        dismissed::prune(&mut dismissed_notices, snapshot);
+                    }
+                    if let Some(snapshot) = &mut reply.snapshot {
+                        dismissed::stamp(snapshot, &dismissed_notices);
+                    }
+                    show_icon(
+                        &mut icons,
+                        reply.snapshot.as_ref(),
+                        reply.error.is_some(),
+                        &dismissed_notices,
+                    );
+                    // A typed confirmation, or a quit request that errored, is
+                    // readable in the panel: when the window is closed, open it
+                    // first — the reply is never delivered silently to a hidden
+                    // webview. A metadata answer or an unrelated reply keeps the
+                    // window hidden.
+                    let readable = quit_reply_needs_panel(&reply, &mut pending_quit);
+                    if readable && !open {
+                        reposition(&window, anchor, height);
+                        window.set_visible(true);
+                        window.set_focus();
+                        open = true;
+                    }
+                    if let Ok(json) = serde_json::to_string(&reply) {
+                        let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                    }
+                    // The reply is delivered first; only the typed exit mark,
+                    // with no error, authorizes the close.
+                    if crate::bridge::exit_authorized(&reply) {
+                        ctl::stop(&mut ctl_listener);
+                        *control_flow = ControlFlow::Exit;
+                    }
+                });
+                if ctl_exit {
+                    ctl::stop(&mut ctl_listener);
                     *control_flow = ControlFlow::Exit;
                 }
             }
             Event::UserEvent(UserEvent::Metadata(reply)) => {
-                // A metadata answer never updates the authoritative tray snapshot.
-                if let Ok(json) = serde_json::to_string(&reply) {
-                    let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                // A ctl answer can never be a metadata answer (its allowlist
+                // excludes them), and a WebView one is never consumed here:
+                // `deliver` routes each to its own path.
+                let ctl_exit = ctl_router.deliver(reply, |reply| {
+                    // A metadata answer never updates the authoritative tray snapshot.
+                    if let Ok(json) = serde_json::to_string(&reply) {
+                        let _ = webview.evaluate_script(&format!("window.__vpntReply?.({json})"));
+                    }
+                });
+                if ctl_exit {
+                    ctl::stop(&mut ctl_listener);
+                    *control_flow = ControlFlow::Exit;
                 }
             }
 
@@ -376,6 +482,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 open = false;
                 window.set_visible(false);
+            }
+            Event::LoopDestroyed => {
+                // A normal quit unlinks the control socket; a crash leaves a
+                // stale file that the next start's bind replaces.
+                ctl::stop(&mut ctl_listener);
             }
             _ => {}
         }
@@ -486,7 +597,7 @@ mod tests {
         snapshot.vpns[0].profile.kind = VpnKind::Ssl;
         snapshot.vpns[0].state = ConnectionState::Connected;
         let prior = icon::icon_for(Some(&snapshot), false, &std::collections::HashMap::new());
-        assert_eq!(prior, icon::Icon::Ssl);
+        assert_eq!(prior, icon::Icon::Connected);
 
         // The real actor answers a listing the webview asks for.
         let (tx, rx) = mpsc::channel();

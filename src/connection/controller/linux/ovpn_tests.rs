@@ -121,7 +121,7 @@ impl Tunnel for FakeTunnel {
         let applied = s.configs.len();
         s.holds.push((epoch, applied));
     }
-    fn stop(&mut self) {
+    fn stop(&mut self, _: &Diagnostics) {
         self.state.lock().unwrap().stops += 1;
     }
     fn wait(&mut self, _: Duration) -> bool {
@@ -1658,6 +1658,103 @@ fn refusal_and_early_exit_are_classified() {
     );
 }
 #[test]
+fn cancelled_signature_before_any_up_is_approval_not_received() {
+    // A cancelled signature before the tunnel ever came up is the approval
+    // that never arrived, not a credential refusal: same end state and step,
+    // own code.
+    let (mut a, _) = attempt(
+        profile(),
+        vec![Progress::Refused(SignError::Canceled)],
+        None,
+    );
+    let failure = a.ready().unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::ApprovalNotReceived,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
+fn cancelled_signature_after_authentication_keeps_the_credential_refusal() {
+    let (mut a, _) = configured_attempt();
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Refused(SignError::Canceled));
+    let failure = a.ready().unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::InvalidSecret,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
+fn ping_restart_after_authentication_reconnects_without_approval_not_received() {
+    // The restart releases its hold and a new UP reconnects the session.
+    let (mut a, observed) = configured_attempt();
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    assert!(observed.lock().unwrap().holds.contains(&(1, 2)));
+    process_health(&mut a, [Progress::Up(network())]).unwrap();
+    assert_eq!(observed.lock().unwrap().configs.len(), 3);
+    // A cancellation in that same attempt's restart, before a new UP,
+    // keeps the credential refusal: the ping restart did not re-arm the
+    // approval-not-received code.
+    let (mut a, _) = configured_attempt();
+    process_health(&mut a, [state_event(Phase::Reconnecting)]).unwrap();
+    let failure = process_health(&mut a, [Progress::Refused(SignError::Canceled)]).unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::InvalidSecret,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
+fn new_attempt_resets_authentication_so_cancellation_is_approval_not_received() {
+    // A fresh attempt starts unauthenticated.
+    let (mut a, _) = attempt(
+        profile(),
+        vec![Progress::Refused(SignError::Canceled)],
+        None,
+    );
+    let failure = a.ready().unwrap_err();
+    assert_eq!(failure.error, ErrorCode::ApprovalNotReceived);
+    // Starting again on an already-authenticated attempt clears the flag:
+    // NoStart cannot open a real session, so start fails, but the reset at
+    // its entry has already happened and the fixture tunnel survives.
+    let (mut a, _) = configured_attempt();
+    assert!(
+        a.start(
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(2)
+        )
+        .is_err()
+    );
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Refused(SignError::Canceled));
+    let failure = a.ready().unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::ApprovalNotReceived,
+            Step::Tunnel
+        )
+    );
+}
+#[test]
 fn route_conflict_is_reported_at_routes() {
     let (mut a, state) = attempt(profile(), vec![Progress::Up(network())], None);
     state.lock().unwrap().configure_error = Some(NetFailure::RouteConflict);
@@ -1736,6 +1833,7 @@ fn real_session_exit_waits_for_auth_failure_on_fifty_attempts() {
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         };
         let session = Session::start(launch, DelayedSigner).unwrap();
         let state = Arc::new(Mutex::new(Observed::default()));
@@ -2181,6 +2279,7 @@ fn sealed_profile_survives_rename_and_link_after_session_start() {
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         },
         NoSigner,
     )
@@ -2230,6 +2329,7 @@ fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         },
         Blocking {
             entered,
@@ -2510,6 +2610,7 @@ with socket.socket(socket.AF_UNIX) as sock:
             signatures: Signatures::Any,
             extra: vec![],
             env: vec![],
+            log: None,
         },
         RecordingSigner {
             observed: observed.clone(),
@@ -3080,4 +3181,248 @@ fn ovpn_route_evidence_connected_reapply_classifies_local_validation() {
         observed_route_evidence(&a).configuration,
         Configuration::LocalRejected
     );
+}
+
+fn launch_settings() -> OvpnSettings {
+    OvpnSettings {
+        certificate_id: "00".into(),
+        module: "/usr/lib/softhsm/libsofthsm2.so".into(),
+        tls: OvpnTls::Any,
+    }
+}
+
+/// `$HOME/.cache` scratch: `linux_app_dir_for_env` refuses ancestors
+/// writable by others, so a `/tmp` fixture (1777) would never resolve.
+struct XdgScratch(PathBuf);
+impl XdgScratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join(".cache")
+            .join(format!(
+                "vpnt-ovpn-launch-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        fs::DirBuilder::new().recursive(true).create(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+}
+impl Drop for XdgScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn linux_launch_logs_openvpn_output_to_the_app_dir_file() {
+    // Mutation captured (M1): handing `launch_for` a `None` log discards
+    // the openvpn lines again instead of writing `<app_dir>/logs/openvpn.log`.
+    let euid = unsafe { libc::geteuid() };
+    assert_ne!(euid, 0, "fixture requires an unprivileged euid");
+    let scratch = XdgScratch::new();
+    let xdg = scratch.0.join("xdg");
+    fs::create_dir(&xdg).unwrap();
+    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = launch_for(
+        PathBuf::from("/usr/bin/openvpn"),
+        ConfigSource::from("/dev/null"),
+        &launch_settings(),
+        "tun0".into(),
+        Some(xdg.clone().into_os_string()),
+        None,
+        euid,
+    );
+    assert_eq!(
+        launch.log,
+        Some(LogTarget::File {
+            state: xdg.join("vpnt"),
+            owner: euid,
+        })
+    );
+    assert_eq!(launch.dev.as_deref(), Some("tun0"));
+    assert!(launch.extra.is_empty() && launch.env.is_empty());
+}
+
+#[test]
+fn linux_launch_without_a_resolvable_app_dir_proceeds_without_log() {
+    // Mutation captured (M2): propagating the resolution failure as a
+    // connection failure (or panicking on it) instead of launching with
+    // `log: None` fails here: uid 0 is refused by `linux_app_dir_for_env`
+    // and the launch still comes back whole, output discarded.
+    let launch = launch_for(
+        PathBuf::from("/usr/bin/openvpn"),
+        ConfigSource::from("/dev/null"),
+        &launch_settings(),
+        "tun0".into(),
+        Some(PathBuf::from("/nonexistent-xdg").into_os_string()),
+        None,
+        0,
+    );
+    assert_eq!(launch.log, None);
+    assert_eq!(launch.openvpn, PathBuf::from("/usr/bin/openvpn"));
+    assert_eq!(launch.dev.as_deref(), Some("tun0"));
+    assert!(launch.extra.is_empty() && launch.env.is_empty());
+}
+
+#[test]
+fn linux_session_launch_reads_xdg_data_home_home_and_the_euid_in_order() {
+    // VPT-110: `RealStart::session` builds its launch through
+    // `launch_from_environment`, so this pins the production call into
+    // `launch_for`: `XDG_DATA_HOME` in the xdg slot, `HOME` in the home slot
+    // and the euid as the log owner. Both directories resolve, so swapping
+    // the two variables lands the log under the home-derived directory and
+    // fails here, as do a `None` for `XDG_DATA_HOME` and another euid.
+    // The reader is fake: the process environment is never read or set
+    // (tests run in parallel; `std::env::set_var` is forbidden).
+    let euid = unsafe { libc::geteuid() };
+    assert_ne!(euid, 0, "fixture requires an unprivileged euid");
+    let scratch = XdgScratch::new();
+    let xdg = scratch.0.join("xdg");
+    let home = scratch.0.join("home");
+    for dir in [&xdg, &home] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let launch = launch_from_environment(
+        |name| match name {
+            "XDG_DATA_HOME" => Some(xdg.clone().into_os_string()),
+            "HOME" => Some(home.clone().into_os_string()),
+            _ => None,
+        },
+        euid,
+        PathBuf::from("/usr/bin/openvpn"),
+        ConfigSource::from("/dev/null"),
+        &launch_settings(),
+        "tun0".into(),
+    );
+    assert_eq!(
+        launch.log,
+        Some(LogTarget::File {
+            state: xdg.join("vpnt"),
+            owner: euid,
+        })
+    );
+    assert_eq!(launch.dev.as_deref(), Some("tun0"));
+}
+
+static LOG_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A temporary app directory for the VPT-114 round-trip tests: `<root>/vpnt`
+/// is the sink state, exactly as the helper resolves it, and `Drop` removes
+/// the root even when the test panics.
+struct HelperLogFixture {
+    root: std::path::PathBuf,
+    app_dir: std::path::PathBuf,
+}
+impl HelperLogFixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "vpnt-ovpn-helper-log-{}-{}",
+            std::process::id(),
+            LOG_NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let app_dir = root.join("vpnt");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root, app_dir }
+    }
+    fn log(&self) -> std::path::PathBuf {
+        self.app_dir.join("logs").join("helper.log")
+    }
+}
+impl Drop for HelperLogFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The sink drain is asynchronous: poll the file with a short deadline
+/// instead of a fixed long sleep, as `engine/linux_log_tests.rs` does.
+fn poll_helper_log(path: &std::path::Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) || Instant::now() >= deadline {
+            return text;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// VPT-114 E4: the routes-refused line must reach the sink through the same
+/// path the helper uses — `open_helper_sink_writer`, the writer
+/// `prepare_engine_sink` wraps (private to the engine module) — and land
+/// byte-identical in `<app_dir>/logs/helper.log`. The sink is prepared
+/// before the refusal fires: a line recorded before `prepare` is dropped.
+#[test]
+fn routes_refused_line_reaches_helper_log() {
+    let fixture = HelperLogFixture::new();
+    let sink = crate::diagnostic_sink::StderrSink::new("fixture-ovpn");
+    let owner = unsafe { libc::geteuid() };
+    let writer =
+        crate::connection::ssl_output::open_helper_sink_writer(&fixture.app_dir, owner).unwrap();
+    sink.prepare(move || writer);
+    let (mut a, _state) = attempt(profile(), vec![], None);
+    // No interface yet: the precheck refuses with `tun_name_missing`.
+    a.name = None;
+    let mut a = a.with_diagnostics(Diagnostics::Injected(Mutex::new(sink)));
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Up(network()));
+    assert!(a.ready().is_err(), "the refusal must fail the ready step");
+    let expected = "vpnt: ovpn routes refused: tun_name_missing";
+    let text = poll_helper_log(&fixture.log(), expected);
+    // The helper writer frames every sink line with an `HH:MM:SS ` prefix,
+    // as it does for the engine's own lines; the recorded diagnostic text
+    // itself must be byte-identical to what `eprintln!` used to write.
+    let line = text
+        .lines()
+        .find(|line| line.ends_with(expected))
+        .unwrap_or_else(|| panic!("the exact line must reach helper.log: {text:?}"));
+    let bytes = line.as_bytes();
+    assert_eq!(bytes.len(), expected.len() + 9, "{line:?}");
+    assert_eq!(&bytes[2..3], b":", "{line:?}");
+    assert_eq!(&bytes[5..6], b":", "{line:?}");
+    assert_eq!(&bytes[8..9], b" ", "{line:?}");
+    assert_eq!(&line[9..], expected);
+}
+
+/// VPT-114 E4, second point: a helper refusal on `configure` must land the
+/// configuration-failure line byte-identical in helper.log, same round trip.
+#[test]
+fn net_configure_failure_line_reaches_helper_log() {
+    let fixture = HelperLogFixture::new();
+    let sink = crate::diagnostic_sink::StderrSink::new("fixture-ovpn");
+    let owner = unsafe { libc::geteuid() };
+    let writer =
+        crate::connection::ssl_output::open_helper_sink_writer(&fixture.app_dir, owner).unwrap();
+    sink.prepare(move || writer);
+    let (a, state) = attempt(profile(), vec![], None);
+    state.lock().unwrap().configure_error = Some(NetFailure::Backend);
+    let mut a = a.with_diagnostics(Diagnostics::Injected(Mutex::new(sink)));
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Up(network()));
+    assert!(
+        a.ready().is_err(),
+        "the failed configure must fail the ready step"
+    );
+    let expected = "vpnt: ovpn net configure failed: backend";
+    let text = poll_helper_log(&fixture.log(), expected);
+    let line = text
+        .lines()
+        .find(|line| line.ends_with(expected))
+        .unwrap_or_else(|| panic!("the exact line must reach helper.log: {text:?}"));
+    let bytes = line.as_bytes();
+    assert_eq!(bytes.len(), expected.len() + 9, "{line:?}");
+    assert_eq!(&bytes[2..3], b":", "{line:?}");
+    assert_eq!(&bytes[5..6], b":", "{line:?}");
+    assert_eq!(&bytes[8..9], b" ", "{line:?}");
+    assert_eq!(&line[9..], expected);
 }

@@ -1,14 +1,18 @@
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::PathBuf,
+    process::Command,
+};
 #[path = "../../src/install/payload/tests/runtime.rs"]
 mod runtime;
 
 pub(crate) struct Repository {
     pub root: PathBuf,
-    runtime: runtime::RuntimeFixture,
 }
 impl Repository {
     pub fn new() -> Self {
-        let mut runtime = runtime::RuntimeFixture::new();
+        let runtime = runtime::RuntimeFixture::new();
         let root = runtime.directory.with_file_name(format!(
             "install-preparer-{}",
             runtime.directory.file_name().unwrap().to_str().unwrap()
@@ -16,8 +20,8 @@ impl Repository {
         fs::create_dir_all(root.join("scripts/macos")).unwrap();
         fs::create_dir_all(root.join("target/debug")).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::metadata(&root).unwrap().uid(), runtime.uid);
         fs::rename(&runtime.directory, root.join("target/vpnt-runtime")).unwrap();
-        runtime.directory = root.join("target/vpnt-runtime");
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         fs::copy(source.join("Cargo.toml"), root.join("Cargo.toml")).unwrap();
         fs::create_dir(root.join("native")).unwrap();
@@ -51,10 +55,7 @@ impl Repository {
             )
             .unwrap();
         }
-        Self { root, runtime }
-    }
-    pub fn uid(&self) -> u32 {
-        self.runtime.uid
+        Self { root }
     }
     pub fn run(&self) -> std::process::Output {
         Command::new("python3")

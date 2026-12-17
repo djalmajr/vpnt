@@ -37,17 +37,23 @@ mod backend;
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub use backend::Backend as TestBackend;
+/// The local control channel shared with macOS: the same file, included so
+/// both hosts route a `vpnt ctl` request into the same actor.
+#[path = "../desktop/ctl.rs"]
+mod ctl;
 /// The dismissal identity contract shared with macOS: the same file, included
 /// directly so both hosts record and match a closed notice identically. Its
 /// tests exercise the macOS selector and run only there.
 #[path = "../desktop/dismissed.rs"]
 mod dismissed;
 mod icon;
+mod launcher_icon;
 mod omarchy;
 mod placement;
 mod preferences;
 #[cfg(test)]
 mod tests;
+mod tray_menu;
 
 use crate::{
     assets::{CONTENT_SECURITY_POLICY, asset},
@@ -67,13 +73,21 @@ use tao::{
     platform::unix::{WindowBuilderExtUnix, WindowExtUnix},
     window::{Window, WindowBuilder},
 };
-use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::MenuEvent};
 use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix, http::Response};
 use zeroize::Zeroizing;
 
 enum UserEvent {
     Tray(TrayIconEvent, Option<placement::Anchor>),
+    /// One tray-menu click, by the item's stable id. Resolving the id is
+    /// the loop's work, never the global handler's.
+    Menu(String),
     Ipc(Zeroizing<String>, Instant),
+    /// One `vpnt ctl` request, handed over by the control listener.
+    Ctl(crate::ctl::Pending),
+    /// The WebView is navigating (initial load, reload, or a new URL): the
+    /// page state — including any quit confirmation (VPT-88) — is gone.
+    Navigated,
     Reply(Reply),
     Theme(omarchy::Theme),
     Show {
@@ -114,6 +128,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    // The Omarchy launcher does not tint app icons, so the running app keeps
+    // its user-dir copy tinted with the menu text color (and drops a stale
+    // one off Omarchy). Cosmetic only: it never fails startup.
+    launcher_icon::sync_at_startup(&home, detected, initial_theme.as_ref());
     let proxy = event_loop.create_proxy();
     let generation = Arc::new(placement::Generation::default());
     let placement_proxy = event_loop.create_proxy();
@@ -141,6 +159,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     TrayIconEvent::set_event_handler(Some(move |event| {
         let _ = tray_proxy.send_event(UserEvent::Tray(event, placement::capture()));
     }));
+    let menu_proxy = proxy.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let _ = menu_proxy.send_event(UserEvent::Menu(event.id().as_ref().to_owned()));
+    }));
     let window = WindowBuilder::new()
         .with_title(PRODUCT_NAME)
         .with_inner_size(LogicalSize::new(320, DEFAULT_HEIGHT))
@@ -152,6 +174,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         .with_skip_taskbar(true)
         .with_rgba_visual(true)
         .build(&event_loop)?;
+    // Cloned before the IPC handler below moves `proxy`: a navigation
+    // (initial load, reload) reports itself here so the host can drop the
+    // quit-confirmation mark the discarded page carried (VPT-88).
+    let navigation_proxy = proxy.clone();
     let mut webview_builder = WebViewBuilder::new();
     let omarchy_script = if detected {
         Some(initial_theme.as_ref().map_or_else(
@@ -189,13 +215,26 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = proxy.send_event(UserEvent::Ipc(body, Instant::now()));
             }
         })
-        .with_navigation_handler(|url| trusted_origin(&url))
+        .with_navigation_handler(move |url| {
+            navigation_decision(&url, || {
+                let _ = navigation_proxy.send_event(UserEvent::Navigated);
+            })
+        })
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .build_gtk(window.default_vbox().expect("default GTK box"))?;
     let reply_proxy = event_loop.create_proxy();
     let backend = backend::Backend::new(demo, move |reply| {
         let _ = reply_proxy.send_event(UserEvent::Reply(reply));
     })?;
+    // The local control socket lives as long as the event loop: bound after the
+    // actor exists and unlinked on the way out. A bind failure never stops the
+    // app, so a second instance or an unwritable runtime directory only prints
+    // one line.
+    let ctl_proxy = event_loop.create_proxy();
+    let mut ctl_listener = ctl::start(move |pending| {
+        let _ = ctl_proxy.send_event(UserEvent::Ctl(pending));
+    });
+    let mut ctl_router = ctl::Router::new();
     let mut tray: Option<Tray> = None;
     let mut open = false;
     let mut opening = 0;
@@ -204,6 +243,8 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_focus_hide = None;
     let mut deadline: Option<Instant> = None;
     let mut visible = false;
+    let mut menu_quit = tray_menu::MenuQuitTracker::default();
+    let mut menu_request_seq: u64 = 0;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         match event {
@@ -212,6 +253,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     Ok(created) => tray = Some(created),
                     Err(error) => {
                         eprintln!("Could not create tray icon: {error}");
+                        ctl::stop(&mut ctl_listener);
                         *control_flow = ControlFlow::Exit;
                         return;
                     }
@@ -234,9 +276,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            // With the menu attached the host opens it on the right click
+            // itself: no right-click `Click` reaches this loop any more.
             Event::UserEvent(UserEvent::Tray(
                 TrayIconEvent::Click {
-                    button: MouseButton::Left | MouseButton::Right,
+                    button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
                 },
@@ -268,12 +312,69 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Menu(id)) => {
+                let model = match &tray {
+                    Some(tray) => tray.menu_model(),
+                    None => tray_menu::TrayMenuState::default().model(),
+                };
+                let action = tray_menu::resolve_action(&id, &model);
+                tray_menu::dispatch(
+                    action,
+                    &mut |command: Command| {
+                        menu_request_seq += 1;
+                        let request = Request {
+                            id: format!("tray-menu-{menu_request_seq}"),
+                            command,
+                            locale: None,
+                        };
+                        let request_id = request.id.clone();
+                        if backend.send(request, Instant::now()).is_err() {
+                            if let Some(tray) = &mut tray {
+                                tray.note_send_failure(&request_id);
+                            }
+                            send_reply(&webview, &Reply::error(request_id, "backend_unavailable"));
+                        }
+                    },
+                    &mut || {
+                        open_panel_window(
+                            &window,
+                            &positioner,
+                            &generation,
+                            &mut anchor,
+                            &mut opening,
+                            &mut open,
+                            &mut visible,
+                            &mut deadline,
+                            height,
+                        );
+                    },
+                    &mut |script: &str| {
+                        if script == tray_menu::QUIT_SCRIPT {
+                            menu_quit.note_menu_quit(Instant::now());
+                        }
+                        let _ = webview.evaluate_script(script);
+                    },
+                );
+            }
             Event::UserEvent(UserEvent::Ipc(body, received)) => {
                 if let Ok(mut request) = parse_request(&body) {
                     // A legacy Quit from a WebView is a selection query, never
                     // an automatic confirmation: normalize it before anything
                     // else sees the request.
                     request.command = crate::bridge::normalize_legacy_quit(request.command);
+                    menu_quit.note_request(&request, received);
+                    // The first valid snapshot request proves the renderer
+                    // mounted its quit listener: the menu's Quit arms.
+                    if matches!(request.command, Command::GetSnapshot { .. })
+                        && let Some(tray) = &mut tray
+                    {
+                        tray.arm_quit();
+                    }
+                    if let Some(locale) = request.locale
+                        && let Some(tray) = &mut tray
+                    {
+                        tray.set_locale(locale);
+                    }
                     if matches!(request.command, Command::Hide {}) {
                         placement::advance(&generation);
                         open = false;
@@ -308,6 +409,13 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                             fix_height(&window, placement::unplaced_height(height));
                         }
                     }
+                    // The UI reports the quit confirmation closed without
+                    // exiting (cancel, X/Esc, the error notice): unmark and
+                    // republish before the command goes to the actor, which
+                    // answers it ok without touching the broker (VPT-88).
+                    if let Some(tray) = &mut tray {
+                        tray.note_ipc_request(&request.command);
+                    }
                     if let Some(tray) = &mut tray {
                         tray.note_request(&request);
                     }
@@ -316,26 +424,109 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(tray) = &mut tray {
                             tray.note_send_failure(&id);
                         }
+                        // A menu quit that never reached the actor must not
+                        // vanish into a hidden panel.
+                        if menu_quit.note_send_failure(&id) {
+                            open_panel_window(
+                                &window,
+                                &positioner,
+                                &generation,
+                                &mut anchor,
+                                &mut opening,
+                                &mut open,
+                                &mut visible,
+                                &mut deadline,
+                                height,
+                            );
+                        }
                         send_reply(&webview, &Reply::error(id, "backend_unavailable"));
                     }
                 }
             }
+            Event::UserEvent(UserEvent::Ctl(pending)) => {
+                // The listener allowlist has already refused everything the UI
+                // may do that a client may not; the router re-checks it, keeps
+                // the reply on its own socket and feeds the same actor. A
+                // dismiss crossing the socket records and republishes the
+                // tray before it is forwarded, exactly like a WebView
+                // dismiss (`note_ctl_request`).
+                ctl_router.submit(pending, |request| {
+                    if let Some(tray) = &mut tray {
+                        let Tray {
+                            item,
+                            omarchy,
+                            home,
+                            published,
+                            routes,
+                            menu: _,
+                        } = tray;
+                        dispatch_ctl_request(
+                            routes,
+                            |state| publish_tray_state(item, *omarchy, home, published, state),
+                            request,
+                            |request| backend.send(request, Instant::now()),
+                        )
+                    } else {
+                        backend.send(request, Instant::now())
+                    }
+                });
+            }
             Event::UserEvent(UserEvent::Reply(reply)) => {
-                // The reply is dispatched first; only the typed exit mark,
-                // with no error, authorizes the close. The pending placement
-                // generation is invalidated before the loop exits.
-                let exit = crate::bridge::exit_authorized(&reply);
-                if let Some(tray) = &mut tray {
-                    tray.note_reply(&reply);
-                }
-                send_reply(&webview, &reply);
-                if exit {
+                // A ctl answer belongs to the socket that asked: `deliver`
+                // consumes it there, so it never reaches the webview or the
+                // tray. Everything in the closure is the WebView reply's own
+                // handling, unchanged and in the same order; an
+                // exit-authorized ctl reply reports `true` after delivery
+                // and runs the same exit steps below.
+                let ctl_exit = ctl_router.deliver(reply, |mut reply| {
+                    // The reply is dispatched first; only the typed exit mark,
+                    // with no error, authorizes the close. The pending placement
+                    // generation is invalidated before the loop exits.
+                    let exit = crate::bridge::exit_authorized(&reply);
+                    if let Some(tray) = &mut tray {
+                        tray.note_reply(&mut reply);
+                    }
+                    // A menu quit's confirmation or error is readable only
+                    // in the panel: open it before the reply is delivered
+                    // to a webview that may be hidden.
+                    if menu_quit.needs_panel(&reply) {
+                        open_panel_window(
+                            &window,
+                            &positioner,
+                            &generation,
+                            &mut anchor,
+                            &mut opening,
+                            &mut open,
+                            &mut visible,
+                            &mut deadline,
+                            height,
+                        );
+                    }
+                    send_reply(&webview, &reply);
+                    if exit {
+                        placement::advance(&generation);
+                        ctl::stop(&mut ctl_listener);
+                        *control_flow = ControlFlow::Exit;
+                    }
+                });
+                if ctl_exit {
                     placement::advance(&generation);
+                    ctl::stop(&mut ctl_listener);
                     *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::Navigated) => {
+                // A fresh page has no quit dialog: unmark (and republish,
+                // when it was marked) so a reload cannot strand the menu
+                // disabled (VPT-88). Only an allowed navigation gets here
+                // (`navigation_decision`).
+                if let Some(tray) = &mut tray {
+                    tray.note_navigation();
                 }
             }
             Event::UserEvent(UserEvent::Theme(theme)) => {
                 let _ = webview.evaluate_script(&omarchy::script(&theme));
+                launcher_icon::sync_on_theme(&home, &theme);
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
                 if show_decision(
@@ -401,6 +592,11 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 deadline = None;
                 window.set_visible(false);
             }
+            Event::LoopDestroyed => {
+                // A normal quit unlinks the control socket; a crash leaves a
+                // stale file that the next start's bind replaces.
+                ctl::stop(&mut ctl_listener);
+            }
             _ => {}
         }
         if !matches!(*control_flow, ControlFlow::Exit) {
@@ -424,6 +620,46 @@ fn show_decision(open: bool, visible: bool, current: bool, ready: bool) -> ShowD
         ShowDecision::Reposition
     } else {
         ShowDecision::Show
+    }
+}
+
+/// Opens and focuses the panel (the menu's "Open panel" path): an already
+/// open panel is only focused, never toggled closed. The placement goes
+/// through the same queue the tray click uses.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the panel state the event loop already keeps apart"
+)]
+fn open_panel_window(
+    window: &Window,
+    positioner: &placement::Positioner,
+    generation: &Arc<placement::Generation>,
+    anchor: &mut Option<placement::Anchor>,
+    opening: &mut u64,
+    open: &mut bool,
+    visible: &mut bool,
+    deadline: &mut Option<Instant>,
+    height: u32,
+) {
+    if *open {
+        window.set_focus();
+        return;
+    }
+    *open = true;
+    let current = placement::advance(generation);
+    *opening = current;
+    let queued = reposition(
+        window,
+        positioner,
+        placement::click_request(current, *anchor, height),
+    );
+    if queued {
+        *deadline = Some(Instant::now() + Duration::from_millis(400));
+    } else {
+        *deadline = None;
+        window.set_visible(true);
+        *visible = true;
+        window.set_focus();
     }
 }
 
@@ -545,19 +781,24 @@ fn apply_placed(
 }
 
 /// The tray identity for the chosen art. Both branches keep `TRAY_ID`, the tooltip,
-/// the title and the plain click (no menu on either button); only the icon payload
-/// changes. In the locked tray-icon 0.26.1 KSNI backend `with_native_icon` is the
+/// the title, the plain left click and the attached context menu (the host
+/// opens it on the right click); only the icon payload changes. In the locked tray-icon 0.26.1 KSNI backend `with_native_icon` is the
 /// `IconName` path: it publishes the name and clears the pixmap, which is what lets
 /// the Omarchy bar mask the icon with the bar's foreground. The name under Omarchy
 /// is the installed file itself, so the bar reads it from disk instead of going
 /// through a themed lookup a running shell can keep cached as a miss.
-fn tray_builder(art: &icon::TrayArt) -> Result<TrayIconBuilder, String> {
-    let builder = TrayIconBuilder::new()
+fn tray_builder(
+    art: &icon::TrayArt,
+    menu: Option<Box<dyn tray_icon::menu::ContextMenu>>,
+) -> Result<TrayIconBuilder, String> {
+    let mut builder = TrayIconBuilder::new()
         .with_id(TRAY_ID)
         .with_tooltip(PRODUCT_NAME)
         .with_title(PRODUCT_NAME)
-        .with_menu_on_left_click(false)
-        .with_menu_on_right_click(false);
+        .with_menu_on_left_click(false);
+    if let Some(menu) = menu {
+        builder = builder.with_menu(menu);
+    }
     match art {
         icon::TrayArt::SymbolicPath(path) => {
             Ok(builder
@@ -584,6 +825,8 @@ struct Tray {
     /// The last payload published: an unchanged reading does no work.
     published: Option<(icon::TrayState, icon::TrayArt)>,
     routes: TrayRoutes,
+    /// The context-menu state derived from the stamped snapshots.
+    menu: tray_menu::TrayMenuState,
 }
 
 /// What one event proves to the tray's reading.
@@ -610,6 +853,70 @@ struct TrayRoutes {
     /// listings and OpenVPN inspections. Their replies are delivered to the
     /// webview but never move the tray, in success or in failure.
     pending_metadata: HashSet<String>,
+}
+
+/// The tray note a ctl request makes before it reaches the actor: only a
+/// `Dismiss` is forwarded to `TrayRoutes::note_request` — the same note
+/// the WebView arm makes — so a socket dismiss records the closed notice
+/// and republishes the tray exactly like a panel dismiss. Every other
+/// ctl command keeps its route untouched: a metadata command noted here
+/// would park its id in `pending_metadata`, and a ctl reply never passes
+/// `note_reply`, the one place that removes it. Extracted from the ctl
+/// arm so the host-level contract is testable without a tray item or an
+/// event loop (tests below).
+fn note_ctl_request(routes: &mut TrayRoutes, request: &Request) -> Route {
+    match request.command {
+        Command::Dismiss { .. } => routes.note_request(request),
+        _ => Route::Keep,
+    }
+}
+
+/// The ctl arm's dispatch, extracted so the publish step is testable with
+/// a recording publisher instead of a real tray item: note the request,
+/// publish whatever reading that proves, then hand the request to the
+/// actor through `send`. Dropping the publish call fails the dispatch
+/// test below.
+fn dispatch_ctl_request(
+    routes: &mut TrayRoutes,
+    mut publish: impl FnMut(icon::TrayState),
+    request: Request,
+    send: impl FnOnce(Request) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if let Route::Publish(state) = note_ctl_request(routes, &request) {
+        publish(state);
+    }
+    send(request)
+}
+
+/// One tray publish against borrowed fields, so the ctl arm can lend the
+/// publisher disjoint fields of `Tray` while `routes` is borrowed
+/// separately. `Tray::publish` is this same body over `&mut self`.
+fn publish_tray_state(
+    item: &mut tray_icon::TrayIcon,
+    omarchy: bool,
+    home: &Path,
+    published: &mut Option<(icon::TrayState, icon::TrayArt)>,
+    state: icon::TrayState,
+) {
+    let art = Tray::art_for(omarchy, home, state);
+    if *published == Some((state, art.clone())) {
+        return;
+    }
+    let result = match &art {
+        icon::TrayArt::SymbolicPath(path) => item
+            .set_native_icon(Some(tray_icon::NativeIcon::from_name(
+                path.display().to_string(),
+            )))
+            .map_err(|error| error.to_string()),
+        icon::TrayArt::Pixmap => state
+            .icon()
+            .map_err(|error| error.to_string())
+            .and_then(|icon| item.set_icon(Some(icon)).map_err(|e| e.to_string())),
+    };
+    match result {
+        Ok(()) => *published = Some((state, art)),
+        Err(error) => eprintln!("Could not update tray icon: {error}"),
+    }
 }
 
 impl TrayRoutes {
@@ -664,14 +971,20 @@ impl TrayRoutes {
     /// reply carrying the snapshot replaces it and prunes the closed notices
     /// against it. A failed reply is attention whatever it carries. A reply
     /// with neither snapshot nor error (a resize echo, a hide) proves nothing
-    /// either way: the snapshot is kept and the reading stays put.
-    fn note_reply(&mut self, reply: &Reply) -> Route {
+    /// either way: the snapshot is kept and the reading stays put. A
+    /// snapshot-carrying reply is also stamped with the shared dismissal
+    /// verdict (VPT-83), strictly after `prune`, so the panel the caller
+    /// sends it to reads the same dismissal as the tray.
+    fn note_reply(&mut self, reply: &mut Reply) -> Route {
         if self.pending_metadata.remove(&reply.id) {
             return Route::Keep;
         }
         if let Some(snapshot) = &reply.snapshot {
             self.last_snapshot = Some(snapshot.clone());
             dismissed::prune(&mut self.dismissed_notices, snapshot);
+        }
+        if let Some(snapshot) = &mut reply.snapshot {
+            dismissed::stamp(snapshot, &self.dismissed_notices);
         }
         if reply.snapshot.is_some() || reply.error.is_some() {
             return Route::Publish(icon::tray_state(
@@ -684,18 +997,230 @@ impl TrayRoutes {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
+    use crate::session::ConnectionState::Dropped;
+    let profile: crate::model::Profile = serde_json::from_str(
+        r#"{"id":"b","name":"profile b","kind":"ssl","gateway":"vpn.example.com","username":"user.name","networks":[],"port":443,"certificate":"","probeHost":"10.20.0.15","probePort":8443,"probeMethod":"tcp"}"#,
+    )
+    .unwrap();
+    let snapshot = Snapshot {
+        version: "0.0.0-test",
+        demo: false,
+        helper: "installed",
+        component_operation: None,
+        enrollment: None,
+        preferences: crate::preferences::Preferences::default(),
+        vpns: vec![crate::model::VpnView {
+            cleaning: false,
+            cleanup_verifying: false,
+            profile,
+            state: Dropped,
+            failure: None,
+            notice_dismissed: false,
+            has_password: true,
+            has_psk: true,
+            log: vec![crate::model::LogEntry {
+                timestamp: 7,
+                state: Dropped,
+                failure: None,
+            }],
+        }],
+        ovpn_route_diagnostics_available: None,
+        ovpn_route_diagnostic: None,
+    };
+    let mut routes = TrayRoutes::default();
+    let mut reply = Reply {
+        id: "r1".to_owned(),
+        snapshot: Some(snapshot),
+        ..Reply::default()
+    };
+    assert_eq!(
+        routes.note_reply(&mut reply),
+        Route::Publish(icon::TrayState::Warning)
+    );
+    let request = Request {
+        id: "ctl-d1".to_owned(),
+        command: Command::Dismiss {
+            id: "b".to_owned(),
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        },
+        locale: None,
+    };
+    // The ctl pre-send note alone closes the notice: the reading drops the
+    // warning before any reply, and the recorded identity is the sent one.
+    assert_eq!(
+        note_ctl_request(&mut routes, &request),
+        Route::Publish(icon::TrayState::Open)
+    );
+    assert_eq!(
+        routes.dismissed_notices.get("b"),
+        Some(&dismissed::Dismissed {
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ctl_dispatch_publishes_a_dismiss_and_forwards_every_request() {
+    use crate::session::ConnectionState::Dropped;
+    let mut routes = TrayRoutes::default();
+    let mut published: Vec<icon::TrayState> = Vec::new();
+    let mut sent: Vec<String> = Vec::new();
+    let dismiss = Request {
+        id: "ctl-1".to_owned(),
+        command: Command::Dismiss {
+            id: "b".to_owned(),
+            state: Dropped,
+            log_len: 1,
+            last_timestamp: Some(7),
+        },
+        locale: None,
+    };
+    let result = dispatch_ctl_request(
+        &mut routes,
+        |state| published.push(state),
+        dismiss,
+        |request| {
+            sent.push(request.id.clone());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(()));
+    // The publish the ctl arm makes through the publisher, then the
+    // forward to the actor — dropping either half fails here.
+    assert_eq!(published, [icon::TrayState::Open]);
+    assert_eq!(sent, ["ctl-1"]);
+    assert!(routes.dismissed_notices.contains_key("b"));
+    // Metadata commands through ctl publish nothing and leave nothing
+    // pending: their replies never pass `note_reply`, so a pending id
+    // recorded here would leak for the life of the app.
+    for command in [
+        Command::ListCertificates {
+            module: "/fixture/module.so".to_owned(),
+        },
+        Command::InspectOvpn {
+            content: "remote vpn.example.test 1194".to_owned(),
+        },
+    ] {
+        published.clear();
+        sent.clear();
+        let request = Request {
+            id: "ctl-meta".to_owned(),
+            command,
+            locale: None,
+        };
+        let result = dispatch_ctl_request(
+            &mut routes,
+            |state| published.push(state),
+            request,
+            |request| {
+                sent.push(request.id.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert!(published.is_empty(), "metadata must not move the tray");
+        assert_eq!(sent, ["ctl-meta"]);
+        assert!(
+            routes.pending_metadata.is_empty(),
+            "a ctl metadata request must leave nothing pending"
+        );
+    }
+}
+
+/// Routes one reply and returns the snapshot the tray menu must sync from:
+/// the reply's own snapshot after `TrayRoutes::note_reply` stamped the
+/// dismissals into it — never a clone taken before the stamp. A kept route
+/// (metadata, snapshot-free) syncs nothing. Extracted from `Tray::note_reply`
+/// so the stamp ordering is testable without a tray item (tests).
+fn note_reply_for_menu(routes: &mut TrayRoutes, reply: &mut Reply) -> (Route, Option<Snapshot>) {
+    let route = routes.note_reply(reply);
+    let snapshot = if route != Route::Keep {
+        reply.snapshot.clone()
+    } else {
+        None
+    };
+    (route, snapshot)
+}
+
+/// The reply arm's whole tray composition (VPT-88), extracted like
+/// `note_reply_for_menu` so it is testable without a tray item: route the
+/// reply, let the quit mark follow it (`Confirm` without error marks,
+/// `Exit` clears), and sync the menu from the stamped snapshot when the
+/// reply carries one — exactly once — or when only the mark changed. The
+/// caller republishes exactly when the returned flag says so, before it
+/// publishes the reading route; dropping the mark or the sync decision
+/// fails the host tests.
+fn dispatch_reply_to_tray(
+    routes: &mut TrayRoutes,
+    menu: &mut tray_menu::TrayMenuState,
+    reply: &mut Reply,
+) -> (Route, bool) {
+    let (route, snapshot) = note_reply_for_menu(routes, reply);
+    // The quit mark follows the reply this same event delivers to the
+    // WebView (VPT-88): Confirm disables the gated items, Exit clears.
+    let dialog_changed = menu.note_quit_reply(reply);
+    let sync_menu = if let Some(snapshot) = snapshot {
+        menu.note_snapshot(snapshot);
+        true
+    } else {
+        dialog_changed
+    };
+    (route, sync_menu)
+}
+
+/// The IPC arm's quit-dialog note (VPT-88): a `QuitDialogClosed` report
+/// unmarks the confirmation; any other command leaves the mark alone.
+/// Returns whether the caller must republish the menu — exactly when a
+/// mark was actually cleared, so a stray or duplicate report (or any
+/// other command) republishes nothing.
+fn note_ipc_quit_dialog_closed(menu: &mut tray_menu::TrayMenuState, command: &Command) -> bool {
+    matches!(command, Command::QuitDialogClosed {}) && menu.close_quit_dialog()
+}
+
+/// The navigation arm's note (VPT-88): only an allowed navigation reaches
+/// it (see `navigation_decision`), and a fresh page carries no dialog, so
+/// it unmarks. Returns whether the caller must republish — exactly when a
+/// mark was cleared; the initial load of an unmarked menu changes nothing.
+fn note_navigation_for_menu(menu: &mut tray_menu::TrayMenuState) -> bool {
+    menu.close_quit_dialog()
+}
+
+/// The WebView navigation gate (VPT-88): the trusted-origin criterion
+/// decides both the verdict returned to the WebView and whether the host
+/// hears about the navigation at all. A refused attempt leaves the
+/// current page — and its dialog — intact, so it must not unmark; only an
+/// allowed navigation discards the page and reports it.
+fn navigation_decision(url: &str, navigated: impl FnOnce()) -> bool {
+    let allowed = trusted_origin(url);
+    if allowed {
+        navigated();
+    }
+    allowed
+}
+
 impl Tray {
     fn new(omarchy: bool, home: PathBuf) -> Result<Self, String> {
-        let published = Self::art_for(omarchy, &home, icon::TrayState::Open);
-        let item = tray_builder(&published)?
+        let art = Self::art_for(omarchy, &home, icon::TrayState::Open);
+        let menu_state = tray_menu::TrayMenuState::default();
+        let initial_menu = tray_menu::build_menu(&menu_state.model())?;
+        let item = tray_builder(&art, Some(Box::new(initial_menu)))?
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
             item,
             omarchy,
             home,
-            published: Some((icon::TrayState::Open, published)),
+            published: Some((icon::TrayState::Open, art)),
             routes: TrayRoutes::default(),
+            menu: menu_state,
         })
     }
 
@@ -711,9 +1236,55 @@ impl Tray {
         }
     }
 
-    fn note_reply(&mut self, reply: &Reply) {
-        if let Route::Publish(state) = self.routes.note_reply(reply) {
+    fn note_reply(&mut self, reply: &mut Reply) {
+        let (route, sync_menu) = dispatch_reply_to_tray(&mut self.routes, &mut self.menu, reply);
+        if sync_menu {
+            self.sync_menu();
+        }
+        if let Route::Publish(state) = route {
             self.publish(state);
+        }
+    }
+
+    fn menu_model(&self) -> tray_menu::MenuModel {
+        self.menu.model()
+    }
+
+    /// The IPC quit-dialog report (VPT-88): unmarks and republishes when
+    /// it cleared a mark; every other command leaves the menu alone.
+    fn note_ipc_request(&mut self, command: &Command) {
+        if note_ipc_quit_dialog_closed(&mut self.menu, command) {
+            self.sync_menu();
+        }
+    }
+
+    /// A permitted navigation discarded the page (VPT-88): unmarks and
+    /// republishes when a mark was set, so a reload cannot strand the
+    /// menu disabled.
+    fn note_navigation(&mut self) {
+        if note_navigation_for_menu(&mut self.menu) {
+            self.sync_menu();
+        }
+    }
+
+    /// Rebuilds the context menu from the current model and hands it to the
+    /// tray item; the KSNI backend republishes from the new snapshot.
+    fn sync_menu(&mut self) {
+        match tray_menu::build_menu(&self.menu.model()) {
+            Ok(menu) => self.item.set_menu(Some(Box::new(menu))),
+            Err(error) => eprintln!("Could not update tray menu: {error}"),
+        }
+    }
+
+    fn arm_quit(&mut self) {
+        if self.menu.arm_quit() {
+            self.sync_menu();
+        }
+    }
+
+    fn set_locale(&mut self, locale: crate::localization::Locale) {
+        if self.menu.set_locale(locale) {
+            self.sync_menu();
         }
     }
 
@@ -728,26 +1299,13 @@ impl Tray {
     /// item. An unchanged payload is skipped; a rejected publish keeps the
     /// previous payload recorded, so the next event retries it.
     fn publish(&mut self, state: icon::TrayState) {
-        let art = Self::art_for(self.omarchy, &self.home, state);
-        if self.published == Some((state, art.clone())) {
-            return;
-        }
-        let result = match &art {
-            icon::TrayArt::SymbolicPath(path) => self
-                .item
-                .set_native_icon(Some(tray_icon::NativeIcon::from_name(
-                    path.display().to_string(),
-                )))
-                .map_err(|error| error.to_string()),
-            icon::TrayArt::Pixmap => state
-                .icon()
-                .map_err(|error| error.to_string())
-                .and_then(|icon| self.item.set_icon(Some(icon)).map_err(|e| e.to_string())),
-        };
-        match result {
-            Ok(()) => self.published = Some((state, art)),
-            Err(error) => eprintln!("Could not update tray icon: {error}"),
-        }
+        publish_tray_state(
+            &mut self.item,
+            self.omarchy,
+            &self.home,
+            &mut self.published,
+            state,
+        );
     }
 }
 

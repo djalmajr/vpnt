@@ -317,6 +317,33 @@ fn actor_polls_without_requests_and_replies_to_get_snapshot() {
 }
 
 #[test]
+fn quit_dialog_closed_is_answered_ok_without_reaching_the_runtime_dispatch() {
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(vec![("one".into(), "One".into())]);
+    fixture.send("closed", Command::QuitDialogClosed {});
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "closed");
+    assert!(reply.error.is_none(), "answered ok: {:?}", reply.error);
+    assert!(reply.snapshot.is_some(), "ok carries the current snapshot");
+    assert!(
+        reply.quit.is_none(),
+        "a dialog report is never a quit outcome"
+    );
+    // The fixture runtime's dispatch asserts on anything but GetSnapshot/
+    // Disconnect, so reaching here already proves the actor intercepted it
+    // before dispatch; the quit contract was never entered either.
+    assert!(!fixture.quit_finalized());
+    assert!(
+        !fixture
+            .quit_calls()
+            .iter()
+            .any(|call| *call == "begin_quit" || *call == "finalize_quit"),
+        "no quit entered: {:?}",
+        fixture.quit_calls()
+    );
+}
+
+#[test]
 fn actor_correlates_administrative_replies_by_token_out_of_order() {
     let fixture = Fixture::new();
     fixture.send("first-admin", Command::RemoveProfile { id: "one".into() });

@@ -1,0 +1,48 @@
+{
+  "en-US": {
+    "openPanel": "Open panel",
+    "disconnectAll": "Disconnect all",
+    "preferences": "Preferences",
+    "states": {
+      "off": "Disconnected",
+      "connecting": "Connecting…",
+      "awaiting_approval": "Waiting for approval",
+      "verifying": "Connected · testing the tunnel…",
+      "connected": "Connected",
+      "unresponsive": "No response through the tunnel",
+      "reconnecting": "Reconnecting…",
+      "disconnecting": "Disconnecting…",
+      "dropped": "Connection dropped",
+      "credentials_rejected": "Could not connect",
+      "gateway_timeout": "Gateway did not respond",
+      "missing_secret": "Password required",
+      "missing_program": "VPN client unavailable or unsupported",
+      "offline": "No network connection",
+      "helper_missing": "Waiting for the component",
+      "cleanup_unconfirmed": "Cleanup unconfirmed"
+    }
+  },
+  "pt-BR": {
+    "openPanel": "Abrir painel",
+    "disconnectAll": "Desligar tudo",
+    "preferences": "Preferências",
+    "states": {
+      "off": "Desligado",
+      "connecting": "Conectando…",
+      "awaiting_approval": "Aguardando aprovação",
+      "verifying": "Conectado · testando o túnel…",
+      "connected": "Conectado",
+      "unresponsive": "Sem resposta pelo túnel",
+      "reconnecting": "Reconectando…",
+      "disconnecting": "Desligando…",
+      "dropped": "A conexão caiu",
+      "credentials_rejected": "Não conectou",
+      "gateway_timeout": "O gateway não respondeu",
+      "missing_secret": "Falta a senha",
+      "missing_program": "Cliente de VPN indisponível ou não compatível",
+      "offline": "Sem rede no computador",
+      "helper_missing": "Aguardando o componente",
+      "cleanup_unconfirmed": "Limpeza não confirmada"
+    }
+  }
+}

@@ -68,6 +68,19 @@ impl StderrSink {
         }
     }
 
+    /// True once startup has settled the queue: either the writer thread
+    /// is draining (`Active`) or spawning it failed (`Disabled`). A later
+    /// `prepare` is a no-op in both states, so callers must not perform
+    /// per-preparation side effects (file rotation, reopening) when this
+    /// holds — the live writer still owns the original destination.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    pub(crate) fn is_prepared(&self) -> bool {
+        matches!(
+            *self.queue.lock().unwrap_or_else(|error| error.into_inner()),
+            Queue::Active(_) | Queue::Disabled
+        )
+    }
+
     /// Offers one line to the prepared sink. Never blocks the caller and
     /// never creates anything: no queue allocation, no thread spawn, no join.
     /// A line that cannot be admitted is lost; when a prepare is still
@@ -91,13 +104,6 @@ impl StderrSink {
         } else if matches!(*queue, Queue::Pending) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-    }
-}
-
-#[cfg(test)]
-impl StderrSink {
-    pub(crate) fn is_prepared(&self) -> bool {
-        matches!(*self.queue.lock().unwrap(), Queue::Active(_))
     }
 }
 
@@ -210,6 +216,20 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn is_prepared_is_false_only_while_pending() {
+        let sink = StderrSink::new("vpnt-helper");
+        assert!(!sink.is_prepared(), "a fresh sink is not prepared");
+        sink.prepare(io::sink);
+        assert!(sink.is_prepared(), "an active sink is prepared");
+        drop(sink);
+        // A disabled sink (writer spawn failed) is also settled: a later
+        // prepare is a no-op there too, so callers must treat it as done.
+        let disabled = StderrSink::new("vpnt-helper");
+        *disabled.queue.lock().unwrap() = Queue::Disabled;
+        assert!(disabled.is_prepared(), "a disabled sink is prepared");
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub enum Command {
         preferences: Preferences,
     },
     InstallHelper {},
+    EnrollHelper {},
     RemoveHelper {},
     Hide {},
     OpenProject {},
@@ -89,6 +90,10 @@ pub enum Command {
         #[serde(default)]
         confirmed_ids: Option<Vec<String>>,
     },
+    /// The UI reports that the quit confirmation (or its error) closed
+    /// without exiting: the host answers ok before the broker and the
+    /// command has no effect beyond unmarking the dialog on Linux.
+    QuitDialogClosed {},
     Resize {
         height: u32,
     },
@@ -371,6 +376,25 @@ mod explicit_intent_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parser_accepts_quit_dialog_closed_and_rejects_extra_fields() {
+        let request =
+            parse_request(r#"{"id":"request-1","command":{"type":"quit_dialog_closed"}}"#).unwrap();
+        assert!(matches!(request.command, Command::QuitDialogClosed {}));
+        // Hostile shapes: an empty struct variant rejects any extra field,
+        // including a smuggled confirmation list.
+        for command in [
+            r#"{"type":"quit_dialog_closed","extra":1}"#,
+            r#"{"type":"quit_dialog_closed","confirmed_ids":[]}"#,
+            r#"{"type":"quit_dialog_closed","confirmed_ids":["one"]}"#,
+        ] {
+            assert!(
+                parse_request(&format!(r#"{{"id":"request-1","command":{command}}}"#)).is_err(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

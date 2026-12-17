@@ -12,6 +12,7 @@
     )
 )]
 mod admin;
+mod approval_notice;
 mod automatic;
 mod behavior;
 mod commands;
@@ -44,6 +45,14 @@ use crate::{
 #[cfg(test)]
 thread_local! {
     static TEST_STARTUP: std::cell::RefCell<Option<(std::sync::Arc<diagnostic_sink::StderrSink>, retry::Retry)>> =
+        const { std::cell::RefCell::new(None) };
+}
+// Linux tests inject the app-log directory and owner here; without an
+// injection a test `runtime` keeps stderr and never touches the real
+// user data directory.
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_APP_LOG: std::cell::RefCell<Option<(std::path::PathBuf, u32)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -104,6 +113,8 @@ pub struct Broker<S: SecretStore> {
     epoch: u64,
     preferences: Preferences,
     notifier: Box<dyn crate::notifications::Notifier>,
+    /// Once-per-attempt approval notices, one tracker per profile id.
+    approval_notices: BTreeMap<String, approval_notice::ApprovalNotices>,
     #[cfg(any(test, feature = "desktop"))]
     #[cfg_attr(
         target_os = "linux",
@@ -153,7 +164,32 @@ impl<S: SecretStore> Broker<S> {
         #[cfg(not(test))]
         let sink = &diagnostic_sink::BROKER;
         // Prepare the diagnostic sink before the broker fires the retry/resume
-        // path; record never spawns or allocates the queue.
+        // path; record never spawns or allocates the queue. On Linux the
+        // BROKER lines go to `<app_dir>/logs/app.log` (rotated once per
+        // process); any refusal — invalid env, untrusted path, symlink,
+        // foreign owner, open mode — falls back silently to stderr and the
+        // app keeps starting. macOS keeps stderr, unchanged.
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(test)]
+            match TEST_APP_LOG.with(|log| log.borrow_mut().take()) {
+                Some((state, owner)) => Self::prepare_broker_log_sink(sink, &state, owner),
+                None => sink.prepare(std::io::stderr),
+            }
+            #[cfg(not(test))]
+            {
+                let owner = unsafe { libc::geteuid() };
+                match crate::storage::linux_app_dir_for_env(
+                    std::env::var_os("XDG_DATA_HOME"),
+                    std::env::var_os("HOME"),
+                    owner,
+                ) {
+                    Ok(app_dir) => Self::prepare_broker_log_sink(sink, &app_dir, owner),
+                    Err(_) => sink.prepare(std::io::stderr),
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         sink.prepare(std::io::stderr);
         #[cfg(test)]
         let retry = startup
@@ -162,6 +198,25 @@ impl<S: SecretStore> Broker<S> {
         #[cfg(not(test))]
         let retry = retry::Retry::runtime();
         Self::reconnecting(retry, secrets)
+    }
+    /// Linux: open `app.log` for the BROKER sink, eagerly and before
+    /// `prepare`, so a refusal also settles before the retry path. A sink
+    /// that is already prepared (Active or Disabled) is a no-op: rotating
+    /// or reopening would rename the file the live drain thread owns. Any
+    /// refusal falls back silently to stderr; the app keeps starting.
+    #[cfg(target_os = "linux")]
+    fn prepare_broker_log_sink(
+        sink: &diagnostic_sink::StderrSink,
+        state: &std::path::Path,
+        owner: u32,
+    ) {
+        if sink.is_prepared() {
+            return;
+        }
+        match crate::connection::ssl_output::open_app_sink_writer(state, owner) {
+            Ok(writer) => sink.prepare(move || writer),
+            Err(_) => sink.prepare(std::io::stderr),
+        }
     }
     pub fn with_preferences_host(mut self, host: Box<dyn crate::preferences::host::Host>) -> Self {
         self.preferences = host.current();
@@ -218,6 +273,7 @@ impl<S: SecretStore> Broker<S> {
             epoch: 1,
             preferences: Preferences::default(),
             notifier: Box::new(crate::notifications::Noop),
+            approval_notices: BTreeMap::new(),
             #[cfg(any(test, feature = "desktop"))]
             locale: crate::localization::Locale::default(),
             automatic: automatic::queue(),
@@ -247,7 +303,15 @@ impl<S: SecretStore> Broker<S> {
             })
             .is_err()
         }) {
-            self.lost(false);
+            // A startup probe can reject before the first request reaches
+            // its worker. Read that fault before treating the closed queue
+            // as an ordinary transport loss.
+            let error = self
+                .client
+                .as_mut()
+                .and_then(|client| client.poll().err())
+                .unwrap_or(Error::Unavailable);
+            self.runtime_failed(error);
         }
     }
     fn resume(&mut self) {
@@ -272,9 +336,18 @@ impl<S: SecretStore> Broker<S> {
                 self.startup = Instant::now() + Duration::from_secs(5);
                 self.begin();
             }
-            Some(Err(error)) => self.lost(error == Error::Incompatible),
+            Some(Err(error)) => self.runtime_failed(error),
             None => {}
         }
+    }
+    fn runtime_failed(&mut self, error: Error) {
+        #[cfg(target_os = "macos")]
+        if error == Error::EnrollmentRequired {
+            self.component.probe_refused();
+        }
+        #[cfg(target_os = "macos")]
+        self.component.runtime_failed();
+        self.lost(error == Error::Incompatible);
     }
     fn lost(&mut self, outdated: bool) {
         if !self.dead
@@ -294,6 +367,9 @@ impl<S: SecretStore> Broker<S> {
             self.quit_needs_snapshot = true;
         }
         self.clear_signing();
+        for notices in self.approval_notices.values_mut() {
+            notices.clear();
+        }
         self.dead = true;
         self.ready = false;
         self.sent_interval = None;
@@ -372,7 +448,7 @@ impl<S: SecretStore> Broker<S> {
                 if !self.ready && error == Error::PreviousSessionFinishing {
                     self.waiting_previous = true;
                 }
-                self.lost(error == Error::Incompatible);
+                self.runtime_failed(error);
             }
             None => {}
         }
@@ -492,7 +568,9 @@ impl<S: SecretStore> Broker<S> {
                 }
                 if self.failure_probe.is_some()
                     && (id == protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID
-                        || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID)
+                        || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID)
                 {
                     self.failure_probe = None;
                     self.failure_capable = false;
@@ -602,7 +680,7 @@ impl<S: SecretStore> Broker<S> {
                 // `waiting_previous` before erasing the transitory state, and
                 // labels the helper `previous_session_finishing` for the same
                 // reason. `lost` performs the clear at the end.
-                self.lost(false);
+                self.runtime_failed(Error::Unavailable);
             }
             Message::AdminReady { .. } => return Err(()),
             #[cfg(target_os = "linux")]
@@ -642,6 +720,10 @@ impl<S: SecretStore> Broker<S> {
                 .as_ref()
                 .map_or(self.helper, linux::NetdProbe::status),
             component_operation: self.component.status(),
+            #[cfg(target_os = "macos")]
+            enrollment: self.component.enrollment(),
+            #[cfg(target_os = "linux")]
+            enrollment: None,
             preferences: self.preferences,
             vpns: self
                 .connections
@@ -702,6 +784,8 @@ fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod linux_log_tests;
 #[cfg(test)]
 mod preferences_tests;
 #[cfg(all(test, target_os = "macos"))]

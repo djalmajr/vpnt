@@ -878,7 +878,7 @@ impl ActiveScope {
 /// inferred from the program, its arguments or the deadline, and the two
 /// disciplines never share the wait loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunMode {
+pub(in crate::tunneld) enum RunMode {
     /// Setup effects (route/DNS writes, the alias write, the default-route
     /// read and every read on the setup path): the spawn is refused once
     /// the setup is cancelled, but a subprocess already in flight waits out
@@ -895,6 +895,13 @@ enum RunMode {
 type Run = dyn Fn(&str, &[&str], Option<&SetupCancellation>, Option<Instant>, RunMode) -> io::Result<Vec<u8>>
     + Send
     + Sync;
+
+/// One recorded subprocess attempt: command, deadline and run mode.
+#[cfg(test)]
+type RecordedRun = (String, Option<Instant>, RunMode);
+/// The recorder shared with the fake runner in tests.
+#[cfg(test)]
+type RecordedRuns = Arc<Mutex<Vec<RecordedRun>>>;
 
 /// Network operations shared by setup and its read-only proof worker.
 #[derive(Clone)]
@@ -1234,11 +1241,11 @@ impl FortinetNetwork {
     #[cfg(test)]
     pub(super) fn fake_recording(
         run: impl Fn(&str, &[&str]) -> io::Result<Vec<u8>> + Send + Sync + 'static,
-        reads: Option<Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>>,
+        reads: Option<RecordedRuns>,
     ) -> Self {
         Self(Arc::new(move |program, args, cancel, deadline, mode| {
             check_deadline(deadline)?;
-            let push = |reads: &Option<Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>>| {
+            let push = |reads: &Option<RecordedRuns>| {
                 if let Some(reads) = reads {
                     reads.lock().unwrap().push((
                         format!("{program} {}", args.join(" ")),
@@ -2682,7 +2689,7 @@ pub(super) mod fixture {
     pub(in crate::tunneld) fn network_recording(
         kernel: Arc<Mutex<Kernel>>,
         runtime: Option<PathBuf>,
-        reads: Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>,
+        reads: RecordedRuns,
     ) -> FortinetNetwork {
         network_with(kernel, runtime, Some(reads))
     }
@@ -3005,7 +3012,7 @@ pub(super) mod fixture {
     fn network_with(
         kernel: Arc<Mutex<Kernel>>,
         runtime: Option<PathBuf>,
-        reads: Option<Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>>,
+        reads: Option<RecordedRuns>,
     ) -> FortinetNetwork {
         FortinetNetwork::fake_recording(
             move |program, args| kernel_mock(&kernel, runtime.as_ref(), program, args),
@@ -3057,7 +3064,7 @@ mod tests {
         root: Root,
         directory: PathBuf,
         kernel: Arc<Mutex<Kernel>>,
-        reads: Arc<Mutex<Vec<(String, Option<Instant>, RunMode)>>>,
+        reads: RecordedRuns,
         network: FortinetNetwork,
     }
 
@@ -3110,7 +3117,7 @@ mod tests {
             self.kernel.lock().unwrap().ops.clone()
         }
 
-        fn reads_since(&self, mark: usize) -> Vec<(String, Option<Instant>, RunMode)> {
+        fn reads_since(&self, mark: usize) -> Vec<RecordedRun> {
             self.reads.lock().unwrap()[mark..].to_vec()
         }
 

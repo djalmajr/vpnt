@@ -32,6 +32,8 @@ use vpnt::{
     },
     model::Profile,
 };
+#[path = "common/write_script.rs"]
+mod write_script;
 
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 struct Fixture(PathBuf);
@@ -409,7 +411,9 @@ fn linux_client_integration_child() {
 
     let root = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
     let fake = root.join("fake-vpnt");
-    fs::write(&fake, r##"#!/usr/bin/python3
+    write_script::write_script(
+        &fake,
+        r##"#!/usr/bin/python3
 import os,sys
 from pathlib import Path
 allowed={'PATH','LANG','LC_ALL','HOME','USER','LOGNAME','XDG_DATA_HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'}
@@ -420,9 +424,9 @@ pending = marker.with_suffix('.tmp')
 pending.write_text('ok' if ok else 'bad')
 pending.replace(marker)
 while os.read(0,1024): pass
-"##).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+"##,
+        0o700,
+    );
     let mut fake_client = Client::linux_for_executable(&fake).unwrap();
     wait_for(|| root.join("fake-runtime").exists());
     assert_eq!(fs::read_to_string(root.join("fake-runtime")).unwrap(), "ok");

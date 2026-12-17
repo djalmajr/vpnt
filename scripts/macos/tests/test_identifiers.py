@@ -22,12 +22,12 @@ spec = importlib.util.spec_from_file_location('runtime', 'scripts/macos/build-ru
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
 suffixes = ['app', 'helper', 'install', 'runtime', 'staging', 'pppd',
-            'pinentry', 'askpass', 'credentials.v1', 'component.501', 'app.preview']
-summary = {'id': 'a' * 64, 'uid': 501}
+            'pinentry', 'askpass', 'credentials.v1', 'component', 'app.preview']
+summary = {'id': 'a' * 64}
 print(json.dumps({'base': BASE, 'channel': CHANNEL,
  'ids': [identifier(suffix) for suffix in suffixes],
  'paths': [tool(suffix) for suffix in ['helper', 'install', 'runtime', 'staging', 'pppd', 'pinentry', 'askpass']],
- 'runtime': str(runtime.PREFIX), 'staging': STAGING, 'component': component(summary),
+ 'runtime': str(runtime.PREFIX), 'staging': STAGING, 'component': component(),
  'postinstall': scripts(summary, {})['postinstall'].decode(),
  'policy': BASE.replace('.', '_').replace('-', '_') + '_501'}))
 '''
@@ -55,7 +55,7 @@ class Channels(unittest.TestCase):
             base = document['base']
             self.assertTrue(all(value.startswith(base + '.') for value in document['ids']))
             self.assertTrue(all(Path(value).name.startswith(base + '.') for value in document['paths']))
-            self.assertEqual(document['component'], base + '.component.501')
+            self.assertEqual(document['component'], base + '.component')
             self.assertIn(document['staging'] + '/', document['postinstall'])
             self.assertEqual(Path(document['runtime']).parent.name, base + '.runtime')
             # sudoers ignores filenames with dots: normalize the whole base.

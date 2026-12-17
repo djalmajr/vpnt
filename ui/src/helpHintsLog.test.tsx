@@ -45,6 +45,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       for (const helper of ["installed", "missing", "outdated"] as const) {
         const html = renderToStaticMarkup(
           createElement(Preferences, {
+            nativePreferencesBusy: false,
             snapshot: { ...snapshot, helper },
             settings: {
               ...defaultPreferences,

@@ -27,6 +27,15 @@ impl Harness {
         fs::write(&script, source).unwrap();
         let directory = root.clone();
         broker.component.connect = Box::new(move |kind, id, locale, expires| {
+            if kind == Kind::Enroll {
+                return Operation::fixture(
+                    kind,
+                    enrollment_peer(&directory, "enrolled", false),
+                    id,
+                    locale,
+                    expires,
+                );
+            }
             let mut command = Process::new("/usr/bin/python3");
             command
                 .arg(&script)
@@ -71,7 +80,13 @@ impl Drop for Harness {
         self.broker.component.close();
     }
 }
-const HELD: &str = "import pathlib,sys,time\np=pathlib.Path(sys.argv[1])\nassert (p/'peer.cleaned').exists()\n(p/'started').touch()\ndeadline=time.monotonic()+5\nwhile not (p/'release').exists() and time.monotonic()<deadline:time.sleep(0.005)\nassert (p/'release').exists()\n(p/'finished').touch()\n";
+/// Hang guard only, in the shape of `wait_stage`: every operation below
+/// that uses it terminates by an event (a fixture marker, a phase barrier
+/// or a runtime failure), never by this deadline. Sized above the serial
+/// Python fixture startups the chain needs under background QoS, where a
+/// 1-3 s budget expired in an earlier phase than the one under test.
+const GUARD_SECS: u64 = 30;
+const HELD: &str = "import pathlib,sys,time\np=pathlib.Path(sys.argv[1])\nassert (p/'peer.cleaned').exists()\n(p/'started').touch()\ndeadline=time.monotonic()+30\nwhile not (p/'release').exists() and time.monotonic()<deadline:time.sleep(0.005)\nassert (p/'release').exists()\n(p/'finished').touch()\n";
 
 #[test]
 fn removal_preserves_secrets_and_never_restarts_a_runtime_for_the_unregistered_user() {
@@ -81,13 +96,15 @@ s=socket.socket(fileno=0);s.sendall((json.dumps(dict(type='ready',format=1,versi
 r=json.loads(s.makefile('rb').read());assert set(r)=={'id'}
 s.sendall((json.dumps(dict(type='removed',id=r['id'],component_present=True))+'\n').encode());s.shutdown(socket.SHUT_WR);s.close()
 (p/'receipt').touch()
-deadline=time.monotonic()+5
+deadline=time.monotonic()+30
 while not (p/'release').exists() and time.monotonic()<deadline:time.sleep(0.005)
 assert (p/'release').exists()
 (p/'finished').touch()
 "#;
     let mut h = Harness::new("flow", source);
-    let token = h.begin(Command::RemoveHelper {}, 3);
+    // Guard only: completion is the `removed` receipt after the release
+    // barrier below, not this deadline (see GUARD_SECS).
+    let token = h.begin(Command::RemoveHelper {}, GUARD_SECS);
     wait(|| {
         h.broker.poll();
         h.root.join("receipt").exists()
@@ -96,6 +113,7 @@ assert (p/'release').exists()
     assert!(h.broker.take_component_result().is_none());
     assert_eq!(h.calls.load(Ordering::Relaxed), 0);
     h.release();
+    wait(|| h.root.join("finished").exists());
     let (got, result) = h.result();
     assert_eq!(got, token);
     assert_eq!(result.unwrap().helper, "missing");
@@ -116,7 +134,13 @@ assert (p/'release').exists()
 #[test]
 fn timeout_retains_exclusion_while_the_child_lives_and_never_replays_or_sends_late_success() {
     let mut h = Harness::new("flow", HELD);
-    let token = h.begin(Command::InstallHelper {}, 1);
+    // Here the deadline IS the terminator (expiry while the child lives),
+    // so it must outlast the time to the `started` barrier under
+    // background QoS: at 1 s the worker was canceled before spawning the
+    // child and `started` never appeared (module loops under
+    // `taskpolicy -b`). The barrier below proves the child is live
+    // before the expiry this test asserts can fire.
+    let token = h.begin(Command::InstallHelper {}, 10);
     wait(|| {
         h.broker.poll();
         h.root.join("started").exists()
@@ -200,10 +224,35 @@ fn timeout_retains_exclusion_while_the_child_lives_and_never_replays_or_sends_la
 #[test]
 fn an_incompatible_new_session_cannot_turn_installer_exit_into_installation_success() {
     let mut h = Harness::new("version", HELD);
-    h.begin(Command::InstallHelper {}, 1);
+    // Guard only (see GUARD_SECS): the terminator is the reconnected
+    // session's runtime failure while Verifying, which the phase barrier
+    // below proves was reached before any deadline could fire.
+    h.begin(Command::InstallHelper {}, GUARD_SECS);
+    wait(|| {
+        h.broker.poll();
+        h.root.join("started").exists()
+    });
     h.release();
+    wait(|| {
+        h.broker.poll();
+        h.root.join("finished").exists()
+    });
+    wait(|| {
+        h.broker.poll();
+        h.root.join("enrolling").exists()
+    });
+    // The completion escape keeps a mutant that wrongly confirms (or an
+    // early runtime failure) from hanging to the guard: `result` below
+    // then fails the assertion instead of timing out.
+    wait(|| {
+        h.broker.poll();
+        matches!(
+            h.broker.component.current.as_ref().map(|op| op.phase),
+            Some(Phase::Verifying)
+        ) || h.broker.component.completion.is_some()
+    });
     let (_, result) = h.result();
-    assert_eq!(result.unwrap_err(), "component_expired");
+    assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
     assert_ne!(h.broker.snapshot().helper, "installed");
     assert!(h.root.join("finished").exists());
 }
@@ -211,10 +260,42 @@ fn an_incompatible_new_session_cannot_turn_installer_exit_into_installation_succ
 #[test]
 fn successful_installer_is_not_confirmed_if_reconnected_build_differs() {
     let mut h = Harness::new("build-different", HELD);
-    h.begin(Command::InstallHelper {}, 2);
+    // Guard only (see GUARD_SECS): the operation is expired on purpose
+    // below, only after the barriers prove the differing-build snapshot
+    // was processed (helper `outdated`) while Verifying.
+    h.begin(Command::InstallHelper {}, GUARD_SECS);
+    wait(|| {
+        h.broker.poll();
+        h.root.join("started").exists()
+    });
     h.release();
+    wait(|| {
+        h.broker.poll();
+        h.root.join("finished").exists()
+    });
+    wait(|| {
+        h.broker.poll();
+        h.root.join("enrolling").exists()
+    });
+    // Completion escape as in the incompatible-session test above: a
+    // mutant that confirms the differing build completes here and fails
+    // the `enroll_unconfirmed` assertion instead of hanging to the guard.
+    wait(|| {
+        h.broker.poll();
+        h.broker.snapshot().helper == "outdated"
+            && (matches!(
+                h.broker.component.current.as_ref().map(|op| op.phase),
+                Some(Phase::Verifying)
+            ) || h.broker.component.completion.is_some())
+    });
+    // Expire the operation now that Verifying is proved: the failure in
+    // Verifying must keep the `outdated` label (component.rs, `lost` on
+    // the Verifying term), which the assertion after the result proves.
+    if let Some(op) = h.broker.component.current.as_mut() {
+        op.expires = Instant::now();
+    }
     let (_, result) = h.result();
-    assert_eq!(result.unwrap_err(), "component_expired");
+    assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
     assert_eq!(h.broker.snapshot().helper, "outdated");
     assert!(h.root.join("finished").exists());
 }
@@ -254,7 +335,9 @@ fn artifact_admission_failure_does_not_disconnect_the_existing_runtime() {
 #[test]
 fn quitting_during_a_component_operation_never_restarts_runtime_or_admits_another_change() {
     let mut h = Harness::new("flow", HELD);
-    h.begin(Command::InstallHelper {}, 3);
+    // Guard only (see GUARD_SECS): termination is the Quit event after
+    // the `started` barrier, not this deadline.
+    h.begin(Command::InstallHelper {}, GUARD_SECS);
     wait(|| {
         h.broker.poll();
         h.root.join("started").exists()
