@@ -135,6 +135,25 @@ pub enum QuitBeginOutcome {
     Waiting(QuitHandle),
 }
 
+/// Maps the broker's external-quit progress to the actor outcome. The
+/// external entry proceeds as if exactly confirmed and never asks for
+/// confirmation; a confirmation outcome here would mean the entry
+/// regressed to the typed path, so it is refused instead. A pure function
+/// so the refusal is testable without a broker.
+fn external_quit_outcome(
+    progress: crate::broker::QuitProgress,
+) -> Result<QuitBeginOutcome, &'static str> {
+    match progress {
+        crate::broker::QuitProgress::Ready => Ok(QuitBeginOutcome::Ready),
+        crate::broker::QuitProgress::Waiting(pending) => {
+            Ok(QuitBeginOutcome::Waiting(QuitHandle {
+                kind: QuitHandleKind::Broker(pending),
+            }))
+        }
+        crate::broker::QuitProgress::NeedsConfirmation(_) => Err("backend_unavailable"),
+    }
+}
+
 /// The quit wait the actor keeps in a local while a request pends. The
 /// broker path holds the broker's own pending quit; the demo path holds the
 /// simulated teardown state — the actor never builds either outside the
@@ -347,18 +366,7 @@ impl<S: SecretStore> Runtime for Broker<S> {
     }
 
     fn begin_external_quit(&mut self, expires: Instant) -> Result<QuitBeginOutcome, &'static str> {
-        match Broker::begin_external_quit(self, expires)? {
-            crate::broker::QuitProgress::Ready => Ok(QuitBeginOutcome::Ready),
-            crate::broker::QuitProgress::Waiting(pending) => {
-                Ok(QuitBeginOutcome::Waiting(QuitHandle {
-                    kind: QuitHandleKind::Broker(pending),
-                }))
-            }
-            // The external entry proceeds as if exactly confirmed and never
-            // asks for confirmation; a confirmation outcome here would mean
-            // the entry regressed to the typed path. Refuse instead.
-            crate::broker::QuitProgress::NeedsConfirmation(_) => Err("backend_unavailable"),
-        }
+        external_quit_outcome(Broker::begin_external_quit(self, expires)?)
     }
 
     fn poll_quit(&mut self, pending: &QuitHandle, expires: Instant) -> Result<bool, &'static str> {
