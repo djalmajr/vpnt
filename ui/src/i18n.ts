@@ -246,6 +246,8 @@ const en = {
   demoState: "Demonstration state",
   backendUnavailable:
     "Could not reach VPN Tray. Reopen the panel to try again.",
+  secretDenied:
+    "The system denied access to the saved password. Try again and allow access.",
   preferencesNotConfirmed:
     "The change was not confirmed. It may still be applied.",
   preferencesUnavailable: "Could not save the preferences.",
@@ -552,6 +554,8 @@ const pt: Record<MessageKey, string> = {
   demoState: "Estado da demonstração",
   backendUnavailable:
     "Não foi possível falar com o VPN Tray. Abra o painel de novo para tentar.",
+  secretDenied:
+    "O sistema negou o acesso à senha salva. Tente de novo e permita o acesso.",
   preferencesNotConfirmed:
     "A alteração não foi confirmada. Ela ainda pode ser aplicada.",
   preferencesUnavailable: "Não foi possível salvar as preferências.",
