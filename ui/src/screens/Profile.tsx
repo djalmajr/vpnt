@@ -658,6 +658,9 @@ function importMessage(error: unknown): {
       return { key: "ovpnNoRemote" };
     case "missing_ca":
       return { key: "ovpnMissingCa" };
+    case "forbidden":
+      // Fixed detail for a line that is not a directive name; no name to show.
+      return { key: "ovpnInvalidLine" };
     default:
       return error.detail &&
         (/^[a-z0-9_-]+$/i.test(error.detail) || error.detail === "setenv opt")

@@ -111,6 +111,44 @@ fn forbidden_directives_include_only_their_names() {
 }
 
 #[test]
+fn forbidden_details_hide_words_that_are_not_directive_names() {
+    // A base64 fragment outside a PEM block must not reach the detail.
+    let base64_like = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A".repeat(2);
+    assert_eq!(base64_like.len(), 64);
+    assert_eq!(
+        inspect(append(&base64_like).as_bytes()).unwrap_err(),
+        ImportError::Forbidden("forbidden".into())
+    );
+    // Uppercase, underscore and over-long tokens are not directive names.
+    for word in [
+        "UP".to_owned(),
+        "Secret".to_owned(),
+        "foo_bar".to_owned(),
+        "a".repeat(33),
+    ] {
+        assert_eq!(
+            inspect(append(&word).as_bytes()).unwrap_err(),
+            ImportError::Forbidden("forbidden".into()),
+            "{word}"
+        );
+    }
+    // A block tag is filtered through the same rule.
+    assert_eq!(
+        inspect(append("<KEY>").as_bytes()).unwrap_err(),
+        ImportError::Forbidden("forbidden".into())
+    );
+    // The 32-byte bound is inclusive, and real directives keep their names.
+    assert_eq!(
+        inspect(append(&"a".repeat(32)).as_bytes()).unwrap_err(),
+        ImportError::Forbidden("a".repeat(32))
+    );
+    assert_eq!(
+        inspect(append("up /bin/sh").as_bytes()).unwrap_err(),
+        ImportError::Forbidden("up".into())
+    );
+}
+
+#[test]
 fn malformed_block_boundaries_and_directive_quoting_are_rejected() {
     for line in [
         "<tls-crypt>\nFAKE",
