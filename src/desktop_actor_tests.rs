@@ -18,6 +18,12 @@ struct FixtureQuitState {
     finalized: bool,
     admin_in_progress: bool,
     calls: Vec<&'static str>,
+    /// The deadlines the actor passed to `begin_external_quit`, in order.
+    external_deadlines: Vec<Instant>,
+    /// Drives the regression the actor's `NeedsConfirmation` refusal on the
+    /// external arm exists for: the fixture returns a confirmation outcome
+    /// on demand.
+    external_needs_confirmation: bool,
 }
 
 type SharedQuitState = Arc<std::sync::Mutex<FixtureQuitState>>;
@@ -140,14 +146,33 @@ impl Runtime for FixtureRuntime {
         Ok(QuitBeginOutcome::Waiting(QuitHandle::fixture()))
     }
 
-    fn begin_external_quit(&mut self, _expires: Instant) -> Result<QuitBeginOutcome, &'static str> {
+    fn begin_external_quit(&mut self, expires: Instant) -> Result<QuitBeginOutcome, &'static str> {
         let mut state = self.quit.lock().unwrap();
         state.calls.push("begin_external_quit");
+        state.external_deadlines.push(expires);
+        // Mirrors the broker's proof gate: an expired deadline errors even
+        // before the selection is read.
+        if Instant::now() >= expires {
+            return Err("backend_unavailable");
+        }
         if let Some(code) = state.error {
             return Err(code);
         }
         // The external entry never returns NeedsConfirmation: the live
-        // selection is the confirmation.
+        // selection is the confirmation. The flag drives the regression the
+        // actor's refusal arm exists for.
+        if state.external_needs_confirmation {
+            return Ok(QuitBeginOutcome::NeedsConfirmation(
+                state
+                    .targets
+                    .iter()
+                    .map(|(id, name)| QuitTargetView {
+                        id: id.clone(),
+                        name: name.clone(),
+                    })
+                    .collect(),
+            ));
+        }
         if state.targets.is_empty() {
             return Ok(QuitBeginOutcome::Ready);
         }
@@ -160,10 +185,16 @@ impl Runtime for FixtureRuntime {
     fn poll_quit(
         &mut self,
         _pending: &QuitHandle,
-        _expires: Instant,
+        expires: Instant,
     ) -> Result<bool, &'static str> {
         let mut state = self.quit.lock().unwrap();
         state.calls.push("poll_quit");
+        // Mirrors the broker's quit_guard: an expired deadline ends the wait
+        // with an error, whatever the teardown state.
+        if Instant::now() >= expires {
+            state.pending = false;
+            return Err("backend_unavailable");
+        }
         if let Some(code) = state.error {
             state.pending = false;
             return Err(code);
@@ -218,6 +249,8 @@ impl Fixture {
             finalized: false,
             admin_in_progress: false,
             calls: Vec::new(),
+            external_deadlines: Vec::new(),
+            external_needs_confirmation: false,
         }));
         let runtime = FixtureRuntime {
             polls: polls.clone(),
@@ -274,6 +307,20 @@ impl Fixture {
 
     fn quit_pending(&self) -> bool {
         self.quit.lock().unwrap().pending
+    }
+
+    fn set_external_needs_confirmation(&self, on: bool) {
+        self.quit.lock().unwrap().external_needs_confirmation = on;
+    }
+
+    fn external_deadline(&self) -> Instant {
+        let deadlines = self.quit.lock().unwrap().external_deadlines.clone();
+        assert_eq!(
+            deadlines.len(),
+            1,
+            "the external entry begins exactly once: {deadlines:?}"
+        );
+        deadlines[0]
     }
 
     fn automatic_calls(&self) -> usize {
@@ -420,6 +467,8 @@ fn blocked_certificate_listing_does_not_block_actor() {
         finalized: false,
         admin_in_progress: false,
         calls: Vec::new(),
+        external_deadlines: Vec::new(),
+        external_needs_confirmation: false,
     }));
     let runtime = FixtureRuntime {
         polls: polls.clone(),
@@ -1191,6 +1240,75 @@ fn the_external_quit_is_refused_after_its_deadline() {
     assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
     assert!(reply.quit.is_none());
     assert!(!fixture.quit_pending());
+}
+
+#[test]
+fn an_external_quit_that_never_concludes_ends_in_backend_unavailable() {
+    // The pending wait must hold the entry's own 25 s deadline, not the
+    // typed path's 119 s budget: a receipt just inside the budget makes the
+    // entry acceptable, and the fixture's poll_quit honours the deadline the
+    // actor passes. A wait that never concludes must end in
+    // backend_unavailable within about a second, not at 119 s.
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    let received = Instant::now() - Duration::from_secs(24);
+    fixture.external_quit("external-quit", received);
+    wait_for_pending(&fixture);
+    assert_eq!(
+        fixture.external_deadline(),
+        received + Duration::from_secs(25),
+        "the actor must pass the external deadline into the runtime"
+    );
+    let reply = fixture
+        .replies
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the external wait must end with a reply within its budget");
+    assert_eq!(reply.id, "external-quit");
+    assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+    assert!(reply.quit.is_none(), "an expired wait is never an exit");
+    assert!(!fixture.quit_finalized());
+    assert!(!fixture.quit_pending());
+}
+
+#[test]
+fn the_external_quit_refuses_a_needs_confirmation_outcome() {
+    // A NeedsConfirmation outcome from the runtime on the external arm is a
+    // refusal, never an exit: the entry regressed to the typed path.
+    let fixture = Fixture::new();
+    fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+    fixture.set_external_needs_confirmation(true);
+    fixture.external_quit("external-quit", Instant::now());
+    let reply = fixture.reply();
+    assert_eq!(reply.id, "external-quit");
+    assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+    assert!(reply.quit.is_none(), "a refused entry is never an exit");
+    assert!(!fixture.quit_finalized());
+    assert!(!fixture.quit_pending());
+    // The actor is still responsive after the refusal.
+    fixture.set_external_needs_confirmation(false);
+    fixture.send("snapshot", Command::GetSnapshot {});
+    assert_eq!(fixture.reply().id, "snapshot");
+}
+
+#[test]
+fn the_external_quit_mapping_refuses_needs_confirmation() {
+    // The pure mapping the external arm rests on: a confirmation progress
+    // is refused, a ready progress finalizes. The Waiting arm needs a
+    // broker-built pending quit and is covered by the actor tests.
+    assert!(matches!(
+        external_quit_outcome(crate::broker::QuitProgress::Ready),
+        Ok(QuitBeginOutcome::Ready)
+    ));
+    let refused = external_quit_outcome(crate::broker::QuitProgress::NeedsConfirmation(vec![
+        crate::broker::QuitTarget {
+            id: "one".into(),
+            name: "One".into(),
+        },
+    ]));
+    assert!(
+        matches!(refused, Err("backend_unavailable")),
+        "a confirmation progress must be refused, got {refused:?}"
+    );
 }
 
 // ── Demo path through the actor ─────────────────────────────────────────────
