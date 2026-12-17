@@ -294,8 +294,10 @@ impl PendingExternalQuit {
     /// One actor reply against the pending state: unrelated → untouched;
     /// ours → answer AppKit and release. The matching reply releases the
     /// flag before the guard answers, so the next `terminate:` delivery can
-    /// claim again.
-    pub fn handle_reply(&self, reply: &Reply) -> ReplyOutcome {
+    /// claim again. On a proven exit, `before_terminate` runs before AppKit
+    /// is answered `true`: answering may complete termination at once, so
+    /// the host's own cleanup (the ctl socket) must already be done.
+    pub fn handle_reply(&self, reply: &Reply, before_terminate: impl FnOnce()) -> ReplyOutcome {
         let pending = {
             let mut payload = self.payload.lock().unwrap_or_else(PoisonError::into_inner);
             let ours = payload
@@ -319,6 +321,9 @@ impl PendingExternalQuit {
         // The id matched, so the answer is always `Some`; `None` is the
         // defensive default: never leave AppKit waiting.
         let terminate = reply_answer(reply, &id).unwrap_or(false);
+        if terminate {
+            before_terminate();
+        }
         guard.answer(terminate);
         if terminate {
             ReplyOutcome::Terminate
@@ -444,13 +449,22 @@ unsafe extern "C-unwind" fn application_should_terminate(
     // The single source of truth reads the same state the host drives:
     // `claim` is the CAS that gates the post, and every answer releases it,
     // so a refused or failed external quit never strands this delivery.
-    let (reply, post) = hook_decision(state.pending.is_claimed());
-    if post && state.pending.claim() {
+    let (reply, post) = on_delivery(&state.pending);
+    if post {
         // A closed loop means the app is already going down; the Later
         // still holds termination until the host's guard answers.
         let _ = state.proxy.send_event(UserEvent::ExternalQuit);
     }
     reply
+}
+
+/// The IMP's decision for one `terminate:` delivery, through the state the
+/// host drives: the pure [`hook_decision`] on the flag, then the claim CAS
+/// that gates the post. Returns the reply and whether this delivery posts
+/// `UserEvent::ExternalQuit`. The tests call this same function.
+fn on_delivery(pending: &PendingExternalQuit) -> (NSApplicationTerminateReply, bool) {
+    let (reply, post) = hook_decision(pending.is_claimed());
+    (reply, post && pending.claim())
 }
 
 /// The request id for one external quit: the same `prefix-<pid>-<seq>` shape
@@ -616,8 +630,65 @@ mod tests {
     /// the claim CAS that gates the post. Returns whether the delivery
     /// posts `UserEvent::ExternalQuit`.
     fn deliver(state: &PendingExternalQuit) -> bool {
-        let (_reply, post) = hook_decision(state.is_claimed());
-        post && state.claim()
+        let (reply, post) = on_delivery(state);
+        assert_eq!(reply, NSApplicationTerminateReply::TerminateLater);
+        post
+    }
+
+    /// A proven exit runs the host's cleanup before AppKit is answered
+    /// `true` (answering may complete termination at once), and a refusal
+    /// never runs it.
+    #[test]
+    fn the_host_cleanup_runs_before_the_terminate_answer_and_never_on_refusal() {
+        struct OrderSink {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl TerminateSink for OrderSink {
+            fn answer(&mut self, terminate: bool) {
+                self.events.lock().unwrap().push(if terminate {
+                    "answer-true"
+                } else {
+                    "answer-false"
+                });
+            }
+        }
+        let state = PendingExternalQuit::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        assert!(deliver(&state));
+        let refused_id = external_quit_request_id();
+        state.begin(
+            refused_id.clone(),
+            TerminateGuard::new(OrderSink {
+                events: Arc::clone(&events),
+            }),
+        );
+        let refused = Reply::error(refused_id, "admin_busy");
+        let cleanup = Arc::clone(&events);
+        assert_eq!(
+            state.handle_reply(&refused, || cleanup.lock().unwrap().push("cleanup")),
+            ReplyOutcome::Refuse
+        );
+        assert_eq!(*events.lock().unwrap(), vec!["answer-false"]);
+
+        assert!(deliver(&state));
+        let exit_id = external_quit_request_id();
+        state.begin(
+            exit_id.clone(),
+            TerminateGuard::new(OrderSink {
+                events: Arc::clone(&events),
+            }),
+        );
+        let exit = Reply::exit_quit(exit_id, App::demo().snapshot());
+        let cleanup = Arc::clone(&events);
+        assert_eq!(
+            state.handle_reply(&exit, || cleanup.lock().unwrap().push("cleanup")),
+            ReplyOutcome::Terminate
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["answer-false", "cleanup", "answer-true"]
+        );
     }
 
     /// E1: quit → refused (`false`) → quit again. The refusal answers
@@ -643,7 +714,7 @@ mod tests {
         // The actor refuses (`admin_busy`): the reply answers `false` and
         // releases the pending state — the stuck flag the review found.
         let refused = Reply::error(first_id, "admin_busy");
-        assert_eq!(state.handle_reply(&refused), ReplyOutcome::Refuse);
+        assert_eq!(state.handle_reply(&refused, || {}), ReplyOutcome::Refuse);
         assert_eq!(*first_log.lock().unwrap(), vec![false]);
         assert!(!state.is_begun(), "the refusal releases the state");
 
@@ -664,7 +735,7 @@ mod tests {
             }),
         );
         let exit = Reply::exit_quit(second_id, App::demo().snapshot());
-        assert_eq!(state.handle_reply(&exit), ReplyOutcome::Terminate);
+        assert_eq!(state.handle_reply(&exit, || {}), ReplyOutcome::Terminate);
         assert_eq!(*second_log.lock().unwrap(), vec![true]);
         // The first cycle answered exactly once: the refusal, not twice.
         assert_eq!(*first_log.lock().unwrap(), vec![false]);
@@ -709,7 +780,7 @@ mod tests {
             }),
         );
         let exit = Reply::exit_quit(second_id, App::demo().snapshot());
-        assert_eq!(state.handle_reply(&exit), ReplyOutcome::Terminate);
+        assert_eq!(state.handle_reply(&exit, || {}), ReplyOutcome::Terminate);
         assert_eq!(*second_log.lock().unwrap(), vec![true]);
     }
 
@@ -732,7 +803,10 @@ mod tests {
         // An unrelated reply — a WebView poll's error — must not answer
         // AppKit nor consume the pending state.
         let unrelated = Reply::error("ui-1".into(), "backend_unavailable");
-        assert_eq!(state.handle_reply(&unrelated), ReplyOutcome::Unrelated);
+        assert_eq!(
+            state.handle_reply(&unrelated, || {}),
+            ReplyOutcome::Unrelated
+        );
         assert!(
             log.lock().unwrap().is_empty(),
             "an unrelated reply must not answer AppKit"
@@ -747,7 +821,7 @@ mod tests {
         // The later matching reply answers it: exit mark `true`, then
         // released.
         let exit = Reply::exit_quit(pending_id, App::demo().snapshot());
-        assert_eq!(state.handle_reply(&exit), ReplyOutcome::Terminate);
+        assert_eq!(state.handle_reply(&exit, || {}), ReplyOutcome::Terminate);
         assert_eq!(*log.lock().unwrap(), vec![true]);
         assert!(!state.is_begun());
     }
@@ -792,7 +866,7 @@ mod tests {
 
         // The answer releases: only then does the next delivery post.
         let refused = Reply::error(pending_id, "admin_busy");
-        assert_eq!(state.handle_reply(&refused), ReplyOutcome::Refuse);
+        assert_eq!(state.handle_reply(&refused, || {}), ReplyOutcome::Refuse);
         assert!(deliver(&state), "after the release the next delivery posts");
     }
 }

@@ -479,14 +479,13 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // it here and nowhere else, and an unrelated reply leaves the
                 // pending state untouched and takes the normal path below.
                 if let Some(state) = external_quit::pending_state() {
-                    match state.handle_reply(&reply) {
+                    match state.handle_reply(&reply, || ctl::stop(&mut ctl_listener)) {
                         external_quit::ReplyOutcome::Unrelated => {}
                         external_quit::ReplyOutcome::Terminate => {
-                            // The teardown is proven: the pending state has
-                            // already answered AppKit `true` and released.
-                            // Stop the control socket, let AppKit complete
+                            // The teardown is proven: the control socket was
+                            // stopped before the pending state answered
+                            // AppKit `true` and released. Let AppKit complete
                             // termination, and keep the exit idempotent.
-                            ctl::stop(&mut ctl_listener);
                             *control_flow = ControlFlow::Exit;
                             return;
                         }
