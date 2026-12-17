@@ -221,6 +221,13 @@ class ReleaseScopeTests(unittest.TestCase):
                               macos_full_lib=True, macos=True)
         self.assert_selection([b"Cargo.lock"], rust_check=True,
                               macos_full_lib=True, macos=True)
+        # The fixture writer and its fork oracle compile on macOS too.
+        self.assert_selection([b"src/test_support.rs"], rust_check=True,
+                              macos_full_lib=True, macos=True)
+        # The writer is also included by integration tests: all of them run.
+        self.assert_selection([b"src/test_support/writer.rs"], rust_check=True,
+                              integration_all=True, macos_full_lib=True,
+                              macos=True)
         # ...unless it belongs to a Linux-only module.
         self.assert_selection([b"src/netd/x.rs"], rust_check=True, macos=False)
         self.assert_selection([b"src/netd.rs"], rust_check=True, macos=False)
@@ -244,6 +251,20 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assert_selection([UI], "ui", macos=False)
         self.assert_selection([b"native/utun_socket.c"], shared=True, macos=False)
         self.assert_selection([], shared=True, macos=False)
+
+    def test_src_files_included_by_integration_tests_match_tests(self):
+        included = set()
+        for test_file in (REPO_ROOT / "tests").rglob("*.rs"):
+            for target in re.findall(r'include!\(\s*"([^"]+)"\s*\)',
+                                     test_file.read_text()):
+                resolved = (test_file.parent / target).resolve()
+                try:
+                    relative = resolved.relative_to(REPO_ROOT)
+                except ValueError:
+                    continue
+                if relative.parts[0] == "src":
+                    included.add(relative.as_posix().encode())
+        self.assertEqual(release_scope.SRC_INCLUDED_BY_INTEGRATION, included)
 
     def test_linux_only_modules_match_src_lib_rs(self):
         self.assertEqual(release_scope.LINUX_ONLY_MODULES,
