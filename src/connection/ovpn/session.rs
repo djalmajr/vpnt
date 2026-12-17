@@ -725,6 +725,7 @@ impl Session {
                     &last_reason,
                     &approval,
                     Some(&management_hold),
+                    &Diagnostics::Engine,
                 );
             })?;
         Ok(Self {
@@ -1026,6 +1027,40 @@ fn accept(listener: &UnixListener, openvpn: &mut Openvpn) -> io::Result<UnixStre
     }
 }
 
+/// Where the driver's diagnostic lines go. Production records through the
+/// engine's `ENGINE` sink — the same sink the engine prepares for
+/// `<app_dir>/logs/helper.log` (the fallback is stderr) — so the UP lines
+/// arrive in helper.log like the engine's own lines. Tests inject a sink
+/// they prepared, because the global is shared by parallel tests: the same
+/// seam the Linux controller's `Diagnostics` uses
+/// (`controller/linux/ovpn.rs`).
+enum Diagnostics {
+    /// The engine's shared `ENGINE` sink.
+    Engine,
+    /// A prepared sink injected by a test.
+    #[cfg(test)]
+    Injected(Mutex<crate::diagnostic_sink::StderrSink>),
+}
+
+impl Diagnostics {
+    /// Records one diagnostic line. Never blocks the driver: the sink drops
+    /// a line it cannot admit.
+    fn record(&self, line: String) {
+        match self {
+            Self::Engine => {
+                let mut sink = &crate::diagnostic_sink::ENGINE;
+                crate::diagnostic_sink::Sink::record(&mut sink, line);
+            }
+            #[cfg(test)]
+            Self::Injected(sink) => {
+                let sink = sink.lock().unwrap_or_else(|error| error.into_inner());
+                let mut reference: &crate::diagnostic_sink::StderrSink = &sink;
+                crate::diagnostic_sink::Sink::record(&mut reference, line);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 fn drive(
     stream: UnixStream,
@@ -1033,6 +1068,7 @@ fn drive(
     signer: impl Signer,
     progress: &mpsc::Sender<Progress>,
     reason: &Mutex<Option<Reason>>,
+    diagnostics: &Diagnostics,
 ) {
     drive_with_approval(
         stream,
@@ -1042,9 +1078,13 @@ fn drive(
         reason,
         &AtomicBool::new(false),
         None,
+        diagnostics,
     );
 }
 
+// The management loop carries the session's whole conversation state; the
+// diagnostics sink is one more piece of it, as in the engine's dispatch.
+#[allow(clippy::too_many_arguments)]
 fn drive_with_approval(
     stream: UnixStream,
     control: &Mutex<UnixStream>,
@@ -1053,6 +1093,7 @@ fn drive_with_approval(
     reason: &Mutex<Option<Reason>>,
     approval_pending: &AtomicBool,
     restart_hold: Option<&RestartHold>,
+    diagnostics: &Diagnostics,
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -1075,7 +1116,7 @@ fn drive_with_approval(
         if let Event::Env { key, value } = event {
             if let Some(Some(pairs)) = &mut block {
                 if pairs.len() == 1024 {
-                    eprintln!("vpnt: ovpn up refused: TooLarge fields=1024");
+                    diagnostics.record("vpnt: ovpn up refused: TooLarge fields=1024".to_owned());
                     let _ = progress.send(Progress::BadNetwork(NetworkError::TooLarge));
                     let _ = send(control, management::TERMINATE);
                     block = Some(None);
@@ -1090,7 +1131,7 @@ fn drive_with_approval(
         if matches!(event, Event::MalformedEnv | Event::Malformed) {
             if matches!(block, Some(Some(_))) {
                 // The line itself is never logged: it is unparsed peer input.
-                eprintln!("vpnt: ovpn up refused: Malformed malformed_line");
+                diagnostics.record("vpnt: ovpn up refused: Malformed malformed_line".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
                 let _ = send(control, management::TERMINATE);
                 block = Some(None);
@@ -1104,19 +1145,27 @@ fn drive_with_approval(
             if event == Event::EnvEnd {
                 match network::from_env(&pairs) {
                     Ok(config) => {
+                        // One line per accepted UP block, with the same
+                        // bounded summary the refused line carries, so a
+                        // successful attempt can be compared against the
+                        // failed ones.
+                        diagnostics.record(format!(
+                            "vpnt: ovpn up accepted {}",
+                            network::up_summary(&pairs)
+                        ));
                         let _ = progress.send(Progress::Up(config));
                     }
                     Err(error) => {
-                        eprintln!(
+                        diagnostics.record(format!(
                             "vpnt: ovpn up refused: {error:?} {}",
-                            network::refusal_summary(&pairs)
-                        );
+                            network::up_summary(&pairs)
+                        ));
                         let _ = progress.send(Progress::BadNetwork(error));
                         let _ = send(control, management::TERMINATE);
                     }
                 }
             } else {
-                eprintln!("vpnt: ovpn up refused: Malformed incomplete_block");
+                diagnostics.record("vpnt: ovpn up refused: Malformed incomplete_block".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
                 let _ = send(control, management::TERMINATE);
             }

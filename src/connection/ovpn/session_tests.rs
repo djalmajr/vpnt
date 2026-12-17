@@ -55,6 +55,14 @@ struct Openvpn {
 
 impl Openvpn {
     fn connect(token: FakeToken) -> Self {
+        Self::connect_with(token, Diagnostics::Engine)
+    }
+
+    /// The same harness with an injected diagnostics sink: the driver
+    /// records its UP lines there instead of the engine's `ENGINE`, so a
+    /// test can observe them (the seam the Linux controller's `Diagnostics`
+    /// uses).
+    fn connect_with(token: FakeToken, diagnostics: Diagnostics) -> Self {
         let (driver, openvpn) = UnixStream::pair().unwrap();
         openvpn
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -72,7 +80,7 @@ impl Openvpn {
         let (done_tx, done) = mpsc::channel();
         let last_reason = Arc::clone(&reason);
         let worker = thread::spawn(move || {
-            drive(driver, &control, token, &sender, &last_reason);
+            drive(driver, &control, token, &sender, &last_reason, &diagnostics);
             let _ = done_tx.send(());
         });
         let mut session = Self {
@@ -154,6 +162,55 @@ fn pss_request(digest_len: usize) -> String {
         ">PK_SIGN:{},RSA_PKCS1_PSS_PADDING,hashalg=SHA256,saltlen=digest\n",
         STANDARD.encode(vec![5; digest_len])
     )
+}
+
+/// A writer that appends to a buffer shared with the test: the sink drain
+/// thread writes each recorded line here, and the test polls it.
+#[derive(Clone)]
+struct SharedLog(Arc<Mutex<String>>);
+
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_str(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A prepared `StderrSink` the test observes, injected into the driver the
+/// way the Linux controller injects its `Diagnostics::Injected`. Returns the
+/// log buffer and the diagnostics to hand to `Openvpn::connect_with`. The
+/// sink must be prepared before the driver starts: a line recorded before
+/// `prepare` is dropped.
+fn observed_sink() -> (Arc<Mutex<String>>, Diagnostics) {
+    let log = Arc::new(Mutex::new(String::new()));
+    let sink = crate::diagnostic_sink::StderrSink::new("vpnt-ovpn-test");
+    let buffer = Arc::clone(&log);
+    sink.prepare(move || SharedLog(buffer));
+    (log, Diagnostics::Injected(Mutex::new(sink)))
+}
+
+/// The drain is asynchronous: poll the buffer with a short deadline instead
+/// of a fixed long sleep.
+fn wait_for_sink_line(log: &Arc<Mutex<String>>, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = log.lock().unwrap().clone();
+        if text.contains(needle) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the sink never recorded {needle:?}; got: {text:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -657,6 +714,93 @@ fn oversized_network_stops_and_reports() {
     assert_eq!(vpn.hear(), management::TERMINATE);
     let (_, progress) = vpn.hang_up();
     assert_eq!(progress, [Progress::BadNetwork(NetworkError::TooLarge)]);
+}
+
+#[test]
+fn refused_up_block_records_the_refusal_line_in_the_sink() {
+    // A pushed route covering `trusted_ip` refuses the block with
+    // RouteCoversServer; the exact refusal line — error plus the bounded UP
+    // summary — must reach the sink, not only stderr.
+    let (log, diagnostics) = observed_sink();
+    let mut vpn = Openvpn::connect_with(FakeToken::default(), diagnostics);
+    vpn.say(">UPDOWN:UP\n>UPDOWN:ENV,trusted_ip=10.8.0.1\n>UPDOWN:ENV,ifconfig_local=10.81.0.2\n>UPDOWN:ENV,ifconfig_netmask=255.255.255.0\n>UPDOWN:ENV,route_network_1=10.0.0.0\n>UPDOWN:ENV,route_netmask_1=255.0.0.0\n>UPDOWN:ENV,END\n");
+    assert_eq!(vpn.hear(), management::TERMINATE);
+    let (_, progress) = vpn.hang_up();
+    assert_eq!(
+        progress,
+        [Progress::BadNetwork(NetworkError::RouteCoversServer)]
+    );
+    wait_for_sink_line(
+        &log,
+        "vpnt: ovpn up refused: RouteCoversServer trusted_ip=10.8.0.1 \
+         ifconfig_local=10.81.0.2 ifconfig_netmask=255.255.255.0 \
+         route_1=10.0.0.0/255.0.0.0",
+    );
+}
+
+#[test]
+fn accepted_up_block_records_the_accepted_line_in_the_sink() {
+    // One line per accepted UP block, with the same bounded summary the
+    // refused line carries, so the successful attempt's values can be
+    // compared against the failed ones.
+    let (log, diagnostics) = observed_sink();
+    let mut vpn = Openvpn::connect_with(FakeToken::default(), diagnostics);
+    vpn.say(">UPDOWN:UP\n>UPDOWN:ENV,trusted_ip=10.8.0.1\n>UPDOWN:ENV,ifconfig_local=10.81.0.2\n>UPDOWN:ENV,ifconfig_netmask=255.255.255.0\n>UPDOWN:ENV,END\n>UPDOWN:DOWN\n");
+    let (_, progress) = vpn.hang_up();
+    assert!(
+        matches!(&progress[..], [Progress::Up(c), Progress::Down] if c.prefix == 24),
+        "{progress:?}"
+    );
+    wait_for_sink_line(
+        &log,
+        "vpnt: ovpn up accepted trusted_ip=10.8.0.1 \
+         ifconfig_local=10.81.0.2 ifconfig_netmask=255.255.255.0",
+    );
+}
+
+#[test]
+fn oversized_up_records_the_refusal_line_in_the_sink() {
+    let (log, diagnostics) = observed_sink();
+    let mut vpn = Openvpn::connect_with(FakeToken::default(), diagnostics);
+    vpn.say(">UPDOWN:UP\n");
+    for _ in 0..1025 {
+        vpn.say(">UPDOWN:ENV,k=v\n");
+    }
+    assert_eq!(vpn.hear(), management::TERMINATE);
+    let (_, progress) = vpn.hang_up();
+    assert_eq!(progress, [Progress::BadNetwork(NetworkError::TooLarge)]);
+    wait_for_sink_line(&log, "vpnt: ovpn up refused: TooLarge fields=1024");
+}
+
+#[test]
+fn malformed_up_line_records_the_refusal_line_in_the_sink() {
+    let (log, diagnostics) = observed_sink();
+    let mut vpn = Openvpn::connect_with(FakeToken::default(), diagnostics);
+    vpn.say(">UPDOWN:UP\n>UPDOWN:ENV,ifconfig_local=10.81.0.2\n>UPDOWN:ENV,broken\n");
+    assert_eq!(vpn.hear(), management::TERMINATE);
+    let (_, progress) = vpn.hang_up();
+    assert_eq!(progress, [Progress::BadNetwork(NetworkError::Malformed)]);
+    wait_for_sink_line(&log, "vpnt: ovpn up refused: Malformed malformed_line");
+}
+
+#[test]
+fn incomplete_up_block_records_the_refusal_line_in_the_sink() {
+    // Any line other than an ENV record or END inside an open UP block
+    // rejects it; the block's pairs are never published.
+    let (log, diagnostics) = observed_sink();
+    let mut vpn = Openvpn::connect_with(FakeToken::default(), diagnostics);
+    vpn.say(">UPDOWN:UP\n>UPDOWN:ENV,ifconfig_local=10.81.0.2\n>UPDOWN:ENV,ifconfig_netmask=255.255.255.0\n>UPDOWN:DOWN\n");
+    assert_eq!(vpn.hear(), management::TERMINATE);
+    let (_, progress) = vpn.hang_up();
+    // The closing line is refused, then handled normally: a Down follows.
+    assert_eq!(
+        progress,
+        [
+            Progress::BadNetwork(NetworkError::Malformed),
+            Progress::Down
+        ]
+    );
+    wait_for_sink_line(&log, "vpnt: ovpn up refused: Malformed incomplete_block");
 }
 
 #[test]
