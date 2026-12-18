@@ -20,12 +20,21 @@ mod recovery;
 struct Secrets {
     loads: Arc<AtomicUsize>,
     delay: Duration,
+    /// When set, every `load` fails with this error instead of succeeding.
+    fail: Option<SecretError>,
 }
 impl Secrets {
     fn new() -> Self {
         Self {
             loads: Arc::new(AtomicUsize::new(0)),
             delay: Duration::ZERO,
+            fail: None,
+        }
+    }
+    fn failing(fail: SecretError) -> Self {
+        Self {
+            fail: Some(fail),
+            ..Self::new()
         }
     }
 }
@@ -36,6 +45,9 @@ impl SecretStore for Secrets {
     fn load(&self, _: &str, _: VpnKind) -> Result<Credentials, SecretError> {
         self.loads.fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(self.delay);
+        if let Some(fail) = self.fail {
+            return Err(fail);
+        }
         Ok(Credentials {
             password: "fictional-client-secret".into(),
             psk: "".into(),
@@ -601,4 +613,119 @@ fn an_initial_connected_snapshot_is_rejected_before_any_credential_load() {
     assert_eq!(s.helper, "missing");
     assert!(s.vpns.is_empty());
     assert_eq!(loads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn denied_secret_read_fails_connect_with_secret_denied_and_logs_the_profile() {
+    use std::io::Write;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut peer = Peer::new("flow");
+    let root = peer.root().to_owned();
+    let secrets = Secrets::failing(SecretError::Denied);
+    let loads = secrets.loads.clone();
+    let mut broker = broker_with(&mut peer, secrets);
+    wait(&mut broker, |s| s.helper == "installed");
+    let before = broker.connections["one"].view.state;
+    let generation = broker.connections["one"].generation;
+    let capture = Capture::default();
+    broker.diagnostic_output = Box::new(crate::diagnostic_sink::Memory(capture.clone()));
+    assert_eq!(
+        broker
+            .dispatch(
+                Command::Connect { id: "one".into() },
+                Instant::now() + Duration::from_secs(2),
+            )
+            .err(),
+        Some("secret_denied"),
+        "a refused keychain read must carry its own code"
+    );
+    let c = &broker.connections["one"];
+    assert_eq!(
+        c.view.state, before,
+        "a denied read must not change the state"
+    );
+    assert_eq!(
+        c.generation, generation,
+        "a denied read must not advance the generation"
+    );
+    assert!(
+        c.pending.is_none(),
+        "a denied read must not submit a request"
+    );
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.lines().count() == 1
+            && log.contains("event=secret_denied")
+            && log.contains("id=one")
+            && !log.contains("fictional-client-secret"),
+        "one diagnostic line with the profile id and no secret value: {log:?}"
+    );
+    drop(broker);
+    drop(peer);
+    assert!(!root.exists(), "fixture cleanup");
+}
+
+#[test]
+fn missing_secret_read_still_routes_connect_to_missing_secret() {
+    let mut peer = Peer::new("flow");
+    let root = peer.root().to_owned();
+    let secrets = Secrets::failing(SecretError::Missing);
+    let loads = secrets.loads.clone();
+    let mut broker = broker_with(&mut peer, secrets);
+    wait(&mut broker, |s| s.helper == "installed");
+    let snapshot = broker
+        .dispatch(
+            Command::Connect { id: "one".into() },
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(snapshot.vpns[0].state, State::MissingSecret);
+    assert!(!snapshot.vpns[0].has_password);
+    assert!(!snapshot.vpns[0].has_psk);
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
+    drop(broker);
+    drop(peer);
+    assert!(!root.exists(), "fixture cleanup");
+}
+
+#[test]
+fn other_secret_errors_still_fail_connect_with_backend_unavailable() {
+    for error in [SecretError::Unavailable, SecretError::InvalidData] {
+        let mut peer = Peer::new("flow");
+        let root = peer.root().to_owned();
+        let secrets = Secrets::failing(error);
+        let loads = secrets.loads.clone();
+        let mut broker = broker_with(&mut peer, secrets);
+        wait(&mut broker, |s| s.helper == "installed");
+        let before = broker.connections["one"].view.state;
+        assert_eq!(
+            broker
+                .dispatch(
+                    Command::Connect { id: "one".into() },
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .err(),
+            Some("backend_unavailable"),
+            "{error:?}"
+        );
+        assert_eq!(
+            broker.connections["one"].view.state, before,
+            "{error:?}: a failed read must not change the state"
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), 1, "{error:?}");
+        drop(broker);
+        drop(peer);
+        assert!(!root.exists(), "fixture cleanup {error:?}");
+    }
 }
