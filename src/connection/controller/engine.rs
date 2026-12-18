@@ -777,6 +777,9 @@ fn run_with_exit<F: Factory>(
 #[cfg(test)]
 #[path = "engine/dispatch_tests.rs"]
 mod dispatch_tests;
+#[cfg(test)]
+#[path = "engine_model_tests.rs"]
+mod engine_model_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "engine/linux_log_tests.rs"]
 mod linux_log_tests;
