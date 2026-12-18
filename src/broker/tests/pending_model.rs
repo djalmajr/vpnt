@@ -72,6 +72,12 @@ struct ViewObs {
     pending: Option<PendingObs>,
     transitions: u64,
     log: Vec<(State, Option<FailureView>)>,
+    /// `timestamp` da última entrada do log (tempo real, só comparado com o
+    /// relógio lido em volta da ação, nunca por igualdade).
+    last_timestamp: Option<u64>,
+    /// Episódio da política de reconexão (`behavior.rs`, `Policy::snapshot`):
+    /// `(generation, notified, queued, attempted, notice held)`.
+    policy: (u64, bool, bool, Option<u64>, bool),
 }
 
 fn observe(fx: &PendingFixture) -> [ViewObs; 2] {
@@ -96,6 +102,8 @@ fn observe(fx: &PendingFixture) -> [ViewObs; 2] {
                 .iter()
                 .map(|e| (e.state, e.failure.clone()))
                 .collect(),
+            last_timestamp: c.view.log.last().map(|e| e.timestamp),
+            policy: c.policy.snapshot(),
         }
     })
 }
@@ -135,10 +143,38 @@ fn core_all(views: &[ViewObs; 2]) -> [Core; 2] {
 /// estado não mudou, `transitions` e o log ficam iguais. Sequências têm no
 /// máximo 10 ações e o log nasce vazio, então o teto de 60 entradas
 /// (mod.rs:785-786) não é alcançado.
-fn check_transition_contract(before: &[ViewObs; 2], after: &[ViewObs; 2]) {
+fn check_transition_contract(
+    before: &[ViewObs; 2],
+    after: &[ViewObs; 2],
+    clock: std::ops::RangeInclusive<u64>,
+) {
     for (index, id) in PROFILES.iter().enumerate() {
         let (b, a) = (&before[index], &after[index]);
         if b.state != a.state {
+            // A entrada nova é carimbada durante a ação.
+            prop_assert!(
+                a.last_timestamp.is_some_and(|t| clock.contains(&t)),
+                "log-entrada-final-carimbada-durante-a-acao: {id} {:?} fora de {clock:?}",
+                a.last_timestamp
+            );
+            // A política acompanha a transição: o episódio passa para a
+            // geração da conexão e, fora de Unresponsive, recomeça.
+            let (generation, notified, queued, attempted, notice) = a.policy;
+            prop_assert_eq!(
+                generation,
+                a.generation,
+                "politica-segue-a-geracao-da-transicao: {id}"
+            );
+            if a.state != State::Unresponsive {
+                prop_assert!(
+                    !notified && !queued && !notice,
+                    "politica-recomeca-fora-de-unresponsive: {id} {:?}",
+                    a.policy
+                );
+            }
+            if a.state == State::Connected {
+                prop_assert_eq!(attempted, None, "politica-connected-limpa-tentativa: {id}");
+            }
             prop_assert_eq!(
                 a.transitions,
                 b.transitions + 1,
@@ -167,6 +203,21 @@ fn check_transition_contract(before: &[ViewObs; 2], after: &[ViewObs; 2]) {
             );
             prop_assert_eq!(a.log, b.log, "log-igual-sem-mudanca-de-estado: {id}");
         }
+    }
+}
+
+/// Um comando manual recusado não muda nada, salvo a interrupção da
+/// reconexão automática (`interrupt_automatic`, automatic.rs): o perfil alvo
+/// em Unresponsive tem o episódio marcado como tentado nesta geração.
+fn check_refused_manual(before: &[ViewObs; 2], after: &[ViewObs; 2], target: usize, label: &str) {
+    for index in 0..2 {
+        let (b, a) = (&before[index], &after[index]);
+        let mut expected = b.clone();
+        if index == target && b.state == State::Unresponsive {
+            let (generation, notified, _, _, notice) = b.policy;
+            expected.policy = (generation, notified, false, Some(b.generation), notice);
+        }
+        prop_assert_eq!(a, &expected, "{label}: {index}");
     }
 }
 
@@ -399,9 +450,17 @@ fn concludes_connect(state: State) -> bool {
 fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
     // Contrato de `transitions`/log para a ação inteira, lido só do antes e
     // do depois observados (vale para os ramos que retornam cedo também).
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    };
     let before = observe(fx);
+    let start = now();
     apply_action_inner(fx, cx, action);
-    check_transition_contract(&before, &observe(fx));
+    let end = now();
+    check_transition_contract(&before, &observe(fx), start..=end);
 }
 
 fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
@@ -491,13 +550,23 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     // Recusado pelo guarda de estado ativo do dispatch
                     // (commands.rs): nada enviado, estado inalterado.
                     cx.collect("connect-recusado-estado");
-                    prop_assert_eq!(observe(fx), before, "connect-recusado-nada-mudou");
+                    check_refused_manual(
+                        &before,
+                        &observe(fx),
+                        index,
+                        "connect-recusado-nada-mudou",
+                    );
                 }
                 (false, []) => {
                     // Recusado com código (por exemplo Disconnecting): nada
                     // enviado, estado inalterado.
                     cx.collect("connect-recusado-erro");
-                    prop_assert_eq!(observe(fx), before, "connect-recusado-nada-mudou");
+                    check_refused_manual(
+                        &before,
+                        &observe(fx),
+                        index,
+                        "connect-recusado-nada-mudou",
+                    );
                 }
                 _ => prop_assert!(
                     false,
@@ -579,7 +648,12 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     // O dispatch não tem guarda de estado para Disconnect; se
                     // um dia recusar, nada pode ter mudado.
                     cx.collect("disconnect-recusado");
-                    prop_assert_eq!(observe(fx), before, "disconnect-recusado-nada-mudou");
+                    check_refused_manual(
+                        &before,
+                        &observe(fx),
+                        index,
+                        "disconnect-recusado-nada-mudou",
+                    );
                 }
                 _ => prop_assert!(
                     false,
