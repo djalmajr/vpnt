@@ -5,11 +5,11 @@
 // (non-demo) snapshot that confirms installation, component error banners
 // clear only from a clean authoritative snapshot, and both are idempotent.
 import { expect } from "bun:test";
-import { gen, property } from "@anomaly/tear/pbt";
+import { type Gen, gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import type { MessageKey } from "./i18n";
-import type { Snapshot } from "./model";
-import type { Route } from "./navigation";
+import type { Snapshot, VpnKind } from "./model";
+import type { ProfileOrigin, Route } from "./navigation";
 
 // Same window stub as useAppState.test.ts: the hook module imports the
 // bridge, which registers its reply channel on `window` at import time. The
@@ -24,16 +24,35 @@ const { reconcileRoute, reconcileComponentError } = await import(
 if (previousWindow === undefined) delete scope.window;
 else scope.window = previousWindow;
 
-const ROUTES: Route[] = [
-  { page: "panel" },
-  { page: "onboarding" },
-  { page: "preferences" },
-  { page: "about" },
-  { page: "new" },
-  { page: "profile", id: "p1" },
-  { page: "log" },
-];
-const routeGen = gen.constantFrom(...ROUTES);
+// Every route variant of navigation.ts, optional fields included (F3): a
+// reconciliation that drops `origin`, `kind` or `id` from an explicit route
+// fails `expect(next).toEqual(previous)` instead of passing unnoticed.
+const originGen = gen.option(
+  gen.constantFrom<ProfileOrigin>("home", "preferences"),
+  {
+    nil: undefined,
+  },
+);
+const kindGen = gen.option(gen.constantFrom<VpnKind>("ipsec", "ssl", "ovpn"), {
+  nil: undefined,
+});
+const idGen = gen.option(gen.constantFrom("p1", "p2"), { nil: undefined });
+const routeGen: Gen<Route> = gen.oneOf<Route>([
+  gen.constantFrom<Route>(
+    { page: "panel" },
+    { page: "preferences" },
+    { page: "about" },
+    { page: "onboarding" },
+  ),
+  gen.record({ page: gen.constant("new"), origin: originGen }),
+  gen.record({
+    page: gen.constant("profile"),
+    id: idGen,
+    kind: kindGen,
+    origin: originGen,
+  }),
+  gen.record({ page: gen.constant("log"), id: idGen }),
+]);
 const demoGen = gen.bool();
 const helperGen = gen.constantFrom(
   "installed",
@@ -109,7 +128,23 @@ propTest(
     },
   )
     .example([{ page: "onboarding" }, false, "installed", undefined])
-    .example([{ page: "panel" }, false, "missing", undefined]),
+    .example([{ page: "panel" }, false, "missing", undefined])
+    // Pinned explicit-route variants (F3): every optional navigation field
+    // survives a snapshot it must not be taken over by.
+    .example([
+      { page: "profile", id: "p1", kind: "ovpn", origin: "preferences" },
+      false,
+      "installed",
+      undefined,
+    ])
+    .example([{ page: "profile", kind: "ipsec" }, true, "installed", undefined])
+    .example([{ page: "new", origin: "home" }, false, "missing", undefined])
+    .example([
+      { page: "log", id: "l1" },
+      false,
+      "previous_session_finishing",
+      undefined,
+    ]),
 );
 
 propTest(

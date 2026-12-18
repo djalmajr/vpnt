@@ -2,8 +2,15 @@
 // `commandFlow` (ui/src/commandFlow.ts) with the dependency injection the
 // module already has: `invoke` is a promise the host holds, so the tape
 // decides when each reply lands and replies can arrive out of start order —
-// the interleaving the 500 ms poll loop (useAppState.ts), user actions and
-// component operations produce against a slow broker.
+// the interleaving the 500 ms poll loop (useAppState.ts), the independent
+// preferences-refresh poll, user actions and component operations produce
+// against a slow broker.
+//
+// Two independent callers start polls: the effect loop polls one at a time
+// (useAppState.ts chains `await flow.poll(...)` before the next 500 ms tick),
+// and `createPreferencesFlow` refreshes with its own `flow.poll` after a
+// failed queued write (useAppState.ts `refresh`, preferencesFlow.ts `drain`).
+// The two callers can overlap — that interleaving is VPT-127.
 //
 // The host never calls `receive`/`fail` decisions itself: the real
 // `commandFlow` runs, and the model only observes what it applied.
@@ -18,12 +25,22 @@ const PREFERENCES: NativePreferences = {
   startup: false,
 };
 
-/** The operations the model can start. `poll` is the 500 ms refresh;
- * `toggle`/`prefs` are ordinary actions; `install`/`remove` are component
- * operations; `progress` is the component progress read. */
-type Op = "poll" | "toggle" | "prefs" | "install" | "remove" | "progress";
+/** The operations the model can start. `poll` is the 500 ms effect-loop
+ * refresh; `refresh` is the preferences flow's independent `flow.poll`
+ * (started after a failed queued write); `toggle`/`prefs` are ordinary
+ * actions; `install`/`remove` are component operations; `progress` is the
+ * component progress read. */
+type Op =
+  | "poll"
+  | "refresh"
+  | "toggle"
+  | "prefs"
+  | "install"
+  | "remove"
+  | "progress";
 const OPS: readonly Op[] = [
   "poll",
+  "refresh",
   "toggle",
   "prefs",
   "install",
@@ -45,6 +62,10 @@ type Held = {
   /** Position in the total start order: every started operation gets one,
    * polls and progress reads included. */
   startOrder: number;
+  /** Position in the global order counter (starts and receives share it): the
+   * real application order the `poll-not-obsolete-by-component` invariant
+   * compares, not the delivery order (F2). */
+  startedOrder: number;
   /** Host action sequence at which the operation started. */
   startedAt: number;
   component: boolean;
@@ -62,10 +83,14 @@ type Applied = {
   startOrder: number;
   /** Host action sequence at which the operation started. */
   startedAt: number;
+  /** Global order position at which the real `receive` applied the snapshot. */
+  appliedOrder: number;
   appliedAt: number;
   version: string;
 };
 type Failure = { code: string | undefined; at: number };
+/** One `receive` the real flow ran, in the order it ran. */
+type Receive = { order: number; version: string };
 
 type App = {
   flow: ReturnType<typeof commandFlow>;
@@ -74,6 +99,10 @@ type App = {
   failures: Failure[];
   /** How many times the real `receive` ran (cross-checked against `applied`). */
   received: number;
+  /** Every `receive` with its position in the global order counter. */
+  receives: Receive[];
+  /** Shared by starts and receives: one monotonic order of real events. */
+  orderSeq: number;
   disposedAt: number | undefined;
   actionSeq: number;
   startSeq: number;
@@ -84,6 +113,7 @@ type HeldView = {
   id: number;
   op: Op;
   startOrder: number;
+  startedOrder: number;
   startedAt: number;
   component: boolean;
   settled: boolean;
@@ -116,13 +146,14 @@ const view = (held: Held): HeldView => ({
   id: held.id,
   op: held.op,
   startOrder: held.startOrder,
+  startedOrder: held.startedOrder,
   startedAt: held.startedAt,
   component: held.component,
   settled: held.settled,
   deliveredAt: held.deliveredAt,
 });
 
-const flowHost = host<App, Act, HostReply, Snap>({
+export const flowHost = host<App, Act, HostReply, Snap>({
   open: (): App => {
     // `flow` closes over `app`; both exist before the first invoke runs.
     let app: App;
@@ -138,6 +169,7 @@ const flowHost = host<App, Act, HostReply, Snap>({
             id: app.held.length + 1,
             op: "poll",
             startOrder: 0,
+            startedOrder: 0,
             startedAt: 0,
             component: false,
             settled: false,
@@ -149,8 +181,11 @@ const flowHost = host<App, Act, HostReply, Snap>({
             reject,
           });
         }),
-      () => {
+      (snapshot) => {
         app.received += 1;
+        // The real application order: recorded inside `receive`, when the
+        // guards of the real flow have already let the snapshot through.
+        app.receives.push({ order: ++app.orderSeq, version: snapshot.version });
       },
       (code) => {
         app.failures.push({ code, at: app.actionSeq });
@@ -161,6 +196,8 @@ const flowHost = host<App, Act, HostReply, Snap>({
       applied: [],
       failures: [],
       received: 0,
+      receives: [],
+      orderSeq: 0,
       disposedAt: undefined,
       actionSeq: 0,
       startSeq: 0,
@@ -193,10 +230,16 @@ const flowHost = host<App, Act, HostReply, Snap>({
       held.result = result;
       const applied = typeof result === "boolean" ? result : result.ok;
       if (applied && held.version !== undefined) {
+        // The applied snapshot's `receive` ran inside the await above; its
+        // global order position is the real application order (F2).
+        const receive = app.receives.find(
+          (entry) => entry.version === held.version,
+        );
         app.applied.push({
           op: held.op,
           startOrder: held.startOrder,
           startedAt: held.startedAt,
+          appliedOrder: receive?.order ?? app.orderSeq,
           appliedAt: held.deliveredAt,
           version: held.version,
         });
@@ -212,9 +255,20 @@ const flowHost = host<App, Act, HostReply, Snap>({
     let outcome: Promise<RunResult | boolean>;
     switch (a.op) {
       case "poll":
-        // One poll at a time, like the production loop (see `choices`): a
-        // round may draw the same action twice, so the host enforces it too.
+        // One effect-loop poll at a time, like the production loop (see
+        // `choices`): a round may draw the same action twice, so the host
+        // enforces it too. The preferences refresh is a different caller and
+        // may overlap this poll (VPT-127).
         if (app.held.some((held) => held.op === "poll" && !held.settled)) {
+          return { started: false, result: false };
+        }
+        outcome = app.flow.poll(() => app.disposedAt === undefined);
+        break;
+      case "refresh":
+        // The preferences flow awaits its refresh before the next send, so
+        // its caller also runs one at a time — but independent of the effect
+        // loop's poll (useAppState.ts `refresh` -> `flow.poll`).
+        if (app.held.some((held) => held.op === "refresh" && !held.settled)) {
           return { started: false, result: false };
         }
         outcome = app.flow.poll(() => app.disposedAt === undefined);
@@ -243,6 +297,7 @@ const flowHost = host<App, Act, HostReply, Snap>({
       held.op = a.op;
       held.component = isComponent(a.op);
       held.startOrder = ++app.startSeq;
+      held.startedOrder = ++app.orderSeq;
       held.startedAt = app.actionSeq;
       held.flowPromise = outcome;
       return { started: true, id: held.id };
@@ -268,20 +323,30 @@ export default test<Act, undefined, { flow: typeof flowHost }>({
   choices(w): Choice<Act>[] {
     const snap = w.snapshots.flow;
     const out: Choice<Act>[] = [];
-    // One poll at a time, like the production loop: useAppState.ts chains
-    // `await flow.poll(...)` before the next 500 ms tick, so two polls are
-    // never in flight together (they share one revision and would both apply
-    // whatever order their replies land in).
+    // Each poll caller runs one poll at a time, like production: the effect
+    // loop chains `await flow.poll(...)` before the next 500 ms tick
+    // (useAppState.ts), and the preferences flow awaits its refresh before
+    // the next send. The two callers are independent and may overlap — the
+    // VPT-127 interleaving — so only same-caller polls are excluded.
     const pollInFlight = snap.held.some(
       (held) => held.op === "poll" && !held.settled,
     );
+    const refreshInFlight = snap.held.some(
+      (held) => held.op === "refresh" && !held.settled,
+    );
     for (const op of OPS) {
       if (op === "poll" && pollInFlight) continue;
+      if (op === "refresh" && refreshInFlight) continue;
       // Component operations carry the revision guards of this slice, so the
       // tape draws them more often; every action stays offered.
       const weight =
         op === "install" || op === "remove" ? 4 : op === "prefs" ? 3 : 2;
-      out.push(choice<Act>({ kind: "start", op }, op === "poll" ? 3 : weight));
+      out.push(
+        choice<Act>(
+          { kind: "start", op },
+          op === "poll" || op === "refresh" ? 3 : weight,
+        ),
+      );
     }
     for (const held of snap.held) {
       if (held.settled) continue;
@@ -299,83 +364,95 @@ export default test<Act, undefined, { flow: typeof flowHost }>({
     w.hosts.flow.send(a);
   },
   check(w) {
-    const snap = w.snapshots.flow;
-    const ordinary = (op: Op) => op !== "progress" && !isComponent(op);
-    // The snapshot `receive` applies is never older than a command already
-    // applied: replies guarded by the `revision` counter (polls and ordinary
-    // actions) are applied in start order, so a poll started before an action
-    // can never land after it with a stale snapshot.
-    let floor = 0;
+    checkInvariants(w.snapshots.flow);
+  },
+});
+
+/** The named invariant checks over one observed snapshot. Exported so a probe
+ * can drive `flowHost` directly and evaluate the same assertions the runner
+ * runs (the F2 evidence does exactly that). */
+export function checkInvariants(snap: Snap) {
+  const ordinary = (op: Op) => op !== "progress" && !isComponent(op);
+  // The snapshot `receive` applies is never older than a command already
+  // applied: replies guarded by the `revision` counter (polls and ordinary
+  // actions) are applied in start order, so a poll started before an action
+  // can never land after it with a stale snapshot.
+  let floor = 0;
+  for (const entry of snap.applied) {
+    if (!ordinary(entry.op)) continue;
+    assert(
+      entry.startOrder >= floor,
+      "applied-revision-order",
+      `${entry.op}@${entry.startOrder} (v${entry.version}) applied after ` +
+        `a newer command was already applied (floor ${floor})`,
+    );
+    floor = entry.startOrder;
+  }
+  // While a component operation is open it obsoletes every poll/action that
+  // started before it: starting it bumps the revision, so a reply actually
+  // applied after that start must have started after the component
+  // operation too. The comparison uses the real application order — the
+  // position of the `receive` in the global order counter — not the
+  // delivery order (F2): the poll continuation can run after the component
+  // start even when the reply was delivered before it.
+  for (const entry of snap.applied) {
+    if (!ordinary(entry.op)) continue;
+    for (const held of snap.held) {
+      if (!held.component) continue;
+      assert(
+        !(
+          held.startedOrder < entry.appliedOrder &&
+          held.startOrder > entry.startOrder
+        ),
+        "poll-not-obsolete-by-component",
+        `${entry.op}@${entry.startOrder} (v${entry.version}) applied while ` +
+          `component ${held.op}@${held.startOrder}, started after it ` +
+          `(started at order ${held.startedOrder}, applied at order ` +
+          `${entry.appliedOrder}), obsoleted it`,
+      );
+    }
+  }
+  // A command issued while a component operation is open cannot publish
+  // after the component result: completing the operation bumps the revision
+  // past every command issued during it, so the reply is superseded.
+  for (const held of snap.held) {
+    if (!held.component || held.deliveredAt === undefined) continue;
     for (const entry of snap.applied) {
       if (!ordinary(entry.op)) continue;
       assert(
-        entry.startOrder >= floor,
-        "applied-revision-order",
-        `${entry.op}@${entry.startOrder} (v${entry.version}) applied after ` +
-          `a newer command was already applied (floor ${floor})`,
+        !(
+          held.startedAt < entry.startedAt &&
+          entry.startedAt < held.deliveredAt &&
+          entry.appliedAt > held.deliveredAt
+        ),
+        "issued-during-component-not-applied",
+        `${entry.op}@${entry.startOrder} (v${entry.version}), issued during ` +
+          `component ${held.op}@${held.startOrder} (started ` +
+          `${held.startedAt}, delivered ${held.deliveredAt}), applied at ` +
+          `${entry.appliedAt}, after the component result`,
       );
-      floor = entry.startOrder;
     }
-    // While a component operation is open it obsoletes every poll/action that
-    // started before it: starting it bumps the revision, so a reply applied
-    // after that start must have started after the component operation too.
+  }
+  // A poll reply never applies after the screen unmounted (the `live()`
+  // guard on poll — both poll callers pass it; the fail side is covered by
+  // commandFlow.test.ts).
+  if (snap.disposedAt !== undefined) {
     for (const entry of snap.applied) {
-      if (!ordinary(entry.op)) continue;
-      for (const held of snap.held) {
-        if (!held.component) continue;
-        assert(
-          !(
-            held.startedAt < entry.appliedAt &&
-            held.startOrder > entry.startOrder
-          ),
-          "poll-not-obsolete-by-component",
-          `${entry.op}@${entry.startOrder} (v${entry.version}) applied while ` +
-            `component ${held.op}@${held.startOrder}, started after it ` +
-            `(at ${held.startedAt} < ${entry.appliedAt}), obsoleted it`,
-        );
-      }
+      if (entry.op !== "poll" && entry.op !== "refresh") continue;
+      assert(
+        entry.appliedAt <= snap.disposedAt,
+        "disposed-silent",
+        `poll@${entry.startOrder} applied at ${entry.appliedAt}, after the ` +
+          `screen was disposed at ${snap.disposedAt}`,
+      );
     }
-    // A command issued while a component operation is open cannot publish
-    // after the component result: completing the operation bumps the revision
-    // past every command issued during it, so the reply is superseded.
-    for (const held of snap.held) {
-      if (!held.component || held.deliveredAt === undefined) continue;
-      for (const entry of snap.applied) {
-        if (!ordinary(entry.op)) continue;
-        assert(
-          !(
-            held.startedAt < entry.startedAt &&
-            entry.startedAt < held.deliveredAt &&
-            entry.appliedAt > held.deliveredAt
-          ),
-          "issued-during-component-not-applied",
-          `${entry.op}@${entry.startOrder} (v${entry.version}), issued during ` +
-            `component ${held.op}@${held.startOrder} (started ` +
-            `${held.startedAt}, delivered ${held.deliveredAt}), applied at ` +
-            `${entry.appliedAt}, after the component result`,
-        );
-      }
-    }
-    // A poll reply never applies after the screen unmounted (the `live()`
-    // guard on poll; the fail side is covered by commandFlow.test.ts).
-    if (snap.disposedAt !== undefined) {
-      for (const entry of snap.applied) {
-        if (entry.op !== "poll") continue;
-        assert(
-          entry.appliedAt <= snap.disposedAt,
-          "disposed-silent",
-          `poll@${entry.startOrder} applied at ${entry.appliedAt}, after the ` +
-            `screen was disposed at ${snap.disposedAt}`,
-        );
-      }
-    }
-    // The model attributes every applied reply to its held operation, so the
-    // log it keeps must match every `receive` the real flow ran.
-    assert(
-      snap.received === snap.applied.length,
-      "applied-log-complete",
-      `receive ran ${snap.received} times, the model recorded ` +
-        `${snap.applied.length} applied replies`,
-    );
-  },
-});
+  }
+  // The model attributes every applied reply to its held operation, so the
+  // log it keeps must match every `receive` the real flow ran.
+  assert(
+    snap.received === snap.applied.length,
+    "applied-log-complete",
+    `receive ran ${snap.received} times, the model recorded ` +
+      `${snap.applied.length} applied replies`,
+  );
+}

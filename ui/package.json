@@ -8,7 +8,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "bun test src",
-    "test:tear": "tear test tear/commandFlow.tear.ts --test command-flow --replay tpbt1_VFBCVAEB1vbgYTnIFL8CAAAHAAAAAQACAAACCAAAAAIBAgAFCAAOuTuc && tear test tear/commandFlow.tear.ts --runs 25",
+    "test:tear": "tear test tear/commandFlow.tear.ts --test command-flow --replay tpbt1_VFBCVAEBkh-z2byubc0CAAAIAAAAAQACAAADCQAAAAIBAgAGCQCNDgEm && tear test tear/commandFlow.tear.ts --test command-flow --replay tpbt1_VFBCVAEBjgYY7C335MUCAAAIAAAAAgECAAEIAAAHCgAAAAIBAgAFCgBKZq28 && tear test tear/commandFlow.tear.ts --runs 25",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test:e2e": "E2E_TELEMETRY_DISABLED=1 E2E_UPDATE_CHECK_DISABLED=1 e2e run --config e2e/e2e.config.ts"
