@@ -8,21 +8,32 @@ aplicada ao attempt real com os falsos `FakeNetwork`/`FakeTunnel` de
 `ovpn_tests.rs`. A graça de reconexão é expirada recuando `reconnect_started`
 para `Instant::now() - RECONNECT_GRACE`; o relógio de produção não é tocado.
 
+Regra do oráculo (correção 1 do VPT-122): o valor esperado vem só da
+sequência gerada e do que `FakeNetwork`/`FakeTunnel` observaram (configurações,
+retiradas, holds) ou do resultado da própria chamada — nunca de campo mutável
+do `OvpnAttempt` (`authenticated`, `config_withdrawn`, `down`,
+`reconnect_started`, `phase`).
+
 ## Invariantes
 
-- `recusa-estado`/`recusa-classificacao`: recusa cancelada antes do primeiro
-  UP aplicado é `ApprovalNotReceived`; depois dele, `InvalidSecret`; o estado
-  é sempre `CredentialsRejected`.
-- `hold-epoch`: o restart-hold só é liberado com o epoch do `Restarting` que o
-  abriu — nunca um contador local nem `epoch + 1`.
-- `retirada-unica`/`retirada-techo`/`flag-retirada`: um Restarting retira
-  rota e DNS no máximo uma vez por janela; as retiradas nunca excedem os
-  Restarting entregues; `config_withdrawn` só fica true com a última config
-  aplicada sendo a retirada.
-- `reaplica-apos-down`: um UP drenado pelo caminho de saúde com `down` ativo
-  reaplica a rede (braço `|| self.down`).
-- `graca-expirada`: depois de expirar a graça, `phase()` não informa mais
-  Reconnecting/AwaitingApproval da janela antiga.
+- `recusa-devolve-erro`/`recusa-estado`/`recusa-classificacao`: um
+  Refused(Canceled) drenado sempre devolve erro; o estado é
+  `CredentialsRejected`; o código vem das configurações observadas — sem
+  configuração alguma (o primeiro configure é um UP aplicado), a aprovação
+  nunca chegou (`ApprovalNotReceived`); com UP aplicado, recusa de credencial
+  (`InvalidSecret`).
+- `hold-epoch`: o restart-hold só é liberado com o epoch de um Restarting
+  entregue — nunca um contador local nem `epoch + 1`.
+- `retirada-unica`/`retirada-observada`/`retirada-techo`: uma janela abre no
+  primeiro Restarting depois de uma configuração aplicada e fecha quando uma
+  configuração é aplicada de novo; dentro da janela há no máximo uma retirada
+  de rota/DNS, e a última configuração observada é a retirada; as retiradas
+  nunca excedem os Restarting entregues.
+- `reaplica-apos-down`: depois de um Down (sem UP aplicado no meio), um UP
+  drenado pelo caminho de saúde tem de chegar ao `FakeNetwork`.
+- `graca-ativa`/`graca-expirada`: numa janela aberta, antes de expirar,
+  `phase()` informa Reconnecting ou AwaitingApproval; depois de expirar, não
+  informa mais.
 
 ## Como rodar
 
@@ -40,19 +51,25 @@ PBT_PROFILE=nightly cargo test --locked --lib tear_
 ## Defeito plantado (E5) e replay
 
 Tirar o `|| self.down` da condição do UP em `process` (hoje
-`if ready || self.down || self.config_withdrawn`) derruba a invariante
+`if ready || self.down || self.config_withdrawn`) derruba
 `reaplica-apos-down`. O contraexemplo mínimo encolhido (fixado com
-`.example(...)` na propriedade):
+`.example(...)` na propriedade, que roda primeiro):
 
 ```
 [Act { ev: Some(Down), drain: Ready, expire: false },
  Act { ev: Some(Up), drain: Healthy, expire: false }]
 ```
 
-Token `tpbt2_…` e linha de replay que o reproduzem:
+Como o `.example` fixado reprova antes da busca aleatória, o Tear não emite
+token `tpbt2_…`; a semente e a linha de replay que ele imprime (reproduzidas
+uma vez com o defeito plantado):
 
 ```
-PBT_REPLAY=tpbt2_VFBCVAIAWns8GVL7UOEBAwFMY29ubmVjdGlvbjo6Y29udHJvbGxlcjo6bGludXg6Om92cG46Om1vZGVsX3Rlc3RzOjp0ZWFyX292cG5fYXR0ZW1wdF9wcm9ncmVzcwIzc3JjL2Nvbm5lY3Rpb24vY29udHJvbGxlci9saW51eC9vdnBuX21vZGVsX3Rlc3RzLnJzAxAzSylSLzI-AvG48bfjfUqOCwECAAECAAEGAAACAAACAAECAAECAAAGAAECAAACAAACAAwAAAsBAAsCAAUEAQQDAQIDAgEDAwECBQUEBgQDBgIDBwEDCAHIz356 cargo test -p vpnt connection::controller::linux::ovpn::model_tests::tear_ovpn_attempt_progress -- --exact
+PBT_SEED=438365740565035982 cargo test -p vpnt connection::controller::linux::ovpn::model_tests::tear_ovpn_attempt_progress -- --exact
 ```
 
-`.tear-failures/` é local e ignorado pelo git; o token fixado fica no teste.
+(O token `tpbt2_VFB…` da rodada anterior vinha da busca aleatória pré-correção;
+o `.example` fixado passou a ser o replay determinístico.)
+
+`.tear-failures/` é local e ignorado pelo git; os contraexemplos fixados ficam
+no teste.
