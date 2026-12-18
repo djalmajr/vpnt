@@ -24,6 +24,19 @@ Invariantes conferidas sobre o estado que o broker expõe, após cada ação:
   Connect é submetido durante teardown (`Disconnecting`);
 - id inexistente em `Accepted`/`Failed` é ignorado: nem pendente nem visão
   mudam.
+- cada transição de estado sobe `transitions` em 1 e acrescenta ao log uma
+  entrada com o estado e a falha da visão, carimbada durante a ação; a
+  política de reconexão acompanha a geração da transição e recomeça fora de
+  `Unresponsive`; um comando manual recusado só muda a interrupção da
+  reconexão automática do perfil alvo.
+
+## Fora do escopo
+
+A política de reconexão (`Policy`, `behavior.rs`) só é conferida nas ações
+que mudam o estado. Nas ações sem mudança de estado, e no horário das
+entradas antigas do log, a propriedade não olha: a política de reconexão é o
+assunto do VPT-123, e o horário antigo fica num card próprio. Decisão do dono
+em 18/12/2026, depois da verificação pontual da revisão 3.
 
 ## Como rodar
 
