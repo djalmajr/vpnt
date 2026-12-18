@@ -248,6 +248,7 @@ fn action_gen() -> Gen<Action> {
         gens::constant(State::Off),
         gens::constant(State::Connecting),
         gens::constant(State::Unresponsive),
+        gens::constant(State::CleanupUnconfirmed),
     ]);
     gens::frequency([
         (4, profile_gen().map(|profile| Action::Connect { profile })),
@@ -481,16 +482,28 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                 })
                 .collect();
             let old = before[index].clone();
-            // Contrato positivo, lido do estado observado antes da ação: com o
-            // broker pronto e sem edição, um Connect de perfil inativo e fora
-            // de teardown sai sempre. Sem isso, uma recusa indevida passaria
-            // como "recusado, nada mudou".
-            let must_send = !old.state.active() && !was_teardown;
+            // Contrato positivo, lido do estado observado antes da ação. A
+            // fixture tem o broker pronto, nenhum componente ocupado, nenhuma
+            // edição, segredos presentes e o canal de envio sempre aberto;
+            // nela, um Connect de perfil inativo sai sempre, salvo em
+            // teardown (`Disconnecting`, guarda do dispatch) e com a limpeza
+            // não confirmada (`CleanupUnconfirmed`, `profile_busy` em
+            // `connect_guarded`). Sem isso, uma recusa indevida passaria como
+            // "recusado, nada mudou".
+            let must_send =
+                !old.state.active() && !was_teardown && old.state != State::CleanupUnconfirmed;
             match (res.is_ok(), connects.as_slice()) {
                 (true, [request]) => {
                     // Enviado: o pedido aparece no send e há um pendente com
                     // esse id, com a transição otimista exata.
                     cx.collect("connect-enviado");
+                    // E o inverso: só sai nesses casos (ativo, teardown e
+                    // limpeza não confirmada recusam).
+                    prop_assert!(
+                        must_send,
+                        "connect-so-sai-de-perfil-inativo-livre: {:?}",
+                        old.state
+                    );
                     if let protocol::Command::Connect {
                         id: sent_id,
                         generation,
@@ -660,9 +673,9 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     fx.expected_pending[index] = Some(request.id.clone());
                 }
                 (true, []) | (false, []) => {
-                    // O dispatch não tem guarda de estado para Disconnect: com o
-                    // broker pronto e sem edição, ele sai sempre. Uma recusa é
-                    // defeito, e nada pode ter mudado.
+                    // O dispatch não tem guarda de estado para Disconnect: na
+                    // fixture (broker pronto, sem edição, canal de envio sempre
+                    // aberto) ele sai sempre. Uma recusa é defeito.
                     cx.collect("disconnect-recusado");
                     prop_assert!(
                         false,
@@ -873,6 +886,32 @@ fn tear_pending_operation_lifecycle() {
             profile: 0,
             busy: false,
         },
+    ])
+    // Connect concluído por `Changed` inativo na geração atual: o segundo
+    // Connect precisa sair (caminho raro na fase aleatória, ~2%).
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Changed {
+            profile: 0,
+            offset: 0,
+            state: State::Off,
+            failures: 0,
+            cleaning: false,
+            note: None,
+        },
+        Action::Connect { profile: 0 },
+    ])
+    // Limpeza não confirmada: a recusa do Connect (`profile_busy`) é legítima.
+    .example(vec![
+        Action::Changed {
+            profile: 0,
+            offset: 0,
+            state: State::CleanupUnconfirmed,
+            failures: 0,
+            cleaning: false,
+            note: None,
+        },
+        Action::Connect { profile: 0 },
     ])
     .check();
 }
