@@ -265,6 +265,8 @@ const en = {
     "The tunnel appears connected, but traffic is not getting through.",
   droppedHint: "The connection dropped.",
   failedAtHint: "Could not connect: failed at {step}. See the Log.",
+  addressInUseHint:
+    "Could not connect: {address} is already on {interface}. See the Log.",
   reaprovalHint:
     "This profile's policy needs an approved local IPv4 range. Run in a terminal",
   reaprovalCommand:
@@ -575,6 +577,8 @@ const pt: Record<MessageKey, string> = {
   staleHint: "O túnel parece ligado, mas nada passa por ele.",
   droppedHint: "A conexão caiu.",
   failedAtHint: "Não foi possível ligar: falhou em {step}. Veja o Log.",
+  addressInUseHint:
+    "Não foi possível ligar: {address} já está em {interface}. Veja o Log.",
   reaprovalHint:
     "A política deste perfil precisa de uma faixa IPv4 local aprovada. Rode no terminal",
   reaprovalCommand:
