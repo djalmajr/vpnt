@@ -27,3 +27,5 @@ output/fixtures/
 /.tmp/
 # Artefatos do runner e2e da demo (report, traces, log do servidor demo).
 ui/e2e/.e2e/
+# Falhas salvas do tear-pbt (replay local; o token fixado fica no teste).
+.tear-failures/
