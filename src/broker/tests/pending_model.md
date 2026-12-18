@@ -10,13 +10,20 @@ Invariantes conferidas sobre o estado que o broker expõe, após cada ação:
 
 - `Failed` **antes** do `Accepted` restaura exatamente o estado, a falha e a
   geração registrados em `Pending::previous` no submit;
-- `Failed` **depois** do `Accepted` não reverte o connect aceito;
+- `Failed` **depois** do `Accepted` não muda nada além de tirar o pendente;
 - `Changed` de geração **menor** que a atual é ignorado; o da geração atual é
-  aplicado; o de geração futura é rejeitado sem mudar nada;
+  aplicado; o de geração futura é rejeitado — em nenhum caso o pendente é
+  tocado;
+- Connect/Disconnect passam pelo **dispatch real** (`Broker::dispatch`): o
+  teste não copia as guardas, só confere por fora o resultado — enviado (o
+  pedido aparece no `send` e há pendente com esse id) ou recusado (nada
+  enviado, estado inalterado);
 - nunca há dois connects em andamento no mesmo perfil: um único pendente por
-  perfil (o último pedido submetido), e Connect só se submete fora do estado
-  ativo (o guarda do `Command::Connect`);
-- id inexistente em `Accepted`/`Failed` é ignorado.
+  perfil, um segundo Connect só sai depois que o anterior foi concluído
+  (`Failed` do id, ou veredito inativo do helper na geração atual) e nenhum
+  Connect é submetido durante teardown (`Disconnecting`);
+- id inexistente em `Accepted`/`Failed` é ignorado: nem pendente nem visão
+  mudam.
 
 ## Como rodar
 
@@ -49,6 +56,11 @@ Replay (com o defeito plantado):
 PBT_REPLAY=tpbt2_VFBCVAIAEIWi1HpFqisBAwE3YnJva2VyOjpwZW5kaW5nX21vZGVsOjp0ZWFyX3BlbmRpbmdfb3BlcmF0aW9uX2xpZmVjeWNsZQIhc3JjL2Jyb2tlci90ZXN0cy9wZW5kaW5nX21vZGVsLnJzAxBeo2zJs2kzwG6tom-MPeSpCwECAAAGAAACAAECAAIGAAACAAECAAMGAAACAAACAAACAAoAAAsBAAsCAAMDAQICAwMDBAICBgQDBwMECAIDCQFEppx7 cargo test -p vpnt broker::pending_model::tear_pending_operation_lifecycle -- --exact
 ```
 
-O contraexemplo mínimo está fixado como `.example(...)` na propriedade.
+O contraexemplo mínimo está fixado como `.example(...)` na propriedade. Com o
+exemplo fixado, o Tear reprova antes da fase aleatória e não emite token novo:
+a linha que ele imprime é
+`PBT_SEED=16062544050725336664 cargo test -p vpnt broker::pending_model::tear_pending_operation_lifecycle -- --exact`
+(log `vpt121-impl-20261218T172437.plant-e3.log`); o token acima continua
+reproduzindo (verificado após a correção da revisão).
 `.tear-failures/` é local e ignorado pelo git; nas cópias de mutação rode com
 `PBT_FAILURE_DIR=none`.

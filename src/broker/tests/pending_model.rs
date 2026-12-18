@@ -1,51 +1,42 @@
 //! VPT-121 — DST do ciclo de vida da operação pendente do broker (tear-pbt).
 //!
-//! Gera uma sequência curta de ações (submit otimista, respostas do helper e
-//! notas `Changed`) e as aplica ao `Broker` real, no próprio processo, sem
-//! `Peer`, sem socket e sem threads. As invariantes são conferidas sobre o
-//! estado que o broker expõe depois de cada ação.
+//! Gera uma sequência curta de ações (submit pelo **dispatch real** do
+//! broker, respostas do helper e notas `Changed`) e as aplica ao `Broker`
+//! real, no próprio processo, sem `Peer`, sem socket e sem threads. As
+//! invariantes são conferidas sobre o estado que o broker expõe depois de
+//! cada ação, com a transição exata antes/depois.
 //!
 //! Costura: `Client::fixture_channels` (já existente sob `cfg(test)`) dá um
-//! `Client` in-process; o `send` de `submit_with_send` é falso e registra o
-//! que foi "enviado". O broker nasce de `Broker::new` com o snapshot inicial
-//! do helper, o mesmo idiom de `tests/recovery.rs`.
+//! `Client` in-process; o dispatch usa o `Client::send` de produção e o teste
+//! drena o canal de pedidos a cada ação para conferir por fora o que foi
+//! "enviado". O broker nasce de `Broker::new` com o snapshot inicial do
+//! helper, o mesmo idiom de `tests/recovery.rs`. Nenhuma guarda de produção
+//! é copiada para o teste: os guards do dispatch decidem enviados/recusados.
 
 use super::*;
 use crate::model::Profile;
 use crate::secrets::SecretError;
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use tear_pbt::prelude::*;
 
 const PROFILES: [&str; 2] = ["alpha", "bravo"];
-/// Id que nenhum submit desta sequência alcança: `next` cresce um por submit
+/// Id que nenhum submit desta sequência alcança: `next` cresce um por pedido
 /// e as sequências têm no máximo 10 ações.
 const UNKNOWN_REQUEST: &str = "operation-1000000";
 
 #[derive(Clone, Debug)]
 enum Action {
-    /// Connect manual, submetido só fora do estado ativo — o mesmo guarda do
-    /// `Command::Connect` em `commands.rs`.
-    Connect {
-        profile: usize,
-    },
-    Disconnect {
-        profile: usize,
-    },
+    /// Connect pelo dispatch real (`Command::Connect`), com os guards de
+    /// produção; o teste só confere o resultado por fora.
+    Connect { profile: usize },
+    /// Disconnect pelo dispatch real (`Command::Disconnect`).
+    Disconnect { profile: usize },
     /// `Accepted` para o pedido que o perfil tem pendente agora.
-    Accept {
-        profile: usize,
-    },
+    Accept { profile: usize },
     /// `Failed` para o pedido pendente agora; `busy` escolhe o erro.
-    Fail {
-        profile: usize,
-        busy: bool,
-    },
+    Fail { profile: usize, busy: bool },
     /// `Accepted`/`Failed` com um id nunca submetido: deve ser ignorado.
-    Unknown {
-        accept: bool,
-    },
+    Unknown { accept: bool },
     /// Nota `Changed` com deslocamento de geração: 0 é a geração atual,
     /// negativos são velhas (ignoradas), positivos são novas (rejeitadas).
     Changed {
@@ -58,11 +49,44 @@ enum Action {
     },
 }
 
-/// O que o broker registrou no pendente antes da resposta chegar.
-struct PendingView {
+/// O pendente inteiro, como o broker o guarda: nada fica de fora.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingObs {
     id: String,
+    diagnostic_command: Option<&'static str>,
     previous: (u64, State, Option<FailureView>),
     accepted: bool,
+}
+
+/// A visão completa de um perfil: todos os campos que um braço do `receive`
+/// pode mudar, mais o pendente.
+#[derive(Clone, Debug, PartialEq)]
+struct ViewObs {
+    state: State,
+    failure: Option<FailureView>,
+    cleaning: bool,
+    failures: u32,
+    generation: u64,
+    pending: Option<PendingObs>,
+}
+
+fn observe(fx: &PendingFixture) -> [ViewObs; 2] {
+    PROFILES.map(|id| {
+        let c = &fx.broker.connections[id];
+        ViewObs {
+            state: c.view.state,
+            failure: c.view.failure.clone(),
+            cleaning: c.view.cleaning,
+            failures: c.failures,
+            generation: c.generation,
+            pending: c.pending.as_ref().map(|p| PendingObs {
+                id: p.id.clone(),
+                diagnostic_command: p.diagnostic_command,
+                previous: (p.previous.0, p.previous.1, p.previous.2.clone()),
+                accepted: p.accepted,
+            }),
+        }
+    })
 }
 
 fn profile_gen() -> Gen<usize> {
@@ -178,12 +202,19 @@ fn fixture_profile(id: &str) -> Profile {
 
 struct PendingFixture {
     broker: Broker<PendingSecrets>,
-    /// O que o `send` falso recebeu, na ordem: cada submit otimista.
-    sent: Rc<RefCell<Vec<(String, protocol::Command)>>>,
-    // As outras pontas do canal fixture vivem aqui: se caíssem, o
-    // `Client::send` do bootstrap falharia.
-    _requests: Receiver<protocol::Request>,
+    /// Pedidos que o `Client::send` de produção mandou ao canal do fixture;
+    /// o teste drena a cada ação e confere por fora o que foi enviado.
+    requests: Receiver<protocol::Request>,
+    /// A outra ponta do canal de mensagens vive aqui: se caísse, o
+    /// `Client::send` do bootstrap falharia.
     _messages: SyncSender<Message>,
+    /// O pendente esperado por perfil, dado o que a sequência já fez: o
+    /// broker nunca pode guardar outro, nem um que a sequência não abriu.
+    expected_pending: [Option<String>; 2],
+    /// O connect ainda em andamento por perfil (enviado, sem `Failed` do id
+    /// e sem veredito inativo do helper na geração atual): dois connects
+    /// em andamento no mesmo perfil reprovam.
+    open_connect: [Option<String>; 2],
 }
 
 impl PendingFixture {
@@ -195,9 +226,10 @@ impl PendingFixture {
                 Some(Client::fixture_channels(requests, out)),
                 PendingSecrets,
             ),
-            sent: Rc::new(RefCell::new(Vec::new())),
-            _requests: rx,
+            requests: rx,
             _messages: messages,
+            expected_pending: [None, None],
+            open_connect: [None, None],
         };
         fixture.bootstrap();
         fixture
@@ -205,7 +237,8 @@ impl PendingFixture {
 
     /// O snapshot inicial do helper, antes de `ready`: é ele que monta as
     /// conexões e liga o broker, como no primeiro frame real. As notas de
-    /// falha exigem a capability negociada, que um ack daria.
+    /// falha exigem a capability negociada, que um ack daria. Os probes que
+    /// o snapshot dispara saem no dreno seguinte.
     fn bootstrap(&mut self) {
         let snapshot = Message::Snapshot {
             id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
@@ -232,43 +265,23 @@ impl PendingFixture {
         );
         assert!(self.broker.ready, "broker pronto após o snapshot inicial");
         self.broker.failure_capable = true;
+        self.drain();
     }
 
-    /// Submete pelo caminho de produção (`submit_with_send`) com um `send`
-    /// falso que só registra; a geração avança como em `commands.rs`.
-    fn submit(
-        &mut self,
-        id: &str,
-        command: protocol::Command,
-        optimistic: State,
-    ) -> Result<(), &'static str> {
-        let generation = self.broker.connections[id].generation + 1;
-        let sent = Rc::clone(&self.sent);
-        self.broker.submit_with_send(
-            id,
-            generation,
-            command,
-            Some(optimistic),
-            move |_: &Client, request| {
-                sent.borrow_mut()
-                    .push((request.id.clone(), request.command));
-                Ok(())
-            },
-        )
+    /// O que o `send` de produção enviou desde o último dreno.
+    fn drain(&mut self) -> Vec<protocol::Request> {
+        self.requests.try_iter().collect()
+    }
+
+    fn dispatch(&mut self, command: Command) -> Result<Snapshot, &'static str> {
+        // Prazo folgado só para o `Instant::now() >= expires` do dispatch não
+        // disparar; nenhuma asserção depende do relógio.
+        self.broker
+            .dispatch(command, Instant::now() + Duration::from_secs(30))
     }
 }
 
-/// O que os dois perfis expõem, para comparar antes e depois de uma resposta.
-fn observe(fx: &PendingFixture) -> Vec<(&'static str, State, Option<FailureView>, u64)> {
-    PROFILES
-        .iter()
-        .map(|id| {
-            let c = &fx.broker.connections[*id];
-            (*id, c.view.state, c.view.failure.clone(), c.generation)
-        })
-        .collect()
-}
-
+/// O perfil dono de um pedido enviado, quando o pedido é Connect/Disconnect.
 fn submitted_profile(command: &protocol::Command) -> Option<&str> {
     match command {
         protocol::Command::Connect { id, .. } | protocol::Command::Disconnect { id, .. } => {
@@ -278,163 +291,239 @@ fn submitted_profile(command: &protocol::Command) -> Option<&str> {
     }
 }
 
-/// Um único pendente por perfil: se há pendente, é o último pedido
-/// submetido para ele — o broker nunca guarda dois.
-fn check_single_pending(fx: &PendingFixture) {
-    for id in PROFILES {
-        let c = &fx.broker.connections[id];
-        let sent = fx.sent.borrow();
-        let last = sent
-            .iter()
-            .rev()
-            .find(|(_, command)| submitted_profile(command) == Some(id));
-        match (c.pending.as_ref(), last) {
-            (None, _) => {}
-            (Some(pending), Some((sent_id, _))) => {
-                prop_assert_eq!(&pending.id, sent_id, "um-unico-pendente-por-perfil: {id}")
-            }
-            (Some(_), None) => {
-                prop_assert!(
-                    false,
-                    "um-unico-pendente-por-perfil: pendente sem submit em {id}"
-                )
-            }
-        }
+/// Um único pendente por perfil, e ele é exatamente o que a sequência abriu
+/// e nenhuma resposta desconhecida tirou: `(None, _)` não é sucesso
+/// automático — um pendente some só com a ação que o tira (`Failed` do id
+/// dele, ou um submit novo que o substitui).
+fn check_expected_pending(fx: &PendingFixture) {
+    for (index, id) in PROFILES.iter().enumerate() {
+        let actual = fx.broker.connections[*id]
+            .pending
+            .as_ref()
+            .map(|p| p.id.clone());
+        prop_assert_eq!(
+            &actual,
+            &fx.expected_pending[index],
+            "um-unico-pendente-por-perfil: {id}"
+        );
     }
+}
+
+/// A geração atual mudou para um estado inativo (que não seja o teardown):
+/// o helper deu veredito da tentativa, então o connect em andamento acabou.
+fn concludes_connect(state: State) -> bool {
+    !state.active() && state != State::Disconnecting
 }
 
 fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
     match action {
         Action::Connect { profile } => {
-            let id = PROFILES[*profile];
-            let (old_gen, old_state, old_failure) = {
-                let c = &fx.broker.connections[id];
-                (c.generation, c.view.state, c.view.failure.clone())
-            };
-            if old_state == State::Disconnecting || old_state.active() {
-                // O mesmo guarda do braço `Command::Connect`: enquanto há um
-                // connect em andamento (estado ativo), não se submete outro.
-                cx.collect("connect-recusado-estado");
-                return;
-            }
-            let generation = match old_gen.checked_add(1) {
-                Some(generation) => generation,
-                None => {
-                    cx.collect("geracao-esgotada");
-                    return;
+            let index = *profile;
+            let id = PROFILES[index];
+            let before = observe(fx);
+            let was_open = fx.open_connect[index].is_some();
+            let was_teardown = before[index].state == State::Disconnecting;
+            let res = fx.dispatch(Command::Connect { id: id.into() });
+            let sent = fx.drain();
+            let connects: Vec<&protocol::Request> = sent
+                .iter()
+                .filter(|request| {
+                    matches!(request.command, protocol::Command::Connect { .. })
+                        && submitted_profile(&request.command) == Some(id)
+                })
+                .collect();
+            let old = before[index].clone();
+            match (res.is_ok(), connects.as_slice()) {
+                (true, [request]) => {
+                    // Enviado: o pedido aparece no send e há um pendente com
+                    // esse id, com a transição otimista exata.
+                    cx.collect("connect-enviado");
+                    if let protocol::Command::Connect {
+                        id: sent_id,
+                        generation,
+                        ..
+                    } = &request.command
+                    {
+                        prop_assert_eq!(sent_id.as_str(), id, "connect-pedido-do-perfil");
+                        prop_assert_eq!(*generation, old.generation + 1, "connect-pedido-geracao");
+                    }
+                    let pending = fx.broker.connections[id].pending.as_ref();
+                    prop_assert_eq!(
+                        pending.map(|p| p.id.as_str()),
+                        Some(request.id.as_str()),
+                        "connect-pendente-e-o-enviado"
+                    );
+                    let pending = pending.unwrap();
+                    prop_assert!(!pending.accepted, "connect-pendente-nao-aceito");
+                    prop_assert_eq!(
+                        pending.diagnostic_command,
+                        Some("connect"),
+                        "connect-diagnostico"
+                    );
+                    prop_assert_eq!(
+                        (pending.previous.0, pending.previous.1, &pending.previous.2),
+                        (old.generation, old.state, &old.failure),
+                        "connect-registra-previous"
+                    );
+                    // Nunca dois connects em andamento: um segundo Connect só
+                    // sai depois que o anterior foi concluído (Failed do id,
+                    // ou veredito inativo do helper na geração atual) — e
+                    // nunca durante um teardown em curso (Disconnecting),
+                    // que disputa a limpeza com a nova tentativa.
+                    prop_assert!(
+                        !was_open,
+                        "dois-connects-em-andamento: {id} já tinha connect em andamento"
+                    );
+                    prop_assert!(
+                        !was_teardown,
+                        "connect-nao-enviado-em-teardown: {id} está em Disconnecting"
+                    );
+                    let mut expected = before;
+                    expected[index] = ViewObs {
+                        state: State::Connecting,
+                        failure: None,
+                        cleaning: false,
+                        failures: 0,
+                        generation: old.generation + 1,
+                        pending: Some(PendingObs {
+                            id: request.id.clone(),
+                            diagnostic_command: Some("connect"),
+                            previous: (old.generation, old.state, old.failure.clone()),
+                            accepted: false,
+                        }),
+                    };
+                    prop_assert_eq!(observe(fx), expected, "connect-transicao-exata");
+                    fx.expected_pending[index] = Some(request.id.clone());
+                    if !was_open {
+                        fx.open_connect[index] = Some(request.id.clone());
+                    }
                 }
-            };
-            let command = protocol::Command::Connect {
-                id: id.into(),
-                generation,
-                interval: fx.broker.preferences.interval,
-                credentials: Credentials {
-                    password: "fixture-secret".into(),
-                    psk: "fixture-psk".into(),
-                },
-            };
-            let res = fx.submit(id, command, State::Connecting);
-            prop_assert_eq!(res, Ok(()), "connect-submit-aceito");
-            cx.collect("connect-submit");
-            let c = &fx.broker.connections[id];
-            prop_assert!(c.pending.is_some(), "connect-submit-escreveu-pendente");
-            let pending = c.pending.as_ref().unwrap();
-            prop_assert_eq!(
-                c.view.state,
-                State::Connecting,
-                "connect-otimista-renderizado"
-            );
-            prop_assert_eq!(c.generation, generation, "connect-geracao-avancou");
-            prop_assert!(!pending.accepted, "connect-pendente-nao-aceito");
-            prop_assert_eq!(
-                (pending.previous.0, pending.previous.1, &pending.previous.2),
-                (old_gen, old_state, &old_failure),
-                "connect-registra-previous"
-            );
-            let last_id = fx
-                .sent
-                .borrow()
-                .last()
-                .expect("send falso registrou")
-                .0
-                .clone();
-            prop_assert_eq!(&last_id, &pending.id, "connect-pendente-e-o-ultimo-enviado");
+                (true, []) => {
+                    // Recusado pelo guarda de estado ativo do dispatch
+                    // (commands.rs): nada enviado, estado inalterado.
+                    cx.collect("connect-recusado-estado");
+                    prop_assert_eq!(observe(fx), before, "connect-recusado-nada-mudou");
+                }
+                (false, []) => {
+                    // Recusado com código (por exemplo Disconnecting): nada
+                    // enviado, estado inalterado.
+                    cx.collect("connect-recusado-erro");
+                    prop_assert_eq!(observe(fx), before, "connect-recusado-nada-mudou");
+                }
+                _ => prop_assert!(
+                    false,
+                    "connect-saida-inesperada: ok={} connect_requests={}",
+                    res.is_ok(),
+                    connects.len()
+                ),
+            }
         }
         Action::Disconnect { profile } => {
-            let id = PROFILES[*profile];
-            let (old_gen, old_state, old_failure) = {
-                let c = &fx.broker.connections[id];
-                (c.generation, c.view.state, c.view.failure.clone())
-            };
-            let command = protocol::Command::Disconnect {
-                id: id.into(),
-                generation: old_gen + 1,
-            };
-            let res = fx.submit(id, command, State::Disconnecting);
-            prop_assert_eq!(res, Ok(()), "disconnect-submit-aceito");
-            cx.collect("disconnect-submit");
-            let c = &fx.broker.connections[id];
-            prop_assert!(c.pending.is_some(), "disconnect-submit-escreveu-pendente");
-            let pending = c.pending.as_ref().unwrap();
-            prop_assert_eq!(
-                c.view.state,
-                State::Disconnecting,
-                "disconnect-otimista-renderizado"
-            );
-            prop_assert_eq!(c.generation, old_gen + 1, "disconnect-geracao-avancou");
-            prop_assert!(!pending.accepted, "disconnect-pendente-nao-aceito");
-            prop_assert_eq!(
-                (pending.previous.0, pending.previous.1, &pending.previous.2),
-                (old_gen, old_state, &old_failure),
-                "disconnect-registra-previous"
-            );
+            let index = *profile;
+            let id = PROFILES[index];
+            let before = observe(fx);
+            let res = fx.dispatch(Command::Disconnect { id: id.into() });
+            let sent = fx.drain();
+            let disconnects: Vec<&protocol::Request> = sent
+                .iter()
+                .filter(|request| {
+                    matches!(request.command, protocol::Command::Disconnect { .. })
+                        && submitted_profile(&request.command) == Some(id)
+                })
+                .collect();
+            let old = before[index].clone();
+            match (res.is_ok(), disconnects.as_slice()) {
+                (true, [request]) => {
+                    cx.collect("disconnect-enviado");
+                    if let protocol::Command::Disconnect {
+                        id: sent_id,
+                        generation,
+                    } = &request.command
+                    {
+                        prop_assert_eq!(sent_id.as_str(), id, "disconnect-pedido-do-perfil");
+                        prop_assert_eq!(
+                            *generation,
+                            old.generation + 1,
+                            "disconnect-pedido-geracao"
+                        );
+                    }
+                    let pending = fx.broker.connections[id].pending.as_ref();
+                    prop_assert_eq!(
+                        pending.map(|p| p.id.as_str()),
+                        Some(request.id.as_str()),
+                        "disconnect-pendente-e-o-enviado"
+                    );
+                    let pending = pending.unwrap();
+                    prop_assert!(!pending.accepted, "disconnect-pendente-nao-aceito");
+                    prop_assert_eq!(
+                        pending.diagnostic_command,
+                        Some("disconnect"),
+                        "disconnect-diagnostico"
+                    );
+                    prop_assert_eq!(
+                        (pending.previous.0, pending.previous.1, &pending.previous.2),
+                        (old.generation, old.state, &old.failure),
+                        "disconnect-registra-previous"
+                    );
+                    let mut expected = before;
+                    expected[index] = ViewObs {
+                        state: State::Disconnecting,
+                        failure: None,
+                        cleaning: false,
+                        failures: 0,
+                        generation: old.generation + 1,
+                        pending: Some(PendingObs {
+                            id: request.id.clone(),
+                            diagnostic_command: Some("disconnect"),
+                            previous: (old.generation, old.state, old.failure.clone()),
+                            accepted: false,
+                        }),
+                    };
+                    prop_assert_eq!(observe(fx), expected, "disconnect-transicao-exata");
+                    fx.expected_pending[index] = Some(request.id.clone());
+                }
+                (true, []) | (false, []) => {
+                    // O dispatch não tem guarda de estado para Disconnect; se
+                    // um dia recusar, nada pode ter mudado.
+                    cx.collect("disconnect-recusado");
+                    prop_assert_eq!(observe(fx), before, "disconnect-recusado-nada-mudou");
+                }
+                _ => prop_assert!(
+                    false,
+                    "disconnect-saida-inesperada: ok={} disconnect_requests={}",
+                    res.is_ok(),
+                    disconnects.len()
+                ),
+            }
         }
         Action::Accept { profile } => {
-            let id = PROFILES[*profile];
-            let captured = fx.broker.connections[id]
-                .pending
-                .as_ref()
-                .map(|p| PendingView {
-                    id: p.id.clone(),
-                    previous: (p.previous.0, p.previous.1, p.previous.2.clone()),
-                    accepted: p.accepted,
-                });
-            let Some(captured) = captured else {
+            let index = *profile;
+            let before = observe(fx);
+            let Some(pending) = before[index].pending.clone() else {
                 cx.collect("accept-sem-pendente");
+                prop_assert_eq!(observe(fx), before, "accept-sem-pendente-nada-mudou");
                 return;
             };
-            let (before_gen, state) = {
-                let c = &fx.broker.connections[id];
-                (c.generation, c.view.state)
-            };
-            let res = fx.broker.receive(Message::Accepted { id: captured.id });
+            let res = fx.broker.receive(Message::Accepted { id: pending.id });
             prop_assert_eq!(res, Ok(()), "accept-receive-ok");
             cx.collect("accept");
-            let c = &fx.broker.connections[id];
-            prop_assert!(
-                c.pending.as_ref().is_some_and(|p| p.accepted),
-                "accepted-marca-o-pendente"
-            );
-            prop_assert_eq!(c.generation, before_gen, "accepted-nao-avanca-geracao");
-            prop_assert_eq!(c.view.state, state, "accepted-nao-muda-estado");
+            // Exato: só `accepted` vira true; o resto da visão não muda.
+            let mut expected = before;
+            expected[index]
+                .pending
+                .as_mut()
+                .expect("pendente afirmado acima")
+                .accepted = true;
+            prop_assert_eq!(observe(fx), expected, "accepted-so-marca-o-pendente");
         }
         Action::Fail { profile, busy } => {
-            let id = PROFILES[*profile];
-            let captured = fx.broker.connections[id]
-                .pending
-                .as_ref()
-                .map(|p| PendingView {
-                    id: p.id.clone(),
-                    previous: (p.previous.0, p.previous.1, p.previous.2.clone()),
-                    accepted: p.accepted,
-                });
-            let Some(captured) = captured else {
+            let index = *profile;
+            let id = PROFILES[index];
+            let before = observe(fx);
+            let Some(pending) = before[index].pending.clone() else {
                 cx.collect("fail-sem-pendente");
+                prop_assert_eq!(observe(fx), before, "fail-sem-pendente-nada-mudou");
                 return;
-            };
-            let (cur_gen, cur_state) = {
-                let c = &fx.broker.connections[id];
-                (c.generation, c.view.state)
             };
             let error = if *busy {
                 protocol::ErrorCode::ProfileBusy
@@ -442,42 +531,46 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                 protocol::ErrorCode::BackendFailure
             };
             let res = fx.broker.receive(Message::Failed {
-                id: captured.id,
+                id: pending.id.clone(),
                 error,
             });
             prop_assert_eq!(res, Ok(()), "fail-receive-ok");
             cx.collect(if *busy { "fail-busy" } else { "fail-comum" });
-            let c = &fx.broker.connections[id];
-            prop_assert!(c.pending.is_none(), "failed-consome-o-pendente");
-            if captured.accepted {
-                // Falha tardia não reverte o connect já aceito: o estado
-                // otimista e a geração ficam onde estão.
+            let mut expected = before;
+            let before_cleaning = expected[index].cleaning;
+            let before_failures = expected[index].failures;
+            if pending.accepted {
+                // Falha tardia: não reverte o connect aceito nem toca em
+                // nada além de tirar o pendente (cleaning e falhas ficam).
+                expected[index].pending = None;
                 prop_assert_eq!(
-                    c.view.state,
-                    cur_state,
-                    "failed-depois-de-accepted-nao-reverte-estado"
-                );
-                prop_assert_eq!(
-                    c.generation,
-                    cur_gen,
-                    "failed-depois-de-accepted-nao-reverte-geracao"
+                    fx.broker.connections[id].view.cleaning,
+                    before_cleaning,
+                    "failed-depois-de-accepted-nao-altera-cleaning"
                 );
             } else {
-                prop_assert_eq!(
-                    c.view.state,
-                    captured.previous.1,
-                    "failed-antes-de-accepted-restaura-estado"
-                );
-                prop_assert_eq!(
-                    c.view.failure,
-                    captured.previous.2,
-                    "failed-antes-de-accepted-restaura-falha"
-                );
-                prop_assert_eq!(
-                    c.generation,
-                    captured.previous.0,
-                    "failed-antes-de-accepted-restaura-geracao"
-                );
+                // Falha antes do Accepted: restaura exatamente o estado, a
+                // falha e a geração de antes do submit. `failures` só
+                // sobrevive quando o estado restaurado é Unresponsive
+                // (regra de `transition`, mod.rs).
+                let restored_failures = if pending.previous.1 == State::Unresponsive {
+                    before_failures
+                } else {
+                    0
+                };
+                expected[index] = ViewObs {
+                    state: pending.previous.1,
+                    failure: pending.previous.2.clone(),
+                    cleaning: false,
+                    failures: restored_failures,
+                    generation: pending.previous.0,
+                    pending: None,
+                };
+            }
+            prop_assert_eq!(observe(fx), expected, "failed-transicao-exata");
+            fx.expected_pending[index] = None;
+            if fx.open_connect[index].as_deref() == Some(pending.id.as_str()) {
+                fx.open_connect[index] = None;
             }
         }
         Action::Unknown { accept } => {
@@ -494,6 +587,7 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
             });
             prop_assert_eq!(res, Ok(()), "resposta-desconhecida-ok");
             cx.collect("resposta-desconhecida");
+            // Nem pendente nem visão: id desconhecido não casa com nada.
             prop_assert_eq!(observe(fx), before, "resposta-desconhecida-ignorada");
         }
         Action::Changed {
@@ -504,24 +598,16 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
             cleaning,
             note,
         } => {
-            let id = PROFILES[*profile];
-            let cur = fx.broker.connections[id].generation;
+            let index = *profile;
+            let id = PROFILES[index];
+            let before = observe(fx);
+            let cur = before[index].generation;
             let Some(target) = (cur as i64)
                 .checked_add(i64::from(*offset))
                 .and_then(|g| u64::try_from(g).ok())
             else {
                 cx.collect("changed-geracao-invalida");
                 return;
-            };
-            let before = {
-                let c = &fx.broker.connections[id];
-                (
-                    c.generation,
-                    c.view.state,
-                    c.view.failure.clone(),
-                    c.view.cleaning,
-                    c.failures,
-                )
             };
             let res = fx.broker.receive(Message::Changed {
                 profile_id: id.into(),
@@ -538,52 +624,36 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
             } else {
                 "changed-futura"
             });
-            let c = &fx.broker.connections[id];
             if target < cur {
+                // Velha: ignorada, tudo igual — inclusive o pendente.
                 prop_assert_eq!(res, Ok(()), "changed-velha-ok");
-                prop_assert_eq!(
-                    (
-                        c.generation,
-                        c.view.state,
-                        c.view.failure.clone(),
-                        c.view.cleaning,
-                        c.failures
-                    ),
-                    before,
-                    "changed-geracao-velha-ignorada"
-                );
+                prop_assert_eq!(observe(fx), before, "changed-geracao-velha-ignorada");
             } else if target == cur {
+                // Atual: aplicada sobre o estado, sem tocar no pendente.
                 prop_assert_eq!(res, Ok(()), "changed-atual-ok");
-                prop_assert_eq!(c.view.state, *state, "changed-geracao-atual-aplica-estado");
-                prop_assert_eq!(
-                    c.view.failure,
-                    note.clone().map(FailureView::from),
-                    "changed-geracao-atual-aplica-falha"
-                );
-                prop_assert_eq!(
-                    c.view.cleaning,
-                    *cleaning,
-                    "changed-geracao-atual-aplica-cleaning"
-                );
-                prop_assert_eq!(
-                    c.failures,
-                    *failures,
-                    "changed-geracao-atual-aplica-failures"
-                );
-                prop_assert_eq!(c.generation, cur, "changed-atual-nao-avanca-geracao");
+                let pending_before = before[index].pending.clone();
+                let mut expected = before;
+                expected[index] = ViewObs {
+                    state: *state,
+                    failure: note.clone().map(FailureView::from),
+                    cleaning: *cleaning,
+                    failures: *failures,
+                    generation: cur,
+                    pending: pending_before,
+                };
+                prop_assert_eq!(observe(fx), expected, "changed-geracao-atual-aplicada");
+                if concludes_connect(*state) {
+                    // Veredito inativo do helper na geração atual: a tentativa
+                    // em andamento acabou (é o cenário do follow-up E5).
+                    if fx.open_connect[index].is_some() {
+                        cx.collect("connect-concluido-por-changed");
+                        fx.open_connect[index] = None;
+                    }
+                }
             } else {
+                // Futura: rejeitada, nada muda — inclusive o pendente.
                 prop_assert_eq!(res, Err(()), "changed-futura-rejeitada");
-                prop_assert_eq!(
-                    (
-                        c.generation,
-                        c.view.state,
-                        c.view.failure.clone(),
-                        c.view.cleaning,
-                        c.failures
-                    ),
-                    before,
-                    "changed-futura-nao-muda-nada"
-                );
+                prop_assert_eq!(observe(fx), before, "changed-futura-nao-muda-nada");
             }
         }
     }
@@ -595,7 +665,7 @@ fn tear_pending_operation_lifecycle() {
         let mut fx = PendingFixture::new();
         for action in &actions {
             apply_action(&mut fx, cx, action);
-            check_single_pending(&fx);
+            check_expected_pending(&fx);
         }
     })
     // Pega o defeito E3: `Failed` depois de `Accepted` não pode reverter o
