@@ -158,6 +158,13 @@ export function VpnCardBody({
     LINUX_DROPPED_CODES.has(vpn.failure.code)
       ? vpn.failure.code
       : undefined;
+  // The address the backend reports as already in use on another interface,
+  // only for a dropped attempt that failed before the health check; the
+  // Linux codes above keep their own hints first.
+  const addressConflict =
+    state === "dropped" && vpn.failure && vpn.failure.step !== "health"
+      ? vpn.failure.conflict
+      : undefined;
   // The approval terminal is the producer's credentials_rejected attempt
   // with its own native catalog title/body, not the generic credential
   // reason.
@@ -181,7 +188,9 @@ export function VpnCardBody({
                   ? "approvalTerminalBody"
                   : state === "dropped"
                     ? vpn.failure && vpn.failure.step !== "health"
-                      ? "failedAtHint"
+                      ? addressConflict
+                        ? "addressInUseHint"
+                        : "failedAtHint"
                       : "droppedHint"
                     : state === "credentials_rejected"
                       ? isOvpn
@@ -196,9 +205,14 @@ export function VpnCardBody({
     ? { profile: profile.name }
     : linuxCode
       ? {}
-      : vpn.failure
-        ? { step: t(`step.${vpn.failure.step}`) }
-        : {};
+      : addressConflict
+        ? {
+            address: addressConflict.address,
+            interface: addressConflict.interface,
+          }
+        : vpn.failure
+          ? { step: t(`step.${vpn.failure.step}`) }
+          : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {

@@ -2136,6 +2136,37 @@ fn device_missing_refusal_is_recorded_in_the_injected_sink() {
     });
 }
 
+/// VPT-53 [E5]: the address refusal keeps its pair on the failure, but the
+/// diagnostics line carries only the fixed `Busy` kind — no address, no
+/// interface — and the failure is born at `Step::Routes`.
+#[test]
+fn address_refusal_pair_never_rides_the_diagnostics_line() {
+    let (log, diagnostics) = observed_sink();
+    let conflict = crate::helper::protocol::AddressConflict {
+        address: "192.0.2.2".to_owned(),
+        interface: "en0".to_owned(),
+    };
+    let failure = assign_address_failure(
+        &diagnostics,
+        crate::connection::ipsec::Error::AddressConflict(conflict.clone()),
+    );
+    assert_eq!(failure.step, Step::Routes);
+    assert_eq!(failure.conflict, Some(conflict));
+    let expected = "vpnt: ovpn routes failed: op=assign_address kind=Busy errno=none";
+    let text = wait_for_sink_line(&log, expected);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [expected],
+        "the sink must hold exactly the refusal line"
+    );
+    for secret in ["192.0.2.2", "en0"] {
+        assert!(
+            !text.contains(secret),
+            "the line must not carry {secret:?}: {text:?}"
+        );
+    }
+}
+
 /// The attempt-level injection seam: `with_diagnostics` swaps the
 /// production `ENGINE` sink before the attempt runs. The fake-driven tests
 /// above prove the recorded lines at the cycle; this proves the swap and

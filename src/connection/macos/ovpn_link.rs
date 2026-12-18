@@ -1,6 +1,6 @@
 //! Observed OpenVPN utun identity and the local operations it authorizes.
 //! The snapshots do not prove who owns the kernel control descriptor.
-use super::{Api, LinkAliases, Target, check, preflight};
+use super::{Api, LinkAliases, Target, check, preflight, refusal};
 use crate::{
     connection::{
         ipsec::Error,
@@ -91,8 +91,8 @@ impl OvpnUtun {
         if !self.matches(&snapshot) {
             return Err(Error::Changed);
         }
-        if address_refused(&snapshot, &self.name, address.into()) {
-            return Err(Error::Busy);
+        if let Some(interface) = address_refused(&snapshot, &self.name, address.into()) {
+            return Err(refusal(address.into(), interface));
         }
         // A new OpenVPN utun may still be down before its first address.
         if !self.current().map_err(|_| Error::Unavailable)? {
@@ -210,11 +210,17 @@ pub(crate) fn capture_mtu_writes(run: impl FnOnce()) -> Vec<i32> {
 /// owned interface or on a foreign interface that is not an active
 /// point-to-point tunnel (UP + POINTOPOINT, not loopback). A tolerated
 /// foreign tunnel carrying the address is allowed; the owned interface is
-/// always refused.
-pub(crate) fn address_refused(snapshot: &Interfaces, owner: &str, address: IpAddr) -> bool {
-    snapshot.entries.values().any(|interface| {
-        interface.addresses.contains(&address)
-            && (interface.name == owner || !interface.tolerated_foreign())
+/// always refused. Returns the name of the interface that holds the address,
+/// the one half of the refusal pair the note carries.
+pub(crate) fn address_refused<'a>(
+    snapshot: &'a Interfaces,
+    owner: &str,
+    address: IpAddr,
+) -> Option<&'a str> {
+    snapshot.entries.values().find_map(|interface| {
+        (interface.addresses.contains(&address)
+            && (interface.name == owner || !interface.tolerated_foreign()))
+        .then_some(interface.name.as_str())
     })
 }
 
@@ -348,7 +354,8 @@ mod tests {
             libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
             &["192.0.2.2"],
         )]);
-        assert!(address_refused(&owned, "utun42", address));
+        // The refusal names the interface that holds the address.
+        assert_eq!(address_refused(&owned, "utun42", address), Some("utun42"));
 
         // UP, non point-to-point foreign (en0) is refused.
         let en0 = fixture_interfaces_with_addresses(&[
@@ -360,7 +367,7 @@ mod tests {
             ),
             ("en0", 2, libc::IFF_UP as u32, &["192.0.2.2"]),
         ]);
-        assert!(address_refused(&en0, "utun42", address));
+        assert_eq!(address_refused(&en0, "utun42", address), Some("en0"));
 
         // Down foreign tunnel is refused.
         let down = fixture_interfaces_with_addresses(&[
@@ -372,7 +379,7 @@ mod tests {
             ),
             ("ppp0", 9, libc::IFF_POINTOPOINT as u32, &["192.0.2.2"]),
         ]);
-        assert!(address_refused(&down, "utun42", address));
+        assert_eq!(address_refused(&down, "utun42", address), Some("ppp0"));
 
         // Loopback with POINTOPOINT is refused.
         let lo0 = fixture_interfaces_with_addresses(&[
@@ -389,7 +396,7 @@ mod tests {
                 &["192.0.2.2"],
             ),
         ]);
-        assert!(address_refused(&lo0, "utun42", address));
+        assert_eq!(address_refused(&lo0, "utun42", address), Some("lo0"));
     }
 
     #[test]
@@ -409,7 +416,7 @@ mod tests {
                 &["192.0.2.2"],
             ),
         ]);
-        assert!(!address_refused(&tolerated, "utun42", address));
+        assert_eq!(address_refused(&tolerated, "utun42", address), None);
     }
 
     #[test]

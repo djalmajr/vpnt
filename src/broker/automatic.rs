@@ -152,7 +152,7 @@ impl<S: SecretStore> Broker<S> {
                 .observe(
                     c.generation,
                     c.view.state,
-                    c.view.failure,
+                    c.view.failure.clone(),
                     self.preferences.notify,
                 )
             {
@@ -268,7 +268,7 @@ impl<S: SecretStore> Broker<S> {
                         }
                         super::approval_notice::ApprovalKind::Terminal => {
                             c.view.state == State::CredentialsRejected
-                                && c.view.failure.is_some_and(|failure| {
+                                && c.view.failure.as_ref().is_some_and(|failure| {
                                     failure.code == protocol::ErrorCode::ApprovalNotReceived
                                 })
                         }

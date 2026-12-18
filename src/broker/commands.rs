@@ -397,7 +397,7 @@ impl<S: SecretStore> Broker<S> {
         c.pending = Some(Pending {
             id: request,
             diagnostic_command,
-            previous: (c.generation, c.view.state, c.view.failure),
+            previous: (c.generation, c.view.state, c.view.failure.clone()),
             accepted: false,
         });
         c.generation = generation;

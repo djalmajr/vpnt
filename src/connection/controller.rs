@@ -18,7 +18,7 @@ pub(crate) use native::ovpn_base::ensure_base as ensure_ovpn_base;
 mod profiles;
 mod worker;
 use crate::{
-    helper::protocol::{ErrorCode, Step},
+    helper::protocol::{AddressConflict, ErrorCode, Step},
     helper::runtime::cleanup::Reason,
     model::{Profile, VpnKind},
     secrets::Credentials,
@@ -42,11 +42,14 @@ use std::{
 };
 
 /// `step` names where the failure was born; it never changes `state`/`error`.
+/// `conflict` is the refused `{address, interface}` pair, and only the
+/// address refusal carries it.
 #[derive(Debug)]
 struct Failure {
     state: ConnectionState,
     error: ErrorCode,
     step: Step,
+    conflict: Option<AddressConflict>,
 }
 impl Failure {
     /// A local failure at `step`: the attempt drops with a backend failure.
@@ -55,6 +58,7 @@ impl Failure {
             state: ConnectionState::Dropped,
             error: ErrorCode::BackendFailure,
             step,
+            conflict: None,
         }
     }
 }

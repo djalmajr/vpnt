@@ -209,6 +209,7 @@ impl NativeAttempt<'_> {
                 },
                 error: ErrorCode::BackendFailure,
                 step,
+                conflict: None,
             });
         }
         if update.exited {
@@ -381,6 +382,7 @@ impl Attempt for NativeAttempt<'_> {
                 state: ConnectionState::MissingProgram,
                 error: ErrorCode::MissingProgram,
                 step: Step::Profile,
+                conflict: None,
             });
         }
         self.journaled.store(false, Ordering::Release);
@@ -396,6 +398,7 @@ impl Attempt for NativeAttempt<'_> {
                         _ => ErrorCode::UntrustedConfiguration,
                     },
                     step: Step::Profile,
+                    conflict: None,
                 })?,
         );
         // Preflight failures have no spawned child. After attempting spawn,
@@ -413,6 +416,7 @@ impl Attempt for NativeAttempt<'_> {
                 ErrorCode::UntrustedConfiguration
             },
             step: Step::Runtime,
+            conflict: None,
         })?;
         check(expires, canceled, Step::Egress, &Diagnostics::Engine)?;
         let egress = select_egress(
@@ -439,6 +443,7 @@ impl Attempt for NativeAttempt<'_> {
                     },
                     error: ErrorCode::BackendFailure,
                     step: Step::Spawn,
+                    conflict: None,
                 },
             )?,
         );
@@ -641,6 +646,9 @@ fn ipsec_error_kind(error: crate::connection::ipsec::Error) -> &'static str {
     match error {
         crate::connection::ipsec::Error::Invalid => "Invalid",
         crate::connection::ipsec::Error::Busy => "Busy",
+        // The refusal stays the fixed kind: the diagnostics never carry the
+        // address or the interface, whoever maps the error.
+        crate::connection::ipsec::Error::AddressConflict(_) => "Busy",
         crate::connection::ipsec::Error::Exhausted => "Exhausted",
         crate::connection::ipsec::Error::Changed => "Changed",
         crate::connection::ipsec::Error::Unavailable => "Unavailable",

@@ -1,5 +1,5 @@
 use super::*;
-use crate::helper::protocol::FailureNote;
+use crate::helper::protocol::{AddressConflict, FailureNote};
 use std::{
     sync::{Condvar, Mutex, atomic::Ordering},
     thread,
@@ -60,11 +60,13 @@ pub(super) struct Finished {
     pub error: Option<ErrorCode>,
     /// Where the attempt failed; `Some` exactly when `error` is.
     pub step: Option<Step>,
+    /// The refused pair of the attempt's address refusal, when it failed one.
+    pub conflict: Option<AddressConflict>,
 }
 /// Latest coalesced worker status. `failures` counts consecutive failed traffic
 /// probes, including a cadence spent unable to start one on Linux. Replacing
 /// an older status in the slot never loses the third failure.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Progress {
     pub state: ConnectionState,
     pub failures: u32,
@@ -85,6 +87,7 @@ fn timeout(replaced: Option<&Failure>) -> Failure {
         state: ConnectionState::GatewayTimeout,
         error: ErrorCode::BackendFailure,
         step: replaced.map_or(Step::Tunnel, |failure| failure.step),
+        conflict: None,
     }
 }
 pub(super) fn run(
@@ -354,8 +357,9 @@ pub(super) fn run(
     let note = result.as_ref().err().map(|failure| FailureNote {
         code: failure.error,
         step: failure.step,
+        conflict: failure.conflict.clone(),
     });
-    send(cleanup_state, 0, result.is_err(), note);
+    send(cleanup_state, 0, result.is_err(), note.clone());
     // Cancel all outstanding network operations before releasing resources.
     signals.canceled.store(true, Ordering::Release);
     let cleanup_started = Instant::now();
@@ -373,6 +377,7 @@ pub(super) fn run(
                 Some(FailureNote {
                     code: ErrorCode::BackendFailure,
                     step: Step::Tunnel,
+                    conflict: None,
                 }),
             );
             reported_unconfirmed = true;
@@ -407,11 +412,13 @@ pub(super) fn run(
             state: ConnectionState::Off,
             error: None,
             step: None,
+            conflict: None,
         },
         Err(failure) => Finished {
             state: failure.state,
             error: Some(failure.error),
             step: Some(failure.step),
+            conflict: failure.conflict,
         },
     }
 }

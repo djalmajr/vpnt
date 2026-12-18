@@ -1127,8 +1127,11 @@ fn worker_recovers_after_unconfirmed_samples_on_the_same_session() {
         let observe = |expected, failures| {
             let until = wire_deadline();
             loop {
-                let progress = *state.lock().unwrap();
-                if progress.is_some_and(|p| p.state == expected && p.failures == failures) {
+                let progress = state.lock().unwrap().clone();
+                if progress
+                    .as_ref()
+                    .is_some_and(|p| p.state == expected && p.failures == failures)
+                {
                     return;
                 }
                 if Instant::now() >= until {
@@ -1305,7 +1308,7 @@ fn unconfirmed_cleanup_reports_a_typed_error_while_the_worker_holds_admission() 
             .spawn(move || worker::run(attempt, signals, timing, ProbeClock::new(timing.interval)));
         let deadline = wire_deadline();
         let notice = loop {
-            if let Some(notice) = *progress.lock().unwrap()
+            if let Some(notice) = progress.lock().unwrap().clone()
                 && notice.state == ConnectionState::CleanupUnconfirmed
             {
                 break notice;
@@ -1322,6 +1325,7 @@ fn unconfirmed_cleanup_reports_a_typed_error_while_the_worker_holds_admission() 
             Some(crate::helper::protocol::FailureNote {
                 code: ErrorCode::BackendFailure,
                 step: Step::Tunnel,
+                conflict: None,
             })
         );
         assert!(!worker.is_finished());

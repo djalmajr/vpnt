@@ -351,6 +351,7 @@ fn a_failure_note_round_trips_and_an_older_helper_without_it_is_accepted() {
     let note = FailureNote {
         code: ErrorCode::BackendFailure,
         step: Step::Routes,
+        conflict: None,
     };
     let wire = |message: &Message| {
         let mut bytes = vec![];
@@ -380,15 +381,15 @@ fn a_failure_note_round_trips_and_an_older_helper_without_it_is_accepted() {
         cleaning: true,
         failure,
     };
-    for failure in [Some(note), None] {
-        let frame = wire(&snapshot(failure));
+    for failure in [Some(note.clone()), None] {
+        let frame = wire(&snapshot(failure.clone()));
         // Without a note the field is absent, so an older app never sees it.
         assert_eq!(frame.contains("\"failure\""), failure.is_some(), "{frame}");
         let Some(Message::Snapshot { connections, .. }) = read_wire(&frame).unwrap() else {
             panic!("snapshot expected");
         };
         assert_eq!(connections[0].failure, failure);
-        let frame = wire(&changed(failure));
+        let frame = wire(&changed(failure.clone()));
         assert_eq!(frame.contains("\"failure\""), failure.is_some(), "{frame}");
         let Some(Message::Changed { failure: read, .. }) = read_wire(&frame).unwrap() else {
             panic!("changed expected");

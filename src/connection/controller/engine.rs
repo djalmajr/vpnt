@@ -13,7 +13,8 @@ use crate::model::VpnKind;
 use crate::{
     helper::protocol::{
         Command, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
-        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID, FailureNote,
         FailureNoteLevel, Message, Request, TunnelStatus, VERSION,
     },
     model::valid_profile_id,
@@ -174,7 +175,7 @@ impl Slot<'_> {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let progress = (*latest)?;
+        let progress = latest.clone()?;
         let cleanup_unconfirmed = progress.state == ConnectionState::CleanupUnconfirmed
             && progress.failure.is_some()
             && worker.signals.canceled.load(Ordering::Acquire);
@@ -202,7 +203,10 @@ impl Slot<'_> {
             state: self.state,
             failures: self.failures,
             cleaning: self.cleaning,
-            failure: self.failure.and_then(|note| level.project_note(note)),
+            failure: self
+                .failure
+                .clone()
+                .and_then(|note| level.project_note(note)),
         }
     }
 }
@@ -534,6 +538,9 @@ fn run_with_exit<F: Factory>(
                         }
                         let note_probe = if matches!(request.command, Command::Snapshot {}) {
                             match request.id.as_str() {
+                                FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID => {
+                                    Some((FailureNoteLevel::V3, FAILURE_NOTE_V3_ACK_SNAPSHOT_ID))
+                                }
                                 FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID => {
                                     Some((FailureNoteLevel::V2, FAILURE_NOTE_V2_ACK_SNAPSHOT_ID))
                                 }
@@ -638,6 +645,7 @@ fn run_with_exit<F: Factory>(
                                 state: ConnectionState::Dropped,
                                 error: Some(ErrorCode::BackendFailure),
                                 step: None,
+                                conflict: None,
                             }
                         }
                     };
@@ -674,11 +682,14 @@ fn run_with_exit<F: Factory>(
                         };
                         slot.failures = 0;
                         slot.cleaning = false;
-                        slot.failure = finished
-                            .error
-                            .zip(finished.step)
-                            .filter(|_| current)
-                            .map(|(code, step)| FailureNote { code, step });
+                        let conflict = finished.conflict;
+                        slot.failure = finished.error.zip(finished.step).filter(|_| current).map(
+                            |(code, step)| FailureNote {
+                                code,
+                                step,
+                                conflict,
+                            },
+                        );
                         if !closing {
                             outgoing.push_back(slot.changed(note_level));
                         }

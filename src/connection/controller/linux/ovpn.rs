@@ -460,6 +460,7 @@ fn rejected(step: Step) -> Failure {
         state: ConnectionState::CredentialsRejected,
         error: ErrorCode::InvalidSecret,
         step,
+        conflict: None,
     }
 }
 /// The remote signature was cancelled or timed out before the tunnel ever
@@ -470,10 +471,16 @@ fn approval_not_received() -> Failure {
         state: ConnectionState::CredentialsRejected,
         error: ErrorCode::ApprovalNotReceived,
         step: Step::Tunnel,
+        conflict: None,
     }
 }
 fn state_failure(state: ConnectionState, error: ErrorCode, step: Step) -> Failure {
-    Failure { state, error, step }
+    Failure {
+        state,
+        error,
+        step,
+        conflict: None,
+    }
 }
 
 const RECONNECT_GRACE: Duration = Duration::from_secs(120);

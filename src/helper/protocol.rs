@@ -25,6 +25,7 @@ use std::net::Ipv4Addr;
 use std::{
     collections::HashSet,
     io::{BufRead, Write},
+    net::IpAddr,
 };
 use zeroize::Zeroizing;
 
@@ -45,6 +46,12 @@ pub const FAILURE_NOTE_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v1";
 /// it echoes the probe ID and never sends a note.
 pub const FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID: &str = "failure-note-v2";
 pub const FAILURE_NOTE_V2_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v2";
+/// Same probe/ack pattern, carrying the note's address conflict: only an app
+/// that sends this snapshot ID receives notes that may carry `conflict`;
+/// the helper answers with the v3 ack ID. A helper that predates it echoes
+/// the probe ID and the app falls back to the v2 probe.
+pub const FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID: &str = "failure-note-v3";
+pub const FAILURE_NOTE_V3_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v3";
 /// Same probe/ack pattern as cleanup, limited to the Linux runtime: only an
 /// app that sends this snapshot ID to a helper that answers with the ack ID
 /// may send the private route-evidence command. A helper that predates it
@@ -212,12 +219,54 @@ pub enum Step {
     Health,
 }
 
+/// The refused address and the interface that already holds it, from one
+/// refusal predicate's own pair. `address` is the `IpAddr` display form.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressConflict {
+    pub address: String,
+    pub interface: String,
+}
+
+impl AddressConflict {
+    /// The pair crosses the pipe only when the interface name is a kernel
+    /// shape: 1–15 bytes of `[A-Za-z0-9._-]`. Anything else is `None` and
+    /// the note stays without a conflict.
+    pub fn checked(address: IpAddr, interface: &str) -> Option<Self> {
+        if interface.is_empty()
+            || interface.len() > 15
+            || !interface
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+        Some(Self {
+            address: address.to_string(),
+            interface: interface.to_owned(),
+        })
+    }
+
+    /// The receiving side's check of a pair read from the wire: the address
+    /// must parse as an IP and the interface must pass the same shape as
+    /// `checked`. A pair that fails is dropped, never shown; the rest of the
+    /// note stays valid.
+    pub fn validated(&self) -> Option<Self> {
+        let address = self.address.parse::<IpAddr>().ok()?;
+        Self::checked(address, &self.interface)
+    }
+}
+
 /// The helper's note on a failed attempt. A new attempt clears it.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FailureNote {
     pub code: ErrorCode,
     pub step: Step,
+    /// Present only on a v3-negotiated peer and only for the address
+    /// refusal; never rebuilt from the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<AddressConflict>,
 }
 
 /// Internal emission level for failure notes on the wire. Not serialized; it
@@ -229,21 +278,30 @@ pub(crate) enum FailureNoteLevel {
     None,
     V1,
     V2,
+    V3,
 }
 
 #[cfg(unix)]
 impl FailureNoteLevel {
     /// At frame formation, not when the note is stored: `None` omits the note,
     /// `V1` delivers every note with the new category translated to
-    /// `BackendFailure` (step preserved), and `V2` delivers the whole value.
+    /// `BackendFailure` (step preserved), `V2` delivers the whole value,
+    /// and `V3` additionally delivers `conflict`. The conflict is stripped
+    /// below `V3`: an older peer never sees the key.
     pub(crate) fn project_note(self, note: FailureNote) -> Option<FailureNote> {
         match self {
             FailureNoteLevel::None => None,
             FailureNoteLevel::V1 => Some(FailureNote {
                 code: self.project_error(note.code),
                 step: note.step,
+                conflict: None,
             }),
-            FailureNoteLevel::V2 => Some(note),
+            FailureNoteLevel::V2 => Some(FailureNote {
+                code: note.code,
+                step: note.step,
+                conflict: None,
+            }),
+            FailureNoteLevel::V3 => Some(note),
         }
     }
     /// The new category never leaves a peer that has not negotiated v2,
@@ -970,9 +1028,10 @@ mod cleanup_tests {
         let note = FailureNote {
             code: ErrorCode::ApprovalNotReceived,
             step: Step::Tunnel,
+            conflict: None,
         };
         assert_eq!(
-            serde_json::to_value(note).unwrap(),
+            serde_json::to_value(&note).unwrap(),
             serde_json::json!({"code":"approval_not_received","step":"tunnel"})
         );
         assert_eq!(
@@ -990,20 +1049,26 @@ mod cleanup_tests {
         let note = FailureNote {
             code: ErrorCode::ApprovalNotReceived,
             step: Step::Health,
+            conflict: None,
         };
-        assert_eq!(FailureNoteLevel::None.project_note(note), None);
+        assert_eq!(FailureNoteLevel::None.project_note(note.clone()), None);
         assert_eq!(
-            FailureNoteLevel::V1.project_note(note),
+            FailureNoteLevel::V1.project_note(note.clone()),
             Some(FailureNote {
                 code: ErrorCode::BackendFailure,
                 step: Step::Health,
+                conflict: None,
             })
         );
-        assert_eq!(FailureNoteLevel::V2.project_note(note), Some(note));
+        assert_eq!(
+            FailureNoteLevel::V2.project_note(note.clone()),
+            Some(note.clone())
+        );
         for level in [
             FailureNoteLevel::None,
             FailureNoteLevel::V1,
             FailureNoteLevel::V2,
+            FailureNoteLevel::V3,
         ] {
             assert_eq!(
                 level.project_error(ErrorCode::ProfileBusy),
@@ -1022,6 +1087,106 @@ mod cleanup_tests {
         assert_eq!(
             FailureNoteLevel::V2.project_error(ErrorCode::ApprovalNotReceived),
             ErrorCode::ApprovalNotReceived
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn conflict_survives_v3_and_is_stripped_below_it() {
+        let conflict = AddressConflict {
+            address: "192.0.2.2".to_owned(),
+            interface: "en0".to_owned(),
+        };
+        let note = FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: Some(conflict.clone()),
+        };
+        assert_eq!(
+            FailureNoteLevel::V3.project_note(note.clone()),
+            Some(note.clone())
+        );
+        for level in [FailureNoteLevel::V1, FailureNoteLevel::V2] {
+            let projected = level.project_note(note.clone()).expect("a note at V1/V2");
+            assert_eq!(projected.conflict, None, "conflict leaks at {level:?}");
+            assert_eq!(projected.code, ErrorCode::BackendFailure);
+            assert_eq!(projected.step, Step::Tunnel);
+        }
+        assert_eq!(FailureNoteLevel::None.project_note(note), None);
+    }
+    #[test]
+    fn conflict_round_trips_and_refuses_unknown_fields() {
+        let note = FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: Some(AddressConflict {
+                address: "2001:db8::10".to_owned(),
+                interface: "utun6".to_owned(),
+            }),
+        };
+        let wire = serde_json::to_value(&note).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "code": "backend_failure",
+                "step": "tunnel",
+                "conflict": {"address": "2001:db8::10", "interface": "utun6"}
+            })
+        );
+        assert_eq!(serde_json::from_value::<FailureNote>(wire).unwrap(), note);
+        // A plain note never carries the key, so an exact-JSON assertion on
+        // notes without a conflict keeps passing.
+        let plain = FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Routes,
+            conflict: None,
+        };
+        assert_eq!(
+            serde_json::to_value(plain).unwrap(),
+            serde_json::json!({"code":"backend_failure","step":"routes"})
+        );
+        // The conflict schema is as closed as its neighbours.
+        let hostile = serde_json::json!({
+            "address": "192.0.2.2",
+            "interface": "en0",
+            "profile": "reconstructed"
+        });
+        assert!(serde_json::from_value::<AddressConflict>(hostile).is_err());
+        let hostile_note = serde_json::json!({
+            "code": "backend_failure",
+            "step": "tunnel",
+            "conflict": {"address": "192.0.2.2", "interface": "en0", "routes": []}
+        });
+        assert!(serde_json::from_value::<FailureNote>(hostile_note).is_err());
+    }
+    #[test]
+    fn checked_conflict_accepts_only_kernel_shaped_interface_names() {
+        let address = "192.0.2.2".parse().unwrap();
+        for name in ["utun6", "en0", "ppp0", "awdl0", "a".repeat(15).as_str()] {
+            let conflict = AddressConflict::checked(address, name)
+                .unwrap_or_else(|| panic!("{name:?} is a kernel shape"));
+            assert_eq!(conflict.address, "192.0.2.2");
+            assert_eq!(conflict.interface, name);
+        }
+        for name in [
+            "",
+            "utun6utun6utun66", // 16 bytes
+            "utun 6",           // space
+            "utun/6",           // slash
+            "utuné",            // non-ASCII
+            "utun\u{0}6",       // NUL
+            "UTUN~6",           // outside the allowed set
+        ] {
+            assert_eq!(
+                AddressConflict::checked(address, name),
+                None,
+                "{name:?} is not a kernel shape"
+            );
+        }
+        // The address is the IpAddr display form, both families.
+        let v6 = "2001:db8::10".parse().unwrap();
+        assert_eq!(
+            AddressConflict::checked(v6, "utun6").unwrap().address,
+            "2001:db8::10"
         );
     }
     #[test]

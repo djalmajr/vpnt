@@ -18,10 +18,14 @@ pub use producer::{
 };
 pub use snapshot::Candidate;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     Invalid,
     Busy,
+    /// The VIP/address refusal: the address is already on `interface`. The
+    /// pair is the refusal predicate's own, shape-checked by
+    /// `AddressConflict::checked`; every other `Busy` meaning stays `Busy`.
+    AddressConflict(crate::helper::protocol::AddressConflict),
     Exhausted,
     Changed,
     Unavailable,
