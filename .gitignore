@@ -27,3 +27,4 @@ output/fixtures/
 /.tmp/
 # Artefatos do runner e2e da demo (report, traces, log do servidor demo).
 ui/e2e/.e2e/
+.tear-failures/
