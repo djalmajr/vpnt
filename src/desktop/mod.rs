@@ -6,6 +6,7 @@ const PRODUCT_NAME: &str = "VPN Tray";
 mod ctl;
 mod dismissed;
 mod edit_menu;
+mod external_quit;
 mod icon;
 mod login_item;
 mod notifications;
@@ -42,6 +43,12 @@ enum UserEvent {
     /// anchor is the menu-click cursor position, kept for the panel
     /// confirmation or error that opens at it.
     MenuQuit(placement::Anchor),
+    /// The external quit hook's delivery (macOS): AppKit returned
+    /// `NSTerminateLater` for an external `terminate:` — AppleScript quit,
+    /// logout, shutdown. The host starts the teardown-with-proof and answers
+    /// AppKit when the actor's reply arrives; the WebView never sees this
+    /// exchange.
+    ExternalQuit,
     Ipc(Zeroizing<String>, std::time::Instant),
     /// One `vpnt ctl` request, handed over by the control listener.
     Ctl(crate::ctl::Pending),
@@ -95,6 +102,26 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             let _ = menu_proxy.send_event(UserEvent::MenuQuit(placement::capture()));
         }
     }));
+    // The external quit hook (VPT-79 stage 2): AppKit's
+    // `applicationShouldTerminate:` added to tao's delegate class, so an
+    // external quit — AppleScript `quit`, logout, shutdown — returns
+    // `NSTerminateLater` and routes through the teardown-with-proof instead
+    // of the immediate-termination default. Installed after the event loop
+    // is built (tao installed the delegate there) and before `run`, so no
+    // quit can arrive unhooked. A failure never stops the app: one
+    // diagnostic line and the previous behaviour.
+    let external_app = match external_quit::install(proxy.clone()) {
+        Ok(app) => {
+            external_quit::diagnostic("external quit hook installed".into());
+            Some(app)
+        }
+        Err(error) => {
+            external_quit::diagnostic(format!(
+                "external quit hook unavailable ({error}); external quits keep the default behaviour"
+            ));
+            None
+        }
+    };
     let window = WindowBuilder::new()
         .with_title(PRODUCT_NAME)
         .with_inner_size(LogicalSize::new(
@@ -155,6 +182,10 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut native_edit = None;
     let mut open = false;
     let mut pending_quit = HashSet::new();
+    // The pending external quit (VPT-79) lives in the shared
+    // `external_quit::PendingExternalQuit` — the single source of truth the
+    // IMP reads — not here: the host drives it through `begin`,
+    // `handle_reply` and `send_failed`, and every answer releases it.
     // Cursor at the last open, and the height the web UI last asked for.
     let mut anchor = None;
     let mut height = placement::DEFAULT_HEIGHT;
@@ -225,6 +256,43 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // footer uses, without any menu-supplied argument.
                 let _ =
                     webview.evaluate_script("window.dispatchEvent(new CustomEvent('vpnt:quit'))");
+            }
+            Event::UserEvent(UserEvent::ExternalQuit) => {
+                // The hook posted only while no external quit was pending,
+                // so this arm starts exactly one teardown per
+                // `NSTerminateLater`: thin wiring over the shared pending
+                // state, which holds the id the actor echoes back and the
+                // guard that answers AppKit once, on every path, and
+                // releases on every answer. The WebView never sees this
+                // exchange, and the id never joins `pending_quit`: the
+                // typed flow and the external flow cannot consume the same
+                // reply.
+                if let Some(state) = external_quit::pending_state()
+                    && !state.is_begun()
+                    && let Some(app) = &external_app
+                {
+                    let id = external_quit::external_quit_request_id();
+                    state.begin(
+                        id.clone(),
+                        external_quit::TerminateGuard::new(external_quit::AppKitSink::new(
+                            app.clone(),
+                        )),
+                    );
+                    if application
+                        .send_external_quit(id, std::time::Instant::now())
+                        .is_err()
+                    {
+                        // The request never reached the actor: answer
+                        // AppKit `false` and release, so the next
+                        // `terminate:` starts a fresh teardown. The
+                        // system's force-quit is the backstop; the proof
+                        // discipline is never violated.
+                        state.send_failed();
+                        external_quit::diagnostic(
+                            "external quit could not reach the actor: staying open".into(),
+                        );
+                    }
+                }
             }
             Event::UserEvent(UserEvent::Ipc(body, received)) => {
                 if let Ok(mut request) = parse_request(&body) {
@@ -406,6 +474,32 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
+                // The external quit's answer never reaches the webview, the
+                // tray or the ctl sockets: the shared pending state answers
+                // it here and nowhere else, and an unrelated reply leaves the
+                // pending state untouched and takes the normal path below.
+                if let Some(state) = external_quit::pending_state() {
+                    match state.handle_reply(&reply, || ctl::stop(&mut ctl_listener)) {
+                        external_quit::ReplyOutcome::Unrelated => {}
+                        external_quit::ReplyOutcome::Terminate => {
+                            // The teardown is proven: the control socket was
+                            // stopped before the pending state answered
+                            // AppKit `true` and released. Let AppKit complete
+                            // termination, and keep the exit idempotent.
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                        external_quit::ReplyOutcome::Refuse => {
+                            // Answered `false`: the app stays open and
+                            // readable.
+                            external_quit::diagnostic(format!(
+                                "external quit refused ({}): staying open",
+                                reply.error.as_deref().unwrap_or("malformed reply")
+                            ));
+                            return;
+                        }
+                    }
+                }
                 // A ctl answer belongs to the socket that asked: `deliver`
                 // consumes it there, so it never reaches the webview or the
                 // tray. Everything in the closure is the WebView reply's own
