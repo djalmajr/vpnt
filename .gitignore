@@ -22,3 +22,8 @@ __pycache__/
 output/playwright/
 output/mutations/
 output/fixtures/
+
+# Temporários de tarefa (logs, cópias, cache do navegador da suíte e2e).
+/.tmp/
+# Artefatos do runner e2e da demo (report, traces, log do servidor demo).
+ui/e2e/.e2e/

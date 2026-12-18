@@ -8,7 +8,7 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - unit: `cargo test --locked --lib -- --test-threads=2 --skip keychain && (cd ui && bun test src)`
 - integration: `cargo test --locked --all-targets --all-features`
 - contract: `cargo test --locked --no-default-features && cargo test --locked --test runtime_policy --test profiles`
-- e2e: manual: o app instalado com o componente, ligando e desligando as VPNs reais e conferindo rotas, DNS e o acesso aos hosts internos de cada perfil; uma fixture não prova uma VPN
+- e2e: manual: o app instalado com o componente, ligando e desligando as VPNs reais e conferindo rotas, DNS e o acesso aos hosts internos de cada perfil; uma fixture não prova uma VPN; demo UI: `cd ui && bun run test:e2e`
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 
@@ -3288,6 +3288,23 @@ posicionamento, Escape, diálogo antes do painel, perda de foco e saída. Uma
 janela criada, um processo ativo ou a UI em Chrome não provam esses comportamentos
 em WKWebView. Se a captura ou automação nativa estiver bloqueada pelo macOS,
 registre o limite em vez de declarar a revisão visual nativa aprovada.
+
+### Suíte e2e determinística (dados de demonstração)
+
+`cd ui && bun run test:e2e` roda a suíte do CLI `e2e` (config e testes em
+`ui/e2e/`) sobre o servidor demo: o runner inicia `target/debug/vpnt
+--demo-server` em porta efêmera (ou `E2E_PORT`) e para pelo PID que iniciou
+ao final da execução. Os sete fluxos — listar os perfis demo, conectar e
+desligar pelo cartão, idioma pt-BR/en-US e tema claro/escuro — usam locators e
+assertions, sem modelo de IA. A suíte prova fluxos de UI sobre dados de
+demonstração apenas; nunca uma VPN. Requer `ui/dist` e o binário já construídos
+(`bun run build` em `ui/` e `cargo build --locked` na raiz) e Node 22.22.3+ ou
+24.8.0+ no `PATH` (o CLI roda em Node). O script desliga a telemetria e a
+checagem de atualização do CLI (`E2E_TELEMETRY_DISABLED=1`,
+`E2E_UPDATE_CHECK_DISABLED=1`), e o job `linux-desktop` da CI faz o mesmo. Na primeira vez,
+baixe o navegador headless com `ui/node_modules/.bin/e2e-web install chromium`
+(cache `.tmp/e2e-browsers/`, fora do controle de versão). O runner grava
+report e traces em `ui/e2e/.e2e/`.
 
 ## VPN real
 
