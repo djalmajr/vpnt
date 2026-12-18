@@ -131,7 +131,7 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
                 .filter(|tag| directive_name(tag))
                 .ok_or(ImportError::Malformed)?;
             if !INLINE.contains(&tag) {
-                return Err(ImportError::Forbidden(tag.to_owned()));
+                return Err(ImportError::Forbidden(forbidden_detail(tag)));
             }
             block = Some(tag);
             continue;
@@ -145,7 +145,7 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
             return Err(ImportError::Malformed);
         }
         if !allowed(directive) {
-            return Err(ImportError::Forbidden(directive.to_owned()));
+            return Err(ImportError::Forbidden(forbidden_detail(directive)));
         }
         let args = arguments(rest)?;
         match directive {
@@ -193,6 +193,27 @@ fn directive_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// A word taken from the profile only reaches the `Forbidden` detail when it
+/// is directive-shaped — lowercase ASCII `[a-z0-9-]`, at most 32 bytes. A
+/// stray PEM or base64 fragment, an uppercase or over-long token becomes the
+/// fixed `forbidden` detail. The rule is a shape check, not a list of known
+/// names: a short lowercase word that is not a directive (a line of a static
+/// key body in lowercase hex, say) is still shown. Every known OpenVPN
+/// directive name (the `allowed` list, the inline block tags and the refused
+/// directive names) is directive-shaped, so real directive names are kept.
+fn forbidden_detail(word: &str) -> String {
+    let directive_shaped = !word.is_empty()
+        && word.len() <= 32
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if directive_shaped {
+        word.to_owned()
+    } else {
+        "forbidden".to_owned()
+    }
 }
 
 fn allowed(name: &str) -> bool {

@@ -43,6 +43,13 @@ struct Stop {
     generation: u64,
 }
 
+/// The selection the proof gate recomputed: the active targets and the
+/// pending teardowns.
+struct QuitSelection {
+    targets: Vec<QuitTarget>,
+    teardown: Vec<(String, u64)>,
+}
+
 impl<S: SecretStore> Broker<S> {
     /// Begins a quit attempt. The selection is recomputed after each poll:
     /// without exact confirmation of that selection this only recalculates it
@@ -58,6 +65,52 @@ impl<S: SecretStore> Broker<S> {
         confirmed: Option<&[String]>,
         expires: Instant,
     ) -> Result<QuitProgress, &'static str> {
+        let Some(selection) = self.quit_gate(expires)? else {
+            return Ok(QuitProgress::Ready);
+        };
+        if selection.targets.is_empty() {
+            // A pending teardown is awaited without confirmation. Neither the
+            // initial unconfirmed request nor a stale confirmation of a
+            // selection that vanished sends anything and never returns an
+            // empty confirmation list.
+            return Ok(self.await_teardown(selection.teardown));
+        }
+        let targets = selection.targets;
+        let Some(ids) = confirmed else {
+            return Ok(QuitProgress::NeedsConfirmation(targets));
+        };
+        let exact = ids.len() == targets.len()
+            && targets
+                .iter()
+                .all(|target| ids.iter().any(|id| id == &target.id));
+        if !exact {
+            return Ok(QuitProgress::NeedsConfirmation(targets));
+        }
+        self.disconnect_selection(targets, selection.teardown, expires)
+    }
+
+    /// Begins the external quit (the macOS `applicationShouldTerminate:`
+    /// entry): the same proof gate, deadline, generations and
+    /// `poll_quit`/`finalize_quit` as the typed path, but the current live
+    /// selection is taken as the confirmation. It never returns
+    /// `NeedsConfirmation` — the external entry proceeds as if exactly
+    /// confirmed, and a stale or fabricated id list is never consulted.
+    pub fn begin_external_quit(&mut self, expires: Instant) -> Result<QuitProgress, &'static str> {
+        let Some(selection) = self.quit_gate(expires)? else {
+            return Ok(QuitProgress::Ready);
+        };
+        if selection.targets.is_empty() {
+            // A pending teardown with no active session is awaited as-is.
+            return Ok(self.await_teardown(selection.teardown));
+        }
+        self.disconnect_selection(selection.targets, selection.teardown, expires)
+    }
+
+    /// The shared proof gate behind both quit entries: the deadline, the
+    /// snapshot proof and the current selection. `None` is the direct no-VPN
+    /// path: a valid deadline, no helper required, nothing to confirm or
+    /// await.
+    fn quit_gate(&mut self, expires: Instant) -> Result<Option<QuitSelection>, &'static str> {
         self.poll();
         if Instant::now() >= expires {
             return Err("backend_unavailable");
@@ -71,34 +124,35 @@ impl<S: SecretStore> Broker<S> {
         let targets = self.quit_targets();
         let teardown = self.pending_teardowns();
         if targets.is_empty() && teardown.is_empty() {
-            // The direct no-VPN path: valid deadline, no helper required.
-            return Ok(QuitProgress::Ready);
+            return Ok(None);
         }
         self.quit_guard(self.epoch, expires)?;
-        if targets.is_empty() {
-            // A pending teardown is awaited without confirmation. Neither the
-            // initial unconfirmed request nor a stale confirmation of a
-            // selection that vanished sends anything and never returns an
-            // empty confirmation list.
-            let stops = teardown
-                .into_iter()
-                .map(|(id, generation)| Stop { id, generation })
-                .collect();
-            return Ok(QuitProgress::Waiting(PendingQuit {
-                stops,
-                epoch: self.epoch,
-            }));
-        }
-        let Some(ids) = confirmed else {
-            return Ok(QuitProgress::NeedsConfirmation(targets));
-        };
-        let exact = ids.len() == targets.len()
-            && targets
-                .iter()
-                .all(|target| ids.iter().any(|id| id == &target.id));
-        if !exact {
-            return Ok(QuitProgress::NeedsConfirmation(targets));
-        }
+        Ok(Some(QuitSelection { targets, teardown }))
+    }
+
+    /// A pending teardown with no active selection, awaited as-is: the
+    /// recorded generations, never re-sent and never confirmed.
+    fn await_teardown(&self, teardown: Vec<(String, u64)>) -> QuitProgress {
+        let stops = teardown
+            .into_iter()
+            .map(|(id, generation)| Stop { id, generation })
+            .collect();
+        QuitProgress::Waiting(PendingQuit {
+            stops,
+            epoch: self.epoch,
+        })
+    }
+
+    /// One disconnect per active session, each recorded with the generation
+    /// it must reach, plus the pending teardowns awaited as-is. Shared by
+    /// the exact confirmation of the typed path and the external entry's
+    /// automatic confirmation.
+    fn disconnect_selection(
+        &mut self,
+        targets: Vec<QuitTarget>,
+        teardown: Vec<(String, u64)>,
+        expires: Instant,
+    ) -> Result<QuitProgress, &'static str> {
         let mut stops: Vec<Stop> = Vec::with_capacity(targets.len() + teardown.len());
         for target in &targets {
             if Instant::now() >= expires {
@@ -1439,6 +1493,202 @@ mod tests {
         assert_eq!(
             f.broker.begin_quit(Some(&[]), expires).unwrap(),
             QuitProgress::Ready
+        );
+    }
+
+    // ── External quit entry (macOS applicationShouldTerminate: hook) ─────
+
+    /// [E1] The external entry takes the live selection as the confirmation:
+    /// one disconnect per active session, never a `NeedsConfirmation`, and
+    /// the same proof gate concludes the wait.
+    #[test]
+    fn external_quit_disconnects_every_active_session_without_confirmation() {
+        let mut f = fixture(vec![("one", "One"), ("two", "Two")]);
+        f.send_changed("one", 0, State::Connected, false);
+        f.send_changed("two", 0, State::Connected, false);
+        let expires = Instant::now() + Duration::from_secs(2);
+        let progress = f.broker.begin_external_quit(expires).unwrap();
+        let QuitProgress::Waiting(pending) = progress else {
+            panic!("the external entry must never return NeedsConfirmation, got {progress:?}");
+        };
+        let sent = f.disconnect_requests();
+        assert_eq!(sent.len(), 2);
+        for request in &sent {
+            assert!(matches!(
+                request.command,
+                protocol::Command::Disconnect { .. }
+            ));
+        }
+        // The same generations the typed path records: nothing concludes
+        // before every stop reaches Off without cleaning.
+        assert!(
+            !f.broker
+                .poll_quit(&pending, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+        );
+        f.send_changed("one", 1, State::Off, false);
+        assert!(
+            !f.broker
+                .poll_quit(&pending, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+        );
+        f.send_changed("two", 1, State::Off, false);
+        assert!(
+            f.broker
+                .poll_quit(&pending, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+        );
+    }
+
+    /// [E2] With no VPN the external entry exits at once: the direct no-VPN
+    /// path, valid deadline, no helper required; an expired deadline still
+    /// errors even there.
+    #[test]
+    fn external_quit_is_ready_when_nothing_is_pending_and_errors_when_expired() {
+        let mut f = fixture(vec![("one", "One")]);
+        let expires = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            f.broker.begin_external_quit(expires).unwrap(),
+            QuitProgress::Ready
+        );
+        let expired = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            f.broker.begin_external_quit(expired).unwrap_err(),
+            "backend_unavailable"
+        );
+        assert!(
+            f.requests.try_recv().is_err(),
+            "the no-VPN path must send nothing"
+        );
+    }
+
+    /// [E3] The proof gate applies unchanged: a helper lost with an active
+    /// session, or a snapshot proof still missing at startup, errors the
+    /// external entry even with no apparent actives.
+    #[test]
+    fn external_quit_refuses_when_the_proof_is_missing_or_the_helper_is_lost() {
+        let mut f = fixture(vec![("one", "One")]);
+        f.send_changed("one", 0, State::Connected, false);
+        // The helper dies while the VPN is connected; the states are
+        // rewritten to HelperMissing, so no apparent actives remain.
+        f.broker.lost(false);
+        let expires = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            f.broker.begin_external_quit(expires).unwrap_err(),
+            "backend_unavailable"
+        );
+
+        // A fresh broker whose channel never served the initial snapshot has
+        // not proved there are no tunnels.
+        let (send_request, _requests) = mpsc::sync_channel(32);
+        let (_send_reply, replies) = mpsc::sync_channel(64);
+        let mut broker = Broker::new(
+            Some(Client::fixture_channels(send_request, replies)),
+            Secrets,
+        );
+        assert_eq!(
+            broker.begin_external_quit(expires).unwrap_err(),
+            "backend_unavailable"
+        );
+    }
+
+    /// A pending teardown with no active session is awaited as-is: the
+    /// external entry never re-sends a disconnect and never confirms.
+    #[test]
+    fn external_quit_awaits_a_pending_teardown_without_resending() {
+        let mut f = fixture(vec![("one", "One")]);
+        f.send_changed("one", 0, State::Connected, false);
+        // "one" is already disconnecting before the external quit arrived.
+        f.broker
+            .dispatch(
+                Command::Disconnect { id: "one".into() },
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        let already = f.requests.recv().unwrap();
+        assert!(matches!(
+            already.command,
+            protocol::Command::Disconnect { .. }
+        ));
+        let expires = Instant::now() + Duration::from_secs(2);
+        let progress = f.broker.begin_external_quit(expires).unwrap();
+        let QuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting for the teardown, got {progress:?}");
+        };
+        assert!(
+            f.requests.try_recv().is_err(),
+            "the external entry must not send new commands"
+        );
+        assert!(
+            !f.broker
+                .poll_quit(&pending, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+        );
+        f.send_changed("one", 1, State::Off, false);
+        assert!(
+            f.broker
+                .poll_quit(&pending, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+        );
+    }
+
+    /// [E4] Without proof the external entry errors after its deadline even
+    /// mid-teardown: the same shared guard the typed path uses.
+    #[test]
+    fn external_quit_errors_after_the_deadline_during_the_teardown() {
+        let mut f = fixture(vec![("one", "One")]);
+        f.send_changed("one", 0, State::Connected, false);
+        let expires = Instant::now() + Duration::from_millis(20);
+        let progress = f.broker.begin_external_quit(expires).unwrap();
+        let QuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        let request = f.requests.recv().unwrap();
+        assert!(matches!(
+            request.command,
+            protocol::Command::Disconnect { .. }
+        ));
+        // The helper reports the disconnect but reports no completion.
+        f.send_changed("one", 1, State::Disconnecting, false);
+        assert!(
+            !f.broker
+                .poll_quit(&pending, Instant::now() + Duration::from_secs(2))
+                .unwrap()
+        );
+        // After the deadline the quit errors instead of concluding.
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            f.broker.poll_quit(&pending, expires).unwrap_err(),
+            "backend_unavailable"
+        );
+    }
+
+    /// A helper lost mid-wait tears the external quit down with an error,
+    /// exactly as it does the typed pending quit.
+    #[test]
+    fn external_quit_refuses_a_loss_during_a_pending_quit() {
+        let mut f = fixture(vec![("one", "One")]);
+        f.send_changed("one", 0, State::Connected, false);
+        let expires = Instant::now() + Duration::from_secs(2);
+        let progress = f.broker.begin_external_quit(expires).unwrap();
+        let QuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        let request = f.requests.recv().unwrap();
+        assert!(matches!(
+            request.command,
+            protocol::Command::Disconnect { .. }
+        ));
+        // The channel dies mid-wait; the pending teardown was never proven.
+        f.broker.lost(false);
+        assert_eq!(
+            f.broker.poll_quit(&pending, expires).unwrap_err(),
+            "backend_unavailable"
+        );
+        // A fresh attempt is refused too: the proof is missing.
+        assert_eq!(
+            f.broker.begin_external_quit(expires).unwrap_err(),
+            "backend_unavailable"
         );
     }
 }

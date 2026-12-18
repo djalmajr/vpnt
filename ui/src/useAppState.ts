@@ -52,6 +52,39 @@ export function reconcileComponentError(
 }
 
 export type InstallSource = "panel" | "onboarding" | "preferences";
+
+/** Maps broker action error codes to their catalog key; an unknown code
+ * falls back to the generic `error` banner. */
+export const actionErrorKeys: Record<string, MessageKey> = {
+  not_implemented: "notImplemented",
+  invalid_name: "invalidName",
+  invalid_gateway: "invalidGateway",
+  invalid_network: "invalidNetwork",
+  invalid_probe: "invalidProbe",
+  ovpnTooLarge: "ovpnTooLarge",
+  backend_unavailable: "backendUnavailable",
+  secret_denied: "secretDenied",
+  admin_busy: "adminBusy",
+  profile_busy: "profileBusy",
+  preferences_unavailable: "preferencesUnavailable",
+  startup_requires_approval: "startupRequiresApproval",
+  startup_unavailable: "startupUnavailable",
+  admin_expired: "adminExpired",
+  admin_canceled: "adminUnconfirmed",
+  admin_unconfirmed: "adminUnconfirmed",
+  admin_incompatible: "adminIncompatible",
+  secret_cleanup_failed: "secretCleanupFailed",
+  component_busy: "componentBusy",
+  previous_session_finishing: "previousSessionFinishing",
+  component_expired: "componentExpired",
+  component_canceled: "componentUnconfirmed",
+  component_unconfirmed: "componentUnconfirmed",
+  component_incompatible: "componentIncompatible",
+  enroll_expired: "enrollFailed",
+  enroll_canceled: "enrollFailed",
+  enroll_unconfirmed: "enrollFailed",
+  enroll_incompatible: "enrollFailed",
+};
 export type InstallAttempt = {
   source: InstallSource;
   updating: boolean;
@@ -144,36 +177,7 @@ export function useAppState() {
         invoke,
         receive,
         (code) => {
-          const keys: Record<string, MessageKey> = {
-            not_implemented: "notImplemented",
-            invalid_name: "invalidName",
-            invalid_gateway: "invalidGateway",
-            invalid_network: "invalidNetwork",
-            invalid_probe: "invalidProbe",
-            ovpnTooLarge: "ovpnTooLarge",
-            backend_unavailable: "backendUnavailable",
-            admin_busy: "adminBusy",
-            profile_busy: "profileBusy",
-            preferences_unavailable: "preferencesUnavailable",
-            startup_requires_approval: "startupRequiresApproval",
-            startup_unavailable: "startupUnavailable",
-            admin_expired: "adminExpired",
-            admin_canceled: "adminUnconfirmed",
-            admin_unconfirmed: "adminUnconfirmed",
-            admin_incompatible: "adminIncompatible",
-            secret_cleanup_failed: "secretCleanupFailed",
-            component_busy: "componentBusy",
-            previous_session_finishing: "previousSessionFinishing",
-            component_expired: "componentExpired",
-            component_canceled: "componentUnconfirmed",
-            component_unconfirmed: "componentUnconfirmed",
-            component_incompatible: "componentIncompatible",
-            enroll_expired: "enrollFailed",
-            enroll_canceled: "enrollFailed",
-            enroll_unconfirmed: "enrollFailed",
-            enroll_incompatible: "enrollFailed",
-          };
-          setError(code ? (keys[code] ?? "error") : undefined);
+          setError(code ? (actionErrorKeys[code] ?? "error") : undefined);
         },
         setComponentPending,
       ),

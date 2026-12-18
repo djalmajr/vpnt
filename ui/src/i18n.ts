@@ -108,6 +108,7 @@ const en = {
   ovpnNoRemote: "The .ovpn has no remote server.",
   ovpnMissingCa: "The .ovpn must include an inline CA.",
   ovpnForbidden: "The .ovpn uses a forbidden directive: {directive}.",
+  ovpnInvalidLine: "The .ovpn has a line that is not a valid directive.",
   ovpnImportError: "Could not inspect the .ovpn.",
   ovpnCertificates: "Certificates",
   ovpnListCertificates: "List certificates",
@@ -246,6 +247,8 @@ const en = {
   demoState: "Demonstration state",
   backendUnavailable:
     "Could not reach VPN Tray. Reopen the panel to try again.",
+  secretDenied:
+    "The system denied access to the saved password. Try again and allow access.",
   preferencesNotConfirmed:
     "The change was not confirmed. It may still be applied.",
   preferencesUnavailable: "Could not save the preferences.",
@@ -413,6 +416,7 @@ const pt: Record<MessageKey, string> = {
   ovpnNoRemote: "O .ovpn não indica um servidor remoto.",
   ovpnMissingCa: "O .ovpn precisa incluir um bloco de CA.",
   ovpnForbidden: "O .ovpn usa uma diretiva proibida: {directive}.",
+  ovpnInvalidLine: "O .ovpn tem uma linha que não é uma diretiva válida.",
   ovpnImportError: "Não foi possível inspecionar o .ovpn.",
   ovpnCertificates: "Certificados",
   ovpnListCertificates: "Listar certificados",
@@ -552,6 +556,8 @@ const pt: Record<MessageKey, string> = {
   demoState: "Estado da demonstração",
   backendUnavailable:
     "Não foi possível falar com o VPN Tray. Abra o painel de novo para tentar.",
+  secretDenied:
+    "O sistema negou o acesso à senha salva. Tente de novo e permita o acesso.",
   preferencesNotConfirmed:
     "A alteração não foi confirmada. Ela ainda pode ser aplicada.",
   preferencesUnavailable: "Não foi possível salvar as preferências.",
