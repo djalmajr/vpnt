@@ -1,4 +1,4 @@
-struct NoStart;
+pub(super) struct NoStart;
 impl<N, T> super::Starter<N, T> for NoStart {
     type Key = ();
     fn connect(&mut self) -> Result<N, super::Failure> {
@@ -44,9 +44,9 @@ use std::{
 const SYNC_GUARD: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
-struct Observed {
-    configs: Vec<Config>,
-    applied: Option<Config>,
+pub(super) struct Observed {
+    pub(super) configs: Vec<Config>,
+    pub(super) applied: Option<Config>,
     opened: std::collections::BTreeSet<String>,
     events: Vec<&'static str>,
     open_error: Option<NetFailure>,
@@ -59,9 +59,9 @@ struct Observed {
     before_configure: Option<Box<dyn FnOnce() + Send>>,
     /// Restart-hold releases as `(epoch, configs applied so far)`, so a
     /// test can prove the withdrawal landed before the hold went.
-    holds: Vec<(u64, usize)>,
+    pub(super) holds: Vec<(u64, usize)>,
 }
-struct FakeNetwork(Arc<Mutex<Observed>>);
+pub(super) struct FakeNetwork(Arc<Mutex<Observed>>);
 impl Network for FakeNetwork {
     fn open_tun(&mut self) -> Result<String, NetFailure> {
         let mut s = self.0.lock().unwrap();
@@ -100,9 +100,9 @@ impl Network for FakeNetwork {
         Ok(())
     }
 }
-struct FakeTunnel {
+pub(super) struct FakeTunnel {
     state: Arc<Mutex<Observed>>,
-    events: VecDeque<Progress>,
+    pub(super) events: VecDeque<Progress>,
     exit: Option<Option<Reason>>,
     approval_pending: Option<bool>,
 }
@@ -128,12 +128,12 @@ impl Tunnel for FakeTunnel {
         true
     }
 }
-fn profile() -> Profile {
+pub(super) fn profile() -> Profile {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = format!("fixture-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     serde_json::from_value(serde_json::json!({"id":id, "name":"fixture", "kind":"ovpn", "gateway":"vpn.example.test", "username":"", "networks":[], "port":443, "certificate":"", "probeHost":"127.0.0.1", "probePort":1234, "probeMethod":"tcp", "ovpn":{"certificateId":"01", "module":"/fixture.so"}})).unwrap()
 }
-fn network() -> NetworkConfig {
+pub(super) fn network() -> NetworkConfig {
     NetworkConfig {
         address: "10.1.2.3".parse().unwrap(),
         prefix: 24,
@@ -145,7 +145,7 @@ fn network() -> NetworkConfig {
         device: None,
     }
 }
-fn attempt(
+pub(super) fn attempt(
     p: Profile,
     events: Vec<Progress>,
     exit: Option<Option<Reason>>,
@@ -258,7 +258,7 @@ fn connected_clears_approval_without_an_up_event() {
     assert_eq!(observed.closes, 0);
 }
 
-fn pushed_network() -> NetworkConfig {
+pub(super) fn pushed_network() -> NetworkConfig {
     NetworkConfig {
         mtu: Some(1420),
         routes: vec![crate::connection::ovpn::network::Route {
@@ -270,7 +270,7 @@ fn pushed_network() -> NetworkConfig {
     }
 }
 
-type FixtureAttempt = OvpnAttempt<FakeNetwork, FakeTunnel, NoStart>;
+pub(super) type FixtureAttempt = OvpnAttempt<FakeNetwork, FakeTunnel, NoStart>;
 
 fn configured_attempt() -> (FixtureAttempt, Arc<Mutex<Observed>>) {
     let (mut a, observed) = attempt(profile(), vec![Progress::Up(pushed_network())], None);
