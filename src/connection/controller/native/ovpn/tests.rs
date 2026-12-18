@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
-    connection::ovpn::{session::SignError, signing::Padding},
+    connection::ovpn::{network::NetworkError, session::SignError, signing::Padding},
     storage::ProfileStore,
 };
 use std::{
     fs,
+    io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
 };
@@ -652,6 +653,7 @@ impl Network for FakeNetwork {
         link: &OvpnUtun,
         config: &NetworkConfig,
         _: Instant,
+        _: &Diagnostics,
     ) -> Result<(), Failure> {
         self.record(
             Effect::Address(link.index(), config.address, config.prefix),
@@ -659,7 +661,13 @@ impl Network for FakeNetwork {
         )
     }
 
-    fn mtu(&mut self, link: &OvpnUtun, mtu: u16, _: Instant) -> Result<(), Failure> {
+    fn mtu(
+        &mut self,
+        link: &OvpnUtun,
+        mtu: u16,
+        _: Instant,
+        _: &Diagnostics,
+    ) -> Result<(), Failure> {
         self.record(Effect::Mtu(link.index(), mtu), Step::Routes)
     }
 
@@ -668,6 +676,7 @@ impl Network for FakeNetwork {
         link: &OvpnUtun,
         config: &NetworkConfig,
         _: Instant,
+        _: &Diagnostics,
     ) -> Result<(), Failure> {
         self.record(
             Effect::Routes(link.index(), config.routes.len()),
@@ -691,7 +700,7 @@ impl Network for FakeNetwork {
         self.record(Effect::CloseDns, Step::Dns)
     }
 
-    fn withdraw_routes(&mut self) -> Result<bool, Failure> {
+    fn withdraw_routes(&mut self, _: &Diagnostics) -> Result<bool, Failure> {
         self.record(Effect::Withdraw, Step::Routes)?;
         if let Some(action) = self.on_withdraw.take() {
             action();
@@ -703,14 +712,14 @@ impl Network for FakeNetwork {
         Ok(true)
     }
 
-    fn journal_cleanup(&mut self) -> Result<(), Failure> {
+    fn journal_cleanup(&mut self, _: &Diagnostics) -> Result<(), Failure> {
         if self.fail == Some(Effect::JournalCleanup) {
             return Err(Failure::at(Step::Routes));
         }
         Ok(())
     }
 
-    fn journal_withdrawn(&mut self) -> Result<(), Failure> {
+    fn journal_withdrawn(&mut self, _: &Diagnostics) -> Result<(), Failure> {
         if self.fail == Some(Effect::JournalWithdrawn) {
             return Err(Failure::at(Step::Routes));
         }
@@ -732,7 +741,7 @@ impl Network for FakeNetwork {
         }
     }
 
-    fn finish(&mut self) -> Result<(), Failure> {
+    fn finish(&mut self, _: &Diagnostics) -> Result<(), Failure> {
         self.record(Effect::Finish, Step::Routes)
     }
 
@@ -804,6 +813,72 @@ fn restart(epoch: u64, reason: Option<OvpnReason>) -> Progress {
     }
 }
 
+/// A writer that appends to a buffer shared with the test: the sink drain
+/// thread writes each recorded line here, and the test polls it. Mirrors
+/// the observed sink in `src/connection/ovpn/session_tests.rs`.
+#[derive(Clone)]
+struct SharedLog(Arc<Mutex<String>>);
+
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_str(&String::from_utf8_lossy(buf));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A prepared `StderrSink` the test observes, injected into the attempt the
+/// way the Linux controller injects its `Diagnostics::Injected`. The sink
+/// must be prepared before the first recorded line: a line recorded before
+/// `prepare` is dropped.
+fn observed_sink() -> (Arc<Mutex<String>>, Diagnostics) {
+    let log = Arc::new(Mutex::new(String::new()));
+    let sink = crate::diagnostic_sink::StderrSink::new("vpnt-native-ovpn-test");
+    let buffer = Arc::clone(&log);
+    sink.prepare(move || SharedLog(buffer));
+    (log, Diagnostics::Injected(Mutex::new(sink)))
+}
+
+/// The drain is asynchronous: poll the buffer with a short deadline instead
+/// of a fixed long sleep. The exact form requires a whole line to equal the
+/// needle, so a value appended to it fails the test.
+fn wait_for_sink_line(log: &Arc<Mutex<String>>, needle: &str) -> String {
+    wait_for_sink_line_matching(log, needle, false)
+}
+
+/// Like [`wait_for_sink_line`], but any line containing the needle matches;
+/// use it when a mutation is expected to append to the recorded line.
+fn wait_for_sink_line_matching(log: &Arc<Mutex<String>>, needle: &str, contains: bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let text = log
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if text
+            .lines()
+            .any(|line| (contains && line.contains(needle)) || (!contains && line == needle))
+        {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the sink never recorded {needle:?}; got: {text:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Every address, route network and name the fake tunnel hands out. None of
+/// them may ride a recorded diagnostic line.
+const FIXTURE_SECRETS: [&str; 4] = ["10.90.0.8", "10.90.0.53", "10.80.0.0", "OVPN"];
+
 impl Cycle<FakeTunnel, FakeNetwork> {
     fn push(&mut self, event: Progress) {
         self.session.events.push_back(event);
@@ -811,7 +886,7 @@ impl Cycle<FakeTunnel, FakeNetwork> {
 
     fn open(&mut self) {
         self.push(Progress::Up(up(Some("utun40"))));
-        assert!(self.ready(&profile()).unwrap());
+        assert!(self.ready(&profile(), &Diagnostics::Engine).unwrap());
     }
 
     fn take_effects(&self) -> Vec<Effect> {
@@ -827,7 +902,7 @@ fn up_binds_the_address_mtu_routes_and_profile_dns_in_order() {
     let mut config = up(Some("utun40"));
     config.mtu = Some(1420);
     cycle.push(Progress::Up(config.clone()));
-    assert!(cycle.ready(&profile).unwrap());
+    assert!(cycle.ready(&profile, &Diagnostics::Engine).unwrap());
     let effects = cycle.take_effects();
     assert_eq!(
         &effects[..3],
@@ -845,7 +920,13 @@ fn up_binds_the_address_mtu_routes_and_profile_dns_in_order() {
 fn up_without_a_device_is_rejected_before_network_effects() {
     let mut cycle = fixture();
     cycle.push(Progress::Up(up(None)));
-    assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Tunnel);
+    assert_eq!(
+        cycle
+            .ready(&profile(), &Diagnostics::Engine)
+            .unwrap_err()
+            .step,
+        Step::Tunnel
+    );
     assert!(cycle.take_effects().is_empty());
 }
 
@@ -853,7 +934,13 @@ fn up_without_a_device_is_rejected_before_network_effects() {
 fn up_cannot_claim_a_name_seen_before_spawn_even_at_a_new_index() {
     let mut cycle = fixture();
     cycle.push(Progress::Up(up(Some("utun7"))));
-    assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Tunnel);
+    assert_eq!(
+        cycle
+            .ready(&profile(), &Diagnostics::Engine)
+            .unwrap_err()
+            .step,
+        Step::Tunnel
+    );
     assert!(cycle.take_effects().is_empty());
 }
 
@@ -861,7 +948,13 @@ fn up_cannot_claim_a_name_seen_before_spawn_even_at_a_new_index() {
 fn up_cannot_claim_a_non_utun_that_appeared_after_spawn() {
     let mut cycle = fixture();
     cycle.push(Progress::Up(up(Some("en0"))));
-    assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Tunnel);
+    assert_eq!(
+        cycle
+            .ready(&profile(), &Diagnostics::Engine)
+            .unwrap_err()
+            .step,
+        Step::Tunnel
+    );
     assert!(cycle.take_effects().is_empty());
 }
 
@@ -869,13 +962,19 @@ fn up_cannot_claim_a_non_utun_that_appeared_after_spawn() {
 fn up_rejects_absent_link_and_health_rejects_changed_index() {
     let mut absent = fixture();
     absent.push(Progress::Up(up(Some("utun99"))));
-    assert_eq!(absent.ready(&profile()).unwrap_err().step, Step::Tunnel);
+    assert_eq!(
+        absent
+            .ready(&profile(), &Diagnostics::Engine)
+            .unwrap_err()
+            .step,
+        Step::Tunnel
+    );
     assert!(absent.take_effects().is_empty());
 
     let mut cycle = fixture();
     cycle.open();
     cycle.network.current = fixture_interfaces(&[("utun40", 41)]);
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(cycle.validate_network().unwrap_err().step, Step::Health);
 }
 
@@ -889,7 +988,13 @@ fn failed_address_or_mtu_never_promotes_ready_or_reaches_routes() {
         let mut cycle = fixture();
         cycle.network.fail = Some(failure.clone());
         cycle.push(Progress::Up(config.clone()));
-        assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Routes);
+        assert_eq!(
+            cycle
+                .ready(&profile(), &Diagnostics::Engine)
+                .unwrap_err()
+                .step,
+            Step::Routes
+        );
         assert!(!cycle.network_active);
         assert_eq!(cycle.take_effects().last(), Some(&failure));
     }
@@ -906,7 +1011,7 @@ fn dns_requires_nonempty_servers_and_domains() {
             config.dns_domains.clear();
         }
         cycle.push(Progress::Up(config));
-        assert!(cycle.ready(&profile()).unwrap());
+        assert!(cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
         assert_eq!(cycle.take_effects().len(), 3);
     }
 }
@@ -934,7 +1039,7 @@ fn restart_releases_its_hold_only_after_routes_and_dns_are_withdrawn() {
     cycle.take_effects();
     cycle.network.current = Interfaces::default();
     cycle.push(restart(8, None));
-    assert!(!cycle.ready(&profile()).unwrap());
+    assert!(!cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
     assert_eq!(cycle.phase(), Some(ConnectionState::Reconnecting));
     assert_eq!(cycle.restart_epoch, 8);
     assert_eq!(
@@ -956,7 +1061,13 @@ fn restart_releases_its_hold_only_after_routes_and_dns_are_withdrawn() {
         cycle.network.fail = Some(effect);
         cycle.network.current = Interfaces::default();
         cycle.push(restart(8, None));
-        assert_eq!(cycle.ready(&profile()).unwrap_err().step, step);
+        assert_eq!(
+            cycle
+                .ready(&profile(), &Diagnostics::Engine)
+                .unwrap_err()
+                .step,
+            step
+        );
         assert_eq!(cycle.take_effects(), expected);
     }
 }
@@ -974,7 +1085,7 @@ fn restart_waits_for_absent_name_index_and_backend_before_releasing_hold() {
     cycle.network.pending_withdrawals = 1;
     cycle.push(Progress::Down);
     cycle.push(restart(11, None));
-    assert!(!cycle.ready(&profile()).unwrap());
+    assert!(!cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
     assert_eq!(
         cycle.take_effects(),
         [
@@ -1002,7 +1113,13 @@ fn restart_timeout_keeps_hold_closed_and_cleanup_stops_the_session() {
             cycle.network.pending_withdrawals = usize::MAX;
         }
         cycle.push(restart(11, None));
-        assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Routes);
+        assert_eq!(
+            cycle
+                .ready(&profile(), &Diagnostics::Engine)
+                .unwrap_err()
+                .step,
+            Step::Routes
+        );
         assert_eq!(cycle.network.now - started, Duration::from_secs(5));
         let effects = cycle.take_effects();
         assert_eq!(effects.first(), Some(&Effect::CloseDns));
@@ -1021,7 +1138,7 @@ fn restart_timeout_keeps_hold_closed_and_cleanup_stops_the_session() {
 
         cycle.session.exit.set(Some(None));
         cycle.session.absent = true;
-        assert!(cycle.cleanup());
+        assert!(cycle.cleanup(&Diagnostics::Engine));
         assert_eq!(
             cycle.take_effects(),
             [Effect::CloseDns, Effect::Stop, Effect::Reap, Effect::Finish]
@@ -1050,7 +1167,7 @@ fn withdrawal_rechecks_cancellation_and_exit_after_waiting() {
         }));
         cycle.push(restart(15, None));
         cycle.push(Progress::Up(up(Some("utun40"))));
-        let result = cycle.ready(&profile());
+        let result = cycle.ready(&profile(), &Diagnostics::Engine);
         if exit {
             assert_eq!(result.unwrap_err().step, Step::Tunnel);
         } else {
@@ -1080,7 +1197,7 @@ fn restart_rechecks_cancellation_and_exit_after_routes_are_absent() {
             }
         }));
         cycle.push(restart(15, None));
-        let result = cycle.ready(&profile());
+        let result = cycle.ready(&profile(), &Diagnostics::Engine);
         if exit {
             assert_eq!(result.unwrap_err().step, Step::Tunnel);
         } else {
@@ -1104,7 +1221,7 @@ fn pending_up_rechecks_cancellation_and_exit_before_network_effects() {
             }
         }));
         cycle.push(Progress::Up(up(Some("utun40"))));
-        let result = cycle.ready(&profile());
+        let result = cycle.ready(&profile(), &Diagnostics::Engine);
         if exit {
             assert_eq!(result.unwrap_err().step, Step::Tunnel);
         } else {
@@ -1124,7 +1241,7 @@ fn withdrawal_retries_an_incomplete_interface_snapshot_within_its_budget() {
         cycle.network.snapshot_errors = errors;
         let started = cycle.network.now;
         cycle.push(restart(15, None));
-        let result = cycle.ready(&profile());
+        let result = cycle.ready(&profile(), &Diagnostics::Engine);
         let effects = cycle.take_effects();
         if completed {
             assert!(!result.unwrap());
@@ -1156,18 +1273,23 @@ fn probes_do_not_touch_the_network_while_routes_are_withdrawn() {
     let canceled = AtomicBool::new(false);
     let probe = |cycle: &mut Cycle<_, _>| {
         cycle
-            .probe(&profile(), &canceled, Duration::from_secs(1))
+            .probe(
+                &profile(),
+                &canceled,
+                Duration::from_secs(1),
+                &Diagnostics::Engine,
+            )
             .unwrap()
     };
     assert!(probe(&mut cycle));
     assert_eq!(cycle.take_effects().last(), Some(&Effect::Probe(40)));
     cycle.push(Progress::Down);
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert!(!probe(&mut cycle));
     assert!(cycle.take_effects().is_empty());
     cycle.network.current = Interfaces::default();
     cycle.push(restart(2, None));
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     cycle.take_effects();
     assert!(!probe(&mut cycle));
     assert!(cycle.take_effects().is_empty());
@@ -1181,7 +1303,7 @@ fn up_after_restart_reproves_and_reapplies_on_same_or_recreated_utun() {
         cycle.take_effects();
         cycle.network.current = Interfaces::default();
         cycle.push(restart(9, None));
-        cycle.poll(&profile()).unwrap();
+        cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
         cycle.take_effects();
         cycle.network.current = fixture_interfaces(&[("utun40", index)]);
         let mut replacement = up(Some("utun40"));
@@ -1189,7 +1311,7 @@ fn up_after_restart_reproves_and_reapplies_on_same_or_recreated_utun() {
         replacement.mtu = Some(1400);
         cycle.push(Progress::Up(replacement.clone()));
         assert!(
-            matches!(cycle.ready(&profile()), Ok(true)),
+            matches!(cycle.ready(&profile(), &Diagnostics::Engine), Ok(true)),
             "UP on utun40 with index {index} must reprove and reapply the network"
         );
         assert_eq!(cycle.phase(), None);
@@ -1210,11 +1332,11 @@ fn renegotiation_on_a_live_tunnel_shows_approval_only_while_it_is_pending() {
     // TLS renegotiation: PK_SIGN on the live tunnel, no restart and no new UP.
     cycle.session.pending = true;
     cycle.push(Progress::AwaitingApproval);
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(cycle.phase(), Some(ConnectionState::AwaitingApproval));
 
     cycle.session.pending = false;
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(
         cycle.phase(),
         None,
@@ -1230,26 +1352,26 @@ fn a_consumed_wait_after_signing_returns_the_restart_handshake_without_an_up() {
     cycle.take_effects();
     cycle.network.current = Interfaces::default();
     cycle.push(restart(9, None));
-    assert!(!cycle.ready(&profile()).unwrap());
+    assert!(!cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
     assert_eq!(cycle.phase(), Some(ConnectionState::Reconnecting));
 
     // The reconnect handshake signs and the card shows the live approval.
     cycle.session.pending = true;
     cycle.push(Progress::AwaitingApproval);
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(cycle.phase(), Some(ConnectionState::AwaitingApproval));
 
     // The signing returns while no new UP has arrived: the consumed wait
     // event must not hold the phase on the approval for the rest of the
     // handshake.
     cycle.session.pending = false;
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(cycle.phase(), Some(ConnectionState::Reconnecting));
 
     // A wait event drained after the signing already ended never re-enters
     // the approval either.
     cycle.push(Progress::AwaitingApproval);
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(cycle.phase(), Some(ConnectionState::Reconnecting));
 }
 
@@ -1258,10 +1380,10 @@ fn an_initial_wait_returns_to_connecting_once_signing_ends() {
     let mut cycle = fixture();
     cycle.session.pending = true;
     cycle.push(Progress::AwaitingApproval);
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(cycle.phase(), Some(ConnectionState::AwaitingApproval));
     cycle.session.pending = false;
-    cycle.poll(&profile()).unwrap();
+    cycle.poll(&profile(), &Diagnostics::Engine).unwrap();
     assert_eq!(
         cycle.phase(),
         Some(ConnectionState::Connecting),
@@ -1278,7 +1400,7 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     assert_eq!(cycle.phase(), Some(ConnectionState::AwaitingApproval));
     cycle.session.pending = false;
     cycle.push(Progress::AwaitingApproval);
-    assert!(!cycle.ready(&profile()).unwrap());
+    assert!(!cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
     // The wait event was consumed after the signing ended, so the initial
     // handshake shows again: Connecting, never a latch on the approval.
     assert_eq!(cycle.phase(), Some(ConnectionState::Connecting));
@@ -1288,7 +1410,7 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     // own code.
     let mut cycle = fixture();
     cycle.push(Progress::Refused(SignError::Canceled));
-    let failure = cycle.ready(&profile()).unwrap_err();
+    let failure = cycle.ready(&profile(), &Diagnostics::Engine).unwrap_err();
     assert_eq!(
         (failure.state, failure.error, failure.step),
         (
@@ -1310,7 +1432,7 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     ] {
         let mut cycle = fixture();
         cycle.push(event);
-        let failure = cycle.ready(&profile()).unwrap_err();
+        let failure = cycle.ready(&profile(), &Diagnostics::Engine).unwrap_err();
         assert_eq!(
             (failure.state, failure.error, failure.step),
             (
@@ -1324,7 +1446,7 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
 
     let mut cycle = fixture();
     cycle.push(Progress::Refused(SignError::Unavailable));
-    let failure = cycle.ready(&profile()).unwrap_err();
+    let failure = cycle.ready(&profile(), &Diagnostics::Engine).unwrap_err();
     assert_eq!(
         (failure.state, failure.error, failure.step),
         (
@@ -1335,7 +1457,13 @@ fn phase_and_tunnel_failures_preserve_approval_and_authentication() {
     );
     cycle.session.exit.set(Some(None));
     cycle.push(Progress::Up(up(Some("utun40"))));
-    assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Tunnel);
+    assert_eq!(
+        cycle
+            .ready(&profile(), &Diagnostics::Engine)
+            .unwrap_err()
+            .step,
+        Step::Tunnel
+    );
     assert!(cycle.take_effects().is_empty());
 }
 
@@ -1346,11 +1474,11 @@ fn ping_restart_after_authentication_reconnects_without_approval_not_received() 
     cycle.take_effects();
     cycle.network.current = Interfaces::default();
     cycle.push(restart(8, None));
-    assert!(!cycle.ready(&profile()).unwrap());
+    assert!(!cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
     assert!(cycle.take_effects().contains(&Effect::Release(8)));
     cycle.network.current = fixture_interfaces(&[("utun40", 40), ("en0", 2), ("utun7", 7)]);
     cycle.push(Progress::Up(up(Some("utun40"))));
-    assert!(cycle.ready(&profile()).unwrap());
+    assert!(cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
 }
 
 #[test]
@@ -1358,7 +1486,7 @@ fn cancelled_signature_after_authentication_keeps_the_credential_refusal() {
     let mut cycle = fixture();
     cycle.open();
     cycle.push(Progress::Refused(SignError::Canceled));
-    let failure = cycle.ready(&profile()).unwrap_err();
+    let failure = cycle.ready(&profile(), &Diagnostics::Engine).unwrap_err();
     assert_eq!(
         (failure.state, failure.error, failure.step),
         (
@@ -1378,7 +1506,7 @@ fn restart_sets_the_signer_epoch_before_releasing_the_hold() {
         assert_eq!(context.epoch(), released);
     }));
     cycle.push(restart(7, None));
-    assert!(!cycle.ready(&profile()).unwrap());
+    assert!(!cycle.ready(&profile(), &Diagnostics::Engine).unwrap());
     assert!(cycle.take_effects().contains(&Effect::Release(7)));
 }
 
@@ -1401,7 +1529,7 @@ fn cleanup_unblocks_a_remote_request_before_stopping_the_session() {
     }));
     cycle.session.exit.set(Some(None));
     cycle.session.absent = true;
-    let cleaned = cycle.cleanup();
+    let cleaned = cycle.cleanup(&Diagnostics::Engine);
     cycle.signing.cancel();
     worker.join().unwrap();
     assert!(matches!(sent, Ok(Message::SignRequest { .. })));
@@ -1415,17 +1543,17 @@ fn cleanup_reaps_before_network_release_and_retries_without_second_stop() {
     cycle.open();
     cycle.take_effects();
     cycle.session.exit.set(Some(None));
-    assert!(!cycle.cleanup());
+    assert!(!cycle.cleanup(&Diagnostics::Engine));
     assert_eq!(
         cycle.take_effects(),
         [Effect::CloseDns, Effect::Stop, Effect::Reap]
     );
     cycle.session.absent = true;
     cycle.network.fail = Some(Effect::Finish);
-    assert!(!cycle.cleanup());
+    assert!(!cycle.cleanup(&Diagnostics::Engine));
     assert_eq!(cycle.take_effects(), [Effect::CloseDns, Effect::Finish]);
     cycle.network.fail = None;
-    assert!(cycle.cleanup());
+    assert!(cycle.cleanup(&Diagnostics::Engine));
     assert_eq!(cycle.take_effects(), [Effect::CloseDns, Effect::Finish]);
 }
 
@@ -1438,12 +1566,18 @@ fn restart_withdraws_resources_and_keeps_hold_closed_when_journal_write_fails() 
         cycle.network.current = Interfaces::default();
         cycle.network.fail = Some(failure);
         cycle.push(restart(8, None));
-        assert_eq!(cycle.ready(&profile()).unwrap_err().step, Step::Routes);
+        assert_eq!(
+            cycle
+                .ready(&profile(), &Diagnostics::Engine)
+                .unwrap_err()
+                .step,
+            Step::Routes
+        );
         assert_eq!(cycle.take_effects(), [Effect::CloseDns, Effect::Withdraw]);
 
         cycle.session.exit.set(Some(None));
         cycle.session.absent = true;
-        assert!(cycle.cleanup());
+        assert!(cycle.cleanup(&Diagnostics::Engine));
         assert_eq!(
             cycle.take_effects(),
             [Effect::CloseDns, Effect::Stop, Effect::Reap, Effect::Finish]
@@ -1458,7 +1592,7 @@ fn cleanup_forces_a_live_child_within_the_stop_budget() {
         cycle.session.stop_error = stop_error;
         cycle.session.absent = true;
         let started = cycle.network.now;
-        assert!(cycle.cleanup());
+        assert!(cycle.cleanup(&Diagnostics::Engine));
         let effects = cycle.take_effects();
         assert_eq!(&effects[..2], &[Effect::CloseDns, Effect::Stop]);
         assert_eq!(
@@ -1481,7 +1615,7 @@ fn cleanup_uses_the_fallback_as_soon_as_stop_fails() {
     cycle.session.exit.set(Some(None));
     cycle.session.absent = true;
 
-    assert!(cycle.cleanup());
+    assert!(cycle.cleanup(&Diagnostics::Engine));
     assert_eq!(
         cycle.take_effects(),
         [
@@ -1557,15 +1691,21 @@ fn expired_management_hold_fails_even_if_the_child_ignores_terminate() {
     cycle.open();
     cycle.take_effects();
     cycle.session.hold_expired = true;
-    assert_eq!(cycle.poll(&profile()).unwrap_err().step, Step::Tunnel);
+    assert_eq!(
+        cycle
+            .poll(&profile(), &Diagnostics::Engine)
+            .unwrap_err()
+            .step,
+        Step::Tunnel
+    );
     assert!(cycle.take_effects().is_empty());
 
     let started = cycle.network.now;
-    assert!(!cycle.cleanup());
+    assert!(!cycle.cleanup(&Diagnostics::Engine));
     assert_eq!(cycle.network.now - started, STOP_WAIT);
     assert_eq!(cycle.take_effects().last(), Some(&Effect::ForceStop));
     cycle.session.absent = true;
-    assert!(cycle.cleanup());
+    assert!(cycle.cleanup(&Diagnostics::Engine));
     assert_eq!(cycle.take_effects(), [Effect::CloseDns, Effect::Finish]);
 }
 
@@ -1659,6 +1799,7 @@ fn native_ovpn_journals_spawn_and_interface_before_the_address_attempt() {
             &absent_link,
             &up(Some(device)),
             Instant::now() + Duration::from_secs(2),
+            &Diagnostics::Engine,
         );
         assert!(result.is_err());
         let addressed = read(network);
@@ -1669,7 +1810,7 @@ fn native_ovpn_journals_spawn_and_interface_before_the_address_attempt() {
                 index: 65534
             })
         );
-        network.journal_cleanup().unwrap();
+        network.journal_cleanup(&Diagnostics::Engine).unwrap();
         assert!(!read(network).incomplete);
     });
 }
@@ -1709,14 +1850,17 @@ fn native_ovpn_cleanup_stops_child_and_preserves_fence_when_journal_write_fails(
         );
         cycle.network.journal.owner ^= 1;
 
-        assert!(!cycle.cleanup(), "child absence has not been confirmed");
+        assert!(
+            !cycle.cleanup(&Diagnostics::Engine),
+            "child absence has not been confirmed"
+        );
         assert_eq!(*effects.borrow(), [Effect::Stop, Effect::Reap]);
         assert_eq!(fs::read(&path).unwrap(), original);
         assert!(cycle.network.journal.record.as_ref().unwrap().incomplete);
 
         cycle.session.absent = true;
         cycle.network.journal.owner = original_owner;
-        assert!(cycle.cleanup());
+        assert!(cycle.cleanup(&Diagnostics::Engine));
         cycle.network.journal.remove().unwrap();
         assert!(!path.exists());
     });
@@ -1789,8 +1933,12 @@ fn native_mtu_delivers_the_requested_value_to_the_write_boundary() {
     with_native_network(|network, link| {
         let values = capture_mtu_writes(|| {
             let deadline = Instant::now() + Duration::from_secs(1);
-            network.mtu(link, 1420, deadline).unwrap();
-            network.mtu(link, 1500, deadline).unwrap();
+            network
+                .mtu(link, 1420, deadline, &Diagnostics::Engine)
+                .unwrap();
+            network
+                .mtu(link, 1500, deadline, &Diagnostics::Engine)
+                .unwrap();
         });
         assert_eq!(values, [1420, 1500]);
     });
@@ -1835,6 +1983,7 @@ fn native_ovpn_withdrawal_retries_its_lease_without_deleting_the_ssl_default() {
                 link,
                 &up(Some("utun40")),
                 Instant::now() + Duration::from_secs(1),
+                &Diagnostics::Engine,
             )
             .unwrap();
         let on_disk = fence::read(
@@ -1853,9 +2002,9 @@ fn native_ovpn_withdrawal_retries_its_lease_without_deleting_the_ssl_default() {
         );
         assert_eq!(on_disk.routes.len(), 1);
         assert!(on_disk.routes[0].created);
-        network.journal_cleanup().unwrap();
+        network.journal_cleanup(&Diagnostics::Engine).unwrap();
         let fence = network.fence.as_ref().unwrap().clone();
-        assert!(!network.withdraw_routes().unwrap());
+        assert!(!network.withdraw_routes(&Diagnostics::Engine).unwrap());
         assert!(network.lease.is_none());
         assert!(network.token.is_some());
         assert!(!fence.is_complete());
@@ -1871,7 +2020,7 @@ fn native_ovpn_withdrawal_retries_its_lease_without_deleting_the_ssl_default() {
                 .fixture_remove_route(inventory[0].route);
         }
 
-        assert!(network.withdraw_routes().unwrap());
+        assert!(network.withdraw_routes(&Diagnostics::Engine).unwrap());
         assert!(network.token.is_none());
         assert!(fence.is_complete());
         let mut routes = routes.lock().unwrap();
@@ -1883,4 +2032,169 @@ fn native_ovpn_withdrawal_retries_its_lease_without_deleting_the_ssl_default() {
         assert_eq!(routes.backend_mut().fixture_default_deletes(), 1);
         routes.backend_mut().finish_cleanup(&ssl_scope).unwrap();
     });
+}
+
+/// VPT-118 [E1]/[E2]: `Progress::BadNetwork` records through the
+/// diagnostics seam with the byte-identical text and still fails at
+/// `Step::Routes`. The injected sink proves the recording; in production the
+/// same seam records through the engine's `ENGINE` sink (helper.log on
+/// macOS).
+#[test]
+fn bad_network_refusal_is_recorded_in_the_sink_and_fails_at_routes() {
+    let (log, diagnostics) = observed_sink();
+    let mut cycle = fixture();
+    cycle.push(Progress::BadNetwork(NetworkError::TooLarge));
+    let failure = cycle.ready(&profile(), &diagnostics).unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::Dropped,
+            ErrorCode::BackendFailure,
+            Step::Routes
+        )
+    );
+    let expected = "vpnt: ovpn routes refused: bad_network variant=TooLarge";
+    let text = wait_for_sink_line(&log, expected);
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [expected],
+        "the sink must hold exactly the refusal line"
+    );
+    // [E3]: the line carries no fixture address, route or profile name.
+    for secret in FIXTURE_SECRETS {
+        assert!(
+            !text.contains(secret),
+            "the line must not carry {secret:?}: {text:?}"
+        );
+    }
+}
+
+/// VPT-118 [E1]: a route failure through `log_routes_failure*` reaches the
+/// injected sink byte-identical and still fails at `Step::Routes`. Driven
+/// with the fakes: a restart whose withdrawal budget expires logs
+/// `withdraw_timeout`. The needle matches a prefix, so a mutant leaking an
+/// address into the line is caught by the assertions below, not only by a
+/// timeout.
+#[test]
+fn routes_failure_line_is_recorded_in_the_sink_at_the_routes_step() {
+    let (log, diagnostics) = observed_sink();
+    let mut cycle = fixture();
+    cycle.open();
+    cycle.take_effects();
+    cycle.network.current = Interfaces::default();
+    cycle.network.pending_withdrawals = usize::MAX;
+    cycle.push(restart(11, None));
+    let failure = cycle.ready(&profile(), &diagnostics).unwrap_err();
+    assert_eq!(failure.step, Step::Routes);
+    let expected = "vpnt: ovpn routes failed: op=withdraw_timeout kind=expired errno=none";
+    let text =
+        wait_for_sink_line_matching(&log, "vpnt: ovpn routes failed: op=withdraw_timeout", true);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [expected],
+        "the sink must hold exactly the failure line"
+    );
+    // [E3]: no fixture address, route network or profile name in the line.
+    for secret in FIXTURE_SECRETS {
+        assert!(
+            !lines[0].contains(secret),
+            "the line must not carry {secret:?}: {text:?}"
+        );
+    }
+}
+
+/// VPT-118 [E1] at the native network: `device_missing`, one of the
+/// `log_routes_failure*` sites of the real `NativeNetwork`, reaches the
+/// injected sink byte-identical and still fails at `Step::Routes`.
+#[test]
+fn device_missing_refusal_is_recorded_in_the_injected_sink() {
+    let (log, diagnostics) = observed_sink();
+    with_native_network(|network, link| {
+        let failure = network
+            .address(
+                link,
+                &up(None),
+                Instant::now() + Duration::from_secs(5),
+                &diagnostics,
+            )
+            .unwrap_err();
+        assert_eq!(failure.step, Step::Routes);
+        let expected = "vpnt: ovpn routes failed: op=device_missing kind=missing errno=none";
+        let text = wait_for_sink_line(&log, expected);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [expected],
+            "the sink must hold exactly the failure line"
+        );
+        for secret in FIXTURE_SECRETS {
+            assert!(
+                !text.contains(secret),
+                "the line must not carry {secret:?}: {text:?}"
+            );
+        }
+    });
+}
+
+/// The attempt-level injection seam: `with_diagnostics` swaps the
+/// production `ENGINE` sink before the attempt runs. The fake-driven tests
+/// above prove the recorded lines at the cycle; this proves the swap and
+/// that the attempt's own entry points record nothing at the routes step
+/// before a tunnel exists.
+#[test]
+fn with_diagnostics_swaps_the_sink_the_attempt_carries() {
+    let root = Root::new();
+    // SAFETY: UID query has no memory preconditions.
+    let uid = unsafe { libc::geteuid() };
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.0.join(".controller.lock"))
+        .unwrap();
+    let controller = ControllerLock::fixture(&root.0, uid).unwrap();
+    let routes = Arc::new(Mutex::new(
+        Coordinator::new(NativeBackend::fixture(&controller).unwrap()).unwrap(),
+    ));
+    let store = ProfileStore::open(&root.0, uid).unwrap();
+    let profile = profile();
+    store.save(profile.clone()).unwrap();
+    let profiles = Arc::new(Profiles::fixture(ProfileStore::open(&root.0, uid).unwrap()));
+    let owner = Owner {
+        uid,
+        profile: profile.id.clone(),
+        generation: 1,
+    };
+    let (log, diagnostics) = observed_sink();
+    let mut attempt = NativeOvpnAttempt::new(
+        profile,
+        profiles,
+        &Signers::default(),
+        owner,
+        routes,
+        Arc::new(AtomicBool::new(false)),
+        (root.0.clone(), uid),
+    )
+    .with_diagnostics(diagnostics);
+    assert!(
+        matches!(attempt.diagnostics, Diagnostics::Injected(_)),
+        "with_diagnostics must replace the production ENGINE sink"
+    );
+    // No profile use yet: ready fails before the cycle, and the injected
+    // sink records nothing — a routes line would mean a pre-tunnel failure
+    // logged at the wrong step.
+    let failure = attempt.ready().unwrap_err();
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::Dropped,
+            ErrorCode::BackendFailure,
+            Step::Profile
+        )
+    );
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "a pre-tunnel failure must not record a routes line"
+    );
+    assert!(attempt.cleanup());
 }

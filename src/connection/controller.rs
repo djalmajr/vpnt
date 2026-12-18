@@ -77,15 +77,53 @@ fn routes_failure(op: &str, error: &std::io::Error) -> String {
 fn routes_failure_kind(op: &str, kind: &str) -> String {
     format!("vpnt: ovpn routes failed: op={op} kind={kind} errno=none")
 }
+/// Where the macOS native controller's diagnostic lines go. Production
+/// records through the engine's `ENGINE` sink — the same sink the engine
+/// prepares for `STATE/logs/helper.log` on macOS, falling back to stderr
+/// when the preparation fails — so the lines arrive in helper.log like the
+/// engine's own lines. Tests inject a sink they prepared, because the
+/// global is shared by parallel tests. This is the same seam the Linux
+/// controller's `Diagnostics` uses; a later card may unify them.
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)] // The Linux-test build compiles it without a user.
+enum Diagnostics {
+    /// The engine's shared `ENGINE` sink.
+    Engine,
+    /// A prepared sink injected by a test.
+    #[cfg(test)]
+    Injected(Mutex<crate::diagnostic_sink::StderrSink>),
+}
+
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
-fn log_routes_failure(op: &str, error: &std::io::Error) {
-    eprintln!("{}", routes_failure(op, error));
+impl Diagnostics {
+    /// Records one diagnostic line, byte-identical to what the controller's
+    /// `eprintln!` used to write. Never blocks: the sink drops a line it
+    /// cannot admit.
+    fn record(&self, line: String) {
+        match self {
+            Self::Engine => {
+                let mut sink = &crate::diagnostic_sink::ENGINE;
+                crate::diagnostic_sink::Sink::record(&mut sink, line);
+            }
+            #[cfg(test)]
+            Self::Injected(sink) => {
+                let sink = sink.lock().unwrap_or_else(|error| error.into_inner());
+                let mut reference: &crate::diagnostic_sink::StderrSink = &sink;
+                crate::diagnostic_sink::Sink::record(&mut reference, line);
+            }
+        }
+    }
 }
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
-fn log_routes_failure_kind(op: &str, kind: &str) {
-    eprintln!("{}", routes_failure_kind(op, kind));
+fn log_routes_failure(diagnostics: &Diagnostics, op: &str, error: &std::io::Error) {
+    diagnostics.record(routes_failure(op, error));
+}
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn log_routes_failure_kind(diagnostics: &Diagnostics, op: &str, kind: &str) {
+    diagnostics.record(routes_failure_kind(op, kind));
 }
 trait Attempt {
     fn start(&mut self, canceled: &AtomicBool, expires: Instant) -> Result<(), Failure>;
