@@ -28,11 +28,12 @@ process.env.PLAYWRIGHT_BROWSERS_PATH ??= fileURLToPath(
 // exists. This Mac reads Qwen4 of the ai-01 provider from the OpenCode
 // profile (`~/.config/opencode/opencode.json`, strict JSON); the API key
 // stays a `{file:...}` handle and is read when a request is signed, never
-// stored, logged or committed. CI has no profile and no model secret, so the
-// config defines no model there: the deterministic suite runs the same and
-// the committed replay cache answers the agent steps with zero model calls
-// (cache.mdx "Commit the replay cache"; the CI step passes --strict-cache so
-// a stale recording fails with REPLAY_STALE instead of calling a model).
+// stored, logged or committed. CI has no profile and no model secret: the CI
+// step sets E2E_REPLAY_ONLY=1 and this config defines the replay-only stub
+// below there, so the committed replay cache answers the agent steps with
+// zero model calls (cache.mdx "Commit the replay cache"; the CI step passes
+// --strict-cache so a stale recording fails with REPLAY_STALE instead of
+// calling a model).
 const PROVIDER = process.env.E2E_MODEL_PROVIDER ?? "ai-01";
 const MODEL_ID = process.env.E2E_MODEL_ID ?? "qwen4-35b-a3b";
 
@@ -51,7 +52,17 @@ function apiKeyFrom(
   const path = file[1].startsWith("~/")
     ? join(homedir(), file[1].slice(2))
     : file[1];
-  return () => readFileSync(path, "utf8").trim();
+  return () => {
+    try {
+      return readFileSync(path, "utf8").trim();
+    } catch {
+      // Same rule as the profile read below: a fixed message naming only the
+      // path, never the original error, so nothing from the key file leaks.
+      throw new Error(
+        `OpenCode API key file at ${path} could not be read`,
+      );
+    }
+  };
 }
 
 function demoAgentModel() {
@@ -64,9 +75,19 @@ function demoAgentModel() {
     const configHome = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
     const profilePath = join(configHome, "opencode", "opencode.json");
     if (!existsSync(profilePath)) return undefined;
-    const profile = JSON.parse(readFileSync(profilePath, "utf8")) as {
-      providers?: Record<string, ProviderProfile>;
-    };
+    let profile: { providers?: Record<string, ProviderProfile> };
+    try {
+      profile = JSON.parse(readFileSync(profilePath, "utf8")) as {
+        providers?: Record<string, ProviderProfile>;
+      };
+    } catch {
+      // The JSON parser's error quotes the offending slice of the file, and
+      // the file can carry the API key, so no original error leaves here:
+      // a fixed message naming only the path.
+      throw new Error(
+        `OpenCode profile at ${profilePath} is not valid JSON or could not be read`,
+      );
+    }
     provider = profile.providers?.[PROVIDER];
     if (!provider?.models?.[MODEL_ID]) return undefined;
   }
@@ -156,6 +177,13 @@ export default {
       }),
       app: {
         url: `http://127.0.0.1:${requestedPort ?? 0}`,
+        // Stable replay-cache identity (reference/config.mdx "identity", e2e
+        // 0.26.1: "The stable identity keying replay cache and session
+        // entries"; with a free port the default derives from the declared
+        // `:0`, not the port the run picks). Pinning the declared-`:0`
+        // origin keeps a fixed E2E_PORT and port 0 on the same cache key, so
+        // the committed recordings replay under both.
+        identity: "http://127.0.0.1:0/",
         command: {
           executable: vpntBinary,
           // "{port}" expands to the runner's port: the fixed E2E_PORT, or the

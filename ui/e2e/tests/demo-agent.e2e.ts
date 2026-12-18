@@ -7,9 +7,10 @@ import { expect } from "e2e";
 // model secret, and e2e 0.26.1 refuses a run whose `agent` fixture has no
 // model even when every step would replay (CONFIG error MODEL_UNAVAILABLE at
 // config load — reference/agent.mdx "The built-in agent needs a configured
-// model"), so the describe block carries the `agent` tag and the CI step
-// excludes it with `--exclude-tag agent` (the gate pattern of explore repro
-// tests, reference/cli.mdx --exclude-tag). Every test ends on a locator
+// model"), so the CI step sets E2E_REPLAY_ONLY=1 and e2e.config.ts defines
+// the replay-only stub there; the CI step passes --strict-cache, so a stale
+// recording fails with REPLAY_STALE instead of calling a model (cache.mdx).
+// Every test ends on a locator
 // assertion, the verification that confirms a recording (cache.mdx "When a
 // recording is written"). The steps are deterministic demo flows: fixed
 // profile names, no value that changes between runs, and no secret or typed
@@ -72,6 +73,23 @@ describe("demo agent", { tags: ["agent"] }, () => {
     await agent.act(
       'open the details of the profile named "E2E Remove" and remove it, confirming the removal dialog',
     );
+
+    // The removal is confirmed through the API snapshot, not only the panel:
+    // opening the details screen and the Remove VPN dialog without confirming
+    // leaves the profile present, so the locator count alone can pass a
+    // failed removal (the review's dialog probe). The API is the source of
+    // truth for the removal, and the demo fixture's profiles must survive.
+    const verified = await request.post("/api/command", {
+      json: { id: "verify-remove", command: { type: "get_snapshot" } },
+    });
+    expect(verified).toBeOK();
+    const reply = (await verified.json()) as {
+      snapshot?: { vpns?: { profile: { id: string } }[] };
+    };
+    const ids = reply.snapshot?.vpns?.map((vpn) => vpn.profile.id) ?? [];
+    expect(ids).not.toContain("e2e-remove");
+    expect(ids).toContain("cluster");
+    expect(ids).toContain("office");
 
     // The details screen removes through its "Remove VPN" button and the
     // confirmation dialog (ui/src/App.tsx), then returns to the panel.

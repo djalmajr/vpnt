@@ -48,15 +48,35 @@ const Profile = z.object({
   username: z.string(),
   networks: z.array(z.string()),
   dnsDomains: z.array(z.string()).optional(),
-  port: z.number(),
+  // u16 on the wire (src/model.rs `port`, `probe_port`).
+  port: z.number().int().nonnegative().max(65535),
   certificate: z.string(),
   probeHost: z.string(),
-  probePort: z.number(),
+  probePort: z.number().int().nonnegative().max(65535),
   probeMethod: z.enum(["ping_tcp", "tcp"]),
 });
 
+// The closed error-code enum of the helper protocol (src/helper/protocol.rs
+// `ErrorCode`): a reply carrying anything else is an invalid wire response.
+const ErrorCode = z.enum([
+  "invalid_request",
+  "untrusted_configuration",
+  "profile_not_found",
+  "profile_busy",
+  "invalid_secret",
+  "approval_not_received",
+  "missing_program",
+  "permission_denied",
+  "unavailable",
+  "backend_failure",
+  "policy_reapproval_required",
+  "fortinet_local_address_denied",
+  "tunnel_lease_present",
+  "fortinet_route_conflict",
+]);
+
 const FailureView = z.object({
-  code: z.string(),
+  code: ErrorCode,
   step: z.enum([
     "profile",
     "runtime",
@@ -84,7 +104,8 @@ const VpnView = z.object({
   hasPsk: z.boolean(),
   log: z.array(
     z.object({
-      timestamp: z.number(),
+      // u64 on the wire (src/model.rs `LogEntry::timestamp`).
+      timestamp: z.number().int().nonnegative(),
       state: ConnectionState,
       failure: FailureView.optional(),
     }),
@@ -105,6 +126,8 @@ const Snapshot = z.object({
     .optional(),
   enrollment: z.enum(["required", "pending"]).optional(),
   preferences: z.object({
+    // u16 seconds restricted to {10, 30, 60} (src/preferences.rs
+    // `ProbeInterval`): the literal union is the closed set itself.
     interval: z.union([z.literal(10), z.literal(30), z.literal(60)]),
     notify: z.boolean(),
     reconnect: z.boolean(),
@@ -144,7 +167,8 @@ const Reply = z.object({
     .object({
       name: z.string().nullable(),
       gateway: z.string(),
-      port: z.number(),
+      // u16 on the wire (src/bridge.rs `OvpnInspection::port`).
+      port: z.number().int().nonnegative().max(65535),
     })
     .optional(),
   certificates: z
@@ -403,6 +427,119 @@ describe("demo API", () => {
       gateway: "vpn.example.test",
       port: 1194,
     });
+  });
+
+  // The review's schema probes, kept as contract: a reply fixture carrying a
+  // code outside the closed ErrorCode enum (src/helper/protocol.rs:190) or a
+  // negative port fails safeParse, so an invalid wire response can never pass
+  // the schema layer. Each negative has its positive control; the injected
+  // invalid values exist only on the parsed reply, never on the server.
+  test("rejects a failure code outside the Rust enum", async ({ request }) => {
+    const response = await request.post("/api/command", {
+      json: { id: "schema-code", command: { type: "get_snapshot" } },
+    });
+    expect(response).toBeOK();
+    const value = (await response.json()) as {
+      snapshot?: { vpns: { failure?: unknown }[] };
+    };
+    value.snapshot!.vpns[0].failure = { code: "not_a_real_code", step: "profile" };
+    expect(Reply.safeParse(value).success).toBe(false);
+    value.snapshot!.vpns[0].failure = { code: "backend_failure", step: "profile" };
+    expect(Reply.safeParse(value).success).toBe(true);
+  });
+
+  test("rejects invalid numeric bounds in a reply fixture", async ({
+    request,
+  }) => {
+    // A real connect cycle leaves log entries (src/app.rs `log` runs when
+    // the scheduled simulation steps complete); the idle fixture has none,
+    // and the timestamp bound needs one. Same flow as the connect test.
+    const connect = await request.post("/api/command", {
+      json: { id: "schema-log-connect", command: { type: "connect", id: "office" } },
+    });
+    expect(connect).toBeOK();
+    await expect
+      .poll(async () => {
+        const probe = await request.post("/api/command", {
+          json: { id: "schema-log-poll", command: { type: "get_snapshot" } },
+        });
+        const snap = (await probe.json()) as {
+          snapshot?: {
+            vpns?: { profile: { id: string }; log: unknown[] }[];
+          };
+        };
+        return (
+          snap.snapshot?.vpns?.find((vpn) => vpn.profile.id === "office")
+            ?.log.length ?? 0
+        );
+      }, { timeout: 15_000 })
+      .toBeGreaterThan(0);
+    const disconnect = await request.post("/api/command", {
+      json: {
+        id: "schema-log-disconnect",
+        command: { type: "disconnect", id: "office" },
+      },
+    });
+    expect(disconnect).toBeOK();
+
+    const response = await request.post("/api/command", {
+      json: { id: "schema-number", command: { type: "get_snapshot" } },
+    });
+    expect(response).toBeOK();
+    const value = (await response.json()) as {
+      snapshot?: {
+        vpns: {
+          profile: { id: string; port: number; probePort: number };
+          log: { timestamp: number }[];
+        }[];
+      };
+    };
+    const office = value.snapshot!.vpns.find(
+      (vpn) => vpn.profile.id === "office",
+    )!;
+    const profile = office.profile;
+    const timestamp = office.log[0];
+    expect(timestamp).toBeDefined();
+
+    profile.port = -1;
+    expect(Reply.safeParse(value).success).toBe(false);
+    profile.port = 1.5;
+    expect(Reply.safeParse(value).success).toBe(false);
+    profile.port = 65536;
+    expect(Reply.safeParse(value).success).toBe(false);
+    profile.port = 443;
+    expect(Reply.safeParse(value).success).toBe(true);
+
+    profile.probePort = -1;
+    expect(Reply.safeParse(value).success).toBe(false);
+    profile.probePort = 8443;
+    expect(Reply.safeParse(value).success).toBe(true);
+
+    timestamp.timestamp = -1;
+    expect(Reply.safeParse(value).success).toBe(false);
+    timestamp.timestamp = 0;
+    expect(Reply.safeParse(value).success).toBe(true);
+
+    // The OpenVPN inspection port (src/bridge.rs:148) carries the same u16
+    // bound: a negative port in an inspection reply fails the schema too.
+    const inspection = await request.post("/api/command", {
+      json: {
+        id: "schema-ovpn",
+        command: {
+          type: "inspect_ovpn",
+          content: "remote vpn.example.test\n<ca>\nFAKE-CA\n</ca>\n",
+        },
+      },
+    });
+    expect(inspection).toBeOK();
+    const inspected = (await inspection.json()) as {
+      ovpn?: { name: string | null; gateway: string; port: number };
+    };
+    expect(inspected.ovpn).toBeDefined();
+    inspected.ovpn!.port = -1;
+    expect(Reply.safeParse(inspected).success).toBe(false);
+    inspected.ovpn!.port = 1194;
+    expect(Reply.safeParse(inspected).success).toBe(true);
   });
 
   // Last on purpose: `request_quit` can answer `exit`, and no test may leave

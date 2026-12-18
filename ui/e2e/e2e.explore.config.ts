@@ -61,11 +61,21 @@ if (useProfile && !existsSync(profilePath)) {
     `Explore needs a model: no OpenCode profile at ${profilePath}. Run from a machine with the provider configured, or set E2E_MODEL_BASE_URL.`,
   );
 }
-const profile: { providers?: Record<string, ProviderProfile> } = useProfile
-  ? (JSON.parse(readFileSync(profilePath, "utf8")) as {
+let profile: { providers?: Record<string, ProviderProfile> } = {};
+if (useProfile) {
+  try {
+    profile = JSON.parse(readFileSync(profilePath, "utf8")) as {
       providers?: Record<string, ProviderProfile>;
-    })
-  : {};
+    };
+  } catch {
+    // The JSON parser's error quotes the offending slice of the file, and
+    // the file can carry the API key, so no original error leaves here: a
+    // fixed message naming only the path.
+    throw new Error(
+      `OpenCode profile at ${profilePath} is not valid JSON or could not be read`,
+    );
+  }
+}
 const provider = useProfile ? profile.providers?.[PROVIDER] : undefined;
 if (useProfile && !provider) {
   throw new Error(`Provider "${PROVIDER}" is missing from the OpenCode profile`);
@@ -82,7 +92,15 @@ function apiKeyFrom(value: string | undefined): string | (() => string) | undefi
   const file = /^\{file:(.+)\}$/.exec(value);
   if (!file) return value;
   const path = file[1].startsWith("~/") ? join(homedir(), file[1].slice(2)) : file[1];
-  return () => readFileSync(path, "utf8").trim();
+  return () => {
+    try {
+      return readFileSync(path, "utf8").trim();
+    } catch {
+      // Same rule as the profile read above: a fixed message naming only the
+      // path, never the original error, so nothing from the key file leaks.
+      throw new Error(`OpenCode API key file at ${path} could not be read`);
+    }
+  };
 }
 
 // Send these fields only when the profile turns reasoning on for this model.
