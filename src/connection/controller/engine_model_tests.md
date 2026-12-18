@@ -6,14 +6,21 @@ VPT-124, aplicadas em sequência gerada sobre as estruturas reais
 
 - `tear_exit_deadline_first_request_wins` — o primeiro pedido de saída vence:
   `at()` é carimbado no primeiro `ExitRequested::request` e nunca se move
-  depois dele (pedidos e leituras repetidos não mudam o instante); o
-  `Deadline` do engine embrulha o mesmo pedido (`deadline.exit`), com budget e
-  margin intactos.
+  depois dele (pedidos e leituras repetidos não mudam o instante); o prazo é
+  construído pelo caminho de produção (`Deadline::process` com
+  `worker::CLEANUP_BUDGET`, como `RunOptions::new`), e o `Deadline` embrulha o
+  mesmo pedido (`deadline.exit`), com budget e margin de produção. O teste
+  comum `deadline_firing_total_is_budget_plus_margin_25s` fixa o contrato do
+  disparo: primeiro pedido + `CLEANUP_BUDGET` + `DEADLINE_MARGIN` = 25 s
+  (a ação `_exit` só roda no `watch`, que nenhum dos dois chama).
 - `tear_slot_publishes_only_current_generation` — o slot publica só o
   progresso da geração atual: progresso de worker velho não chega ao slot nem
   o escreve; o progresso da geração atual nunca se perde (a terceira falha
-  incluída); comando na geração do próprio slot é rejeitado
-  (`InvalidRequest`) e não escreve o slot.
+  incluída); todo comando admitido é conferido contra a resposta real do
+  dispatch (`Accepted` + `Changed` com a geração movida); comando na geração
+  do próprio slot é rejeitado (`InvalidRequest`, uma resposta, nada escrito);
+  e o apply é o `Slot::apply_progress` de produção — os campos aplicados são
+  os publicados, e o estado `CleanupUnconfirmed` viaja sem a nota.
 
 A única thread é o stand-in inerte de `Finished` que `Worker.thread` exige
 (`ScopedJoinHandle` só existe via `Scope::spawn`; o mesmo stand-in que
@@ -32,22 +39,19 @@ PBT_PROFILE=nightly cargo test --locked --lib engine_model_tests   # rodada long
 
 Plantar gravar `at` a cada pedido — em `ExitRequested::request`
 (`src/connection/controller/worker.rs`), tirar o `if at.is_none()` — faz a
-propriedade falhar e encolher para o contraexemplo mínimo
-`[Request, Request]` (o segundo pedido move o instante do primeiro). O defeito
-foi revertido em seguida; o contraexemplo está fixado com `.example(...)` na
-propriedade.
+propriedade falhar no contraexemplo mínimo `[Request, Request]` (o segundo
+pedido move o instante do primeiro). O defeito foi revertido em seguida.
 
-Token gerado:
+O contraexemplo está fixado com `.example(...)` na propriedade, então com o
+defeito plantado ele falha pelo exemplo pinado antes de qualquer caso
+aleatório: o relatório do Tear não emite token `tpbt2_…` para essa falha e
+imprime a replay por semente:
 
 ```text
-tpbt2_VFBCVAIAt3meu04tdkMBAwFZY29ubmVjdGlvbjo6Y29udHJvbGxlcjo6ZW5naW5lOjplbmdpbmVfbW9kZWxfdGVzdHM6OnRlYXJfZXhpdF9kZWFkbGluZV9maXJzdF9yZXF1ZXN0X3dpbnMCL3NyYy9jb25uZWN0aW9uL2NvbnRyb2xsZXIvZW5naW5lX21vZGVsX3Rlc3RzLnJzAxDUO4q3WSGmm2i8PWLTVLrUBQECAAACAAECAAACAAACAAYAAAUBAAUCAAIDAQECAgIDAwGaxKBz
+Replay seed: PBT_SEED=14730316817693749249 cargo test -p vpnt connection::controller::engine::engine_model_tests::tear_exit_deadline_first_request_wins -- --exact
 ```
 
-Linha de replay (reproduz o caso com o defeito plantado):
-
-```sh
-PBT_REPLAY=tpbt2_VFBCVAIAt3meu04tdkMBAwFZY29ubmVjdGlvbjo6Y29udHJvbGxlcjo6ZW5naW5lOjplbmdpbmVfbW9kZWxfdGVzdHM6OnRlYXJfZXhpdF9kZWFkbGluZV9maXJzdF9yZXF1ZXN0X3dpbnMCL3NyYy9jb25uZWN0aW9uL2NvbnRyb2xsZXIvZW5naW5lX21vZGVsX3Rlc3RzLnJzAxDUO4q3WSGmm2i8PWLTVLrUBQECAAACAAECAAACAAACAAYAAAUBAAUCAAIDAQECAgIDAwGaxKBz cargo test -p vpnt connection::controller::engine::engine_model_tests::tear_exit_deadline_first_request_wins -- --exact
-```
-
-`.tear-failures/` é local e ignorado pelo git (`.gitignore`); falhas salvas
-reproduzem primeiro no `cargo test` seguinte e são descartadas quando passam.
+O `.example` é o pin do defeito plantado; a semente acima reproduz a campanha
+completa em que o exemplo falhou. `.tear-failures/` é local e ignorado pelo
+git (`.gitignore`); falhas salvas reproduzem primeiro no `cargo test`
+seguinte e são descartadas quando passam.

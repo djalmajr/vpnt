@@ -2,7 +2,8 @@
 //! the slot's generation bookkeeping, without threads.
 //!
 //! The generated action sequence runs on the test thread in order, against the
-//! real structures (`ExitRequested`, `Deadline`, `Slot::worker_progress`,
+//! real structures (`ExitRequested`, `Deadline` built by the production
+//! `Deadline::process`, `Slot::worker_progress`, `Slot::apply_progress`,
 //! `dispatch`). The only scoped thread is the inert `Finished` stand-in that
 //! `Worker.thread` requires: `ScopedJoinHandle` cannot be built any other way,
 //! and `engine/dispatch_tests.rs` already uses the same stand-in. It returns
@@ -66,6 +67,14 @@ fn credentials() -> Credentials {
     }
 }
 
+fn note() -> FailureNote {
+    FailureNote {
+        code: ErrorCode::BackendFailure,
+        step: Step::Health,
+        conflict: None,
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ExitAction {
     /// One exit request: the first one wins, the rest must not move it.
@@ -74,9 +83,12 @@ enum ExitAction {
     Check,
 }
 
-/// The exit deadline: `ExitRequested::request` (`worker.rs`) stamps the first
-/// request and never moves it afterwards; the engine's `Deadline` (`engine.rs`)
-/// wraps the very same request and reads it through `deadline.exit`.
+/// The exit deadline built by the production path (`RunOptions::new` uses
+/// `Deadline::process` with `worker::CLEANUP_BUDGET`): `ExitRequested::request`
+/// (`worker.rs`) stamps the first request and never moves it afterwards, and
+/// the engine's `Deadline` wraps the very same request. The action `_exit`
+/// behind `Deadline::process` only runs inside `watch`, which nothing here
+/// calls.
 #[tear_pbt::test]
 fn tear_exit_deadline_first_request_wins() {
     property(
@@ -88,8 +100,8 @@ fn tear_exit_deadline_first_request_wins() {
             0..=10,
         ),
         |cx, actions| {
-            let exit = Arc::new(ExitRequested::new(Duration::from_secs(20)));
-            let deadline = Deadline::new(exit.clone(), Duration::from_secs(5), |_| {});
+            let exit = Arc::new(ExitRequested::new(worker::CLEANUP_BUDGET));
+            let deadline = Deadline::process(Arc::clone(&exit));
             let mut first: Option<Instant> = None;
             for action in &actions {
                 match action {
@@ -122,13 +134,13 @@ fn tear_exit_deadline_first_request_wins() {
                 );
                 prop_assert_eq!(
                     deadline.exit.budget(),
-                    Duration::from_secs(20),
-                    "deadline: the cleanup budget is intact"
+                    worker::CLEANUP_BUDGET,
+                    "deadline: the production cleanup budget"
                 );
                 prop_assert_eq!(
                     deadline.margin,
-                    Duration::from_secs(5),
-                    "deadline: the margin is intact"
+                    DEADLINE_MARGIN,
+                    "deadline: the production margin"
                 );
             }
             cx.collect(if first.is_some() {
@@ -139,9 +151,28 @@ fn tear_exit_deadline_first_request_wins() {
         },
     )
     // Pega o defeito de gravar `at` a cada pedido: o segundo pedido move o
-    // instante do primeiro (token tpbt2_VFBCVAIAt3meu04tdkMBAwF..., VPT-124).
+    // instante do primeiro. Este exemplo é o pin do defeito plantado — com o
+    // defeito no código ele falha antes de qualquer caso aleatório, então o
+    // Tear não emite token tpbt2 para ele (README).
     .example(vec![ExitAction::Request, ExitAction::Request])
     .check();
+}
+
+/// The contract documented at the `DEADLINE_MARGIN` declaration (`engine.rs`):
+/// the watchdog fires at the first request + `CLEANUP_BUDGET` +
+/// `DEADLINE_MARGIN` — `watch` sums exactly those three — and the production
+/// deadline totals 25 s. No firing-instant helper exists to call, so the
+/// total is asserted on the components the production constructor wires.
+#[test]
+fn deadline_firing_total_is_budget_plus_margin_25s() {
+    let deadline = Deadline::process(Arc::new(ExitRequested::new(worker::CLEANUP_BUDGET)));
+    assert_eq!(
+        deadline.exit.budget() + deadline.margin,
+        Duration::from_secs(25),
+        "the documented firing total: request + 20 s + 5 s"
+    );
+    assert_eq!(deadline.exit.budget(), worker::CLEANUP_BUDGET);
+    assert_eq!(deadline.margin, DEADLINE_MARGIN);
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +182,11 @@ enum SlotAction {
         failures: u8,
         state: ConnectionState,
     },
+    /// The current worker reports an unconfirmed cleanup with its note: the
+    /// loop applies the state but never the note. Only the current worker
+    /// reports it here; a stale worker's report would take the loop's
+    /// documented disconnect-cleanup exception instead.
+    CleanupUnconfirmed,
     /// `Connect` at the next generation: dispatch admits it and moves the slot.
     Connect,
     /// `Disconnect` at the next generation.
@@ -161,7 +197,9 @@ enum SlotAction {
 
 /// The slot publishes only the current generation's progress: a stale worker's
 /// status never reaches the slot, the current generation never loses its
-/// progress (the third failure included), and no rejected command writes it.
+/// progress (the third failure included), every admitted command is checked
+/// against the real dispatch, and the applied fields are the published ones —
+/// minus the note of the cleanup-unconfirmed state.
 #[tear_pbt::test]
 fn tear_slot_publishes_only_current_generation() {
     let publish = gens::tuple((
@@ -176,6 +214,7 @@ fn tear_slot_publishes_only_current_generation() {
     .map(|(failures, state)| SlotAction::Publish { failures, state });
     let action = gens::frequency([
         (4, publish),
+        (1, gens::constant(SlotAction::CleanupUnconfirmed)),
         (2, gens::constant(SlotAction::Connect)),
         (1, gens::constant(SlotAction::Disconnect)),
         (1, gens::constant(SlotAction::StaleConnect)),
@@ -190,7 +229,7 @@ fn tear_slot_publishes_only_current_generation() {
                     canceled: canceled.clone(),
                     probe: Arc::new(AtomicBool::new(false)),
                     state: Arc::new(Mutex::new(None)),
-                    exit: Arc::new(ExitRequested::new(Duration::from_secs(20))),
+                    exit: Arc::new(ExitRequested::new(worker::CLEANUP_BUDGET)),
                 },
                 #[cfg(target_os = "linux")]
                 evidence: Arc::new(std::sync::OnceLock::new()),
@@ -221,7 +260,6 @@ fn tear_slot_publishes_only_current_generation() {
             )]);
             let interval = ProbeClock::new(Duration::from_secs(10));
             let factory = InertFactory;
-            let mut outgoing = VecDeque::new();
             let mut diagnostics = Vec::new();
             let mut next_generation = 1_u64;
             // What the cell owes the slot since the last read, and what the
@@ -237,11 +275,7 @@ fn tear_slot_publishes_only_current_generation() {
                             state: *state,
                             failures,
                             cleaning: false,
-                            failure: (failures > 0).then_some(FailureNote {
-                                code: ErrorCode::BackendFailure,
-                                step: Step::Health,
-                                conflict: None,
-                            }),
+                            failure: (failures > 0).then_some(note()),
                         };
                         cx.collect("publish");
                         if failures == 3 {
@@ -257,6 +291,38 @@ fn tear_slot_publishes_only_current_generation() {
                             .lock()
                             .unwrap_or_else(|error| error.into_inner()) = Some(progress.clone());
                         unread = Some(progress);
+                    }
+                    SlotAction::CleanupUnconfirmed => {
+                        let current = slots.get("one").is_some_and(|slot| {
+                            slot.worker
+                                .as_ref()
+                                .is_some_and(|worker| worker.generation == slot.generation)
+                        });
+                        if !current {
+                            // A stale worker's cleanup report would answer the
+                            // loop's disconnect-cleanup exception; the harness
+                            // only publishes the current worker's own report.
+                            cx.collect("cleanup-stale-skipped");
+                        } else {
+                            cx.collect("cleanup-unconfirmed");
+                            let progress = Progress {
+                                state: ConnectionState::CleanupUnconfirmed,
+                                failures: 3,
+                                cleaning: false,
+                                failure: Some(note()),
+                            };
+                            let slot = slots.get_mut("one").unwrap();
+                            *slot
+                                .worker
+                                .as_ref()
+                                .unwrap()
+                                .signals
+                                .state
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                Some(progress.clone());
+                            unread = Some(progress);
+                        }
                     }
                     SlotAction::Connect | SlotAction::Disconnect => {
                         let generation = next_generation;
@@ -275,6 +341,7 @@ fn tear_slot_publishes_only_current_generation() {
                                 generation,
                             }
                         };
+                        let mut outgoing = VecDeque::new();
                         dispatch_with_diagnostics(
                             Request {
                                 id: "one".into(),
@@ -289,10 +356,78 @@ fn tear_slot_publishes_only_current_generation() {
                             false,
                             &mut Memory(&mut diagnostics),
                         );
+                        // The acceptance oracle, per action: dispatch answers
+                        // every admitted command with `Accepted` + the slot's
+                        // own status (`dispatch.rs` tail), and the slot must
+                        // have moved to the requested generation.
+                        let answered: Vec<Message> = outgoing.drain(..).collect();
+                        prop_assert_eq!(
+                            answered.len(),
+                            2,
+                            "generation: an admitted command answers exactly Accepted + Changed"
+                        );
+                        let slot = slots.get("one").unwrap();
+                        match &answered[..] {
+                            [
+                                Message::Accepted { id },
+                                Message::Changed {
+                                    profile_id,
+                                    generation: answered_generation,
+                                    state,
+                                    failures,
+                                    cleaning,
+                                    failure,
+                                    ..
+                                },
+                            ] => {
+                                prop_assert_eq!(
+                                    id,
+                                    "one",
+                                    "generation: the acceptance names the request"
+                                );
+                                prop_assert_eq!(
+                                    profile_id,
+                                    "one",
+                                    "generation: the status names the profile"
+                                );
+                                prop_assert_eq!(
+                                    *answered_generation,
+                                    slot.generation,
+                                    "generation: the status carries the moved generation"
+                                );
+                                prop_assert_eq!(
+                                    *state,
+                                    slot.state,
+                                    "generation: the status carries the settled state"
+                                );
+                                prop_assert_eq!(
+                                    *failures,
+                                    slot.failures,
+                                    "generation: the status carries the settled failures"
+                                );
+                                prop_assert_eq!(
+                                    *cleaning,
+                                    slot.cleaning,
+                                    "generation: the status carries the settled cleaning"
+                                );
+                                prop_assert_eq!(
+                                    failure,
+                                    &slot.failure,
+                                    "generation: the status carries the settled note"
+                                );
+                            }
+                            _ => {
+                                panic!("generation: an admitted command answers Accepted + Changed")
+                            }
+                        }
+                        prop_assert_eq!(
+                            slot.generation,
+                            generation,
+                            "generation: the admitted command moved the slot"
+                        );
                         // Dispatch itself wrote the slot (it resets the failure
                         // count and moves the generation): take its values as
                         // the new baseline instead of modelling them.
-                        let slot = slots.get("one").unwrap();
                         settled = (
                             slot.state,
                             slot.failures,
@@ -302,13 +437,14 @@ fn tear_slot_publishes_only_current_generation() {
                     }
                     SlotAction::StaleConnect => {
                         cx.collect("stale-rejected");
-                        let generation = slots.get("one").unwrap().generation;
+                        let before = slots.get("one").unwrap().generation;
+                        let mut outgoing = VecDeque::new();
                         dispatch_with_diagnostics(
                             Request {
                                 id: "one".into(),
                                 command: Command::Connect {
                                     id: "one".into(),
-                                    generation,
+                                    generation: before,
                                     interval: ProbeInterval::TEN,
                                     credentials: credentials(),
                                 },
@@ -322,7 +458,8 @@ fn tear_slot_publishes_only_current_generation() {
                             false,
                             &mut Memory(&mut diagnostics),
                         );
-                        let rejected = outgoing.iter().any(|message| {
+                        let answered: Vec<Message> = outgoing.drain(..).collect();
+                        let rejected = answered.iter().any(|message| {
                             matches!(
                                 message,
                                 Message::Failed {
@@ -335,11 +472,21 @@ fn tear_slot_publishes_only_current_generation() {
                             rejected,
                             "generation: a command at the slot's own generation is rejected"
                         );
-                        outgoing.clear();
+                        prop_assert_eq!(
+                            answered.len(),
+                            1,
+                            "generation: the rejection answers exactly one failure"
+                        );
+                        prop_assert_eq!(
+                            slots.get("one").unwrap().generation,
+                            before,
+                            "generation: a rejected command moves nothing"
+                        );
                     }
                 }
                 // The engine's own read of the worker's cell, then the loop's
-                // apply of what it publishes (`run_with_exit`'s progress arm).
+                // apply of what it publishes: the same `Slot::apply_progress`
+                // the `run_with_exit` loop calls.
                 let (published, stale) = {
                     let slot = slots.get_mut("one").unwrap();
                     let stale = slot
@@ -364,13 +511,40 @@ fn tear_slot_publishes_only_current_generation() {
                             expected.unwrap(),
                             "generation: the slot sees exactly what the worker last published"
                         );
-                        let slot = slots.get_mut("one").unwrap();
-                        slot.state = progress.state;
-                        slot.failures = progress.failures;
-                        slot.cleaning = progress.cleaning;
-                        slot.failure = progress
-                            .failure
-                            .filter(|_| progress.state != ConnectionState::CleanupUnconfirmed);
+                        slots
+                            .get_mut("one")
+                            .unwrap()
+                            .apply_progress(progress.clone());
+                        // The applied fields are the published ones — the state
+                        // travels without its note only on the cleanup-
+                        // unconfirmed state.
+                        let slot = slots.get("one").unwrap();
+                        prop_assert_eq!(
+                            slot.state,
+                            progress.state,
+                            "generation: the applied state is the published one"
+                        );
+                        prop_assert_eq!(
+                            slot.failures,
+                            progress.failures,
+                            "generation: the applied failures are the published ones"
+                        );
+                        prop_assert_eq!(
+                            slot.cleaning,
+                            progress.cleaning,
+                            "generation: the applied cleaning is the published one"
+                        );
+                        let expected_failure =
+                            if progress.state == ConnectionState::CleanupUnconfirmed {
+                                None
+                            } else {
+                                progress.failure.clone()
+                            };
+                        prop_assert_eq!(
+                            slot.failure,
+                            expected_failure,
+                            "generation: the applied note follows the published state"
+                        );
                         settled = (
                             slot.state,
                             slot.failures,

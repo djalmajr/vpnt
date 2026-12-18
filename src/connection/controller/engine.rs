@@ -194,6 +194,16 @@ impl Slot<'_> {
             && self.pending.is_none();
         (current || disconnect_cleanup).then_some(progress)
     }
+    /// Apply one progress the loop read from this slot's worker. Changed and
+    /// Snapshot allow this state without a failure note.
+    fn apply_progress(&mut self, progress: Progress) {
+        self.state = progress.state;
+        self.failures = progress.failures;
+        self.cleaning = progress.cleaning;
+        self.failure = progress
+            .failure
+            .filter(|_| progress.state != ConnectionState::CleanupUnconfirmed);
+    }
     /// `level`: the emission level announced by the peer's probe acks; the
     /// stored note is projected here, never when it was stored.
     fn changed(&self, level: FailureNoteLevel) -> Message {
@@ -617,13 +627,7 @@ fn run_with_exit<F: Factory>(
             let mut holding = queue_launches && slots.values().any(Slot::holds_launch);
             for slot in slots.values_mut() {
                 if !closing && let Some(progress) = slot.worker_progress() {
-                    slot.state = progress.state;
-                    slot.failures = progress.failures;
-                    slot.cleaning = progress.cleaning;
-                    // Changed and Snapshot allow this state without a failure note.
-                    slot.failure = progress
-                        .failure
-                        .filter(|_| progress.state != ConnectionState::CleanupUnconfirmed);
+                    slot.apply_progress(progress);
                     outgoing.push_back(slot.changed(note_level));
                 }
                 if closing {
