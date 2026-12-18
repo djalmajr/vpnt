@@ -7,7 +7,7 @@ use crate::{
         macos::{process::Process, routing::ResourceFence, vip::ovpn_link::OvpnUtun},
         ovpn::{
             management::Reason as OvpnReason,
-            network::NetworkConfig,
+            network::{NetworkConfig, NetworkError},
             profile::inspect,
             session::{
                 ConfigSource, Launch, LogTarget, Progress, RestartPolicy, Session, SignError,
@@ -71,13 +71,21 @@ trait Network {
         link: &OvpnUtun,
         config: &NetworkConfig,
         expires: Instant,
+        diagnostics: &Diagnostics,
     ) -> Result<(), Failure>;
-    fn mtu(&mut self, link: &OvpnUtun, mtu: u16, expires: Instant) -> Result<(), Failure>;
+    fn mtu(
+        &mut self,
+        link: &OvpnUtun,
+        mtu: u16,
+        expires: Instant,
+        diagnostics: &Diagnostics,
+    ) -> Result<(), Failure>;
     fn routes(
         &mut self,
         link: &OvpnUtun,
         config: &NetworkConfig,
         expires: Instant,
+        diagnostics: &Diagnostics,
     ) -> Result<(), Failure>;
     fn publish_dns(
         &mut self,
@@ -86,11 +94,11 @@ trait Network {
         domains: &[String],
     ) -> Result<(), Failure>;
     fn close_dns(&mut self) -> Result<(), Failure>;
-    fn withdraw_routes(&mut self) -> Result<bool, Failure>;
-    fn journal_cleanup(&mut self) -> Result<(), Failure> {
+    fn withdraw_routes(&mut self, diagnostics: &Diagnostics) -> Result<bool, Failure>;
+    fn journal_cleanup(&mut self, _diagnostics: &Diagnostics) -> Result<(), Failure> {
         Ok(())
     }
-    fn journal_withdrawn(&mut self) -> Result<(), Failure> {
+    fn journal_withdrawn(&mut self, _diagnostics: &Diagnostics) -> Result<(), Failure> {
         Ok(())
     }
     fn now(&self) -> Instant {
@@ -103,7 +111,7 @@ trait Network {
                 .min(Duration::from_millis(25)),
         );
     }
-    fn finish(&mut self) -> Result<(), Failure>;
+    fn finish(&mut self, diagnostics: &Diagnostics) -> Result<(), Failure>;
     fn validate_routes(&mut self) -> Result<(), Failure>;
     fn probe(
         &mut self,
@@ -166,7 +174,12 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         OvpnUtun::prove(device, &self.before, &current).ok_or_else(failure)
     }
 
-    fn apply_network(&mut self, profile: &Profile, config: NetworkConfig) -> Result<(), Failure> {
+    fn apply_network(
+        &mut self,
+        profile: &Profile,
+        config: NetworkConfig,
+        diagnostics: &Diagnostics,
+    ) -> Result<(), Failure> {
         let link = self.prove(config.device.as_deref())?;
         if let Some((configured, previous)) = &self.last_up {
             if configured == &link && previous == &config {
@@ -178,10 +191,10 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         let expires = self
             .initial_deadline
             .unwrap_or_else(|| Instant::now() + RECONFIGURE_BUDGET);
-        self.network.address(&link, &config, expires)?;
+        self.network.address(&link, &config, expires, diagnostics)?;
         self.network
-            .mtu(&link, config.mtu.unwrap_or(1500), expires)?;
-        self.network.routes(&link, &config, expires)?;
+            .mtu(&link, config.mtu.unwrap_or(1500), expires, diagnostics)?;
+        self.network.routes(&link, &config, expires, diagnostics)?;
         let domains = if profile.dns_domains.is_empty() {
             &config.dns_domains
         } else {
@@ -216,10 +229,10 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         }
     }
 
-    fn withdraw_config(&mut self) -> Result<bool, Failure> {
+    fn withdraw_config(&mut self, diagnostics: &Diagnostics) -> Result<bool, Failure> {
         self.network_active = false;
         let expires = self.network.now() + RESTART_WITHDRAWAL_TIMEOUT;
-        let journaled = self.network.journal_cleanup();
+        let journaled = self.network.journal_cleanup(diagnostics);
         self.network.close_dns()?;
 
         loop {
@@ -227,7 +240,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
                 return Ok(false);
             }
             if self.network.now() >= expires {
-                log_routes_failure_kind("withdraw_timeout", "expired");
+                log_routes_failure_kind(diagnostics, "withdraw_timeout", "expired");
                 return Err(Failure::at(Step::Routes));
             }
             let link_gone = if let Some((link, _)) = &self.last_up {
@@ -235,24 +248,24 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
                     Ok(interfaces) => link.absent(&interfaces),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                     Err(error) => {
-                        log_routes_failure("withdraw_interfaces", &error);
+                        log_routes_failure(diagnostics, "withdraw_interfaces", &error);
                         return Err(Failure::at(Step::Routes));
                     }
                 }
             } else {
                 true
             };
-            if link_gone && self.network.withdraw_routes()? {
+            if link_gone && self.network.withdraw_routes(diagnostics)? {
                 if self.network.now() >= expires {
-                    log_routes_failure_kind("withdraw_timeout", "expired");
+                    log_routes_failure_kind(diagnostics, "withdraw_timeout", "expired");
                     return Err(Failure::at(Step::Routes));
                 }
                 // Finish withdrawing the old network even if the write
                 // failed. Keep HOLD closed and stop through normal cleanup.
                 journaled?;
-                self.network.journal_withdrawn()?;
+                self.network.journal_withdrawn(diagnostics)?;
                 if self.network.now() >= expires {
-                    log_routes_failure_kind("withdraw_timeout", "expired");
+                    log_routes_failure_kind(diagnostics, "withdraw_timeout", "expired");
                     return Err(Failure::at(Step::Routes));
                 }
                 self.last_up = None;
@@ -262,7 +275,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         }
     }
 
-    fn poll(&mut self, profile: &Profile) -> Result<(), Failure> {
+    fn poll(&mut self, profile: &Profile, diagnostics: &Diagnostics) -> Result<(), Failure> {
         let exit = self.session.exited();
         while let Some(event) = self.session.next() {
             match event {
@@ -275,7 +288,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
                 }
                 Progress::Refused(_) => return Err(Failure::at(Step::Tunnel)),
                 Progress::BadNetwork(error) => {
-                    eprintln!("vpnt: ovpn routes refused: bad_network variant={error:?}");
+                    log_bad_network(diagnostics, &error);
                     return Err(Failure::at(Step::Routes));
                 }
                 Progress::State(state) | Progress::Restarting { state, .. }
@@ -305,7 +318,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
                 Progress::Restarting { epoch, .. } => {
                     self.phase = Some(ConnectionState::Reconnecting);
                     self.restart_epoch = epoch;
-                    if !self.withdraw_config()? || !self.can_continue()? {
+                    if !self.withdraw_config(diagnostics)? || !self.can_continue()? {
                         return Ok(());
                     }
                     self.signing.set_epoch(epoch);
@@ -316,7 +329,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
                         self.network_active = false;
                         return Ok(());
                     }
-                    self.apply_network(profile, config)?;
+                    self.apply_network(profile, config, diagnostics)?;
                     self.phase = None;
                 }
                 // DOWN can precede the close of the utun and the Restarting
@@ -333,8 +346,8 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         }
     }
 
-    fn ready(&mut self, profile: &Profile) -> Result<bool, Failure> {
-        self.poll(profile)?;
+    fn ready(&mut self, profile: &Profile, diagnostics: &Diagnostics) -> Result<bool, Failure> {
+        self.poll(profile, diagnostics)?;
         self.validate_network()?;
         Ok(self.network_active)
     }
@@ -360,8 +373,9 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         profile: &Profile,
         canceled: &AtomicBool,
         timeout: Duration,
+        diagnostics: &Diagnostics,
     ) -> Result<bool, Failure> {
-        self.poll(profile)?;
+        self.poll(profile, diagnostics)?;
         if !self.network_active {
             return Ok(false);
         }
@@ -372,14 +386,14 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         let response = self
             .network
             .probe(link, config.address, profile, canceled, timeout)?;
-        self.poll(profile)?;
+        self.poll(profile, diagnostics)?;
         Ok(response && self.network_active && self.restart_epoch == epoch)
     }
 
-    fn cleanup(&mut self) -> bool {
+    fn cleanup(&mut self, diagnostics: &Diagnostics) -> bool {
         self.signing.cancel();
         self.network_active = false;
-        let _ = self.network.journal_cleanup();
+        let _ = self.network.journal_cleanup(diagnostics);
         let dns_closed = self.network.close_dns().is_ok();
         if !self.stopped {
             self.stopped = true;
@@ -390,7 +404,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         if !self.session.confirm_absent() {
             return false;
         }
-        let network_closed = self.network.finish().is_ok();
+        let network_closed = self.network.finish(diagnostics).is_ok();
         dns_closed && network_closed
     }
 
@@ -601,8 +615,17 @@ impl Journal {
     }
 }
 
-fn route_result(op: &str, error: RouteError) -> Failure {
-    route_acquire_failure_op(op, error.into())
+/// The `BadNetwork` refusal line, byte-identical to the `eprintln!` it
+/// replaces: the `NetworkError` variant `Debug` carries no address, route
+/// or secret, so the line stays privacy-safe.
+fn log_bad_network(diagnostics: &Diagnostics, error: &NetworkError) {
+    diagnostics.record(format!(
+        "vpnt: ovpn routes refused: bad_network variant={error:?}"
+    ));
+}
+
+fn route_result(diagnostics: &Diagnostics, op: &str, error: RouteError) -> Failure {
+    route_acquire_failure_op(diagnostics, op, error.into())
 }
 
 fn route_guard(expires: Instant, canceled: &AtomicBool) -> Result<(), RouteError> {
@@ -637,27 +660,28 @@ impl Network for NativeNetwork<'_> {
         link: &OvpnUtun,
         config: &NetworkConfig,
         expires: Instant,
+        diagnostics: &Diagnostics,
     ) -> Result<(), Failure> {
-        check(expires, &self.canceled, Step::Routes)?;
+        check(expires, &self.canceled, Step::Routes, diagnostics)?;
         if let Some((previous, address, prefix)) = &self.address {
             if previous == link {
                 if *address != config.address || *prefix != config.prefix {
-                    log_routes_failure_kind("address_mismatch", "Changed");
+                    log_routes_failure_kind(diagnostics, "address_mismatch", "Changed");
                     return Err(Failure::at(Step::Routes));
                 }
                 if link.address_current(*address) {
                     return Ok(());
                 }
             } else if !previous.index_absent().map_err(|error| {
-                log_routes_failure("previous_index_absent", &error);
+                log_routes_failure(diagnostics, "previous_index_absent", &error);
                 Failure::at(Step::Routes)
             })? {
-                log_routes_failure_kind("previous_still_present", "present");
+                log_routes_failure_kind(diagnostics, "previous_still_present", "present");
                 return Err(Failure::at(Step::Routes));
             }
         }
         let name = config.device.as_ref().ok_or_else(|| {
-            log_routes_failure_kind("device_missing", "missing");
+            log_routes_failure_kind(diagnostics, "device_missing", "missing");
             Failure::at(Step::Routes)
         })?;
         self.journal
@@ -669,21 +693,27 @@ impl Network for NativeNetwork<'_> {
                 });
             })
             .map_err(|error| {
-                log_routes_failure("journal", &error);
+                log_routes_failure(diagnostics, "journal", &error);
                 Failure::at(Step::Routes)
             })?;
         self.address = Some((link.clone(), config.address, config.prefix));
         link.assign_address(config.address, config.prefix, expires, &self.canceled)
             .map_err(|error| {
-                log_routes_failure_kind("assign_address", ipsec_error_kind(error));
+                log_routes_failure_kind(diagnostics, "assign_address", ipsec_error_kind(error));
                 Failure::at(Step::Routes)
             })
     }
 
-    fn mtu(&mut self, link: &OvpnUtun, mtu: u16, expires: Instant) -> Result<(), Failure> {
-        check(expires, &self.canceled, Step::Routes)?;
+    fn mtu(
+        &mut self,
+        link: &OvpnUtun,
+        mtu: u16,
+        expires: Instant,
+        diagnostics: &Diagnostics,
+    ) -> Result<(), Failure> {
+        check(expires, &self.canceled, Step::Routes, diagnostics)?;
         link.set_mtu(mtu).map_err(|error| {
-            log_routes_failure("set_mtu", &error);
+            log_routes_failure(diagnostics, "set_mtu", &error);
             Failure::at(Step::Routes)
         })
     }
@@ -693,19 +723,20 @@ impl Network for NativeNetwork<'_> {
         link: &OvpnUtun,
         config: &NetworkConfig,
         expires: Instant,
+        diagnostics: &Diagnostics,
     ) -> Result<(), Failure> {
         if config.routes.is_empty() {
             // An empty push means no routes. TunnelPlan uses empty for full tunnel.
             return Ok(());
         }
         let mut routes = self.routes.lock().map_err(|_| {
-            log_routes_failure_kind("routes_lock", "poisoned");
+            log_routes_failure_kind(diagnostics, "routes_lock", "poisoned");
             Failure::at(Step::Routes)
         })?;
         let guard = || route_guard(expires, &self.canceled);
-        guard().map_err(|error| route_result("route_guard", error))?;
+        guard().map_err(|error| route_result(diagnostics, "route_guard", error))?;
         let (fence, work) = ResourceFence::begin(&self.owner)
-            .map_err(|error| route_result("resource_fence", error))?;
+            .map_err(|error| route_result(diagnostics, "resource_fence", error))?;
         let networks: Vec<_> = config
             .routes
             .iter()
@@ -721,7 +752,7 @@ impl Network for NativeNetwork<'_> {
                 &self.canceled,
                 work,
             )
-            .map_err(|error| route_result("register_ovpn_utun", error))?;
+            .map_err(|error| route_result(diagnostics, "register_ovpn_utun", error))?;
         self.token = Some(token);
         self.fence = Some(fence);
         // The registered backend plan bounds even a partially applied acquire.
@@ -736,7 +767,7 @@ impl Network for NativeNetwork<'_> {
                     .collect();
             })
             .map_err(|error| {
-                log_routes_failure("journal", &error);
+                log_routes_failure(diagnostics, "journal", &error);
                 Failure::at(Step::Routes)
             })?;
         let result = routes.acquire_guarded(self.owner.clone(), &plan, guard);
@@ -745,9 +776,9 @@ impl Network for NativeNetwork<'_> {
         let written = self
             .journal
             .update(|record| record.routes = routes.inventory(&self.owner));
-        result.map_err(|error| route_acquire_failure_op("route_acquire", error))?;
+        result.map_err(|error| route_acquire_failure_op(diagnostics, "route_acquire", error))?;
         written.map_err(|error| {
-            log_routes_failure("journal", &error);
+            log_routes_failure(diagnostics, "journal", &error);
             Failure::at(Step::Routes)
         })?;
         Ok(())
@@ -788,10 +819,10 @@ impl Network for NativeNetwork<'_> {
         Ok(())
     }
 
-    fn withdraw_routes(&mut self) -> Result<bool, Failure> {
+    fn withdraw_routes(&mut self, diagnostics: &Diagnostics) -> Result<bool, Failure> {
         if let Some((link, _, _)) = &self.address
             && Snapshot::read()
-                .map_err(|error| route_result("snapshot_read", error))?
+                .map_err(|error| route_result(diagnostics, "snapshot_read", error))?
                 .records
                 .iter()
                 .any(|record| u32::from(record.interface) == link.index())
@@ -803,21 +834,21 @@ impl Network for NativeNetwork<'_> {
                 Ok(routes) => routes,
                 Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
                 Err(std::sync::TryLockError::Poisoned(_)) => {
-                    log_routes_failure_kind("routes_lock", "poisoned");
+                    log_routes_failure_kind(diagnostics, "routes_lock", "poisoned");
                     return Err(Failure::at(Step::Routes));
                 }
             };
             if !routes
                 .backend_mut()
                 .begin_cleanup(token)
-                .map_err(|error| route_result("begin_cleanup", error))?
+                .map_err(|error| route_result(diagnostics, "begin_cleanup", error))?
             {
                 return Ok(false);
             }
             if let Some(lease) = self.lease.take() {
                 routes
                     .release(lease)
-                    .map_err(|error| route_result("route_release", error))?;
+                    .map_err(|error| route_result(diagnostics, "route_release", error))?;
             }
             if routes.has_owner(&self.owner) {
                 NativeBackend::retry_observed_cleanup(&mut routes);
@@ -828,11 +859,11 @@ impl Network for NativeNetwork<'_> {
             match routes.backend_mut().finish_cleanup(token) {
                 Ok(()) => {}
                 Err(RouteError::Busy) => return Ok(false),
-                Err(error) => return Err(route_result("finish_cleanup", error)),
+                Err(error) => return Err(route_result(diagnostics, "finish_cleanup", error)),
             }
             self.token = None;
             if !self.fence.take().is_some_and(|fence| fence.is_complete()) {
-                log_routes_failure_kind("fence_incomplete", "incomplete");
+                log_routes_failure_kind(diagnostics, "fence_incomplete", "incomplete");
                 return Err(Failure::at(Step::Routes));
             }
         }
@@ -840,33 +871,33 @@ impl Network for NativeNetwork<'_> {
         Ok(true)
     }
 
-    fn finish(&mut self) -> Result<(), Failure> {
+    fn finish(&mut self, diagnostics: &Diagnostics) -> Result<(), Failure> {
         if let Some((link, _, _)) = &self.address
             && link.matches(&Interfaces::read().map_err(|error| {
-                log_routes_failure("interfaces_read", &error);
+                log_routes_failure(diagnostics, "interfaces_read", &error);
                 Failure::at(Step::Routes)
             })?)
         {
-            log_routes_failure_kind("link_still_present", "present");
+            log_routes_failure_kind(diagnostics, "link_still_present", "present");
             return Err(Failure::at(Step::Routes));
         }
-        if !self.withdraw_routes()? {
-            log_routes_failure_kind("withdraw_incomplete", "incomplete");
+        if !self.withdraw_routes(diagnostics)? {
+            log_routes_failure_kind(diagnostics, "withdraw_incomplete", "incomplete");
             return Err(Failure::at(Step::Routes));
         }
         Ok(())
     }
 
-    fn journal_cleanup(&mut self) -> Result<(), Failure> {
+    fn journal_cleanup(&mut self, diagnostics: &Diagnostics) -> Result<(), Failure> {
         self.journal
             .update(|record| record.incomplete = false)
             .map_err(|error| {
-                log_routes_failure("journal_cleanup", &error);
+                log_routes_failure(diagnostics, "journal_cleanup", &error);
                 Failure::at(Step::Routes)
             })
     }
 
-    fn journal_withdrawn(&mut self) -> Result<(), Failure> {
+    fn journal_withdrawn(&mut self, diagnostics: &Diagnostics) -> Result<(), Failure> {
         self.journal
             .update(|record| {
                 record.incomplete = true;
@@ -876,7 +907,7 @@ impl Network for NativeNetwork<'_> {
                 record.dns_key = None;
             })
             .map_err(|error| {
-                log_routes_failure("journal_withdrawn", &error);
+                log_routes_failure(diagnostics, "journal_withdrawn", &error);
                 Failure::at(Step::Routes)
             })
     }
@@ -912,6 +943,9 @@ pub(super) struct NativeOvpnAttempt<'a> {
     signer: Option<Box<dyn Signer>>,
     cycle: Cycle<RealTunnel, NativeNetwork<'a>>,
     profile_use: Option<ProfileUse>,
+    /// Where this attempt's diagnostic lines go: the production `ENGINE`
+    /// sink, or a prepared sink a test injected.
+    diagnostics: Diagnostics,
 }
 
 impl<'a> NativeOvpnAttempt<'a> {
@@ -946,7 +980,16 @@ impl<'a> NativeOvpnAttempt<'a> {
                 signing,
             ),
             profile_use: None,
+            diagnostics: Diagnostics::Engine,
         }
+    }
+
+    /// Test-only seam: replace the production `ENGINE` sink with a prepared
+    /// sink the test observes, like the Linux controller's `with_diagnostics`.
+    #[cfg(test)]
+    fn with_diagnostics(mut self, diagnostics: Diagnostics) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 
     fn read_config(&self) -> Result<(ConfigSource, Signatures), Failure> {
@@ -1021,7 +1064,7 @@ impl NativeOvpnAttempt<'_> {
         expires: Instant,
         launch: impl FnOnce(&mut Self, ConfigSource, Signatures) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        check(expires, canceled, Step::Profile)?;
+        check(expires, canceled, Step::Profile, &self.diagnostics)?;
         self.profile
             .validate()
             .map_err(|_| Failure::at(Step::Profile))?;
@@ -1059,7 +1102,7 @@ impl NativeOvpnAttempt<'_> {
         config: ConfigSource,
         signatures: Signatures,
     ) -> Result<(), Failure> {
-        check(expires, canceled, Step::Runtime)?;
+        check(expires, canceled, Step::Runtime, &self.diagnostics)?;
         let runtime = Runtime::installed().map_err(|error| Failure {
             state: if error == RuntimeError::Missing {
                 ConnectionState::MissingProgram
@@ -1078,9 +1121,9 @@ impl NativeOvpnAttempt<'_> {
         super::ovpn_base::ensure_base(&base, 0).map_err(|_| Failure::at(Step::Runtime))?;
 
         let at = || Failure::at(Step::Spawn);
-        check(expires, canceled, Step::Spawn)?;
+        check(expires, canceled, Step::Spawn, &self.diagnostics)?;
         self.cycle.before = self.cycle.network.interfaces().map_err(|_| at())?;
-        check(expires, canceled, Step::Spawn)?;
+        check(expires, canceled, Step::Spawn, &self.diagnostics)?;
         let signer = self.signer.take().ok_or_else(at)?;
         let launch = Launch {
             openvpn: openvpn.clone(),
@@ -1140,7 +1183,7 @@ impl Attempt for NativeOvpnAttempt<'_> {
 
     fn ready(&mut self) -> Result<bool, Failure> {
         self.validate_profile_use()
-            .and_then(|()| self.cycle.ready(&self.profile))
+            .and_then(|()| self.cycle.ready(&self.profile, &self.diagnostics))
             .inspect_err(|_| self.cycle.signing.cancel())
     }
 
@@ -1154,19 +1197,22 @@ impl Attempt for NativeOvpnAttempt<'_> {
 
     fn healthy(&mut self) -> Result<(), Failure> {
         self.validate_profile_use()
-            .and_then(|()| self.cycle.poll(&self.profile))
+            .and_then(|()| self.cycle.poll(&self.profile, &self.diagnostics))
             .and_then(|()| self.cycle.validate_network())
             .inspect_err(|_| self.cycle.signing.cancel())
     }
 
     fn probe(&mut self, canceled: &AtomicBool, timeout: Duration) -> Result<bool, Failure> {
         self.validate_profile_use()
-            .and_then(|()| self.cycle.probe(&self.profile, canceled, timeout))
+            .and_then(|()| {
+                self.cycle
+                    .probe(&self.profile, canceled, timeout, &self.diagnostics)
+            })
             .inspect_err(|_| self.cycle.signing.cancel())
     }
 
     fn cleanup(&mut self) -> bool {
-        if !self.cycle.cleanup() {
+        if !self.cycle.cleanup(&self.diagnostics) {
             return false;
         }
         if self.cycle.network.journal.remove().is_err() {

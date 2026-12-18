@@ -257,7 +257,11 @@ impl NativeAttempt<'_> {
                 Ok(()) => {}
                 Err(AbandonError::Busy) => return Ok(false),
                 Err(error) => {
-                    log_routes_failure_kind("journal", abandon_error_kind(error));
+                    log_routes_failure_kind(
+                        &Diagnostics::Engine,
+                        "journal",
+                        abandon_error_kind(error),
+                    );
                     return Err(Failure::at(Step::Routes));
                 }
             }
@@ -328,25 +332,36 @@ fn apply_dns(
     publish(&observation.dns_servers, domains).map_err(|()| Failure::at(Step::Dns))?;
     Ok(true)
 }
-/// `step`: the step the guarded operation belongs to.
-fn check(expires: Instant, canceled: &AtomicBool, step: Step) -> Result<(), Failure> {
+/// `step`: the step the guarded operation belongs to. A `Step::Routes`
+/// refusal is recorded through `diagnostics`; the other steps stay silent.
+fn check(
+    expires: Instant,
+    canceled: &AtomicBool,
+    step: Step,
+    diagnostics: &Diagnostics,
+) -> Result<(), Failure> {
     if canceled.load(Ordering::Acquire) {
         if step == Step::Routes {
-            log_routes_failure_kind("check", "canceled");
+            log_routes_failure_kind(diagnostics, "check", "canceled");
         }
         return Err(Failure::at(step));
     }
     if Instant::now() >= expires {
         if step == Step::Routes {
-            log_routes_failure_kind("check", "expired");
+            log_routes_failure_kind(diagnostics, "check", "expired");
         }
         return Err(Failure::at(step));
     }
     Ok(())
 }
 
-fn bounded(expires: Instant, canceled: &AtomicBool, step: Step) -> Result<Duration, Failure> {
-    check(expires, canceled, step)?;
+fn bounded(
+    expires: Instant,
+    canceled: &AtomicBool,
+    step: Step,
+    diagnostics: &Diagnostics,
+) -> Result<Duration, Failure> {
+    check(expires, canceled, step, diagnostics)?;
     let remaining = expires
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(3));
@@ -369,7 +384,7 @@ impl Attempt for NativeAttempt<'_> {
             });
         }
         self.journaled.store(false, Ordering::Release);
-        check(expires, canceled, Step::Profile)?;
+        check(expires, canceled, Step::Profile, &Diagnostics::Engine)?;
         self.profile_use = Some(
             self.profiles
                 .begin(&self.profile, self.owner.generation)
@@ -385,7 +400,7 @@ impl Attempt for NativeAttempt<'_> {
         );
         // Preflight failures have no spawned child. After attempting spawn,
         // uncertainty must survive even if setup returns an error.
-        check(expires, canceled, Step::Runtime)?;
+        check(expires, canceled, Step::Runtime, &Diagnostics::Engine)?;
         installed_runtime().map_err(|error| Failure {
             state: if error == RuntimeError::Missing {
                 ConnectionState::MissingProgram
@@ -399,20 +414,20 @@ impl Attempt for NativeAttempt<'_> {
             },
             step: Step::Runtime,
         })?;
-        check(expires, canceled, Step::Egress)?;
+        check(expires, canceled, Step::Egress, &Diagnostics::Engine)?;
         let egress = select_egress(
             &self.profile,
             canceled,
-            bounded(expires, canceled, Step::Egress)?,
+            bounded(expires, canceled, Step::Egress, &Diagnostics::Engine)?,
         )
         .map_err(|_| Failure::at(Step::Egress))?;
         // The interface and route baselines belong to the client start: the
         // owned link and routes are later identified against them.
         let spawn = || Failure::at(Step::Spawn);
-        check(expires, canceled, Step::Spawn)?;
+        check(expires, canceled, Step::Spawn, &Diagnostics::Engine)?;
         self.before = Some(Interfaces::read().map_err(|_| spawn())?);
         self.before_routes = Some(Snapshot::read().map_err(|_| spawn())?);
-        check(expires, canceled, Step::Spawn)?;
+        check(expires, canceled, Step::Spawn, &Diagnostics::Engine)?;
         let credentials = self.credentials.take().ok_or_else(spawn)?;
         self.client = Some(
             SslDriver::start(&self.profile, credentials, &egress, &self.canceled).map_err(
@@ -438,18 +453,18 @@ impl Attempt for NativeAttempt<'_> {
         }
         let link = self.link.as_ref().unwrap();
         let mut routes = self.routes.lock().map_err(|_| {
-            log_routes_failure_kind("routes_lock", "poisoned");
+            log_routes_failure_kind(&Diagnostics::Engine, "routes_lock", "poisoned");
             Failure::at(Step::Routes)
         })?;
         if self.token.is_none() {
             let client = self.client.as_ref().ok_or_else(|| {
-                log_routes_failure_kind("client_missing", "missing");
+                log_routes_failure_kind(&Diagnostics::Engine, "client_missing", "missing");
                 Failure::at(Step::Routes)
             })?;
             let networks = ssl_networks(&self.profile.networks, &client.split_observation())
                 .ok_or_else(|| {
                     client.note_invalid_split();
-                    log_routes_failure_kind("split_networks", "invalid");
+                    log_routes_failure_kind(&Diagnostics::Engine, "split_networks", "invalid");
                     Failure::at(Step::Routes)
                 })?;
             macro_rules! setup_routes {
@@ -467,7 +482,11 @@ impl Attempt for NativeAttempt<'_> {
                             self.egress.as_deref(),
                         )
                         .map_err(|error| {
-                            log_routes_failure_kind("register_ppp", route_error_kind(error));
+                            log_routes_failure_kind(
+                                &Diagnostics::Engine,
+                                "register_ppp",
+                                route_error_kind(error),
+                            );
                             Failure::at(Step::Routes)
                         })?;
                     self.token = Some(token); // retain before any fallible validation or ADD
@@ -535,11 +554,15 @@ impl Attempt for NativeAttempt<'_> {
         } else {
             routes
                 .validate(self.lease.as_ref().ok_or_else(|| {
-                    log_routes_failure_kind("lease_missing", "missing");
+                    log_routes_failure_kind(&Diagnostics::Engine, "lease_missing", "missing");
                     Failure::at(Step::Routes)
                 })?)
                 .map_err(|error| {
-                    log_routes_failure_kind("validate_routes", route_error_kind(error));
+                    log_routes_failure_kind(
+                        &Diagnostics::Engine,
+                        "validate_routes",
+                        route_error_kind(error),
+                    );
                     Failure::at(Step::Routes)
                 })
         };
@@ -635,12 +658,18 @@ fn abandon_error_kind(error: AbandonError) -> &'static str {
         AbandonError::Busy => "Busy",
     }
 }
-/// SSL and IPsec both acquire the plan at the routes step.
+/// SSL and IPsec both acquire the plan at the routes step. Their attempts
+/// keep no injected sink (the factory constructs them), so they record
+/// through the production `ENGINE` sink.
 fn route_acquire_failure(error: crate::connection::routes::AcquireError) -> Failure {
-    route_acquire_failure_op("route_acquire", error)
+    route_acquire_failure_op(&Diagnostics::Engine, "route_acquire", error)
 }
-fn route_acquire_failure_op(op: &str, error: crate::connection::routes::AcquireError) -> Failure {
-    log_routes_failure_kind(op, route_error_kind(error.reason));
+fn route_acquire_failure_op(
+    diagnostics: &Diagnostics,
+    op: &str,
+    error: crate::connection::routes::AcquireError,
+) -> Failure {
+    log_routes_failure_kind(diagnostics, op, route_error_kind(error.reason));
     if error.reason == crate::connection::routes::Error::Conflict {
         // SAFETY: the format string is fixed and has no conversion specifiers.
         unsafe {
