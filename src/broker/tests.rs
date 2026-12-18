@@ -530,6 +530,7 @@ fn negotiated_v2_note_reaches_the_broker_with_approval_not_received() {
                 == Some(FailureView {
                     code: ErrorCode::ApprovalNotReceived,
                     step: Step::Tunnel,
+                    conflict: None,
                 })
     });
     drop(broker);
@@ -545,9 +546,9 @@ fn helper_without_v2_ack_falls_back_to_the_v1_backend_failure_note() {
     let mut broker = broker_with(&mut peer, Secrets::new());
     wait(&mut broker, |s| s.helper == "installed");
     let until = Instant::now() + Duration::from_secs(15);
-    // Drain both startup probes before submitting, as in the v2 test: the
-    // v1 fallback snapshot is sent from the echoed v2 reply, so its reply
-    // is the last startup frame that could overwrite a stale note.
+    // Drain the startup probes before submitting: the fallback snapshots
+    // are sent from the echoed probes, so the last reply is the last
+    // startup frame that could overwrite a stale note.
     while !(broker.failure_capable
         && broker.cleanup_probe.is_none()
         && broker.failure_probe.is_none())
@@ -563,8 +564,8 @@ fn helper_without_v2_ack_falls_back_to_the_v1_backend_failure_note() {
         .collect();
     assert_eq!(
         probes,
-        ["failure-note-v2", "failure-note-v1"],
-        "v2 first, v1 fallback: {snapshots}"
+        ["failure-note-v3", "failure-note-v2", "failure-note-v1"],
+        "v3 first, then the v2 and v1 fallbacks: {snapshots}"
     );
     dispatch(&mut broker, Command::Toggle { id: "one".into() });
     let request = broker.connections["one"]
@@ -585,6 +586,7 @@ fn helper_without_v2_ack_falls_back_to_the_v1_backend_failure_note() {
             == Some(FailureView {
                 code: ErrorCode::BackendFailure,
                 step: Step::Tunnel,
+                conflict: None,
             })
     });
     drop(broker);

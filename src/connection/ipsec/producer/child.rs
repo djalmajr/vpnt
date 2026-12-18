@@ -189,7 +189,7 @@ impl<'a> Producer<'a> {
             return Err(Error::Changed);
         }
         Self::call(expires, &cancel)?;
-        if let Some(e) = self.failure {
+        if let Some(e) = self.failure.clone() {
             return Err(e);
         }
         if !self.attempted
@@ -199,7 +199,7 @@ impl<'a> Producer<'a> {
             // open. Once `attempted` is set (starting/handoff included), the
             // receiver is consumed and every failure stays latched.
             if self.attempted {
-                self.failure = Some(e);
+                self.failure = Some(e.clone());
             }
             return Err(e);
         }
@@ -209,7 +209,7 @@ impl<'a> Producer<'a> {
             if let Some(binding) = self.binding.as_ref()
                 && let Err(error) = binding.validate(expires, &cancel)
             {
-                self.failure = Some(error);
+                self.failure = Some(error.clone());
                 return Err(error);
             }
             let path = self.lease.directory.path.join("v");
@@ -237,7 +237,7 @@ impl<'a> Producer<'a> {
                     if let Some(binding) = self.binding.as_ref()
                         && let Err(error) = binding.validate(expires, &cancel)
                     {
-                        self.failure = Some(error);
+                        self.failure = Some(error.clone());
                         return Err(error);
                     }
                     Self::call(expires, &cancel)?;

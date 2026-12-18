@@ -101,17 +101,20 @@ fn both_families_are_written_in_order_and_verified_after_each() {
 
 #[test]
 fn existing_vip_anywhere_including_owned_index_is_denied_with_zero_writes() {
-    for entry in [
-        interfaces(&[("utun6", 6, true, &["192.0.2.10"])]),
-        interfaces_with_flags(&[
-            (
-                "utun6",
-                6,
-                libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
-                &[],
-            ),
-            ("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"]),
-        ]),
+    for (entry, interface) in [
+        (interfaces(&[("utun6", 6, true, &["192.0.2.10"])]), "utun6"),
+        (
+            interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &[],
+                ),
+                ("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"]),
+            ]),
+            "en0",
+        ),
     ] {
         let mut fake = fake(vec![entry]);
         let v4 = "192.0.2.10".parse().unwrap();
@@ -124,7 +127,12 @@ fn existing_vip_anywhere_including_owned_index_is_denied_with_zero_writes() {
                 &AtomicBool::new(false),
                 &mut ok()
             ),
-            Err(Error::Busy)
+            Err(Error::AddressConflict(
+                crate::helper::protocol::AddressConflict {
+                    address: "192.0.2.10".to_owned(),
+                    interface: interface.to_owned(),
+                }
+            ))
         );
         assert!(fake.calls.is_empty());
     }

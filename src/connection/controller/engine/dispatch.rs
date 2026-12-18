@@ -382,6 +382,7 @@ fn snapshot<F: Factory>(
                     cleaning: if blocked { false } else { slot.cleaning },
                     failure: slot
                         .failure
+                        .clone()
                         .filter(|_| !blocked)
                         .and_then(|note| note_level.project_note(note)),
                 }

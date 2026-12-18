@@ -204,7 +204,7 @@ impl Attempt for HealthAttempt {
     fn cleanup(&mut self) -> bool {
         self.events
             .send(HealthEvent::Cleanup(
-                self.state.lock().unwrap().unwrap(),
+                self.state.lock().unwrap().clone().unwrap(),
                 Instant::now(),
             ))
             .unwrap();
@@ -404,6 +404,7 @@ fn health_note() -> crate::helper::protocol::FailureNote {
     crate::helper::protocol::FailureNote {
         code: ErrorCode::BackendFailure,
         step: Step::Health,
+        conflict: None,
     }
 }
 impl Drop for HealthRun {
@@ -1254,7 +1255,7 @@ mod connected_phase {
                 return Ok(());
             }
             let publication = self.signals.state.lock().unwrap().take();
-            if let Some(progress) = publication {
+            if let Some(progress) = &publication {
                 assert!(!progress.cleaning);
                 assert_eq!(progress.failure, None);
             }
@@ -1567,6 +1568,7 @@ fn cleanup_publications_preserve_failure_and_only_user_cancel_disconnects() {
                 state: self.failure.unwrap(),
                 error: ErrorCode::BackendFailure,
                 step: Step::Egress,
+                conflict: None,
             })
         }
         fn ready(&mut self) -> Result<bool, Failure> {
@@ -1582,7 +1584,7 @@ fn cleanup_publications_preserve_failure_and_only_user_cancel_disconnects() {
             self.observed
                 .lock()
                 .unwrap()
-                .push(self.state.lock().unwrap().unwrap());
+                .push(self.state.lock().unwrap().clone().unwrap());
             self.observed.lock().unwrap().len() == 3
         }
     }
@@ -1611,6 +1613,7 @@ fn cleanup_publications_preserve_failure_and_only_user_cancel_disconnects() {
         let note = failure.map(|_| crate::helper::protocol::FailureNote {
             code: ErrorCode::BackendFailure,
             step: Step::Egress,
+            conflict: None,
         });
         let before = Progress {
             state: failure.unwrap_or(ConnectionState::Disconnecting),
@@ -1618,7 +1621,7 @@ fn cleanup_publications_preserve_failure_and_only_user_cancel_disconnects() {
             cleaning: failure.is_some(),
             failure: note,
         };
-        assert_eq!(*observed.lock().unwrap(), vec![before; 3]);
+        assert_eq!(*observed.lock().unwrap(), vec![before.clone(); 3]);
         assert_eq!(result.state, failure.unwrap_or(ConnectionState::Off));
         assert_eq!(result.step, failure.map(|_| Step::Egress));
         if failure.is_some() {
@@ -1785,7 +1788,13 @@ fn the_initial_probe_failure_is_verify_and_a_later_one_keeps_its_step() {
         assert_eq!(result.state, ConnectionState::Dropped);
         assert_eq!(result.step, Some(expected), "probe {fail_on}");
         assert_eq!(
-            state.lock().unwrap().unwrap().failure.map(|note| note.step),
+            state
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap()
+                .failure
+                .map(|note| note.step),
             Some(expected)
         );
     }

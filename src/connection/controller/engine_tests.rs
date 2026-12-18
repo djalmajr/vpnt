@@ -557,6 +557,8 @@ struct Control {
     invalidate_after_probe: bool,
     invalid: bool,
     invalid_code: Option<ErrorCode>,
+    /// The refused pair of a VIP refusal failure (VPT-53).
+    invalid_conflict: Option<crate::helper::protocol::AddressConflict>,
     cleanup_allowed: bool,
     cleanup_calls: usize,
     cleanup_unconfirmed: bool,
@@ -758,6 +760,7 @@ impl Attempt for FixtureAttempt {
                 state: ConnectionState::Dropped,
                 error: ErrorCode::TunnelLeasePresent,
                 step: Step::Tunnel,
+                conflict: None,
             });
         }
         self.child =
@@ -793,10 +796,14 @@ impl Attempt for FixtureAttempt {
         Ok(true)
     }
     fn healthy(&mut self) -> Result<(), Failure> {
-        let (invalid, invalid_code) = {
+        let (invalid, invalid_code, invalid_conflict) = {
             let kernel = self.kernel.lock().unwrap();
             let control = &kernel.attempts[&self.key()];
-            (control.invalid, control.invalid_code)
+            (
+                control.invalid,
+                control.invalid_code,
+                control.invalid_conflict.clone(),
+            )
         };
         if invalid {
             return Err(match invalid_code {
@@ -804,6 +811,7 @@ impl Attempt for FixtureAttempt {
                     state: ConnectionState::Dropped,
                     error: code,
                     step: Step::Health,
+                    conflict: invalid_conflict,
                 },
                 None => Failure::at(Step::Health),
             });
@@ -1182,7 +1190,7 @@ impl Harness {
                     state: s.state,
                     failures: s.failures,
                     cleaning: s.cleaning,
-                    failure: s.failure,
+                    failure: s.failure.clone(),
                 })
                 .collect()
         } else {
@@ -3258,6 +3266,7 @@ fn a_failure_note_reaches_only_an_announced_peer_and_a_new_attempt_clears_it() {
     let note = FailureNote {
         code: ErrorCode::BackendFailure,
         step: Step::Health,
+        conflict: None,
     };
     for announced in [false, true] {
         let mut h = Harness::new(vec![profile("one")], 64);
@@ -3296,7 +3305,7 @@ fn a_failure_note_reaches_only_an_announced_peer_and_a_new_attempt_clears_it() {
                 )
             })
         });
-        let expected = announced.then_some(note);
+        let expected = announced.then_some(note.clone());
         let dropped: Vec<_> = h
             .seen
             .iter()
@@ -3307,7 +3316,7 @@ fn a_failure_note_reaches_only_an_announced_peer_and_a_new_attempt_clears_it() {
                     cleaning,
                     failure,
                     ..
-                } => Some((*cleaning, *failure)),
+                } => Some((*cleaning, failure.clone())),
                 _ => None,
             })
             .collect();
@@ -3425,6 +3434,42 @@ fn failed_attempt(h: &mut Harness, id: &str, generation: u64, code: ErrorCode) -
     failed_before
 }
 
+/// Like [`failed_attempt`], but the attempt fails with the address-refusal
+/// pair (VPT-53): the worker note carries the conflict from the start.
+fn failed_attempt_with_conflict(
+    h: &mut Harness,
+    id: &str,
+    generation: u64,
+    conflict: crate::helper::protocol::AddressConflict,
+) {
+    let failed_before = h
+        .seen
+        .iter()
+        .filter(|m| matches!(m, Message::Failed { .. }))
+        .count();
+    h.connect(id, generation);
+    h.started(id, generation);
+    h.control(id, generation, |c| {
+        c.ready = true;
+        c.responsive = true;
+    });
+    h.wait(|h| h.state(id, generation, ConnectionState::Connected));
+    h.control(id, generation, |c| {
+        c.invalid = true;
+        c.invalid_code = Some(ErrorCode::BackendFailure);
+        c.invalid_conflict = Some(conflict);
+    });
+    h.wait(|h| h.state(id, generation, ConnectionState::Dropped));
+    h.control(id, generation, |c| c.cleanup_allowed = true);
+    h.wait(|h| {
+        h.seen
+            .iter()
+            .filter(|m| matches!(m, Message::Failed { .. }))
+            .count()
+            > failed_before
+    });
+}
+
 #[test]
 fn verify_cleanup_and_capability_ack_project_the_retained_note() {
     use crate::helper::protocol::{
@@ -3464,6 +3509,7 @@ fn verify_cleanup_and_capability_ack_project_the_retained_note() {
         let note = Some(FailureNote {
             code: expected_code,
             step: Step::Health,
+            conflict: None,
         });
         let assert_snapshot = |h: &mut Harness, expected_id: &str| {
             h.wait(|h| {
@@ -3512,10 +3558,12 @@ fn approval_note_is_projected_for_all_capability_levels() {
     let note = FailureNote {
         code: ErrorCode::ApprovalNotReceived,
         step: Step::Health,
+        conflict: None,
     };
     let projected_old = FailureNote {
         code: ErrorCode::BackendFailure,
         step: Step::Health,
+        conflict: None,
     };
     let mut h = Harness::new(vec![profile("one")], 64);
 
@@ -3570,7 +3618,7 @@ fn approval_note_is_projected_for_all_capability_levels() {
                 cleaning,
                 failure,
                 ..
-            } => Some((*cleaning, *failure)),
+            } => Some((*cleaning, failure.clone())),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -3578,7 +3626,7 @@ fn approval_note_is_projected_for_all_capability_levels() {
     assert!(
         dropped
             .iter()
-            .all(|(_, failure)| *failure == Some(projected_old)),
+            .all(|(_, failure)| *failure == Some(projected_old.clone())),
         "V1 must project the new category to the old contract: {dropped:?}"
     );
     let states = h.snapshot_states();
@@ -3620,13 +3668,15 @@ fn approval_note_is_projected_for_all_capability_levels() {
                 cleaning,
                 failure,
                 ..
-            } => Some((*cleaning, *failure)),
+            } => Some((*cleaning, failure.clone())),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert!(!dropped.is_empty());
     assert!(
-        dropped.iter().all(|(_, failure)| *failure == Some(note)),
+        dropped
+            .iter()
+            .all(|(_, failure)| *failure == Some(note.clone())),
         "V2 must deliver the new category whole: {dropped:?}"
     );
     let states = h.snapshot_states();
@@ -3641,6 +3691,96 @@ fn approval_note_is_projected_for_all_capability_levels() {
         })
         .unwrap();
     assert_eq!(last_failed, ErrorCode::ApprovalNotReceived);
+}
+
+/// VPT-53 [E3]: the conflict rides the note only at V3. A v1/v2 peer sees
+/// the note without the key; a v3 peer sees the whole value. The note itself
+/// is born from the worker with the pair, exactly as the refusal predicate
+/// produced it.
+#[test]
+fn conflict_note_is_projected_for_all_capability_levels() {
+    use crate::helper::protocol::{
+        AddressConflict, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let conflict = AddressConflict {
+        address: "192.0.2.10".to_owned(),
+        interface: "en0".to_owned(),
+    };
+    let mut h = Harness::new(vec![profile("one")], 64);
+    failed_attempt_with_conflict(&mut h, "one", 1, conflict.clone());
+
+    // Level None: no note in any frame, with or without the capability.
+    assert!(
+        !h.seen.iter().any(|m| matches!(
+            m,
+            Message::Changed {
+                generation: 1,
+                failure: Some(_),
+                ..
+            }
+        )),
+        "no Changed frame may carry a note without the capability"
+    );
+    assert_eq!(h.snapshot_states()[0].failure, None);
+
+    // V1 and V2: the note, stripped of the conflict.
+    for (probe, ack) in [
+        (FAILURE_NOTE_PROBE_SNAPSHOT_ID, FAILURE_NOTE_ACK_SNAPSHOT_ID),
+        (
+            FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+            FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+        ),
+    ] {
+        h.input
+            .as_ref()
+            .unwrap()
+            .send(Request {
+                id: probe.into(),
+                command: Command::Snapshot {},
+            })
+            .unwrap();
+        h.wait(|h| {
+            h.seen
+                .iter()
+                .any(|m| matches!(m, Message::Snapshot { id, .. } if id == ack))
+        });
+        let states = h.snapshot_states();
+        assert_eq!(
+            states[0].failure,
+            Some(FailureNote {
+                code: ErrorCode::BackendFailure,
+                step: Step::Health,
+                conflict: None,
+            }),
+            "{probe} must strip the conflict"
+        );
+    }
+
+    // V3: the whole note, conflict included.
+    h.input
+        .as_ref()
+        .unwrap()
+        .send(Request {
+            id: FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID.into(),
+            command: Command::Snapshot {},
+        })
+        .unwrap();
+    h.wait(|h| {
+        h.seen.iter().any(
+            |m| matches!(m, Message::Snapshot { id, .. } if id == FAILURE_NOTE_V3_ACK_SNAPSHOT_ID),
+        )
+    });
+    let states = h.snapshot_states();
+    assert_eq!(
+        states[0].failure,
+        Some(FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Health,
+            conflict: Some(conflict),
+        })
+    );
 }
 
 /// The ack snapshot confirming v2 already carries the retained note, so the
@@ -3681,6 +3821,7 @@ fn v2_ack_projects_the_original_retained_note() {
         Some(FailureNote {
             code: ErrorCode::ApprovalNotReceived,
             step: Step::Health,
+            conflict: None,
         })
     );
 }
@@ -3807,6 +3948,7 @@ fn v2_is_monotonic_and_only_enabled_after_successful_snapshot() {
         Some(FailureNote {
             code: ErrorCode::BackendFailure,
             step: Step::Health,
+            conflict: None,
         })
     );
 
@@ -3830,6 +3972,7 @@ fn v2_is_monotonic_and_only_enabled_after_successful_snapshot() {
         Some(FailureNote {
             code: ErrorCode::ApprovalNotReceived,
             step: Step::Health,
+            conflict: None,
         })
     );
 
@@ -3862,6 +4005,7 @@ fn v2_is_monotonic_and_only_enabled_after_successful_snapshot() {
         Some(FailureNote {
             code: ErrorCode::ApprovalNotReceived,
             step: Step::Health,
+            conflict: None,
         })
     );
 }

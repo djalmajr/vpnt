@@ -437,6 +437,7 @@ fn approval_not_received() -> Failure {
         state: ConnectionState::CredentialsRejected,
         error: ErrorCode::ApprovalNotReceived,
         step: Step::Tunnel,
+        conflict: None,
     }
 }
 
@@ -445,6 +446,7 @@ fn rejected() -> Failure {
         state: ConnectionState::CredentialsRejected,
         error: ErrorCode::InvalidSecret,
         step: Step::Tunnel,
+        conflict: None,
     }
 }
 
@@ -646,6 +648,24 @@ impl NativeNetwork<'_> {
     }
 }
 
+/// One privacy-safe `Routes` failure for an address assignment error: the
+/// refusal keeps its `{address, interface}` pair for the note; the
+/// diagnostics line only ever carries the fixed kind, never the address or
+/// the interface (the controller's privacy rule).
+fn assign_address_failure(
+    diagnostics: &Diagnostics,
+    error: crate::connection::ipsec::Error,
+) -> Failure {
+    let (kind, conflict) = match error {
+        crate::connection::ipsec::Error::AddressConflict(conflict) => ("Busy", Some(conflict)),
+        other => (ipsec_error_kind(other), None),
+    };
+    log_routes_failure_kind(diagnostics, "assign_address", kind);
+    let mut failure = Failure::at(Step::Routes);
+    failure.conflict = conflict;
+    failure
+}
+
 impl Network for NativeNetwork<'_> {
     fn canceled(&self) -> bool {
         self.canceled.load(Ordering::Acquire)
@@ -698,10 +718,7 @@ impl Network for NativeNetwork<'_> {
             })?;
         self.address = Some((link.clone(), config.address, config.prefix));
         link.assign_address(config.address, config.prefix, expires, &self.canceled)
-            .map_err(|error| {
-                log_routes_failure_kind(diagnostics, "assign_address", ipsec_error_kind(error));
-                Failure::at(Step::Routes)
-            })
+            .map_err(|error| assign_address_failure(diagnostics, error))
     }
 
     fn mtu(
@@ -997,6 +1014,7 @@ impl<'a> NativeOvpnAttempt<'a> {
             state: ConnectionState::Dropped,
             error: ErrorCode::UntrustedConfiguration,
             step: Step::Profile,
+            conflict: None,
         };
         if self.profile.kind != VpnKind::Ovpn || self.profile.validate().is_err() {
             return Err(invalid());
@@ -1076,6 +1094,7 @@ impl NativeOvpnAttempt<'_> {
                 state: ConnectionState::Dropped,
                 error: ErrorCode::Unavailable,
                 step: Step::Profile,
+                conflict: None,
             });
         }
         self.profile_use = Some(
@@ -1089,6 +1108,7 @@ impl NativeOvpnAttempt<'_> {
                         _ => ErrorCode::UntrustedConfiguration,
                     },
                     step: Step::Profile,
+                    conflict: None,
                 })?,
         );
         let (config, signatures) = self.read_config()?;
@@ -1109,6 +1129,7 @@ impl NativeOvpnAttempt<'_> {
             } else {
                 ConnectionState::Dropped
             },
+            conflict: None,
             error: if error == RuntimeError::Missing {
                 ErrorCode::MissingProgram
             } else {

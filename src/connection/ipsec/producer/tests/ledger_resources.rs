@@ -243,7 +243,7 @@ fn grant_map_waits_honor_the_caller_budget_before_the_phase_gate() {
             let started = Instant::now();
             assert_eq!(
                 admission.native_peer(expires, cancel.clone()).err(),
-                Some(expected)
+                Some(expected.clone())
             );
             assert!(started.elapsed() < Duration::from_secs(1), "{mode}");
             let started = Instant::now();

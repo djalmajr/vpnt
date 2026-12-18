@@ -241,16 +241,34 @@ fn valid_ovpn_network(value: &str) -> bool {
 }
 
 /// `FailureView` in `ui/src/model.ts`: the helper's note on a failed attempt.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct FailureView {
     pub code: ErrorCode,
     pub step: Step,
+    /// The refused `{address, interface}` pair, only for the address refusal
+    /// and only from a v3-negotiated helper; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<AddressConflictView>,
+}
+
+/// `AddressConflictView` in `ui/src/model.ts` (slice B reads it at
+/// `vpn.failure.conflict.address` / `.interface`), camelCase like the rest
+/// of the snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressConflictView {
+    pub address: String,
+    pub interface: String,
 }
 impl From<FailureNote> for FailureView {
     fn from(note: FailureNote) -> Self {
         Self {
             code: note.code,
             step: note.step,
+            conflict: note.conflict.map(|conflict| AddressConflictView {
+                address: conflict.address,
+                interface: conflict.interface,
+            }),
         }
     }
 }
@@ -561,7 +579,7 @@ mod failure_tests {
             cleanup_verifying: false,
             profile: profile(),
             state: ConnectionState::Dropped,
-            failure,
+            failure: failure.clone(),
             notice_dismissed: false,
             has_password: true,
             has_psk: false,
@@ -580,6 +598,7 @@ mod failure_tests {
         let noted = serde_json::to_value(view(Some(FailureView {
             code: ErrorCode::BackendFailure,
             step: Step::Routes,
+            conflict: None,
         })))
         .unwrap();
         let expected = serde_json::json!({"code":"backend_failure","step":"routes"});
@@ -604,6 +623,7 @@ mod failure_tests {
             let noted = serde_json::to_value(view(Some(FailureView {
                 code,
                 step: Step::Tunnel,
+                conflict: None,
             })))
             .unwrap();
             let expected = serde_json::json!({"code":wire,"step":"tunnel"});
@@ -631,6 +651,42 @@ mod failure_tests {
         for key in ["cleanupVerifying", "hasPassword", "hasPsk"] {
             assert!(plain.get(key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn conflict_serializes_camel_case_and_is_absent_without_one() {
+        let conflicted = view(Some(FailureView {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: Some(AddressConflictView {
+                address: "192.0.2.2".to_owned(),
+                interface: "en0".to_owned(),
+            }),
+        }));
+        let noted = serde_json::to_value(&conflicted).unwrap();
+        let expected = serde_json::json!({
+            "code": "backend_failure",
+            "step": "tunnel",
+            "conflict": {"address": "192.0.2.2", "interface": "en0"}
+        });
+        assert_eq!(noted["failure"], expected);
+        assert_eq!(noted["log"][0]["failure"], expected);
+        // The wire note maps in whole, conflict included.
+        let note = FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: Some(crate::helper::protocol::AddressConflict {
+                address: "2001:db8::10".to_owned(),
+                interface: "utun6".to_owned(),
+            }),
+        };
+        assert_eq!(
+            FailureView::from(note).conflict,
+            Some(AddressConflictView {
+                address: "2001:db8::10".to_owned(),
+                interface: "utun6".to_owned(),
+            })
+        );
     }
 
     #[test]

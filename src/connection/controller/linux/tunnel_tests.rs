@@ -1322,6 +1322,7 @@ fn unconfirmed_cleanup_reports_a_typed_error_while_the_worker_holds_admission() 
             Some(crate::helper::protocol::FailureNote {
                 code: ErrorCode::BackendFailure,
                 step: Step::Tunnel,
+                conflict: None,
             })
         );
         assert!(!worker.is_finished());

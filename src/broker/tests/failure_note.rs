@@ -2,8 +2,10 @@
 //! the log entry the UI reads (`ui/src/model.ts`, `FailureView`).
 use super::*;
 use crate::helper::protocol::{
-    ErrorCode, FAILURE_NOTE_PROBE_SNAPSHOT_ID, FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
-    FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID, FailureNote, Step, TunnelStatus,
+    AddressConflict, ErrorCode, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+    FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+    FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID, FailureNote, Step,
+    TunnelStatus,
 };
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
@@ -44,6 +46,7 @@ fn note(step: Step) -> FailureNote {
     FailureNote {
         code: ErrorCode::BackendFailure,
         step,
+        conflict: None,
     }
 }
 
@@ -53,8 +56,17 @@ struct Wire {
     replies: SyncSender<Message>,
 }
 impl Wire {
-    /// Startup handshake; `ack` is whether the helper knows the note probe.
-    fn new(ack: bool) -> Self {
+    /// Startup handshake; `v3` is whether the helper knows the newest note
+    /// probe. The broker probes v3 first and falls back v3 -> v2 -> v1 on
+    /// echo, so an older helper still reaches its own ack or stays off.
+    fn new(v3: bool) -> Self {
+        Self::handshake(v3, v3)
+    }
+    /// A helper that knows v2 but not v3: it echoes the v3 probe once.
+    fn v2_only() -> Self {
+        Self::handshake(false, true)
+    }
+    fn handshake(v3: bool, v2: bool) -> Self {
         let (send_request, requests) = sync_channel(32);
         let (replies, receive) = sync_channel(64);
         let mut broker = Broker::new(
@@ -71,34 +83,53 @@ impl Wire {
         broker.poll();
         let cleanup = requests.recv().unwrap();
         assert_eq!(cleanup.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
+        // The v3 probe goes first, at the point the v2 probe used to.
         let probe = requests.recv().unwrap();
-        assert_eq!(probe.id, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+        assert_eq!(probe.id, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
         assert!(matches!(probe.command, protocol::Command::Snapshot {}));
         replies
             .send(reply(&cleanup.id, 0, State::Off, None))
             .unwrap();
-        // An older helper echoes the probe ID; a current one answers the ack.
-        let answer = if ack {
-            FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
-        } else {
-            FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
-        };
-        replies.send(reply(answer, 0, State::Off, None)).unwrap();
-        broker.poll();
-        if !ack {
-            // The v2 echo makes the broker fall back to the v1 probe once;
-            // this helper predates that too and echoes it, leaving the
-            // capability off.
-            let fallback = requests.recv().unwrap();
-            assert_eq!(fallback.id, FAILURE_NOTE_PROBE_SNAPSHOT_ID);
-            replies
-                .send(reply(&fallback.id, 0, State::Off, None))
-                .unwrap();
+        let mut capable = false;
+        let mut generation = 3;
+        loop {
+            // The helper answers the newest probe it knows; one that
+            // predates it echoes the probe ID and the broker asks the
+            // previous generation.
+            let answer = match (generation, v3, v2) {
+                (3, true, _) => {
+                    capable = true;
+                    FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+                }
+                (2, _, true) => {
+                    capable = true;
+                    FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
+                }
+                _ => match generation {
+                    3 => FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
+                    2 => FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+                    _ => FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+                },
+            };
+            replies.send(reply(answer, 0, State::Off, None)).unwrap();
             broker.poll();
+            if capable || generation == 1 {
+                break;
+            }
+            // The echo made the broker fall back once, to the previous probe.
+            generation -= 1;
+            let fallback = requests.recv().unwrap();
+            assert_eq!(
+                fallback.id,
+                match generation {
+                    2 => FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+                    _ => FAILURE_NOTE_PROBE_SNAPSHOT_ID,
+                }
+            );
         }
         assert!(broker.ready);
         assert!(broker.failure_probe.is_none());
-        assert_eq!(broker.failure_capable, ack);
+        assert_eq!(broker.failure_capable, capable);
         Self {
             broker,
             requests,
@@ -154,6 +185,7 @@ fn a_negotiated_note_reaches_the_card_and_the_failure_log_entry_as_the_ui_reads_
     let expected = Some(FailureView {
         code: ErrorCode::BackendFailure,
         step: Step::Routes,
+        conflict: None,
     });
     assert_eq!(view.state, State::Dropped);
     assert_eq!(view.failure, expected);
@@ -186,15 +218,18 @@ fn a_negotiated_note_reaches_the_card_and_the_failure_log_entry_as_the_ui_reads_
     // A fresh probe snapshot carries the note in `TunnelStatus` too.
     wire.broker.request_failure_snapshot();
     let probe = wire.requests.recv().unwrap();
-    assert_eq!(probe.id, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+    assert_eq!(probe.id, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
     wire.send(reply(
-        FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID,
         generation,
         State::Dropped,
         Some(note(Step::Dns)),
     ));
     assert_eq!(
-        wire.broker.snapshot().vpns[0].failure.map(|f| f.step),
+        wire.broker.snapshot().vpns[0]
+            .failure
+            .clone()
+            .map(|f| f.step),
         Some(Step::Dns)
     );
 
@@ -278,7 +313,7 @@ fn a_rejected_attempt_restores_the_previous_note() {
     });
     let view = &wire.broker.snapshot().vpns[0];
     assert_eq!(view.state, State::Dropped);
-    assert_eq!(view.failure.map(|f| f.step), Some(Step::Egress));
+    assert_eq!(view.failure.clone().map(|f| f.step), Some(Step::Egress));
 }
 
 #[test]
@@ -307,14 +342,18 @@ fn a_failed_v2_probe_answer_clears_the_outstanding_probe() {
     // `request_failure_snapshot` stays a no-op for the rest of the
     // connection.
     for failed_id in [
+        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
         FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
         FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_PROBE_SNAPSHOT_ID,
     ] {
         let mut wire = Wire::new(true);
         assert!(wire.broker.failure_capable);
         wire.broker.request_failure_snapshot();
         let probe = wire.requests.recv().unwrap();
-        assert_eq!(probe.id, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+        assert_eq!(probe.id, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
         assert!(wire.broker.failure_probe.is_some());
         wire.broker
             .receive(Message::Failed {
@@ -352,4 +391,72 @@ fn unrequested_sign_request_gets_unavailable_without_losing_the_helper() {
             }),
         } if profile == "one"
     ));
+}
+
+/// VPT-53 [E1]/[E2] at the app: a v3-negotiated note carries the refused
+/// `{address, interface}` pair to the card and the log entry, serialized
+/// camelCase as `vpn.failure.conflict.address` / `.interface`. [E3]: a note
+/// without a conflict keeps the exact JSON the older contract pins, and a
+/// v2-only peer never receives the key.
+#[test]
+fn a_v3_negotiated_conflict_reaches_the_card_and_the_log_camel_case() {
+    let mut wire = Wire::new(true);
+    let generation = wire.connect();
+    let conflict = AddressConflict {
+        address: "192.0.2.2".to_owned(),
+        interface: "en0".to_owned(),
+    };
+    wire.send(changed(
+        generation,
+        State::Dropped,
+        false,
+        Some(FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: Some(conflict.clone()),
+        }),
+    ));
+    assert!(
+        !wire.broker.dead,
+        "a negotiated conflict is a valid message"
+    );
+    let snapshot = wire.broker.snapshot();
+    let view = &snapshot.vpns[0];
+    assert_eq!(
+        view.failure,
+        Some(FailureView {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: Some(crate::model::AddressConflictView {
+                address: "192.0.2.2".to_owned(),
+                interface: "en0".to_owned(),
+            }),
+        })
+    );
+    let json = serde_json::to_value(&snapshot).unwrap();
+    let ui = serde_json::json!({
+        "code": "backend_failure",
+        "step": "tunnel",
+        "conflict": {"address": "192.0.2.2", "interface": "en0"}
+    });
+    assert_eq!(json["vpns"][0]["failure"], ui);
+    let log = json["vpns"][0]["log"].as_array().unwrap();
+    assert_eq!(log.last().unwrap()["failure"], ui);
+
+    // [E3]: a v2-only helper never sees the key; its notes stay the exact
+    // JSON the older contract pins.
+    let mut wire = Wire::v2_only();
+    let generation = wire.connect();
+    wire.send(changed(
+        generation,
+        State::Dropped,
+        false,
+        Some(note(Step::Routes)),
+    ));
+    assert!(!wire.broker.dead);
+    let json = serde_json::to_value(wire.broker.snapshot()).unwrap();
+    assert_eq!(
+        json["vpns"][0]["failure"],
+        serde_json::json!({"code":"backend_failure","step":"routes"})
+    );
 }
