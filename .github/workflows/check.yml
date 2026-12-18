@@ -428,12 +428,18 @@ jobs:
         run: |
           cargo +1.99.0 build --locked
           cargo +1.99.0 test --locked --all-targets --all-features
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The e2e CLI needs Node 22.22.3+ or 24.8.0+.
+          node-version: '24'
       - name: Demo UI e2e suite
         # Deterministic flows over the demo server (`vpnt --demo-server`,
         # fictional profiles, no VPN backend); uses the binary built above.
         working-directory: ui
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.tmp/e2e-browsers
+          E2E_TELEMETRY_DISABLED: '1'
+          E2E_UPDATE_CHECK_DISABLED: '1'
         run: |
           node_modules/.bin/e2e-web install chromium --with-deps
           bun run test:e2e

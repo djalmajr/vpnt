@@ -3298,11 +3298,13 @@ ao final da execução. Os sete fluxos — listar os perfis demo, conectar e
 desligar pelo cartão, idioma pt-BR/en-US e tema claro/escuro — usam locators e
 assertions, sem modelo de IA. A suíte prova fluxos de UI sobre dados de
 demonstração apenas; nunca uma VPN. Requer `ui/dist` e o binário já construídos
-(`bun run build` em `ui/` e `cargo build --locked` na raiz); na primeira vez,
+(`bun run build` em `ui/` e `cargo build --locked` na raiz) e Node 22.22.3+ ou
+24.8.0+ no `PATH` (o CLI roda em Node). O script desliga a telemetria e a
+checagem de atualização do CLI (`E2E_TELEMETRY_DISABLED=1`,
+`E2E_UPDATE_CHECK_DISABLED=1`), e o job `linux-desktop` da CI faz o mesmo. Na primeira vez,
 baixe o navegador headless com `ui/node_modules/.bin/e2e-web install chromium`
 (cache `.tmp/e2e-browsers/`, fora do controle de versão). O runner grava
-report e traces em `ui/e2e/.e2e/`; os recibos desta validação ficam em
-`.tmp/vpt109/`.
+report e traces em `ui/e2e/.e2e/`.
 
 ## VPN real
 

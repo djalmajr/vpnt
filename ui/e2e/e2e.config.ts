@@ -37,7 +37,9 @@ export default {
         url: `http://127.0.0.1:${requestedPort ?? 0}`,
         command: {
           executable: vpntBinary,
-          args: ["--demo-server", requestedPort ?? "{port}"],
+          // "{port}" expands to the runner's port: the fixed E2E_PORT, or the
+          // one it allocates for port 0, so URL and server always agree.
+          args: ["--demo-server", "{port}"],
           startupTimeout: 30_000,
           log: ".e2e/logs/app.log",
         },

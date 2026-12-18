@@ -9,6 +9,16 @@ describe("demo panel", () => {
     await app.open("/");
 
     await expect(screen.getByText("Demonstration")).toBeVisible();
+
+    // Arrange: the run shares one demo server, so reset both profiles to idle
+    // before reading the list (another test may have left one connected).
+    await screen.getByText("Demonstration state").tap();
+    for (const name of ["Cluster", "Escritório"]) {
+      await screen
+        .getByLabel(`${name}: Demonstration state`)
+        .selectOption({ value: "off" });
+    }
+
     const cluster = screen.getByRole("article").filter({ hasText: "Cluster" });
     const office = screen
       .getByRole("article")
