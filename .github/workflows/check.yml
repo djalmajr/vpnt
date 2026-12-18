@@ -439,14 +439,21 @@ jobs:
       - name: Demo UI e2e suite
         # Deterministic flows over the demo server (`vpnt --demo-server`,
         # fictional profiles, no VPN backend); uses the binary built above.
+        # The model-backed agent.act steps run by strict replay of the
+        # committed cache: `E2E_REPLAY_ONLY=1` configures an unreachable stub
+        # model (the runner requires a configured model, e2e 0.26.1 docs
+        # reference/agent.mdx) and `--strict-cache` fails a stale recording
+        # with REPLAY_STALE instead of calling it (cache.mdx). No model
+        # secret in CI.
         working-directory: ui
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.tmp/e2e-browsers
           E2E_TELEMETRY_DISABLED: '1'
           E2E_UPDATE_CHECK_DISABLED: '1'
+          E2E_REPLAY_ONLY: '1'
         run: |
           node_modules/.bin/e2e-web install chromium --with-deps
-          bun run test:e2e
+          bun run test:e2e --strict-cache
       - name: Test the network helper in an isolated network namespace
         run: |
           VPNT_TEST_NETNS=1 cargo +1.99.0 test --locked --test netd_netns
