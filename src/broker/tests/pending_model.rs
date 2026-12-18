@@ -59,7 +59,9 @@ struct PendingObs {
 }
 
 /// A visão completa de um perfil: todos os campos que um braço do `receive`
-/// pode mudar, mais o pendente.
+/// pode mudar, mais o pendente, o contador de transições e o histórico de
+/// estados — projeção determinística `(state, failure)` das entradas, sem o
+/// `timestamp` de tempo real (`LogEntry` em `model.rs`).
 #[derive(Clone, Debug, PartialEq)]
 struct ViewObs {
     state: State,
@@ -68,6 +70,8 @@ struct ViewObs {
     failures: u32,
     generation: u64,
     pending: Option<PendingObs>,
+    transitions: u64,
+    log: Vec<(State, Option<FailureView>)>,
 }
 
 fn observe(fx: &PendingFixture) -> [ViewObs; 2] {
@@ -85,8 +89,85 @@ fn observe(fx: &PendingFixture) -> [ViewObs; 2] {
                 previous: (p.previous.0, p.previous.1, p.previous.2.clone()),
                 accepted: p.accepted,
             }),
+            transitions: c.transitions,
+            log: c
+                .view
+                .log
+                .iter()
+                .map(|e| (e.state, e.failure.clone()))
+                .collect(),
         }
     })
+}
+
+/// Campos que cada ação afirma um a um. `transitions` e o log não entram:
+/// têm contrato próprio (`check_transition_contract`), lido só do antes e do
+/// depois observados, sem reimplementar `transition`.
+#[derive(Clone, Debug, PartialEq)]
+struct Core {
+    state: State,
+    failure: Option<FailureView>,
+    cleaning: bool,
+    failures: u32,
+    generation: u64,
+    pending: Option<PendingObs>,
+}
+
+fn core(view: &ViewObs) -> Core {
+    Core {
+        state: view.state,
+        failure: view.failure.clone(),
+        cleaning: view.cleaning,
+        failures: view.failures,
+        generation: view.generation,
+        pending: view.pending.clone(),
+    }
+}
+
+fn core_all(views: &[ViewObs; 2]) -> [Core; 2] {
+    [core(&views[0]), core(&views[1])]
+}
+
+/// Contrato de `transition` (mod.rs:765-787) afirmado só do antes/depois
+/// observado: se o estado da visão mudou, `transitions` sobe exatamente 1 e o
+/// log ganha exatamente uma entrada no fim, com `(state, failure)` iguais aos
+/// da visão depois da ação, e as entradas anteriores ficam iguais; se o
+/// estado não mudou, `transitions` e o log ficam iguais. Sequências têm no
+/// máximo 10 ações e o log nasce vazio, então o teto de 60 entradas
+/// (mod.rs:785-786) não é alcançado.
+fn check_transition_contract(before: &[ViewObs; 2], after: &[ViewObs; 2]) {
+    for (index, id) in PROFILES.iter().enumerate() {
+        let (b, a) = (&before[index], &after[index]);
+        if b.state != a.state {
+            prop_assert_eq!(
+                a.transitions,
+                b.transitions + 1,
+                "transitions-sobe-exatamente-1: {id}"
+            );
+            prop_assert_eq!(
+                a.log.len(),
+                b.log.len() + 1,
+                "log-ganha-exatamente-uma-entrada: {id}"
+            );
+            prop_assert_eq!(
+                &a.log[..b.log.len()],
+                &b.log[..],
+                "log-entradas-anteriores-iguais: {id}"
+            );
+            prop_assert_eq!(
+                a.log.last(),
+                Some(&(a.state, a.failure.clone())),
+                "log-entrada-final-igual-a-visao: {id}"
+            );
+        } else {
+            prop_assert_eq!(
+                a.transitions,
+                b.transitions,
+                "transitions-igual-sem-mudanca-de-estado: {id}"
+            );
+            prop_assert_eq!(a.log, b.log, "log-igual-sem-mudanca-de-estado: {id}");
+        }
+    }
 }
 
 fn profile_gen() -> Gen<usize> {
@@ -316,6 +397,14 @@ fn concludes_connect(state: State) -> bool {
 }
 
 fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
+    // Contrato de `transitions`/log para a ação inteira, lido só do antes e
+    // do depois observados (vale para os ramos que retornam cedo também).
+    let before = observe(fx);
+    apply_action_inner(fx, cx, action);
+    check_transition_contract(&before, &observe(fx));
+}
+
+fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
     match action {
         Action::Connect { profile } => {
             let index = *profile;
@@ -378,8 +467,8 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                         !was_teardown,
                         "connect-nao-enviado-em-teardown: {id} está em Disconnecting"
                     );
-                    let mut expected = before;
-                    expected[index] = ViewObs {
+                    let mut expected = core_all(&before);
+                    expected[index] = Core {
                         state: State::Connecting,
                         failure: None,
                         cleaning: false,
@@ -392,7 +481,7 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                             accepted: false,
                         }),
                     };
-                    prop_assert_eq!(observe(fx), expected, "connect-transicao-exata");
+                    prop_assert_eq!(core_all(&observe(fx)), expected, "connect-transicao-exata");
                     fx.expected_pending[index] = Some(request.id.clone());
                     if !was_open {
                         fx.open_connect[index] = Some(request.id.clone());
@@ -465,8 +554,8 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                         (old.generation, old.state, &old.failure),
                         "disconnect-registra-previous"
                     );
-                    let mut expected = before;
-                    expected[index] = ViewObs {
+                    let mut expected = core_all(&before);
+                    expected[index] = Core {
                         state: State::Disconnecting,
                         failure: None,
                         cleaning: false,
@@ -479,7 +568,11 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                             accepted: false,
                         }),
                     };
-                    prop_assert_eq!(observe(fx), expected, "disconnect-transicao-exata");
+                    prop_assert_eq!(
+                        core_all(&observe(fx)),
+                        expected,
+                        "disconnect-transicao-exata"
+                    );
                     fx.expected_pending[index] = Some(request.id.clone());
                 }
                 (true, []) | (false, []) => {
@@ -508,13 +601,17 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
             prop_assert_eq!(res, Ok(()), "accept-receive-ok");
             cx.collect("accept");
             // Exato: só `accepted` vira true; o resto da visão não muda.
-            let mut expected = before;
+            let mut expected = core_all(&before);
             expected[index]
                 .pending
                 .as_mut()
                 .expect("pendente afirmado acima")
                 .accepted = true;
-            prop_assert_eq!(observe(fx), expected, "accepted-so-marca-o-pendente");
+            prop_assert_eq!(
+                core_all(&observe(fx)),
+                expected,
+                "accepted-so-marca-o-pendente"
+            );
         }
         Action::Fail { profile, busy } => {
             let index = *profile;
@@ -536,7 +633,7 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
             });
             prop_assert_eq!(res, Ok(()), "fail-receive-ok");
             cx.collect(if *busy { "fail-busy" } else { "fail-comum" });
-            let mut expected = before;
+            let mut expected = core_all(&before);
             let before_cleaning = expected[index].cleaning;
             let before_failures = expected[index].failures;
             if pending.accepted {
@@ -558,7 +655,7 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                 } else {
                     0
                 };
-                expected[index] = ViewObs {
+                expected[index] = Core {
                     state: pending.previous.1,
                     failure: pending.previous.2.clone(),
                     cleaning: false,
@@ -567,7 +664,7 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                     pending: None,
                 };
             }
-            prop_assert_eq!(observe(fx), expected, "failed-transicao-exata");
+            prop_assert_eq!(core_all(&observe(fx)), expected, "failed-transicao-exata");
             fx.expected_pending[index] = None;
             if fx.open_connect[index].as_deref() == Some(pending.id.as_str()) {
                 fx.open_connect[index] = None;
@@ -632,8 +729,8 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                 // Atual: aplicada sobre o estado, sem tocar no pendente.
                 prop_assert_eq!(res, Ok(()), "changed-atual-ok");
                 let pending_before = before[index].pending.clone();
-                let mut expected = before;
-                expected[index] = ViewObs {
+                let mut expected = core_all(&before);
+                expected[index] = Core {
                     state: *state,
                     failure: note.clone().map(FailureView::from),
                     cleaning: *cleaning,
@@ -641,7 +738,11 @@ fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
                     generation: cur,
                     pending: pending_before,
                 };
-                prop_assert_eq!(observe(fx), expected, "changed-geracao-atual-aplicada");
+                prop_assert_eq!(
+                    core_all(&observe(fx)),
+                    expected,
+                    "changed-geracao-atual-aplicada"
+                );
                 if concludes_connect(*state) {
                     // Veredito inativo do helper na geração atual: a tentativa
                     // em andamento acabou (é o cenário do follow-up E5).
