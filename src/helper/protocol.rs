@@ -246,6 +246,15 @@ impl AddressConflict {
             interface: interface.to_owned(),
         })
     }
+
+    /// The receiving side's check of a pair read from the wire: the address
+    /// must parse as an IP and the interface must pass the same shape as
+    /// `checked`. A pair that fails is dropped, never shown; the rest of the
+    /// note stays valid.
+    pub fn validated(&self) -> Option<Self> {
+        let address = self.address.parse::<IpAddr>().ok()?;
+        Self::checked(address, &self.interface)
+    }
 }
 
 /// The helper's note on a failed attempt. A new attempt clears it.

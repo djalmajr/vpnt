@@ -265,10 +265,16 @@ impl From<FailureNote> for FailureView {
         Self {
             code: note.code,
             step: note.step,
-            conflict: note.conflict.map(|conflict| AddressConflictView {
-                address: conflict.address,
-                interface: conflict.interface,
-            }),
+            // The pair crossed a trust boundary: re-check its shape here
+            // and drop it (not the note) when it fails.
+            conflict: note
+                .conflict
+                .as_ref()
+                .and_then(|conflict| conflict.validated())
+                .map(|conflict| AddressConflictView {
+                    address: conflict.address,
+                    interface: conflict.interface,
+                }),
         }
     }
 }
@@ -651,6 +657,41 @@ mod failure_tests {
         for key in ["cleanupVerifying", "hasPassword", "hasPsk"] {
             assert!(plain.get(key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn a_malformed_wire_conflict_is_dropped_and_the_note_kept() {
+        let note = |address: &str, interface: &str| FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: Some(crate::helper::protocol::AddressConflict {
+                address: address.to_owned(),
+                interface: interface.to_owned(),
+            }),
+        };
+        let long = "a".repeat(16);
+        for (address, interface) in [
+            ("192.0.2.2", "utun 6"),
+            ("192.0.2.2", ""),
+            ("192.0.2.2", long.as_str()),
+            ("192.0.2.2", "ütun6"),
+            ("192.0.2.2", "en0<b>"),
+            ("not-an-ip", "en0"),
+            ("192.0.2.2/32", "en0"),
+        ] {
+            let view = FailureView::from(note(address, interface));
+            assert_eq!(view.conflict, None, "{address:?} on {interface:?}");
+            assert_eq!(view.code, ErrorCode::BackendFailure);
+            assert_eq!(view.step, Step::Tunnel);
+        }
+        let kept = FailureView::from(note("192.0.2.2", "en0.5_a-b"));
+        assert_eq!(
+            kept.conflict,
+            Some(AddressConflictView {
+                address: "192.0.2.2".to_owned(),
+                interface: "en0.5_a-b".to_owned(),
+            })
+        );
     }
 
     #[test]
