@@ -428,6 +428,15 @@ jobs:
         run: |
           cargo +1.99.0 build --locked
           cargo +1.99.0 test --locked --all-targets --all-features
+      - name: Demo UI e2e suite
+        # Deterministic flows over the demo server (`vpnt --demo-server`,
+        # fictional profiles, no VPN backend); uses the binary built above.
+        working-directory: ui
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.tmp/e2e-browsers
+        run: |
+          node_modules/.bin/e2e-web install chromium --with-deps
+          bun run test:e2e
       - name: Test the network helper in an isolated network namespace
         run: |
           VPNT_TEST_NETNS=1 cargo +1.99.0 test --locked --test netd_netns
