@@ -173,6 +173,18 @@ fn deadline_firing_total_is_budget_plus_margin_25s() {
     );
     assert_eq!(deadline.exit.budget(), worker::CLEANUP_BUDGET);
     assert_eq!(deadline.margin, DEADLINE_MARGIN);
+    // Each part on its own: a change that keeps only the 25 s total (margin 6 s,
+    // budget 19 s) still breaks the documented 20 s + 5 s.
+    assert_eq!(
+        deadline.exit.budget(),
+        Duration::from_secs(20),
+        "the documented cleanup budget: 20 s"
+    );
+    assert_eq!(
+        deadline.margin,
+        Duration::from_secs(5),
+        "the documented margin: 5 s"
+    );
 }
 
 #[derive(Clone, Debug)]
