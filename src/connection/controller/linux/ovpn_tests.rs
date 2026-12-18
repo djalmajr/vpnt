@@ -1232,7 +1232,7 @@ impl Attempt for RecoveryAttempt {
     }
     fn healthy(&mut self) -> Result<(), Failure> {
         if let Some(observe) = self.observe_next_health.take() {
-            let _ = observe.send(*self.status.lock().unwrap());
+            let _ = observe.send(self.status.lock().unwrap().clone());
         }
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -1414,7 +1414,7 @@ impl RecoveryWorker {
 
     fn expect(&self, state: ConnectionState, failures: u32) {
         self.wait(|| {
-            let status = *self.status.lock().unwrap();
+            let status = self.status.lock().unwrap().clone();
             status.filter(|p| p.state == state && p.failures == failures)
         });
     }
@@ -1593,7 +1593,7 @@ fn probe_deferral_keeps_manual_request_and_failure_streak() {
     entered.recv_timeout(SYNC_GUARD).unwrap();
     let before = worker.status.lock().unwrap().take();
     assert_eq!(
-        (before.unwrap().state, before.unwrap().failures),
+        before.as_ref().map(|p| (p.state, p.failures)).unwrap(),
         (ConnectionState::Connected, 0)
     );
     worker
@@ -1614,7 +1614,7 @@ fn probe_deferral_counts_a_failure_after_one_cadence() {
     worker.probe();
     entered.recv_timeout(SYNC_GUARD).unwrap();
     // Keep the slot busy at every poll while the clock is shortened.
-    let before = *worker.status.lock().unwrap();
+    let before = worker.status.lock().unwrap().clone();
     assert_eq!(worker.after_probe(release), before);
     // The status slot keeps only the latest value. A 250 ms cadence between
     // failure samples gives the reader more time before a later sample
@@ -1631,7 +1631,7 @@ fn probe_deferral_allows_cancellation_while_the_slot_is_busy() {
     let (entered, release) = worker.arm_busy_probe();
     worker.probe();
     entered.recv_timeout(SYNC_GUARD).unwrap();
-    let before = *worker.status.lock().unwrap();
+    let before = worker.status.lock().unwrap().clone();
     assert_eq!(worker.after_probe(release), before);
     worker.canceled.store(true, Ordering::Release);
     let finished = worker.worker.take().unwrap().join().unwrap();
@@ -2576,7 +2576,7 @@ fn restart_hold_withdrawn_network_cannot_publish_loopback_success() {
     worker.interval.set(Duration::from_millis(40));
     worker.events.send(RecoveryEvent::Expire).unwrap();
     let published = worker.wait(|| {
-        let status = *worker.status.lock().unwrap();
+        let status = worker.status.lock().unwrap().clone();
         status.filter(|value| value.state != ConnectionState::Reconnecting)
     });
     assert_eq!(

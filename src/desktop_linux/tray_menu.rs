@@ -179,6 +179,7 @@ impl MenuModel {
             // same field the broker's approval notice decides on).
             let suffix = if vpn
                 .failure
+                .as_ref()
                 .is_some_and(|failure| failure.code == ErrorCode::ApprovalNotReceived)
             {
                 texts.approval_terminal_title.clone()
