@@ -26,4 +26,7 @@ output/fixtures/
 # Temporários de tarefa (logs, cópias, cache do navegador da suíte e2e).
 /.tmp/
 # Artefatos do runner e2e da demo (report, traces, log do servidor demo).
-ui/e2e/.e2e/
+# Exceção: o cache de replay é commitado para a CI reproduzi-lo sem modelo
+# (docs da CLI e2e 0.26.1, cache.mdx "Commit the replay cache").
+ui/e2e/.e2e/*
+!ui/e2e/.e2e/cache/
