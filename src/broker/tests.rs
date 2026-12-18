@@ -15,6 +15,7 @@ mod automatic_support;
 mod failure_note;
 mod ipsec_dispatch;
 mod manual_intent;
+mod pending_model;
 mod recovery;
 #[derive(Clone)]
 struct Secrets {

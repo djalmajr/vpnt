@@ -1,0 +1,54 @@
+# VPT-121 — ciclo da operação pendente do broker (tear-pbt)
+
+`pending_model.rs` gera uma sequência curta de ações (submit otimista de
+Connect/Disconnect, `Accepted`, `Failed` com `ProfileBusy` e erro comum,
+notas `Changed` na geração atual / velha / futura e respostas com id
+inexistente) e as aplica ao `Broker` real, no próprio processo — sem `Peer`,
+sem socket, sem threads e sem tempo real.
+
+Invariantes conferidas sobre o estado que o broker expõe, após cada ação:
+
+- `Failed` **antes** do `Accepted` restaura exatamente o estado, a falha e a
+  geração registrados em `Pending::previous` no submit;
+- `Failed` **depois** do `Accepted` não reverte o connect aceito;
+- `Changed` de geração **menor** que a atual é ignorado; o da geração atual é
+  aplicado; o de geração futura é rejeitado sem mudar nada;
+- nunca há dois connects em andamento no mesmo perfil: um único pendente por
+  perfil (o último pedido submetido), e Connect só se submete fora do estado
+  ativo (o guarda do `Command::Connect`);
+- id inexistente em `Accepted`/`Failed` é ignorado.
+
+## Como rodar
+
+```sh
+cargo test --locked --lib broker::pending_model   # Linux
+cargo test --locked --lib broker::tests::pending_model   # macOS
+cargo test --locked --lib tear_                   # todos os Tear do repo
+```
+
+Rodada longa (perfil `nightly`, 1.000 casos):
+
+```sh
+PBT_PROFILE=nightly cargo test --locked --lib tear_
+```
+
+## Defeito plantado
+
+Plantar `if true` no lugar de `if !pending.accepted` no braço `Message::Failed`
+(`src/broker/mod.rs`) derruba a propriedade em
+`failed-depois-de-accepted-nao-reverte-estado`; o encolhimento chega em
+`[Connect, Accept, Fail]` (perfil 0) e o token é:
+
+```text
+tpbt2_VFBCVAIAEIWi1HpFqisBAwE3YnJva2VyOjpwZW5kaW5nX21vZGVsOjp0ZWFyX3BlbmRpbmdfb3BlcmF0aW9uX2xpZmVjeWNsZQIhc3JjL2Jyb2tlci90ZXN0cy9wZW5kaW5nX21vZGVsLnJzAxBeo2zJs2kzwG6tom-MPeSpCwECAAAGAAACAAECAAIGAAACAAECAAMGAAACAAACAAACAAoAAAsBAAsCAAMDAQICAwMDBAICBgQDBwMECAIDCQFEppx7
+```
+
+Replay (com o defeito plantado):
+
+```sh
+PBT_REPLAY=tpbt2_VFBCVAIAEIWi1HpFqisBAwE3YnJva2VyOjpwZW5kaW5nX21vZGVsOjp0ZWFyX3BlbmRpbmdfb3BlcmF0aW9uX2xpZmVjeWNsZQIhc3JjL2Jyb2tlci90ZXN0cy9wZW5kaW5nX21vZGVsLnJzAxBeo2zJs2kzwG6tom-MPeSpCwECAAAGAAACAAECAAIGAAACAAECAAMGAAACAAACAAACAAoAAAsBAAsCAAMDAQICAwMDBAICBgQDBwMECAIDCQFEppx7 cargo test -p vpnt broker::pending_model::tear_pending_operation_lifecycle -- --exact
+```
+
+O contraexemplo mínimo está fixado como `.example(...)` na propriedade.
+`.tear-failures/` é local e ignorado pelo git; nas cópias de mutação rode com
+`PBT_FAILURE_DIR=none`.
