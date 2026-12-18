@@ -481,6 +481,11 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                 })
                 .collect();
             let old = before[index].clone();
+            // Contrato positivo, lido do estado observado antes da ação: com o
+            // broker pronto e sem edição, um Connect de perfil inativo e fora
+            // de teardown sai sempre. Sem isso, uma recusa indevida passaria
+            // como "recusado, nada mudou".
+            let must_send = !old.state.active() && !was_teardown;
             match (res.is_ok(), connects.as_slice()) {
                 (true, [request]) => {
                     // Enviado: o pedido aparece no send e há um pendente com
@@ -550,6 +555,11 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     // Recusado pelo guarda de estado ativo do dispatch
                     // (commands.rs): nada enviado, estado inalterado.
                     cx.collect("connect-recusado-estado");
+                    prop_assert!(
+                        !must_send,
+                        "connect-de-perfil-inativo-sai-sempre: {:?}",
+                        old.state
+                    );
                     check_refused_manual(
                         &before,
                         &observe(fx),
@@ -561,6 +571,11 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     // Recusado com código (por exemplo Disconnecting): nada
                     // enviado, estado inalterado.
                     cx.collect("connect-recusado-erro");
+                    prop_assert!(
+                        !must_send,
+                        "connect-de-perfil-inativo-sai-sempre: {:?}",
+                        old.state
+                    );
                     check_refused_manual(
                         &before,
                         &observe(fx),
@@ -645,9 +660,15 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     fx.expected_pending[index] = Some(request.id.clone());
                 }
                 (true, []) | (false, []) => {
-                    // O dispatch não tem guarda de estado para Disconnect; se
-                    // um dia recusar, nada pode ter mudado.
+                    // O dispatch não tem guarda de estado para Disconnect: com o
+                    // broker pronto e sem edição, ele sai sempre. Uma recusa é
+                    // defeito, e nada pode ter mudado.
                     cx.collect("disconnect-recusado");
+                    prop_assert!(
+                        false,
+                        "disconnect-sai-sempre-com-broker-pronto: {:?}",
+                        old.state
+                    );
                     check_refused_manual(
                         &before,
                         &observe(fx),
