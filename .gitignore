@@ -1,6 +1,7 @@
 # Contexto local de trabalho: cita o ambiente de quem desenvolve, nunca vai ao repositório.
 .handoff/
 .soho/
+/.worktrees/
 .agents/
 .claude/
 CLAUDE.local.md
