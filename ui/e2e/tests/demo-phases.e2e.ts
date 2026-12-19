@@ -56,7 +56,8 @@ async function readState(request: APIRequest): Promise<string> {
     error?: string;
     snapshot?: { vpns?: { profile: { id: string }; state?: string }[] };
   };
-  if (reply.error) throw new Error(`get_snapshot refused: ${reply.error}`);
+  if (reply.error !== undefined)
+    throw new Error(`get_snapshot refused: ${reply.error}`);
   const state = reply.snapshot?.vpns?.find(
     (vpn) => vpn.profile.id === OFFICE,
   )?.state;

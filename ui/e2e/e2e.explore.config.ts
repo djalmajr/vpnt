@@ -37,7 +37,7 @@ const RESIDUAL_FABRICATION_RULE =
 // id sent to the API. The key stays a `{file:...}` handle and is read when a
 // request is signed; it never reaches a variable that is logged, an artifact
 // or a commit.
-const PROVIDER = process.env.E2E_MODEL_PROVIDER ?? "ai-01";
+const PROVIDER = process.env.E2E_MODEL_PROVIDER ?? "ai-eveo";
 const MODEL_ID = process.env.E2E_MODEL_ID ?? "qwen4-35b-a3b";
 // Ceiling the serving really accepts; probe it with the max_tokens error
 // first, then set E2E_MAX_INPUT_TOKENS.
