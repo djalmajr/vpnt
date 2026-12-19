@@ -793,6 +793,12 @@ mod linux_log_tests;
 mod preferences_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+// VPT-121: a propriedade do ciclo da operação pendente é neutra quanto à
+// plataforma; como a suíte acima só compila no macOS, no Linux ela monta
+// aqui, a partir do mesmo arquivo.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/pending_model.rs"]
+mod pending_model;
 // The rest of the broker suite builds only on macOS; the app signer also runs
 // on Linux, so its tests run there with a minimal secret store.
 #[cfg(all(test, target_os = "linux"))]
