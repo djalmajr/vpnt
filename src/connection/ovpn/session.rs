@@ -138,7 +138,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// The drain budget `wait` spends on openvpn's last lines, read by the Linux
 /// controller's cleanup test, which proves the cleanup does not spend it a
 /// second time on an exit already observed.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn drain_timeout() -> Duration {
     DRAIN_TIMEOUT
 }
@@ -150,7 +150,7 @@ pub(crate) fn drain_timeout() -> Duration {
 /// session is still held: `wait` runs on the controller's `vpnt-ovpn-wait`
 /// thread, not on the thread that asked for the cleanup, so a thread-local
 /// would be written where the test cannot read it.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DrainDecision {
     /// The first moment the exit was seen: the `exit_observed` value `wait`
@@ -480,7 +480,7 @@ pub struct Session {
     /// Test seam: the drain decision `wait` makes (see `DrainDecision`),
     /// shared with the holder of the session so the record outlives `wait`,
     /// which consumes the session.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     drain_record: Arc<Mutex<Option<DrainDecision>>>,
     #[cfg(target_os = "macos")]
     exit_watch: Mutex<Option<ExitWatch>>,
@@ -775,7 +775,7 @@ impl Session {
             restart_hold,
             _directory: directory,
             exit_observed: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             drain_record: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "macos")]
             exit_watch: Mutex::new(None),
@@ -895,7 +895,7 @@ impl Session {
         };
         // Record the budget actually handed to the wait below, not a copy of
         // the formula, so the cleanup proof checks what `wait` really waits.
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         {
             *lock(&self.drain_record) = Some(DrainDecision {
                 first,
@@ -903,7 +903,7 @@ impl Session {
                 drain_end: decided_at + drain,
             });
         }
-        #[cfg(not(test))]
+        #[cfg(not(all(test, target_os = "linux")))]
         let _ = (first, decided_at);
         self.restart_hold.0.stop();
         match self.finished.recv_timeout(drain) {
@@ -923,7 +923,7 @@ impl Session {
 
     /// Test seam: the shared record of the drain decision `wait` makes, for
     /// the cleanup proof (see `DrainDecision`).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn drain_record(&self) -> Arc<Mutex<Option<DrainDecision>>> {
         Arc::clone(&self.drain_record)
     }
