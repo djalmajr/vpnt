@@ -115,6 +115,7 @@ const en = {
   ovpnCertDetails: "Issuer: {issuer} · Validity: {start} to {end}",
   ovpnCertMissing: "Not provided",
   ovpnNoCertificates: "No certificates with a private key found.",
+  ovpnChooseCertificate: "Choose a certificate from the token.",
   ovpnTokenUnavailable: "Could not list certificates from the token.",
   ovpnInvalidModule:
     "Enter an absolute path to a PKCS#11 .so or .dylib module.",
@@ -440,6 +441,7 @@ const pt: Record<MessageKey, string> = {
   ovpnCertDetails: "Emissor: {issuer} · Validade: {start} a {end}",
   ovpnCertMissing: "Não informado",
   ovpnNoCertificates: "Nenhum certificado com chave privada foi encontrado.",
+  ovpnChooseCertificate: "Escolha um certificado do token.",
   ovpnTokenUnavailable: "Não foi possível listar os certificados do token.",
   ovpnInvalidModule:
     "Informe o caminho absoluto de um módulo PKCS#11 .so ou .dylib.",

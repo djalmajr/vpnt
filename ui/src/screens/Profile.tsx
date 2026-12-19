@@ -187,20 +187,38 @@ export function Profile({
    * stricter: a value the host accepts stays saveable, and the host's banner
    * remains the last line of defense for the rules that depend on data the
    * form does not hold (the profile id, the secrets, the OpenVPN settings).
+   * A rule applies only while its field renders for the current kind and
+   * platform, so a draft kept by a hidden field never disables Save without a
+   * message on screen.
    */
   const errors: Record<string, Parameters<T>[0] | undefined> = {
-    // src/model.rs:85-90 — a blank or whitespace-only name is refused.
+    // src/model.rs:85-90 — a blank or whitespace-only name is refused. The
+    // name input renders for every kind, so the rule always applies.
     name: value.name.trim() ? undefined : "invalidName",
-    // src/model.rs:91-93 — the remote port is 1-65535; 0 is refused.
-    port: value.port >= 1 && value.port <= 65535 ? undefined : "invalidPort",
+    // src/model.rs:91-93 — the remote port is 1-65535; 0 is refused. Only the
+    // non-OVPN kinds render the port input — OVPN carries the imported port —
+    // so the rule follows the field.
+    port:
+      isOvpn || (value.port >= 1 && value.port <= 65535)
+        ? undefined
+        : "invalidPort",
     // src/model.rs:91-93 and 133-139 — the host refuses an empty gateway and an
     // empty destination. Save was already blocked on both with no word about
-    // it, so they join the map and speak with the host's own wording.
-    gateway: value.gateway.trim() ? undefined : "invalidGateway",
-    probeHost: value.probeHost.trim() ? undefined : "invalidProbe",
-    // src/model.rs:109-118 — at most 64 entries, each a canonical CIDR.
-    networks:
-      networksList.length > 64
+    // it, so they join the map and speak with the host's own wording. The
+    // gateway input renders only for the non-OVPN kinds; on OVPN the gateway
+    // is a read-only row of the import, so the rule follows the field.
+    gateway: isOvpn || value.gateway.trim() ? undefined : "invalidGateway",
+    // src/model.rs:133-139 with 186-200 — the host refuses a probe destination
+    // it cannot parse, for every kind. Save already checked the same predicate
+    // for OVPN with no word about it; the rule now covers every kind, so the
+    // message speaks whenever the field value blocks.
+    probeHost: validProbeHost(value.probeHost) ? undefined : "invalidProbe",
+    // src/model.rs:109-118 — at most 64 entries, each a canonical CIDR. Only
+    // the non-OVPN kinds render the networks input, so a draft left behind by
+    // a kind switch never blocks the OVPN form.
+    networks: isOvpn
+      ? undefined
+      : networksList.length > 64
         ? "networksTooMany"
         : networksList.some((network) => !validNetwork(network))
           ? "invalidNetwork"
@@ -224,6 +242,13 @@ export function Profile({
       !/^[0-9a-f]{64}$/i.test(value.certificate)
         ? "invalidCertificate"
         : undefined,
+    // The OpenVPN certificate choice: canSave already refused an empty or
+    // malformed id with no word about it — the picker has no field of its own
+    // — so the choice itself speaks, under the same announce rule as the fields.
+    certificateId:
+      !isOvpn || validCertificateId(ovpn.certificateId)
+        ? undefined
+        : "ovpnChooseCertificate",
     // src/model.rs:119-132 — at most 8 internal domains, without repeats, each
     // a valid DNS domain; a Fortinet SSL domain also carries a dot.
     domains:
@@ -236,9 +261,14 @@ export function Profile({
             )
           ? "invalidDomain"
           : undefined,
-    // src/model.rs:133-139 — the tunnel-test port is 1-65535 and never 22.
+    // src/model.rs:133-139 — the tunnel-test port is 1-65535 and never 22;
+    // the host carries it as a u16 (src/model.rs:71-74), so a fraction or NaN
+    // never reaches it and the rule keeps canSave's integer check honest.
     probePort:
-      value.probePort >= 1 && value.probePort <= 65535 && value.probePort !== 22
+      Number.isInteger(value.probePort) &&
+      value.probePort >= 1 &&
+      value.probePort <= 65535 &&
+      value.probePort !== 22
         ? undefined
         : "invalidProbePort",
     // The username rule is the shell check of shellExpression.ts, announced at
@@ -250,15 +280,19 @@ export function Profile({
     // the other fields. Other kinds have no module field at all.
     ovpnModule: !isOvpn || moduleValid ? undefined : "ovpnInvalidModule",
   };
-  // An edit form announces from the start what the stored profile already fails:
-  // a disabled Save with no message is the defect this form exists to remove.
-  // A new form waits for each field to be edited, so a pristine one stays quiet.
+  // An edit form announces from the start what the stored profile already
+  // fails, and a form an import just fed announces the same way: a disabled
+  // Save with no message is the defect this form exists to remove. A new form
+  // waits for each field to be edited, so a pristine one stays quiet.
   const message = (field: string) =>
-    vpn || touched[field] || field === "username" ? errors[field] : undefined;
+    vpn || importedFile || touched[field] || field === "username"
+      ? errors[field]
+      : undefined;
   const portError = message("port");
   const networksError = message("networks");
   const ovpnNetworksError = message("ovpnNetworks");
   const moduleError = message("ovpnModule");
+  const certificateIdError = message("certificateId");
   const domainsError = message("domains");
   const probePortError = message("probePort");
   const canSave =
@@ -555,6 +589,12 @@ export function Profile({
                 <p role="alert">{t(certificateError)}</p>
               </Notice>
             )}
+            {certificateIdError && (
+              <FieldError
+                id={fieldErrorId("certificateId")}
+                text={t(certificateIdError)}
+              />
+            )}
             {certificates?.length === 0 && (
               <p className="hint" role="status">
                 {t("ovpnNoCertificates")}
@@ -583,6 +623,12 @@ export function Profile({
                         certificate.subject
                           ? `${certificate.subject} (${certificate.id})`
                           : certificate.id
+                      }
+                      aria-invalid={certificateIdError ? true : undefined}
+                      aria-describedby={
+                        certificateIdError
+                          ? fieldErrorId("certificateId")
+                          : undefined
                       }
                       disabled={saving}
                       checked={certificate.id === ovpn.certificateId}

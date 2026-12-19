@@ -4,7 +4,7 @@ import { act, type ComponentProps, createElement } from "react";
 import type { Root } from "react-dom/client";
 import type { T } from "./components/common";
 import { type Locale, type MessageKey, translate } from "./i18n";
-import type { Command, Snapshot, VpnView } from "./model";
+import type { Command, Snapshot, TokenCertificate, VpnView } from "./model";
 import { blankOvpn, blankProfile } from "./profileDefaults";
 import { Profile } from "./screens/Profile";
 import { defaultPreferences } from "./settings";
@@ -198,6 +198,71 @@ const withProfile = (patch: Partial<VpnView["profile"]>): VpnView => ({
   ...savedProfile(),
   profile: { ...savedProfile().profile, ...patch },
 });
+
+/** The platform branch: the Linux shell marks `<html>`, macOS leaves it off. */
+function setPlatform(platform: "linux" | "macos") {
+  if (platform === "linux") {
+    document.documentElement.dataset.platform = "linux";
+  } else {
+    delete document.documentElement.dataset.platform;
+  }
+}
+
+/** Switches the profile type through the real select — the one whose options
+ *  carry the kind values, never the TLS or method selects. */
+async function setKind(kind: "ipsec" | "ssl" | "ovpn") {
+  const select = [
+    ...document.querySelectorAll<HTMLSelectElement>("select"),
+  ].find((item) =>
+    [...item.options].some((option) => option.value === "ipsec"),
+  );
+  if (!select) throw new Error("type select not found");
+  const setter = Object.getOwnPropertyDescriptor(
+    HTMLSelectElement.prototype,
+    "value",
+  )?.set;
+  if (!setter) throw new Error("select value setter missing");
+  await act(async () => {
+    setter.call(select, kind);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+/** Imports a synthetic .ovpn through the real file input. The bridge reply
+ *  carries the name the inspection found — or none, the shape src/bridge.rs
+ *  accepts. `certificates` extends the stub so the same fetch answers the
+ *  token's `list_certificates` when the test needs the picker. */
+async function importOvpn(
+  locale: Locale,
+  name: string | null,
+  certificates?: TokenCertificate[],
+) {
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const request = JSON.parse(String(init?.body)) as {
+      id: string;
+      command: { type: string };
+    };
+    const reply =
+      request.command.type === "inspect_ovpn"
+        ? { ovpn: { name, gateway: "vpn.example.test", port: 1194 } }
+        : { certificates };
+    return new Response(JSON.stringify({ id: request.id, ...reply }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  await mountScreen(locale, { kind: "ovpn" });
+  const input = document.querySelector<HTMLInputElement>('input[type="file"]');
+  if (!input) throw new Error("file input not found");
+  const file = new File(["remote vpn.example.test 1194"], "synthetic.ovpn");
+  const files = new DataTransfer();
+  files.items.add(file);
+  await act(async () => {
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
 const storedInvalid = (): [MessageKey, VpnView, MessageKey][] => [
   ["name", withProfile({ name: "   " }), "invalidName"],
   ["port", withProfile({ port: 0 }), "invalidPort"],
@@ -593,6 +658,204 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     expect(messages()).toHaveLength(0);
     expectNoSilentSave();
     expect(save().disabled).toBe(false);
+  });
+
+  test(`${locale}: a importação com nome anuncia o que ainda falta`, async () => {
+    await importOvpn(locale, "Imported VPN");
+    expect(field(locale, "name").value).toBe("Imported VPN");
+    // The import feeds the form without editing any field, and the form now
+    // announces like an edit form: the module still needs to be entered and
+    // says so, instead of a silent disabled Save.
+    expect(save().disabled).toBe(true);
+    expect(announced(locale, "ovpnModule")).toBe(
+      translate(locale, "ovpnInvalidModule"),
+    );
+    expectNoSilentSave();
+  });
+
+  test(`${locale}: a importação sem nome cobra o nome em branco`, async () => {
+    await importOvpn(locale, null);
+    expect(field(locale, "name").value).toBe("");
+    expect(announced(locale, "name")).toBe(translate(locale, "invalidName"));
+    expect(announced(locale, "ovpnModule")).toBe(
+      translate(locale, "ovpnInvalidModule"),
+    );
+    expectNoSilentSave();
+  });
+
+  test(`${locale}: a importação com módulo válido cobra a escolha do certificado`, async () => {
+    await importOvpn(locale, "Imported VPN", [
+      { id: "00af", subject: "First certificate" },
+      { id: "beef", subject: "Second certificate" },
+    ]);
+    expect(save().disabled).toBe(true);
+    // The valid module clears its own message; editing it drops the chosen
+    // certificate, and the choice itself now speaks instead of a silent Save.
+    await edit(locale, "ovpnModule", "/usr/lib/libpkcs11-module.so");
+    expect(announced(locale, "ovpnModule")).toBeUndefined();
+    expect(messages().map((element) => element.textContent)).toEqual(
+      expect.arrayContaining([translate(locale, "ovpnChooseCertificate")]),
+    );
+    expect(save().disabled).toBe(true);
+    // With the destination filled, the certificate alone keeps Save disabled.
+    await edit(locale, "probeHost", "192.0.2.1");
+    expect(messages().map((element) => element.textContent)).toEqual([
+      translate(locale, "ovpnChooseCertificate"),
+    ]);
+    expect(save().disabled).toBe(true);
+    const list = [...document.querySelectorAll("button")].find(
+      (button) =>
+        button.textContent === translate(locale, "ovpnListCertificates"),
+    );
+    expect(list?.disabled).toBe(false);
+    await act(async () => list?.click());
+    const radios = [
+      ...document.querySelectorAll<HTMLInputElement>(
+        'input[name="ovpn-certificate"]',
+      ),
+    ];
+    expect(radios).toHaveLength(2);
+    // Every choice links to the message, like the other fields.
+    for (const radio of radios) {
+      expect(radio.getAttribute("aria-invalid")).toBe("true");
+      const id = radio.getAttribute("aria-describedby");
+      expect(id).toBeTruthy();
+      expect(document.getElementById(id ?? "")?.textContent).toBe(
+        translate(locale, "ovpnChooseCertificate"),
+      );
+    }
+    // Picking a certificate clears the message and enables Save.
+    await act(async () => radios[0]?.click());
+    expect(save().disabled).toBe(false);
+    expect(messages().map((element) => element.textContent)).not.toContain(
+      translate(locale, "ovpnChooseCertificate"),
+    );
+    expectNoSilentSave();
+  });
+
+  test(`${locale}: o rascunho de redes escondido não trava o OpenVPN`, async () => {
+    for (const platform of ["linux", "macos"] as const) {
+      setPlatform(platform);
+      await mountScreen(locale, { vpn: savedOvpn() });
+      expect(save().disabled).toBe(false);
+      await setKind("ssl");
+      await edit(locale, "networks", "banana");
+      expect(announced(locale, "networks")).toBe(
+        translate(locale, "invalidNetwork"),
+      );
+      expect(save().disabled).toBe(true);
+      await setKind("ovpn");
+      // The networks input belongs to the non-OVPN kinds: the draft it kept
+      // must not block the OVPN form, and no message may be missing.
+      expect(save().disabled).toBe(false);
+      expect(messages()).toHaveLength(0);
+      expectNoSilentSave();
+      // Back to SSL the draft announces again.
+      await setKind("ssl");
+      expect(announced(locale, "networks")).toBe(
+        translate(locale, "invalidNetwork"),
+      );
+      expect(save().disabled).toBe(true);
+      expectNoSilentSave();
+    }
+  });
+
+  test(`${locale}: valores guardados em campos escondidos do OpenVPN não travam`, async () => {
+    const stored = (patch: Partial<VpnView["profile"]>): VpnView => ({
+      ...savedOvpn(),
+      profile: { ...savedOvpn().profile, ...patch },
+    });
+    for (const platform of ["linux", "macos"] as const) {
+      setPlatform(platform);
+      // The port input renders only for the kinds that edit it; OVPN carries
+      // the imported port in a read-only row.
+      await mountScreen(locale, { vpn: stored({ port: 0 }) });
+      expect(save().disabled).toBe(false);
+      expectNoSilentSave();
+      // The gateway is a read-only row on OVPN, and blank hides even that.
+      await mountScreen(locale, { vpn: stored({ gateway: "" }) });
+      expect(save().disabled).toBe(false);
+      expectNoSilentSave();
+    }
+  });
+
+  test(`${locale}: toda transição do formulário mantém a invariante`, async () => {
+    for (const platform of ["linux", "macos"] as const) {
+      setPlatform(platform);
+
+      // A pristine new form stays quiet through every kind switch.
+      await mountScreen(locale, { kind: "ipsec" });
+      for (const kind of ["ssl", "ovpn", "ssl", "ipsec", "ovpn"] as const) {
+        await setKind(kind);
+        expect(messages()).toHaveLength(0);
+        expect(document.querySelector("[aria-invalid=true]")).toBeNull();
+      }
+
+      // An edited field keeps announcing across kind switches.
+      await setKind("ipsec");
+      await edit(locale, "name", "   ");
+      expect(announced(locale, "name")).toBe(translate(locale, "invalidName"));
+      await setKind("ovpn");
+      expect(announced(locale, "name")).toBe(translate(locale, "invalidName"));
+      expectNoSilentSave();
+      await setKind("ssl");
+      expect(announced(locale, "name")).toBe(translate(locale, "invalidName"));
+      expectNoSilentSave();
+
+      // A successful import announces the whole form like an edit form.
+      await importOvpn(locale, null);
+      expect(announced(locale, "name")).toBe(translate(locale, "invalidName"));
+      expect(announced(locale, "ovpnModule")).toBe(
+        translate(locale, "ovpnInvalidModule"),
+      );
+      // Every field condition of canSave that blocks says so: the blank name,
+      // the module, the blank destination and the missing certificate.
+      expect(messages().map((element) => element.textContent)).toEqual(
+        expect.arrayContaining([
+          translate(locale, "invalidName"),
+          translate(locale, "ovpnInvalidModule"),
+          translate(locale, "invalidProbe"),
+          translate(locale, "ovpnChooseCertificate"),
+        ]),
+      );
+      expectNoSilentSave();
+
+      // An edit form keeps the invariant through every kind switch in both
+      // directions, carrying a draft that only the other kind's field reads.
+      // The home profile is OVPN, so no switch re-asks for the import.
+      await mountScreen(locale, { vpn: savedOvpn() });
+      expect(save().disabled).toBe(false);
+      await setKind("ipsec");
+      expect(save().disabled).toBe(false);
+      expectNoSilentSave();
+      await edit(locale, "networks", "banana");
+      expect(announced(locale, "networks")).toBe(
+        translate(locale, "invalidNetwork"),
+      );
+      expect(save().disabled).toBe(true);
+      await setKind("ovpn");
+      expect(save().disabled).toBe(false);
+      expectNoSilentSave();
+      await setKind("ssl");
+      expect(announced(locale, "networks")).toBe(
+        translate(locale, "invalidNetwork"),
+      );
+      expect(save().disabled).toBe(true);
+      expectNoSilentSave();
+      await setKind("ipsec");
+      expect(announced(locale, "networks")).toBe(
+        translate(locale, "invalidNetwork"),
+      );
+      expectNoSilentSave();
+      await setKind("ssl");
+      expect(announced(locale, "networks")).toBe(
+        translate(locale, "invalidNetwork"),
+      );
+      expectNoSilentSave();
+      await setKind("ovpn");
+      expect(save().disabled).toBe(false);
+      expectNoSilentSave();
+    }
   });
 }
 
