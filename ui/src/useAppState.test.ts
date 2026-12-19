@@ -122,3 +122,17 @@ test("secret_denied mapeia para secretDenied nos dois idiomas", () => {
     expect(text).not.toBe("secretDenied");
   }
 });
+
+// The host refuses a profile it will not name — the id, the username, the
+// internal domains and the certificate (src/model.rs:82-107, 119-132,
+// 140-151) — with the single code `invalid_profile`. Without its own entry the
+// panel would blame the generic action failure for a field the person can fix.
+test("invalid_profile mapeia para o aviso próprio, não para o genérico", () => {
+  expect(actionErrorKeys.invalid_profile).toBe("invalidProfile");
+  for (const locale of ["pt-BR", "en-US"] as const) {
+    const text = translate(locale, actionErrorKeys.invalid_profile);
+    expect(text.length).toBeGreaterThan(0);
+    expect(text).not.toBe(translate(locale, "error"));
+    expect(text).not.toBe("invalid_profile");
+  }
+});

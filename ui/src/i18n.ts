@@ -178,6 +178,18 @@ const en = {
   port: "Port",
   certificate: "Certificate",
   certificateHint: "Accepted server certificate fingerprint.",
+  invalidPort: "Enter a port from 1 to 65535.",
+  invalidProbePort: "Enter a TCP port from 1 to 65535, except 22.",
+  networksTooMany: "At most 64 networks.",
+  invalidOvpnRoute: "Enter an IPv4 route from /8 to /32, without host bits.",
+  ovpnRouteReserved:
+    "This range is reserved: 0.0.0.0/8, 127.0.0.0/8 and multicast cannot be routes.",
+  invalidCertificate:
+    "Enter the 64-character certificate fingerprint, or leave it empty.",
+  invalidDomain: "Enter a domain like corp.example.com.",
+  domainsLimit: "At most 8 domains, without repeats.",
+  newProfileSecretsHint:
+    "The password and the key are provided on the VPN card after saving.",
   routes: "Routes",
   fullTunnel: "Full tunnel",
   gatewayRoutes: "Gateway routes",
@@ -259,6 +271,9 @@ const en = {
   invalidGateway: "Enter a valid gateway.",
   invalidNetwork: "Invalid network. Example: 10.20.0.0/24",
   invalidProbe: "Enter a destination and a port from 1 to 65535, except 22.",
+  // The host's catch-all for the profile fields it will not name: the id, the
+  // username, the internal domains and the certificate (src/model.rs).
+  invalidProfile: "Check the profile fields and try again.",
   error: "Could not complete the action.",
   notImplemented: "This feature is not available in this development version.",
   staleHint:
@@ -488,6 +503,18 @@ const pt: Record<MessageKey, string> = {
   port: "Porta",
   certificate: "Certificado",
   certificateHint: "Impressão digital aceita do servidor.",
+  invalidPort: "Informe uma porta de 1 a 65535.",
+  invalidProbePort: "Informe uma porta TCP de 1 a 65535, exceto 22.",
+  networksTooMany: "No máximo 64 redes.",
+  invalidOvpnRoute: "Informe uma rota IPv4 de /8 a /32, sem bits de host.",
+  ovpnRouteReserved:
+    "Esta faixa é reservada: 0.0.0.0/8, 127.0.0.0/8 e multicast não podem ser rotas.",
+  invalidCertificate:
+    "Informe a impressão digital de 64 caracteres do certificado, ou deixe vazio.",
+  invalidDomain: "Informe um domínio como corp.example.com.",
+  domainsLimit: "No máximo 8 domínios, sem repetição.",
+  newProfileSecretsHint:
+    "A senha e a chave são informadas no cartão da VPN depois de salvar.",
   routes: "Rotas",
   fullTunnel: "Túnel completo",
   gatewayRoutes: "Rotas do gateway",
@@ -571,6 +598,9 @@ const pt: Record<MessageKey, string> = {
   invalidGateway: "Informe um gateway válido.",
   invalidNetwork: "Rede inválida. Exemplo: 10.20.0.0/24",
   invalidProbe: "Informe um destino e uma porta de 1 a 65535, exceto 22.",
+  // O residual do host para os campos de perfil que ele não nomeia: o id, o
+  // usuário, os domínios internos e o certificado (src/model.rs).
+  invalidProfile: "Confira os campos do perfil e tente de novo.",
   error: "Não foi possível concluir a ação.",
   notImplemented:
     "Esta função ainda não está disponível nesta versão de desenvolvimento.",
