@@ -358,3 +358,14 @@ fn allowed_directive_refused_by_its_value_keeps_its_name() {
     );
     assert_eq!(detail("setenv opt up file"), "setenv opt");
 }
+
+// A block tag the parser refuses whose name is an allowed directive (and not
+// an inline tag or a refused name) keeps its name: only `allowed` puts it in
+// the closed list.
+#[test]
+fn refused_block_named_after_an_allowed_directive_keeps_its_name() {
+    for tag in ["remote", "client", "tls-client", "dev", "proto"] {
+        assert!(!super::REFUSED.contains(&tag) && !super::INLINE.contains(&tag));
+        assert_eq!(detail(&format!("<{tag}>")), tag, "{tag}");
+    }
+}
