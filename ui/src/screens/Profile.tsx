@@ -44,6 +44,7 @@ export function Profile({
   t,
   secrets,
   remove,
+  demo = false,
 }: {
   vpn?: VpnView;
   kind?: VpnKind;
@@ -55,6 +56,10 @@ export function Profile({
   t: T;
   secrets: () => void;
   remove: () => void;
+  /** Snapshot demo flag: the demo has no admin path, so the form never
+   * shows the administrator hint. Optional so callers without a snapshot
+   * keep the real-app behavior. */
+  demo?: boolean;
 }) {
   const linux = isLinuxPlatform();
   const [initial] = useState(
@@ -589,11 +594,14 @@ export function Profile({
         )}
         {/* Only macOS asks for an administrator password; Linux writes the
             profile as the logged-in user. Linux is silent while idle and
-            shows the plain pending text only while saving. */}
-        {(!linux || saving) && (
+            shows the plain pending text only while saving. The demo has no
+            admin path and saves without a password: it behaves like Linux
+            here, never showing the administrator texts but keeping the
+            plain pending text while saving. */}
+        {(!(linux || demo) || saving) && (
           <p className="hint" role="status">
             {t(
-              linux
+              linux || demo
                 ? "savePending"
                 : saving
                   ? "adminPending"
