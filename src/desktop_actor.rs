@@ -381,6 +381,15 @@ impl<S: SecretStore> Runtime for Broker<S> {
     }
 }
 
+/// Test-only seam: drives the production [`Runtime::observe_request`] —
+/// the pre-dispatch call the actor makes on every request — against a
+/// broker, so tests exercise the real order without an `Actor`. No logic
+/// of its own: the actor's call sites use the same trait method.
+#[cfg(test)]
+pub(crate) fn observe_request_for_test<S: SecretStore>(broker: &mut Broker<S>, request: &Request) {
+    Runtime::observe_request(broker, request)
+}
+
 impl Actor {
     pub(crate) fn spawn<S: SecretStore + 'static>(
         init: impl FnOnce() -> (Option<App>, Option<Broker<S>>) + Send + 'static,
