@@ -760,22 +760,32 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     }
   });
 
-  test(`${locale}: valores guardados em campos escondidos do OpenVPN não travam`, async () => {
+  test(`${locale}: as linhas só de leitura do OpenVPN cobram a porta e o gateway que o host recusa`, async () => {
     const stored = (patch: Partial<VpnView["profile"]>): VpnView => ({
       ...savedOvpn(),
       profile: { ...savedOvpn().profile, ...patch },
     });
     for (const platform of ["linux", "macos"] as const) {
       setPlatform(platform);
-      // The port input renders only for the kinds that edit it; OVPN carries
-      // the imported port in a read-only row.
+      // src/model.rs:91-93 refuses port 0 and a blank gateway for every kind.
+      // OVPN shows both as read-only rows of the import, and the row names
+      // the reason Save is disabled.
       await mountScreen(locale, { vpn: stored({ port: 0 }) });
-      expect(save().disabled).toBe(false);
+      expect(save().disabled).toBe(true);
+      expect(messages().map((message) => message.textContent)).toContain(
+        translate(locale, "invalidPort"),
+      );
       expectNoSilentSave();
-      // The gateway is a read-only row on OVPN, and blank hides even that.
       await mountScreen(locale, { vpn: stored({ gateway: "" }) });
-      expect(save().disabled).toBe(false);
+      expect(save().disabled).toBe(true);
+      expect(messages().map((message) => message.textContent)).toContain(
+        translate(locale, "invalidGateway"),
+      );
       expectNoSilentSave();
+      // A valid stored OVPN profile still opens saveable and silent.
+      await mountScreen(locale, { vpn: savedOvpn() });
+      expect(save().disabled).toBe(false);
+      expect(messages()).toHaveLength(0);
     }
   });
 

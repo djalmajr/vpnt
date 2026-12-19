@@ -195,19 +195,16 @@ export function Profile({
     // src/model.rs:85-90 — a blank or whitespace-only name is refused. The
     // name input renders for every kind, so the rule always applies.
     name: value.name.trim() ? undefined : "invalidName",
-    // src/model.rs:91-93 — the remote port is 1-65535; 0 is refused. Only the
-    // non-OVPN kinds render the port input — OVPN carries the imported port —
-    // so the rule follows the field.
-    port:
-      isOvpn || (value.port >= 1 && value.port <= 65535)
-        ? undefined
-        : "invalidPort",
+    // src/model.rs:91-93 — the remote port is 1-65535; 0 is refused, for every
+    // kind. The non-OVPN kinds edit it; OVPN shows the imported port as a
+    // read-only row, which carries the message.
+    port: value.port >= 1 && value.port <= 65535 ? undefined : "invalidPort",
     // src/model.rs:91-93 and 133-139 — the host refuses an empty gateway and an
     // empty destination. Save was already blocked on both with no word about
     // it, so they join the map and speak with the host's own wording. The
     // gateway input renders only for the non-OVPN kinds; on OVPN the gateway
-    // is a read-only row of the import, so the rule follows the field.
-    gateway: isOvpn || value.gateway.trim() ? undefined : "invalidGateway",
+    // is a read-only row of the import, which carries the message.
+    gateway: value.gateway.trim() ? undefined : "invalidGateway",
     // src/model.rs:133-139 with 186-200 — the host refuses a probe destination
     // it cannot parse, for every kind. Save already checked the same predicate
     // for OVPN with no word about it; the rule now covers every kind, so the
@@ -443,11 +440,25 @@ export function Profile({
                   </p>
                 </Notice>
               )}
-              {!!value.gateway && (
-                <Row label={t("gateway")} hint={value.gateway} />
+              {/* Read-only rows of the import. They also show when the host
+                  would refuse the stored value, so a disabled Save always
+                  names the reason. */}
+              {(!!value.gateway || !!message("gateway")) && (
+                <Row label={t("gateway")} hint={value.gateway}>
+                  {message("gateway") && (
+                    <FieldError
+                      id={fieldErrorId("gateway")}
+                      text={t(message("gateway") as Parameters<T>[0])}
+                    />
+                  )}
+                </Row>
               )}
-              {!!value.gateway && (
-                <Row label={t("port")} hint={String(value.port)} />
+              {(!!value.gateway || !!portError) && (
+                <Row label={t("port")} hint={String(value.port)}>
+                  {portError && (
+                    <FieldError id={fieldErrorId("port")} text={t(portError)} />
+                  )}
+                </Row>
               )}
               {/* Only Linux edits the OpenVPN additional routes; other hosts
                   keep whatever the profile already carries. */}
