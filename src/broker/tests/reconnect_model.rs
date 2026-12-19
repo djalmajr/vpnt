@@ -156,6 +156,26 @@ fn all_reconnects_in_queue(fx: &ReconnectFixture) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Os avisos (Notify/Approval) que a fila guarda, por perfil e tipo — a
+/// obrigação de preservação de uma ação manual dirigida lê antes e depois.
+fn queued_notices(fx: &ReconnectFixture) -> Vec<(String, &'static str)> {
+    fx.broker
+        .automatic
+        .iter()
+        .filter_map(|action| match action {
+            QueuedAction::Notify { id, .. } => Some((id.clone(), "notify")),
+            QueuedAction::Approval { id, kind, .. } => Some((
+                id.clone(),
+                match kind {
+                    crate::broker::approval_notice::ApprovalKind::Start => "approval-start",
+                    crate::broker::approval_notice::ApprovalKind::Terminal => "approval-terminal",
+                },
+            )),
+            QueuedAction::Reconnect { .. } => None,
+        })
+        .collect()
+}
+
 /// Invariantes válidas para toda ação, sobre o que o broker expõe:
 ///
 /// - a política acompanha a geração da conexão (`Policy::state` roda em
@@ -222,6 +242,7 @@ fn check_manual_discard(
     before: &[Obs; 2],
     after: &[Obs; 2],
     queue_before: &[(String, u64)],
+    notices_before: &[(String, &'static str)],
     command: ManualCommand,
     profile: usize,
 ) {
@@ -229,6 +250,20 @@ fn check_manual_discard(
         command,
         ManualCommand::DisconnectAll | ManualCommand::InstallHelper | ManualCommand::RemoveHelper
     );
+    // Preservação (F1): a ação manual dirigida mantém na fila os avisos
+    // (Notify/Approval) já enfileirados — para o perfil endereçado e para
+    // os outros; só o Reconnect do perfil endereçado sai. Vale em todos os
+    // ramos, inclusive no retorno antecipado dos helpers do Linux.
+    let notices_after = queued_notices(fx);
+    for (id, kind) in notices_before {
+        prop_assert!(
+            notices_after
+                .iter()
+                .any(|(queued, queued_kind)| queued == id && queued_kind == kind),
+            "manual-mantem-aviso-na-fila: {id} {kind} {:?}",
+            notices_after
+        );
+    }
     #[cfg(target_os = "linux")]
     if matches!(
         command,
@@ -626,21 +661,17 @@ impl ReconnectFixture {
     }
 
     /// Preferências pelo dispatch real, na ordem do desktop actor: com
-    /// `reconnect` desligado, `observe_request` chama `interrupt_automatic`
-    /// antes do dispatch (`src/desktop_actor.rs`); com ele ligado a
-    /// interrupção não endereça perfil nenhum (`automatic.rs`).
+    /// `reconnect` desligado, `observe_request` interrompe antes do
+    /// dispatch (`src/desktop_actor.rs`).
     fn set_preferences(&mut self, notify: bool, reconnect: bool) -> Result<Snapshot, &'static str> {
-        let command = Command::SetPreferences {
-            preferences: Preferences {
-                interval: ProbeInterval::TEN,
-                notify,
-                reconnect,
-                startup: false,
-            },
-        };
         if !reconnect {
-            self.broker.interrupt_automatic(&command);
+            actor_observe_request(self, || Command::SetPreferences {
+                preferences: fixture_preferences(notify, reconnect),
+            });
         }
+        let command = Command::SetPreferences {
+            preferences: fixture_preferences(notify, reconnect),
+        };
         let res = self.dispatch(command);
         self.drain();
         if res.is_ok() {
@@ -653,27 +684,14 @@ impl ReconnectFixture {
         res
     }
 
-    /// Comando manual na ordem do desktop actor: `observe_request` chama
-    /// `interrupt_automatic` antes do dispatch (exceto Connect/Disconnect,
-    /// que o próprio `Broker::dispatch` interrompe, `commands.rs`).
+    /// Comando manual na ordem do desktop actor: `observe_request`
+    /// interrompe antes do dispatch (exceto Connect/Disconnect, que o
+    /// próprio `Broker::dispatch` interrompe, `commands.rs`).
     fn manual(&mut self, command: ManualCommand, profile: usize) -> Result<Snapshot, &'static str> {
-        let id = PROFILES[profile];
-        let command = match command {
-            ManualCommand::Connect => Command::Connect { id: id.into() },
-            ManualCommand::Disconnect => Command::Disconnect { id: id.into() },
-            ManualCommand::Toggle => Command::Toggle { id: id.into() },
-            ManualCommand::Reconnect => Command::Reconnect { id: id.into() },
-            ManualCommand::DisconnectAll => Command::DisconnectAll {},
-            ManualCommand::InstallHelper => Command::InstallHelper {},
-            ManualCommand::RemoveHelper => Command::RemoveHelper {},
-        };
-        if !matches!(
-            command,
-            Command::Connect { .. } | Command::Disconnect { .. }
-        ) {
-            self.broker.interrupt_automatic(&command);
+        if !matches!(command, ManualCommand::Connect | ManualCommand::Disconnect) {
+            actor_observe_request(self, || manual_command(command, profile));
         }
-        self.dispatch(command)
+        self.dispatch(manual_command(command, profile))
     }
 
     fn run(&mut self, current: Current) {
@@ -723,6 +741,57 @@ impl ReconnectFixture {
         self.drain();
         assert_eq!(res, Ok(()), "nota Changed aplicada");
     }
+}
+
+fn fixture_preferences(notify: bool, reconnect: bool) -> Preferences {
+    Preferences {
+        interval: ProbeInterval::TEN,
+        notify,
+        reconnect,
+        startup: false,
+    }
+}
+
+fn manual_command(command: ManualCommand, profile: usize) -> Command {
+    let id = PROFILES[profile];
+    match command {
+        ManualCommand::Connect => Command::Connect { id: id.into() },
+        ManualCommand::Disconnect => Command::Disconnect { id: id.into() },
+        ManualCommand::Toggle => Command::Toggle { id: id.into() },
+        ManualCommand::Reconnect => Command::Reconnect { id: id.into() },
+        ManualCommand::DisconnectAll => Command::DisconnectAll {},
+        ManualCommand::InstallHelper => Command::InstallHelper {},
+        ManualCommand::RemoveHelper => Command::RemoveHelper {},
+    }
+}
+
+/// A disputa manual passa pelo `observe_request` de produção do desktop
+/// actor (`src/desktop_actor.rs`): a costura só de teste delega ao trait
+/// privado `Runtime` que o ator usa, sem lógica própria. Connect e
+/// Disconnect continuam interrompendo dentro do `Broker::dispatch`
+/// (ordem de produção, `commands.rs`).
+///
+/// Lacuna de cfg (ver Open questions do relatório): `desktop_actor` só
+/// existe com a feature `desktop` (`src/lib.rs`), enquanto este módulo
+/// também compila no teste do macOS sem ela (`src/broker/tests.rs`);
+/// nesse perfil a fixture mantém a chamada direta a
+/// `interrupt_automatic` — a mesma chamada que o `observe_request` faz
+/// por dentro.
+#[cfg(feature = "desktop")]
+fn actor_observe_request(fx: &mut ReconnectFixture, build: impl FnOnce() -> Command) {
+    crate::desktop_actor::observe_request_for_test(
+        &mut fx.broker,
+        &crate::bridge::Request {
+            id: "reconnect-model".into(),
+            command: build(),
+            locale: None,
+        },
+    )
+}
+
+#[cfg(not(feature = "desktop"))]
+fn actor_observe_request(fx: &mut ReconnectFixture, build: impl FnOnce() -> Command) {
+    fx.broker.interrupt_automatic(&build());
 }
 
 /// Aplica uma ação ao broker e confere as invariantes do card.
@@ -789,9 +858,12 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
                 },
             };
             // O desktop actor interrompe `SetPreferences` com reconnect
-            // desligado antes do dispatch (`observe_request`).
+            // desligado antes do dispatch (`observe_request`, na ordem do
+            // actor: a costura de teste delega ao trait `Runtime`).
             if !*reconnect {
-                fx.broker.interrupt_automatic(&command);
+                actor_observe_request(fx, || Command::SetPreferences {
+                    preferences: fixture_preferences(*notify, *reconnect),
+                });
             }
             let res = fx.dispatch(command);
             fx.drain();
@@ -817,6 +889,7 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
         }
         Action::Manual { profile, command } => {
             let queue_before = all_reconnects_in_queue(fx);
+            let notices_before = queued_notices(fx);
             let res = fx.manual(*command, *profile);
             fx.drain();
             cx.collect(match command {
@@ -853,7 +926,15 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
                 );
             }
             let after = observe(fx);
-            check_manual_discard(fx, &before, &after, &queue_before, *command, *profile);
+            check_manual_discard(
+                fx,
+                &before,
+                &after,
+                &queue_before,
+                &notices_before,
+                *command,
+                *profile,
+            );
             if res.is_err() {
                 // Recusado: nada além da interrupção da reconexão muda.
                 for index in 0..2 {
@@ -1540,4 +1621,178 @@ fn reconnect_macos_helper_commands_interrupt_despite_recusal() {
         reconnects_in_queue(&fx, "alpha").is_empty(),
         "a interrupção tira o Reconnect"
     );
+}
+
+/// Obrigação positiva de `Approval` (F1): um perfil em `AwaitingApproval`
+/// com `notify` ligado enfileira o aviso de approval-start no refresh, e o
+/// `perform_automatic` o entrega ao notifier; o id do Notice termina em
+/// `approval-start`. Mata os mutantes "refresh nunca enfileira Approval"
+/// (`automatic.rs`) e "perform_automatic suprime o braço Approval".
+#[test]
+fn reconnect_approval_start_notice_queued_and_delivered() {
+    let mut fx = ReconnectFixture::new();
+    fx.set_preferences(true, true).unwrap();
+    fx.manual(ManualCommand::Connect, 0).unwrap();
+    fx.drain();
+    fx.changed(0, 1, State::AwaitingApproval, 0, false, None)
+        .unwrap();
+    fx.drain();
+    assert_eq!(
+        queued_notices(&fx),
+        vec![("alpha".to_string(), "approval-start")],
+        "o aviso de approval-start fica enfileirado uma vez"
+    );
+    fx.run(Current::Always);
+    let sent = fx.notifier.sent();
+    assert_eq!(sent.len(), 1, "o aviso é entregue uma vez");
+    assert_eq!(
+        sent[0].id, "alpha-1-approval-start",
+        "o id do Notice termina em approval-start"
+    );
+    assert!(
+        sent[0].current.load(Ordering::Acquire),
+        "o token está vivo na entrega"
+    );
+    assert!(
+        fx.broker.automatic.is_empty(),
+        "a fila esvazia depois da entrega"
+    );
+}
+
+/// Obrigação positiva de `Approval` terminal (F1): `CredentialsRejected`
+/// com `failure.code == ApprovalNotReceived` enfileira e entrega o aviso
+/// terminal; o id do Notice termina em `approval-terminal`.
+#[test]
+fn reconnect_approval_terminal_notice_queued_and_delivered() {
+    let mut fx = ReconnectFixture::new();
+    fx.set_preferences(true, true).unwrap();
+    fx.manual(ManualCommand::Connect, 0).unwrap();
+    fx.drain();
+    fx.changed(
+        0,
+        1,
+        State::CredentialsRejected,
+        0,
+        false,
+        Some(protocol::FailureNote {
+            code: protocol::ErrorCode::ApprovalNotReceived,
+            step: protocol::Step::Tunnel,
+            conflict: None,
+        }),
+    )
+    .unwrap();
+    fx.drain();
+    assert_eq!(
+        queued_notices(&fx),
+        vec![("alpha".to_string(), "approval-terminal")],
+        "o aviso terminal fica enfileirado para approval_not_received"
+    );
+    fx.run(Current::Always);
+    let sent = fx.notifier.sent();
+    assert_eq!(sent.len(), 1, "o aviso é entregue uma vez");
+    assert_eq!(
+        sent[0].id, "alpha-1-approval-terminal",
+        "o id do Notice termina em approval-terminal"
+    );
+    assert!(
+        sent[0].current.load(Ordering::Acquire),
+        "o token está vivo na entrega"
+    );
+    assert!(
+        fx.broker.automatic.is_empty(),
+        "a fila esvazia depois da entrega"
+    );
+}
+
+/// Preservação de avisos por ação manual dirigida (F1): Connect,
+/// Disconnect e Reconnect dirigidos a um perfil mantêm na fila os avisos
+/// Notify e Approval já enfileirados para esse perfil e para os outros;
+/// só o Reconnect do perfil endereçado sai (`automatic.rs`, braço
+/// `Action::Notify { .. } | Action::Approval { .. } => true`). Mata os
+/// mutantes de descarte dirigido do braço Notify e do braço Approval.
+#[test]
+fn reconnect_manual_action_keeps_queued_notices() {
+    for command in [
+        ManualCommand::Connect,
+        ManualCommand::Disconnect,
+        ManualCommand::Reconnect,
+    ] {
+        // Cenário 1: o perfil endereçado (alpha) segura o Notify do seu
+        // episódio; o outro (bravo) segura um Approval.
+        let mut fx = ReconnectFixture::new();
+        fx.set_preferences(true, true).unwrap();
+        fx.manual(ManualCommand::Connect, 0).unwrap();
+        fx.drain();
+        fx.unresponsive(0, 1, 3);
+        fx.manual(ManualCommand::Connect, 1).unwrap();
+        fx.drain();
+        fx.changed(1, 1, State::AwaitingApproval, 0, false, None)
+            .unwrap();
+        fx.drain();
+        assert_eq!(
+            queued_notices(&fx),
+            vec![
+                ("alpha".to_string(), "notify"),
+                ("bravo".to_string(), "approval-start"),
+            ],
+            "precondição: os avisos estão enfileirados"
+        );
+        assert_eq!(
+            reconnects_in_queue(&fx, "alpha"),
+            vec![1],
+            "precondição: o Reconnect de alpha está na fila"
+        );
+        let res = fx.manual(command, 0);
+        fx.drain();
+        assert!(res.is_ok(), "{command:?} aceito");
+        assert!(
+            reconnects_in_queue(&fx, "alpha").is_empty(),
+            "{command:?} tira o Reconnect de alpha"
+        );
+        assert_eq!(
+            queued_notices(&fx),
+            vec![
+                ("alpha".to_string(), "notify"),
+                ("bravo".to_string(), "approval-start"),
+            ],
+            "{command:?} mantém o Notify de alpha e o Approval de bravo"
+        );
+
+        // Cenário 2: o perfil endereçado (alpha) segura o Approval; o
+        // outro (bravo) segura o Notify e o Reconnect do episódio.
+        let mut fx = ReconnectFixture::new();
+        fx.set_preferences(true, true).unwrap();
+        fx.manual(ManualCommand::Connect, 0).unwrap();
+        fx.drain();
+        fx.changed(0, 1, State::AwaitingApproval, 0, false, None)
+            .unwrap();
+        fx.drain();
+        fx.manual(ManualCommand::Connect, 1).unwrap();
+        fx.drain();
+        fx.unresponsive(1, 1, 3);
+        assert_eq!(
+            queued_notices(&fx),
+            vec![
+                ("alpha".to_string(), "approval-start"),
+                ("bravo".to_string(), "notify"),
+            ],
+            "precondição: os avisos estão enfileirados"
+        );
+        let res = fx.manual(command, 0);
+        fx.drain();
+        assert!(res.is_ok(), "{command:?} aceito");
+        assert_eq!(
+            queued_notices(&fx),
+            vec![
+                ("alpha".to_string(), "approval-start"),
+                ("bravo".to_string(), "notify"),
+            ],
+            "{command:?} mantém o Approval de alpha e o Notify de bravo"
+        );
+        assert_eq!(
+            reconnects_in_queue(&fx, "bravo"),
+            vec![1],
+            "{command:?} não toca o Reconnect do outro perfil"
+        );
+    }
 }

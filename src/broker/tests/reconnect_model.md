@@ -21,6 +21,17 @@ drenado, notifier falso e `Policy::snapshot`), após **toda** ação:
   (`src/desktop_actor.rs`). No Linux, InstallHelper/RemoveHelper não
   descartam nada (`unsupported`); no macOS descartam (trabalho real do
   component);
+- **aviso preservado:** a ação manual dirigida mantém na fila os avisos
+  Notify/Approval já enfileirados — para o perfil endereçado e para os
+  outros (`automatic.rs`, braço `Action::Notify { .. } | Action::Approval
+  { .. } => true`); só o Reconnect do perfil endereçado sai. Coberto pela
+  invariante `manual-mantem-aviso-na-fila` da propriedade e pelos testes
+  fixos `reconnect_manual_action_keeps_queued_notices` (Connect, Disconnect
+  e Reconnect) e pelos positivos de approval
+  `reconnect_approval_start_notice_queued_and_delivered` /
+  `reconnect_approval_terminal_notice_queued_and_delivered` (AwaitingApproval
+  enfileira e entrega `approval-start`; CredentialsRejected com
+  `approval_not_received` enfileira e entrega `approval-terminal`);
 - **token revogado:** aviso cujo token foi revogado (episódio saiu, geração
   mudou, preferência desligada) nunca chega ao notifier, e todo aviso
   entregue tem o token vivo na entrega;
@@ -45,8 +56,15 @@ também carrega a obrigação de vivacidade
 ligado e tentativa aceita tem de entregar o aviso ou enviar o Connect.
 
 Os testes fixos do arquivo provam as obrigações positivas (a fila enfileira,
-a fila entrega o aviso, o segundo passo envia o Connect, o `defer` recomeça)
-e cada um mata um mutante nomeado do card.
+a fila entrega o aviso, o segundo passo envia o Connect, o `defer` recomeça,
+os avisos de approval são enfileirados e entregues) e cada um mata um
+mutante nomeado do card.
+
+A disputa manual passa pelo `observe_request` de produção do desktop actor:
+a costura só de teste `desktop_actor::observe_request_for_test` (sob
+`#[cfg(test)]`) delega ao trait privado `Runtime` que o ator usa, sem lógica
+própria; Connect e Disconnect continuam interrompendo dentro do
+`Broker::dispatch`.
 
 ## Como rodar
 
