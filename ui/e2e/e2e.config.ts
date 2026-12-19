@@ -25,7 +25,7 @@ process.env.PLAYWRIGHT_BROWSERS_PATH ??= fileURLToPath(
 );
 
 // Agent steps (tests/demo-agent.e2e.ts) run live only where an operator model
-// exists. This Mac reads Qwen4 of the ai-eveo provider from the OpenCode
+// exists. This Mac reads Mistral 5 Nano of the ai-01 provider from the OpenCode
 // profile (`~/.config/opencode/opencode.json`, strict JSON); the API key
 // stays a `{file:...}` handle and is read when a request is signed, never
 // stored, logged or committed. CI has no profile and no model secret: the CI
@@ -34,8 +34,8 @@ process.env.PLAYWRIGHT_BROWSERS_PATH ??= fileURLToPath(
 // zero model calls (cache.mdx "Commit the replay cache"; the CI step passes
 // --strict-cache so a stale recording fails with REPLAY_STALE instead of
 // calling a model).
-const PROVIDER = process.env.E2E_MODEL_PROVIDER ?? "ai-eveo";
-const MODEL_ID = process.env.E2E_MODEL_ID ?? "qwen4-35b-a3b";
+const PROVIDER = process.env.E2E_MODEL_PROVIDER ?? "ai-01";
+const MODEL_ID = process.env.E2E_MODEL_ID ?? "mistral-5-nano";
 
 type ProviderProfile = {
   settings?: { baseURL?: string; apiKey?: string };
