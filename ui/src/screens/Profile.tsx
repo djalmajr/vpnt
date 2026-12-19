@@ -595,12 +595,13 @@ export function Profile({
         {/* Only macOS asks for an administrator password; Linux writes the
             profile as the logged-in user. Linux is silent while idle and
             shows the plain pending text only while saving. The demo has no
-            admin path and saves without a password, so it never shows the
-            administrator hint. */}
-        {!demo && (!linux || saving) && (
+            admin path and saves without a password: it behaves like Linux
+            here, never showing the administrator texts but keeping the
+            plain pending text while saving. */}
+        {(!(linux || demo) || saving) && (
           <p className="hint" role="status">
             {t(
-              linux
+              linux || demo
                 ? "savePending"
                 : saving
                   ? "adminPending"

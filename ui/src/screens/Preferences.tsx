@@ -200,24 +200,27 @@ export function Preferences({
               <Help text={t("componentHelp")} />
             </span>
             {/* The demo has no component and no admin path: keep the status
-                text, but never offer Install/Remove (or Enroll above, already
-                gated) — the removal confirmation dialog only opens through
-                the Remove action, so it stays unreachable too. */}
-            {finishing || snapshot.demo ? null : installed ? (
+                text and the installed version, but never offer Install/Remove
+                (or Enroll above, already gated) — the removal confirmation
+                dialog only opens through the Remove action, so it stays
+                unreachable too. */}
+            {finishing ? null : installed ? (
               <>
                 <small className="component-version">{snapshot.version}</small>
-                <button
-                  type="button"
-                  className="icon-button component-remove"
-                  aria-label={t("remove")}
-                  title={t("remove")}
-                  disabled={!!snapshot.componentOperation}
-                  onClick={removeComponent}
-                >
-                  <Icon name="trash" />
-                </button>
+                {snapshot.demo ? null : (
+                  <button
+                    type="button"
+                    className="icon-button component-remove"
+                    aria-label={t("remove")}
+                    title={t("remove")}
+                    disabled={!!snapshot.componentOperation}
+                    onClick={removeComponent}
+                  >
+                    <Icon name="trash" />
+                  </button>
+                )}
               </>
-            ) : (
+            ) : snapshot.demo ? null : (
               <InstallButton
                 className="primary component-install"
                 install={install}

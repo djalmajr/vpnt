@@ -181,10 +181,11 @@ for (const locale of ["en-US", "pt-BR"] as const) {
     // The row keeps its status text.
     expect(host.textContent).toContain(t("helperInstalled"));
     expect(host.textContent).toContain(t("installedHint"));
-    // No Install/Remove action, no version, and no enrollment action.
+    // The installed version is status text and stays (design/components.md);
+    // no Install/Remove action and no enrollment action.
+    expect(host.querySelector(".component-version")?.textContent).toBe("0.4.0");
     expect(host.querySelector(".component-remove")).toBeNull();
     expect(host.querySelector(".component-install")).toBeNull();
-    expect(host.querySelector(".component-version")).toBeNull();
     const shown = labels();
     for (const action of [t("remove"), t("install"), t("enroll"), t("update")])
       expect(shown.has(action)).toBe(false);
@@ -246,6 +247,28 @@ for (const locale of ["en-US", "pt-BR"] as const) {
 
 for (const locale of ["en-US", "pt-BR"] as const) {
   const t: T = (key, values) => translate(locale, key, values);
+
+  for (const linux of [false, true])
+    test(`${locale}: demo ${linux ? "Linux" : "macOS"} — salvar mostra savePending, nunca o texto de administrador`, async () => {
+      const host = await mount({ demo: true, vpns: [fixture], locale, linux });
+      await click(byLabel(t("profileDetails", { name: VPN_NAME })));
+      expect(host.textContent).not.toContain(t("savePending"));
+      expect(host.textContent).not.toContain(t("saveRequiresAdmin"));
+
+      holdSave();
+      await click(byLabel(t("save")));
+      expect(host.querySelector("form")?.getAttribute("aria-busy")).toBe(
+        "true",
+      );
+      expect(host.textContent).toContain(t("savePending"));
+      expect(host.textContent).not.toContain(t("adminPending"));
+      expect(host.textContent).not.toContain(t("saveRequiresAdmin"));
+
+      await act(async () => {
+        releaseSave?.();
+        await saveGate;
+      });
+    });
 
   test(`${locale}: real Linux — a dica fica quieta e só mostra savePending ao salvar`, async () => {
     const host = await mount({
