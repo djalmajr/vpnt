@@ -135,6 +135,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `wait` lets the management thread read openvpn's last lines.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The drain budget `wait` spends on openvpn's last lines, read by the Linux
+/// controller's cleanup test, which proves the cleanup does not spend it a
+/// second time on an exit already observed.
+#[cfg(test)]
+pub(crate) fn drain_timeout() -> Duration {
+    DRAIN_TIMEOUT
+}
+
 pub trait Signer: Send + 'static {
     /// DER certificate whose key answers `sign`.
     fn certificate(&mut self) -> Result<Vec<u8>, SignError>;

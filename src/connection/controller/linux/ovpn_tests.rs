@@ -2402,7 +2402,7 @@ fn sealed_profile_survives_rename_and_link_after_session_start() {
 
 #[test]
 fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
-    use crate::connection::ovpn::{session::Signer, signing::Padding};
+    use crate::connection::ovpn::{session::Signer, session::drain_timeout, signing::Padding};
     struct Blocking {
         entered: mpsc::Sender<()>,
         release: mpsc::Receiver<()>,
@@ -2473,8 +2473,8 @@ fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
     let cleanup_elapsed = cleanup_began.elapsed();
     let _ = release.send(());
     assert!(
-        cleanup_elapsed < Duration::from_millis(500),
-        "{cleanup_elapsed:?}"
+        cleanup_elapsed < drain_timeout(),
+        "cleanup must not spend a second drain: {cleanup_elapsed:?}"
     );
     assert_eq!(result.unwrap_err().step, Step::Tunnel);
     assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");

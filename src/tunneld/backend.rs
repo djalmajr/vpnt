@@ -5196,6 +5196,42 @@ mod tests {
             assert_eq!(rig.receipt(&generation)["complete"], true);
         }
 
+        /// Reads the witness until it finds the sibling, for the cases whose
+        /// state is complete. The read gives up (`Ok(None)`) while a writer
+        /// holds the lock, and a fork of this test process can inherit the
+        /// writer's lock descriptor for an instant after it is dropped —
+        /// `O_CLOEXEC` closes it only at exec — so a single read right after
+        /// the drop can still see the lock held. The retry ends at the first
+        /// `Ok(Some(..))`, at an `Err(..)`, or when the short deadline
+        /// passes. The cases that must read nothing keep a single read:
+        /// repeating there would hide what they prove.
+        fn read_sibling_witness(
+            runtime: &Path,
+            address: std::net::Ipv4Addr,
+            message: &str,
+        ) -> SharedVip {
+            let witness = SiblingWitness {
+                runtime: runtime.to_path_buf(),
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match witness.read(address, deadline) {
+                    Ok(Some(seen)) => return seen,
+                    // No evidence at this instant: the round would hold
+                    // nothing, so read again after a short pause. The helper
+                    // keeps its own deadline: the read's own TimedOut cannot
+                    // be the only exit.
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            panic!("{message}: the sibling never read within 5s");
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{message}: the witness read failed: {error}"),
+                }
+            }
+        }
+
         /// What the witness of a proof round may, and may not, take as the
         /// sibling's identity. The registry and the receipt are the only
         /// evidence: every case that leaves one of them short authorizes nothing,
@@ -5233,22 +5269,27 @@ mod tests {
             // round must look for in the kernel.
             let ready = Harness::new();
             owner(&ready.runtime, SIBLING);
-            let witness = SiblingWitness {
-                runtime: ready.runtime.clone(),
-            };
+            let seen = read_sibling_witness(
+                &ready.runtime,
+                shared,
+                "a READY claim and its confirmed receipt name the sibling",
+            );
             assert_eq!(
-                witness.read(shared, deadline()).unwrap(),
-                Some(SharedVip {
+                seen,
+                SharedVip {
                     address: shared,
                     interface: "vpnti1".into(),
                     ifindex: 8,
                     if_id: 1,
                     generation: SIBLING.to_owned(),
-                }),
+                },
                 "a READY claim and its confirmed receipt name the sibling"
             );
             // A round that arrives after its own deadline reports the failure
             // rather than a proof.
+            let witness = SiblingWitness {
+                runtime: ready.runtime.clone(),
+            };
             assert_eq!(
                 witness
                     .read(shared, Instant::now() - Duration::from_secs(1))
@@ -5265,13 +5306,13 @@ mod tests {
             reads_nothing(&busy.runtime, "a writer holds the lock at this instant");
             drop(writer);
             assert_eq!(
-                SiblingWitness {
-                    runtime: busy.runtime.clone(),
-                }
-                .read(shared, deadline())
-                .unwrap()
-                .map(|seen| seen.generation),
-                Some(SIBLING.to_owned()),
+                read_sibling_witness(
+                    &busy.runtime,
+                    shared,
+                    "the same state reads once the writer is gone"
+                )
+                .generation,
+                SIBLING.to_owned(),
                 "the same state reads once the writer is gone"
             );
 
