@@ -1289,4 +1289,37 @@ mod demo_guard_tests {
         assert_eq!(after.vpns[0].log.len(), length + 1);
         assert_eq!(after.vpns[0].log[length].state, ConnectionState::Connected);
     }
+
+    // Mutation captured: dropping the `Self::log` call in `tick` leaves the
+    // scheduled Verifying and Connected transitions out of the log.
+    #[test]
+    fn each_scheduled_state_change_appends_one_entry() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        let connecting = app.snapshot_at(now);
+        assert_eq!(connecting.vpns[0].state, ConnectionState::Connecting);
+        let length = connecting.vpns[0].log.len();
+        // TunnelReady at +700 ms and ProbePassed at +1100 ms, both scheduled.
+        let verifying = app.snapshot_at(now + Duration::from_millis(700));
+        assert_eq!(verifying.vpns[0].state, ConnectionState::Verifying);
+        assert_eq!(verifying.vpns[0].log.len(), length + 1);
+        assert_eq!(
+            verifying.vpns[0].log[length].state,
+            ConnectionState::Verifying
+        );
+        let connected = app.snapshot_at(now + Duration::from_millis(1100));
+        assert_eq!(connected.vpns[0].state, ConnectionState::Connected);
+        assert_eq!(connected.vpns[0].log.len(), length + 2);
+        assert_eq!(
+            connected.vpns[0].log[length + 1].state,
+            ConnectionState::Connected
+        );
+    }
 }
