@@ -83,7 +83,7 @@ e `--all-targets --all-features` que já existem (não há passo dedicado para
 
 Como nos outros testes de modelo do repo, o defeito é plantado à mão, num
 `soho mutation-copy` guarded por `soho mutation-guard`, com
-`CARGO_TARGET_DIR=<cópia>/target` e `PBT_FAILURE_DIR=none`. Os quatro
+`CARGO_TARGET_DIR=<cópia>/target` e `PBT_FAILURE_DIR=none`. Os sete
 mutantes e o que cada um deixou aparecer:
 
 | Mutante | Onde | Contraexemplo |
