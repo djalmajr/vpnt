@@ -195,21 +195,57 @@ fn directive_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-/// A word taken from the profile only reaches the `Forbidden` detail when it
-/// is directive-shaped — lowercase ASCII `[a-z0-9-]`, at most 32 bytes. A
-/// stray PEM or base64 fragment, an uppercase or over-long token becomes the
-/// fixed `forbidden` detail. The rule is a shape check, not a list of known
-/// names: a short lowercase word that is not a directive (a line of a static
-/// key body in lowercase hex, say) is still shown. Every known OpenVPN
-/// directive name (the `allowed` list, the inline block tags and the refused
-/// directive names) is directive-shaped, so real directive names are kept.
+/// OpenVPN directives this parser refuses by name: the ones that run a program,
+/// read or write a file outside the profile, or expose the tunnel management
+/// channel. Every name here is one the parser or its tests already refused.
+/// Adding a name means the parser (or a test of it) refuses that directive by
+/// name today; the shape of the word is not the criterion.
+const REFUSED: &[&str] = &[
+    "up",
+    "down",
+    "script-security",
+    "plugin",
+    "pkcs11-providers",
+    "route-up",
+    "route-pre-down",
+    "ipchange",
+    "client-connect",
+    "client-disconnect",
+    "learn-address",
+    "auth-user-pass-verify",
+    "tls-verify",
+    "management",
+    "config",
+    "cd",
+    "chroot",
+    "daemon",
+    "log",
+    "log-append",
+    "writepid",
+    "status",
+    // Refused by name in the tests of this module (`profile_tests.rs`):
+    // `management-client` is the management channel without a port,
+    // `tls-version-max` is the counterpart of the accepted `tls-version-min`,
+    // `cert` and `key` are the blocks that carry the client certificate and its
+    // private key, and `<connection>` is the profile section name the tests
+    // already refuse.
+    "management-client",
+    "tls-version-max",
+    "cert",
+    "key",
+    "connection",
+];
+
+/// A word taken from the profile only reaches the `Forbidden` detail when it is
+/// a name we know: one `allowed` accepts (asked of `allowed`, never of a copy
+/// of its list), one of the `INLINE` block tags, or one of `REFUSED`. Anything
+/// else becomes the fixed `forbidden` detail, so a word that is merely
+/// directive-shaped but not a directive — a hex line of a static key body pasted
+/// without its header, a password like `hunter2`, an unknown lowercase
+/// directive — never reaches the UI or `vpnt ctl`.
 fn forbidden_detail(word: &str) -> String {
-    let directive_shaped = !word.is_empty()
-        && word.len() <= 32
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-    if directive_shaped {
+    let known = REFUSED.contains(&word) || INLINE.contains(&word) || allowed(word);
+    if known {
         word.to_owned()
     } else {
         "forbidden".to_owned()

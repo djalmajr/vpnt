@@ -97,7 +97,8 @@ fn forbidden_directives_include_only_their_names() {
         ("<connection>", "connection"),
         ("setenv opt up some-file", "setenv opt"),
         ("--setenv \"opt\" up some-file", "setenv opt"),
-        ("unknown-directive some-value", "unknown-directive"),
+        // Not a directive we know: the detail is the fixed `forbidden`.
+        ("unknown-directive some-value", "forbidden"),
         ("--up /bin/sh", "up"),
         ("ignore-unknown-option up\nup /bin/sh", "up"),
     ] {
@@ -137,10 +138,11 @@ fn forbidden_details_hide_words_that_are_not_directive_names() {
         inspect(append("<KEY>").as_bytes()).unwrap_err(),
         ImportError::Forbidden("forbidden".into())
     );
-    // The 32-byte bound is inclusive, and real directives keep their names.
+    // A 32-byte lowercase word is directive-shaped but is not a directive name,
+    // so it gets the fixed detail; real directives keep their names.
     assert_eq!(
         inspect(append(&"a".repeat(32)).as_bytes()).unwrap_err(),
-        ImportError::Forbidden("a".repeat(32))
+        ImportError::Forbidden("forbidden".into())
     );
     assert_eq!(
         inspect(append("up /bin/sh").as_bytes()).unwrap_err(),
@@ -280,4 +282,79 @@ fn accepted_profiles_escape_to_at_most_twice_their_size_in_json() {
     let inspected = inspect(content.as_bytes()).unwrap();
     let escaped = serde_json::to_string(&inspected.normalized).unwrap();
     assert!(escaped.len() <= 2 * inspected.normalized.len() + 2);
+}
+
+// A word taken from the profile only reaches the `Forbidden` detail when it is
+// a name the closed list knows; every test here goes through `inspect`.
+
+fn detail(line: &str) -> String {
+    match inspect(append(line).as_bytes()).unwrap_err() {
+        ImportError::Forbidden(name) => name,
+        other => panic!("{line}: expected a Forbidden detail, got {other:?}"),
+    }
+}
+
+// A word that is not a known directive never reaches the detail, however
+// directive-shaped it is.
+#[test]
+fn words_that_are_not_known_directives_get_the_fixed_detail() {
+    // A static key body line pasted without its `<tls-crypt>` header.
+    assert_eq!(detail("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), "forbidden");
+    // A secret the operator pasted as a line of its own.
+    assert_eq!(detail("hunter2"), "forbidden");
+    // An unknown lowercase directive, and the same word behind `--`.
+    assert_eq!(detail("unknown-directive some-value"), "forbidden");
+    assert_eq!(detail("--unknown-directive some-value"), "forbidden");
+    // Shape alone is not enough: a run of the shortest possible name.
+    assert_eq!(detail(&"a".repeat(32)), "forbidden");
+    // A block tag outside the closed list is filtered through the same list.
+    assert_eq!(detail("<dh>"), "forbidden");
+    assert_eq!(detail("<tls-crypt-v3>"), "forbidden");
+}
+
+// Every name of the refused constant keeps its own name, iterated from the
+// constant so a name added there without a case here fails.
+#[test]
+fn every_refused_directive_keeps_its_name() {
+    assert_eq!(
+        super::REFUSED.len(),
+        27,
+        "a name was added to REFUSED without a case here"
+    );
+    for name in super::REFUSED {
+        assert_eq!(detail(&format!("{name} some-value")), *name, "{name}");
+        assert_eq!(detail(&format!("--{name} some-value")), *name, "--{name}");
+    }
+}
+
+// The inline block names are in the closed list, and the block forms the
+// parser refuses by name keep theirs.
+#[test]
+fn inline_block_names_keep_their_names() {
+    // `ca` is an inline tag with a file form: the name survives.
+    assert_eq!(detail("ca some-file"), "ca");
+    // `cert` and `key` are blocks the parser refuses; they keep their names.
+    for tag in ["cert", "key"] {
+        assert_eq!(detail(&format!("<{tag}>")), *tag, "{tag}");
+    }
+    // Every other inline tag is accepted as a block, so its name never reaches
+    // a `Forbidden` detail; the profile still needs its `ca`.
+    for tag in super::INLINE.iter().filter(|tag| **tag != "ca") {
+        let profile = format!(
+            "remote vpn.example.test\n<ca>\nFAKE-CA\n</ca>\n<{tag}>\nFAKE-BLOCK\n</{tag}>\n"
+        );
+        assert!(inspect(profile.as_bytes()).is_ok(), "{tag}: {profile:?}");
+    }
+}
+
+// An allowed directive the parser still refuses in a position or with a value
+// it does not accept keeps its own name.
+#[test]
+fn allowed_directive_refused_by_its_value_keeps_its_name() {
+    assert_eq!(
+        detail("remote-cert-tls client"),
+        "remote-cert-tls",
+        "an allowed name refused in a refused position"
+    );
+    assert_eq!(detail("setenv opt up file"), "setenv opt");
 }
