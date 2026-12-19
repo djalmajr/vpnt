@@ -105,6 +105,36 @@ class DownloadRetryTest(unittest.TestCase):
                 self.assertEqual(self.sleeps, [2])
                 self.assertEqual(len(opener.calls), 2)
 
+    def test_every_transient_class_retries_once_then_succeeds(self):
+        cases = {
+            "TimeoutError": TimeoutError("timed out"),
+            "ConnectionResetError": ConnectionResetError("reset by peer"),
+            "ConnectionRefusedError": ConnectionRefusedError("refused"),
+            "IncompleteRead": http.client.IncompleteRead(b"partial"),
+            "URLError": urllib.error.URLError("name resolution failed"),
+            "HTTP 429": urllib.error.HTTPError(URL, 429, "error", {}, None),
+            "HTTP 500": urllib.error.HTTPError(URL, 500, "error", {}, None),
+            "HTTP 599": urllib.error.HTTPError(URL, 599, "error", {}, None),
+        }
+        for name, error in cases.items():
+            with self.subTest(error=name):
+                self.sleeps = []
+                opener = Opener([error])
+                data = download(URL, LIMIT, opener=opener, sleep=self.sleep)
+                self.assertEqual(data, DATA)
+                self.assertEqual(self.sleeps, [2])
+                self.assertEqual(len(opener.calls), 2)
+
+    def test_every_non_transient_http_status_raises_at_once(self):
+        for code in (400, 403, 404, 499):
+            with self.subTest(code=code):
+                self.sleeps = []
+                opener = Opener([urllib.error.HTTPError(URL, code, "error", {}, None)])
+                with self.assertRaises(urllib.error.HTTPError):
+                    download(URL, LIMIT, opener=opener, sleep=self.sleep)
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual(len(opener.calls), 1)
+
     def test_unrelated_value_error_raises_at_once(self):
         opener = Opener([ValueError("not a network failure")])
         with self.assertRaises(ValueError):
