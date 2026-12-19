@@ -2402,7 +2402,7 @@ fn sealed_profile_survives_rename_and_link_after_session_start() {
 
 #[test]
 fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
-    use crate::connection::ovpn::{session::Signer, signing::Padding};
+    use crate::connection::ovpn::{session::Signer, session::drain_timeout, signing::Padding};
     struct Blocking {
         entered: mpsc::Sender<()>,
         release: mpsc::Receiver<()>,
@@ -2441,6 +2441,7 @@ fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
         },
     )
     .unwrap();
+    let drain_record = session.drain_record();
     let state = Arc::new(Mutex::new(Observed::default()));
     let mut a = OvpnAttempt::fixture(
         profile(),
@@ -2472,9 +2473,22 @@ fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
     assert!(a.cleanup());
     let cleanup_elapsed = cleanup_began.elapsed();
     let _ = release.send(());
+    // The proof is what `wait` recorded, not how long cleanup took: the drain
+    // ends by `first + drain_timeout()`, or at the decision itself when the
+    // budget was already spent (the drain ends at once and spends nothing);
+    // and `first` must precede cleanup, because `ready` saw the exit first.
+    let decision = drain_record
+        .lock()
+        .unwrap()
+        .expect("wait recorded its drain decision");
     assert!(
-        cleanup_elapsed < Duration::from_millis(500),
-        "{cleanup_elapsed:?}"
+        decision.drain_end <= decision.first + drain_timeout()
+            || decision.drain_end <= decision.decided_at,
+        "wait must not spend a second drain on the observed exit: {decision:?} (cleanup {cleanup_elapsed:?})"
+    );
+    assert!(
+        decision.first < cleanup_began,
+        "ready must observe the exit before cleanup starts: {decision:?}"
     );
     assert_eq!(result.unwrap_err().step, Step::Tunnel);
     assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
