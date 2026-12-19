@@ -49,6 +49,20 @@ um único botão no cabeçalho: Trocar quando algum segredo aplicável existe,
 Informar quando nenhum existe. O mesmo diálogo atende IPsec (PSK e senha) e
 SSL (senha).
 
+Por correção do Djalma em 2026-12-18 (VPT-131), o formulário do perfil cobra
+campo a campo o que o host cobra em `Profile::validate`, nunca mais estrito:
+nome em branco, porta fora de 1–65535, rede que não é CIDR canônico (no
+máximo 64), porta TCP do teste de túnel fora de 1–65535 ou igual a 22,
+certificado SSL que não é vazio nem 64 dígitos hexadecimais e domínios
+internos inválidos, em número maior que 8 ou repetidos. O aviso sai sob o
+campo só depois que ele é editado — um formulário novo, intocado, não é
+cobrado — com `aria-invalid="true"` e `aria-describedby` ligando o controle ao
+texto `field-error danger-text`, e Salvar fica indisponível enquanto qualquer
+campo estiver inválido. Gateway e endereço do teste seguem aceitando nome de
+host. O aviso do host continua a última linha: `invalid_profile` ganhou texto
+próprio no catálogo. Só na criação, uma dica informa que a senha e a chave
+são informadas no cartão da VPN depois de salvar.
+
 Preferências, perfis, log e confirmações ocupam o mesmo popover. Controles têm
 nome acessível, foco visível e caminho por teclado. Diálogos usam dialog nativo,
 com foco contido e Escape para cancelar. As confirmações de remover o
