@@ -14,9 +14,13 @@ drenado, notifier falso e `Policy::snapshot`), após **toda** ação:
   libera uma nova tentativa na mesma geração;
 - **manual descarta:** ação manual que endereça o perfil (ou todos) tira o
   Reconnect pendente da fila e marca a política como tentada, mesmo que o
-  dispatch recuse a ação depois; quem não é endereçado mantém fila e
-  política. No Linux, InstallHelper/RemoveHelper não descartam nada
-  (`unsupported`); no macOS descartam (trabalho real do component);
+  dispatch recuse a ação depois; quem não é endereçado mantém a fila (sem
+  perder entrada) e a política (geração/tentativa iguais; aviso e episódio
+  só podem ligar). O mesmo vale para `SetPreferences` com reconnect
+  desligado — o `observe_request` do actor interrompe antes do dispatch
+  (`src/desktop_actor.rs`). No Linux, InstallHelper/RemoveHelper não
+  descartam nada (`unsupported`); no macOS descartam (trabalho real do
+  component);
 - **token revogado:** aviso cujo token foi revogado (episódio saiu, geração
   mudou, preferência desligada) nunca chega ao notifier, e todo aviso
   entregue tem o token vivo na entrega;
@@ -27,6 +31,18 @@ drenado, notifier falso e `Policy::snapshot`), após **toda** ação:
 - bordas do card: `failures == 3` exato (1, 2 e 4 não enfileiram; 4 não
   refila), `generation == 0` nunca enfileira, `Changed` de geração velha é
   ignorado e o de geração nova é rejeitado.
+
+Alcance (regra de 19/12, `_rules/testing.md`): o gerador forma episódios
+(`Action::Episode` — sub-sequência gerada de Reconnect manual + `Changed`
+com `failures` 1, 2 e 3, com passo final de fila `close` gerado), as
+preferências ligam no bootstrap e os pesos cobrem a cadeia
+episódio → fila → entrega/envio: no perfil `pr` (100 casos),
+`auto-connect-enviado` e `aviso-entregue` aparecem em ≥10% dos casos (na
+medida de 15% e 37% de `final-stats.log`; sementes 0–4 e sorteios aleatórios
+dão 12–24% e 31–52%), nenhum outro rótulo abaixo de 5%. A ação `close`
+também carrega a obrigação de vivacidade
+`episode-close-produce-entrega-ou-envio`: o episódio gerado com reconnect
+ligado e tentativa aceita tem de entregar o aviso ou enviar o Connect.
 
 Os testes fixos do arquivo provam as obrigações positivas (a fila enfileira,
 a fila entrega o aviso, o segundo passo envia o Connect, o `defer` recomeça)
@@ -66,9 +82,12 @@ PBT_REPLAY=tpbt2_VFBCVAIAoVYOLWLzWIgBAwE7YnJva2VyOjpyZWNvbm5lY3RfbW9kZWw6OnRlYXJ
 ```
 
 O token saiu de uma busca com `PBT_SEED=1` (a fase aleatória do perfil `pr`,
-100 casos, não alcança a cadeia sozinha). Com o contraexemplo mínimo fixado
-como `.example(...)`, o Tear reprova antes da fase aleatória e não emite
-token novo: a linha que ele imprime é
+100 casos, não alcançava a cadeia sozinha — corrigido no passo de alcance
+de 19/12: hoje a fase aleatória acha o defeito sem o `.example`, em 5 de 5
+sementes `PBT_SEED=1..5`, 100 casos e sem `PBT_MAX_RUNS`, logs
+`vpt123-impl-20261219T145137.e2d-seed*.log`). Com o contraexemplo mínimo
+fixado como `.example(...)`, o Tear reprova antes da fase aleatória e não
+emite token novo: a linha que ele imprime é
 `PBT_SEED=17975003308739754334 cargo test -p vpnt broker::reconnect_model::tear_reconnect_automatic_vs_manual -- --exact`
 (log `vpt123-impl-20261219T120508.plant-e3-example.log`); o token acima
 continua reproduzindo (verificado, log
@@ -78,3 +97,18 @@ os testes fixos
 `reconnect_manual_connect_on_unresponsive_interrupts_without_sending` também
 reprovam. `.tear-failures/` é local e ignorado pelo git; nas cópias de
 mutação rode com `PBT_FAILURE_DIR=none`.
+
+## Distribuição dos rótulos (perfil `pr`, 100 casos)
+
+Da medida final (`vpt123-impl-20261219T145137.final-stats.log`, `PBT_STATS=1`):
+
+```text
+changed-atual 61% · run-current-verdadeiro 60% · manual-reconnect 56% ·
+episode-formada 53% · aviso-entregue 37% · respond-sem-pendente 36% ·
+set-preferences-reconnect-ligado 31% · set-preferences-reconnect-desligado 24% ·
+changed-nova 17% · manual-install-helper 17% · manual-disconnect 16% ·
+manual-remove-helper 16% · auto-connect-enviado 15% · run-current-falso 15% ·
+changed-geracao-invalida 14% · manual-disconnect-all 14% · manual-toggle 14% ·
+run-current-cancelado 14% · changed-velha 13% · manual-connect 12% ·
+respond-accept 12% · respond-fail 12%
+```

@@ -48,7 +48,9 @@ enum Action {
         note: Option<protocol::FailureNote>,
     },
     /// Preferências (notify/reconnect) pelo dispatch real
-    /// (`Command::SetPreferences`).
+    /// (`Command::SetPreferences`), na ordem do actor: com `reconnect`
+    /// desligado, `observe_request` interrompe antes do dispatch
+    /// (`src/desktop_actor.rs`).
     SetPreferences { notify: bool, reconnect: bool },
     /// Comando manual. Connect/Disconnect são interrompidos pelo próprio
     /// `Broker::dispatch`; os outros passam antes por `interrupt_automatic`,
@@ -61,6 +63,13 @@ enum Action {
     Run { current: Current },
     /// Responde ao pedido pendente do perfil com `Accepted` ou `Failed`.
     Respond { profile: usize, accept: bool },
+    /// Forma o episódio de um perfil Unresponsive na geração atual: um
+    /// Reconnect manual (avança a geração) e `Changed` com `failures` 1, 2
+    /// e 3; `close` gera um passo final de fila (`Run` sempre verdadeiro).
+    /// Continua gerada — perfil, presença e intercalação com as outras
+    /// ações variam — e cada passo passa pelas mesmas invariantes de uma
+    /// ação comum.
+    Episode { profile: usize, close: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,22 +261,40 @@ fn check_manual_discard(
         let (b, a) = (&before[index], &after[index]);
         let id = PROFILES[index];
         if !addresses_all && index != profile {
-            // Perfil não endereçado: nem fila nem política mudam.
+            // Perfil não endereçado: a interrupção não o toca — geração e
+            // tentativa ficam, o aviso/episódio só podem ligar (um refresh
+            // seguinte pode enfileirar trabalho novo legítimo, p.ex. depois
+            // de um `Failed` que restaurou o perfil) e a fila não perde
+            // nenhuma entrada antiga.
+            let (b_gen, b_notified, b_queued, b_attempted, b_notice) = b.policy;
+            let (a_gen, a_notified, a_queued, a_attempted, a_notice) = a.policy;
+            prop_assert_eq!(a_gen, b_gen, "manual-nao-enderecado-geracao: {id}");
             prop_assert_eq!(
-                a.policy,
-                b.policy,
-                "manual-nao-enderecado-politica-igual: {id}"
+                a_attempted,
+                b_attempted,
+                "manual-nao-enderecado-tentativa: {id}"
             );
-            let expected: Vec<u64> = queue_before
+            prop_assert!(
+                !b_notified || a_notified,
+                "manual-nao-enderecado-notificado: {id}"
+            );
+            prop_assert!(
+                !b_queued || a_queued,
+                "manual-nao-enderecado-enfileirado: {id}"
+            );
+            prop_assert!(!b_notice || a_notice, "manual-nao-enderecado-token: {id}");
+            let kept: Vec<u64> = reconnects_in_queue(fx, id);
+            for generation in queue_before
                 .iter()
                 .filter(|(queued, _)| queued == id)
                 .map(|(_, generation)| *generation)
-                .collect();
-            prop_assert_eq!(
-                reconnects_in_queue(fx, id),
-                expected,
-                "manual-nao-enderecado-mantem-a-fila: {id}"
-            );
+            {
+                prop_assert!(
+                    kept.contains(&generation),
+                    "manual-nao-enderecado-mantem-a-fila: {id} geração {generation} {:?}",
+                    all_reconnects_in_queue(fx)
+                );
+            }
             continue;
         }
         if b.state == State::Unresponsive {
@@ -284,6 +311,30 @@ fn check_manual_discard(
                 all_reconnects_in_queue(fx)
             );
         }
+    }
+}
+
+/// `SetPreferences` com reconnect desligado interrompe todos os perfis
+/// (alvo `None`, `automatic.rs`): os Unresponsive têm o episódio marcado
+/// como tentado e saem da fila. O aviso sobrevive à interrupção.
+fn check_set_preferences_discard(fx: &ReconnectFixture, before: &[Obs; 2]) {
+    for (index, id) in PROFILES.iter().enumerate() {
+        if before[index].state != State::Unresponsive {
+            continue;
+        }
+        let after = observe_one(fx, index);
+        prop_assert_eq!(
+            after.policy.3,
+            Some(before[index].generation),
+            "set-preferences-off-marca-tentado: {id} {:?} {:?}",
+            after.policy,
+            before[index].policy
+        );
+        prop_assert!(
+            reconnects_in_queue(fx, id).is_empty(),
+            "set-preferences-off-tira-reconnect-da-fila: {id} {:?}",
+            all_reconnects_in_queue(fx)
+        );
     }
 }
 
@@ -309,6 +360,7 @@ fn failures_gen() -> Gen<u32> {
         gens::constant(0),
         gens::constant(1),
         gens::constant(2),
+        gens::constant(3),
         gens::constant(3),
         gens::constant(3),
         gens::constant(4),
@@ -338,6 +390,7 @@ fn action_gen() -> Gen<Action> {
             gens::constant(0),
             gens::constant(0),
             gens::constant(-1),
+            gens::constant(-1),
             gens::constant(1),
         ]),
         state_gen(),
@@ -357,40 +410,57 @@ fn action_gen() -> Gen<Action> {
     );
     let manual = gens::tuple((
         profile_gen(),
-        gens::one_of([
-            gens::constant(ManualCommand::Connect),
-            gens::constant(ManualCommand::Connect),
-            gens::constant(ManualCommand::Disconnect),
-            gens::constant(ManualCommand::Disconnect),
-            gens::constant(ManualCommand::Toggle),
-            gens::constant(ManualCommand::Reconnect),
-            gens::constant(ManualCommand::DisconnectAll),
-            gens::constant(ManualCommand::InstallHelper),
-            gens::constant(ManualCommand::RemoveHelper),
+        gens::frequency([
+            (2, gens::constant(ManualCommand::Connect)),
+            (2, gens::constant(ManualCommand::Disconnect)),
+            (2, gens::constant(ManualCommand::Toggle)),
+            (1, gens::constant(ManualCommand::Reconnect)),
+            (2, gens::constant(ManualCommand::DisconnectAll)),
+            (2, gens::constant(ManualCommand::InstallHelper)),
+            (2, gens::constant(ManualCommand::RemoveHelper)),
         ]),
     ))
     .map(|(profile, command)| Action::Manual { profile, command });
     gens::frequency([
         (6, changed),
         (
-            4,
-            gens::tuple((gens::bool(), gens::bool()))
-                .map(|(notify, reconnect)| Action::SetPreferences { notify, reconnect }),
-        ),
-        (6, manual),
-        (
             5,
+            gens::frequency([
+                (3, gens::constant((true, true))),
+                (1, gens::constant((false, true))),
+                (2, gens::constant((true, false))),
+                (1, gens::constant((false, false))),
+            ])
+            .map(|(notify, reconnect)| Action::SetPreferences { notify, reconnect }),
+        ),
+        (8, manual),
+        (
+            9,
             gens::one_of([
                 gens::constant(Current::Always),
+                gens::constant(Current::Always),
+                gens::constant(Current::Always),
+                gens::constant(Current::Always),
+                gens::constant(Current::Always),
+                gens::constant(Current::Always),
                 gens::constant(Current::CancelAfterStart),
+                gens::constant(Current::Never),
                 gens::constant(Current::Never),
             ])
             .map(|current| Action::Run { current }),
         ),
         (
-            3,
+            5,
             gens::tuple((profile_gen(), gens::bool()))
                 .map(|(profile, accept)| Action::Respond { profile, accept }),
+        ),
+        (
+            8,
+            gens::tuple((
+                profile_gen(),
+                gens::frequency([(3, gens::constant(true)), (2, gens::constant(false))]),
+            ))
+            .map(|(profile, close)| Action::Episode { profile, close }),
         ),
     ])
 }
@@ -507,6 +577,19 @@ impl ReconnectFixture {
         assert!(self.broker.ready, "broker pronto após o snapshot inicial");
         self.broker.failure_capable = true;
         self.drain();
+        // Preferências ligadas no início da sequência (o card protege a
+        // cadeia episódio → fila → entrega/envio); o app real restaura as
+        // preferências pelo host, aqui é um dispatch de SetPreferences.
+        let res = self.dispatch(Command::SetPreferences {
+            preferences: Preferences {
+                interval: ProbeInterval::TEN,
+                notify: true,
+                reconnect: true,
+                startup: false,
+            },
+        });
+        assert!(res.is_ok(), "preferências iniciais");
+        self.drain();
     }
 
     /// O que o `send` de produção enviou desde o último dreno.
@@ -542,22 +625,32 @@ impl ReconnectFixture {
             .dispatch(command, Instant::now() + Duration::from_secs(30))
     }
 
-    fn set_preferences(&mut self, notify: bool, reconnect: bool) {
-        let res = self.dispatch(Command::SetPreferences {
+    /// Preferências pelo dispatch real, na ordem do desktop actor: com
+    /// `reconnect` desligado, `observe_request` chama `interrupt_automatic`
+    /// antes do dispatch (`src/desktop_actor.rs`); com ele ligado a
+    /// interrupção não endereça perfil nenhum (`automatic.rs`).
+    fn set_preferences(&mut self, notify: bool, reconnect: bool) -> Result<Snapshot, &'static str> {
+        let command = Command::SetPreferences {
             preferences: Preferences {
                 interval: ProbeInterval::TEN,
                 notify,
                 reconnect,
                 startup: false,
             },
-        });
+        };
+        if !reconnect {
+            self.broker.interrupt_automatic(&command);
+        }
+        let res = self.dispatch(command);
         self.drain();
-        assert!(res.is_ok(), "set_preferences");
-        assert_eq!(self.broker.preferences.notify, notify, "notify aplicado");
-        assert_eq!(
-            self.broker.preferences.reconnect, reconnect,
-            "reconnect aplicado"
-        );
+        if res.is_ok() {
+            assert_eq!(self.broker.preferences.notify, notify, "notify aplicado");
+            assert_eq!(
+                self.broker.preferences.reconnect, reconnect,
+                "reconnect aplicado"
+            );
+        }
+        res
     }
 
     /// Comando manual na ordem do desktop actor: `observe_request` chama
@@ -687,14 +780,20 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
             }
         }
         Action::SetPreferences { notify, reconnect } => {
-            let res = fx.dispatch(Command::SetPreferences {
+            let command = Command::SetPreferences {
                 preferences: Preferences {
                     interval: ProbeInterval::TEN,
                     notify: *notify,
                     reconnect: *reconnect,
                     startup: false,
                 },
-            });
+            };
+            // O desktop actor interrompe `SetPreferences` com reconnect
+            // desligado antes do dispatch (`observe_request`).
+            if !*reconnect {
+                fx.broker.interrupt_automatic(&command);
+            }
+            let res = fx.dispatch(command);
             fx.drain();
             prop_assert!(res.is_ok(), "set-preferences-ok");
             cx.collect(if *reconnect {
@@ -712,6 +811,9 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
                 *reconnect,
                 "set-preferences-reconnect"
             );
+            if !*reconnect {
+                check_set_preferences_discard(fx, &before);
+            }
         }
         Action::Manual { profile, command } => {
             let queue_before = all_reconnects_in_queue(fx);
@@ -830,6 +932,60 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
                 }
             }
         }
+        Action::Episode { profile, close } => {
+            cx.collect("episode-formada");
+            // Sub-sequência gerada, não roteiro fixo: cada passo passa por
+            // `apply_action`, com as próprias invariantes. O Reconnect
+            // manual avança a geração (o episódio não nasce na geração 0)
+            // e as notas sobem `failures` até o 3 exato do enfileiramento;
+            // `close` acrescenta um passo gerado de fila.
+            let id = PROFILES[*profile];
+            let pre_generation = fx.broker.connections[id].generation;
+            let reconnect_on = fx.broker.preferences.reconnect;
+            let connects_before = fx.auto_connect_total();
+            let delivered_before = fx.notifier.sent().len();
+            for failures in [1, 2, 3] {
+                let step = if failures == 1 {
+                    Action::Manual {
+                        profile: *profile,
+                        command: ManualCommand::Reconnect,
+                    }
+                } else {
+                    Action::Changed {
+                        profile: *profile,
+                        offset: 0,
+                        state: State::Unresponsive,
+                        failures,
+                        cleaning: false,
+                        note: None,
+                    }
+                };
+                apply_action(fx, cx, &step);
+            }
+            if *close {
+                apply_action(
+                    fx,
+                    cx,
+                    &Action::Run {
+                        current: Current::Always,
+                    },
+                );
+                // Obrigação de vivacidade do episódio gerado: com a
+                // tentativa aceita (a geração avançou) e reconnect ligado,
+                // o passo de fila tem de produzir o efeito do episódio —
+                // entregar o aviso ou enviar o Connect automático.
+                if reconnect_on && fx.broker.connections[id].generation > pre_generation {
+                    prop_assert!(
+                        fx.auto_connect_total() > connects_before
+                            || fx.notifier.sent().len() > delivered_before,
+                        "episode-close-produce-entrega-ou-envio: {id} geração {} → {} fila {:?}",
+                        pre_generation,
+                        fx.broker.connections[id].generation,
+                        all_reconnects_in_queue(fx)
+                    );
+                }
+            }
+        }
         Action::Respond { profile, accept } => {
             let Some(pending) = before[*profile].pending.clone() else {
                 cx.collect("respond-sem-pendente");
@@ -879,7 +1035,7 @@ fn check_auto_connect_budget(fx: &ReconnectFixture) {
 
 #[tear_pbt::test]
 fn tear_reconnect_automatic_vs_manual() {
-    property(gens::vec(action_gen(), 0..=12), |cx, actions| {
+    property(gens::vec(action_gen(), 0..=14), |cx, actions| {
         let mut fx = ReconnectFixture::new();
         for action in &actions {
             apply_action(&mut fx, cx, action);
@@ -928,7 +1084,7 @@ fn tear_reconnect_automatic_vs_manual() {
 #[test]
 fn reconnect_episode_queues_notice_then_reconnect() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(true, true);
+    fx.set_preferences(true, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.unresponsive(0, 1, 3);
@@ -992,7 +1148,7 @@ fn reconnect_episode_queues_notice_then_reconnect() {
 #[test]
 fn reconnect_one_automatic_connect_per_generation_across_failed_restore() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.unresponsive(0, 1, 3);
@@ -1047,7 +1203,7 @@ fn reconnect_one_automatic_connect_per_generation_across_failed_restore() {
 #[test]
 fn reconnect_manual_connect_on_unresponsive_interrupts_without_sending() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.unresponsive(0, 1, 3);
@@ -1086,7 +1242,7 @@ fn reconnect_manual_connect_on_unresponsive_interrupts_without_sending() {
 #[test]
 fn reconnect_notice_revoked_when_preference_cycles() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(true, false);
+    fx.set_preferences(true, false).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.unresponsive(0, 1, 0);
@@ -1095,8 +1251,8 @@ fn reconnect_notice_revoked_when_preference_cycles() {
         1,
         "precondição: o aviso está na fila"
     );
-    fx.set_preferences(false, false);
-    fx.set_preferences(true, false);
+    fx.set_preferences(false, false).unwrap();
+    fx.set_preferences(true, false).unwrap();
     assert_eq!(
         fx.broker.automatic.len(),
         1,
@@ -1116,7 +1272,7 @@ fn reconnect_notice_revoked_when_preference_cycles() {
 #[test]
 fn reconnect_defer_after_operation_canceled_retries_once() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.unresponsive(0, 1, 3);
@@ -1152,7 +1308,7 @@ fn reconnect_defer_after_operation_canceled_retries_once() {
 #[test]
 fn reconnect_failures_boundary_three_only() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     for failures in [1, 2] {
@@ -1185,7 +1341,7 @@ fn reconnect_failures_boundary_three_only() {
 #[test]
 fn reconnect_generation_zero_never_queues() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(true, true);
+    fx.set_preferences(true, true).unwrap();
     fx.unresponsive(0, 0, 3);
     let view = observe_one(&fx, 0);
     assert_eq!(view.generation, 0, "continua na geração 0");
@@ -1205,7 +1361,7 @@ fn reconnect_generation_zero_never_queues() {
 #[test]
 fn reconnect_policy_follows_generation_and_connected_clears_attempt() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     assert_eq!(
@@ -1252,7 +1408,7 @@ fn reconnect_policy_follows_generation_and_connected_clears_attempt() {
 #[test]
 fn reconnect_failed_restore_to_connected_clears_attempt() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.changed(0, 1, State::Connected, 0, false, None).unwrap();
@@ -1287,6 +1443,36 @@ fn reconnect_failed_restore_to_connected_clears_attempt() {
     assert_eq!(view.policy.0, 1, "a política volta à geração restaurada");
 }
 
+/// `SetPreferences` com reconnect desligado passa pelo `observe_request` do
+/// actor (`src/desktop_actor.rs`): interrompe o episódio Unresponsive — marca
+/// a tentativa e tira o Reconnect da fila — antes do dispatch; o aviso
+/// sobrevive à interrupção.
+#[test]
+fn reconnect_set_preferences_off_interrupts_unresponsive_episodes() {
+    let mut fx = ReconnectFixture::new();
+    fx.set_preferences(false, true).unwrap();
+    fx.manual(ManualCommand::Connect, 0).unwrap();
+    fx.drain();
+    fx.unresponsive(0, 1, 3);
+    assert_eq!(
+        reconnects_in_queue(&fx, "alpha"),
+        vec![1],
+        "precondição: episódio na fila"
+    );
+    fx.set_preferences(true, false).unwrap();
+    let view = observe_one(&fx, 0);
+    assert_eq!(view.policy.3, Some(1), "a interrupção marca a tentativa");
+    assert!(
+        reconnects_in_queue(&fx, "alpha").is_empty(),
+        "a interrupção tira o Reconnect da fila"
+    );
+    assert_eq!(
+        fx.broker.automatic.len(),
+        1,
+        "o aviso sobrevive à interrupção"
+    );
+}
+
 /// Linux: InstallHelper/RemoveHelper terminam em `unsupported` sem fazer
 /// trabalho e não descartam nada — fila e política intactas. Mata o mutante
 /// "interrupt_automatic descarta também no InstallHelper do Linux".
@@ -1294,7 +1480,7 @@ fn reconnect_failed_restore_to_connected_clears_attempt() {
 #[test]
 fn reconnect_linux_helper_commands_keep_the_pending_reconnect() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.unresponsive(0, 1, 3);
@@ -1332,7 +1518,7 @@ fn reconnect_linux_helper_commands_keep_the_pending_reconnect() {
 #[test]
 fn reconnect_macos_helper_commands_interrupt_despite_recusal() {
     let mut fx = ReconnectFixture::new();
-    fx.set_preferences(false, true);
+    fx.set_preferences(false, true).unwrap();
     fx.manual(ManualCommand::Connect, 0).unwrap();
     fx.drain();
     fx.unresponsive(0, 1, 3);
