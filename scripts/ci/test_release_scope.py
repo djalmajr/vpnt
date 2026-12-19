@@ -116,6 +116,8 @@ class ReleaseScopeTests(unittest.TestCase):
             (UI, "ui"),
             (b"ui/index.html", "ui"),
             (b"ui/src/foo\nbar.tsx", "ui"),
+            (b"ui/tear/commandFlow.tear.ts", "ui"),
+            (b"ui/tear/README.md", "ui"),
             (b"ui/package.json", "ui"),
             (b"ui/bun.lock", "ui"),
             (b"ui/tsconfig.json", "ui"),

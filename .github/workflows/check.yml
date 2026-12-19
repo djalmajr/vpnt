@@ -158,6 +158,10 @@ jobs:
           bun run lint
           bun run typecheck
           bun test src
+      - name: 'UI checks: tear model tests (replay + short round)'
+        if: fromJSON(needs.release-scope.outputs.selection).ui
+        working-directory: ui
+        run: bun run test:tear
       - name: Rust IPsec instance checks
         if: fromJSON(needs.release-scope.outputs.selection).ipsec_instance
         run: |

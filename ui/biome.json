@@ -3,6 +3,7 @@
   "files": {
     "includes": [
       "src/**",
+      "tear/**",
       "vite.config.ts",
       "package.json",
       "tsconfig.json",

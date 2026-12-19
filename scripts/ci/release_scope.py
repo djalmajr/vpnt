@@ -47,6 +47,10 @@ UI_CONFIG_PATHS = {
     b"ui/vite.config.ts",
 }
 
+# UI sources and the Tear model tests under ui/tear/, whose gate runs in the
+# same light checks.
+UI_PREFIXES = (b"ui/src/", b"ui/tear/")
+
 # Fixed prefix allowlist for Rust slices with their own portable test filter.
 # The ipsec_instance family keeps its exact-path set above; all other Rust
 # slices are prefix-matched (with a path/file boundary). A parent module in
@@ -560,7 +564,7 @@ def select_checks(paths, manifests_dir=None):
                 continue
         if path in IPSEC_INSTANCE_PATHS:
             flags["ipsec_instance"] = True
-        elif path in UI_CONFIG_PATHS or path.startswith(b"ui/src/"):
+        elif path in UI_CONFIG_PATHS or path.startswith(UI_PREFIXES):
             flags["ui"] = True
         elif path.startswith(OPENFORTIVPN_PREFIXES):
             flags["openfortivpn"] = True

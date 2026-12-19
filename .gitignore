@@ -30,3 +30,4 @@ output/fixtures/
 # (docs da CLI e2e 0.26.1, cache.mdx "Commit the replay cache").
 ui/e2e/.e2e/*
 !ui/e2e/.e2e/cache/
+.tear-failures/
