@@ -1189,5 +1189,8 @@ impl<N: Network, T: Tunnel, S: Starter<N, T>> Attempt for OvpnAttempt<N, T, S> {
     }
 }
 #[cfg(test)]
+#[path = "ovpn_model_tests.rs"]
+mod model_tests;
+#[cfg(test)]
 #[path = "ovpn_tests.rs"]
 mod tests;
