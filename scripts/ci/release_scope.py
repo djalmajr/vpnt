@@ -50,6 +50,10 @@ UI_CONFIG_PATHS = {
 }
 UI_E2E_PREFIX = b"ui/e2e/"
 
+# UI sources and the Tear model tests under ui/tear/, whose gate runs in the
+# same light checks.
+UI_PREFIXES = (b"ui/src/", b"ui/tear/")
+
 # Fixed prefix allowlist for Rust slices with their own portable test filter.
 # The ipsec_instance family keeps its exact-path set above; all other Rust
 # slices are prefix-matched (with a path/file boundary). A parent module in
@@ -565,7 +569,7 @@ def select_checks(paths, manifests_dir=None):
             flags["ipsec_instance"] = True
         elif (
             path in UI_CONFIG_PATHS
-            or path.startswith(b"ui/src/")
+            or path.startswith(UI_PREFIXES)
             or path.startswith(UI_E2E_PREFIX)
         ):
             flags["ui"] = True
