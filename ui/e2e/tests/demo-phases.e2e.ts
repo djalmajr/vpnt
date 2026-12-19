@@ -33,20 +33,35 @@ async function holdPhase(request: APIRequest, state: string) {
     },
   });
   expect(response).toBeOK();
+  // The demo answers a refused command with HTTP 200 and an `error` field
+  // (src/bridge.rs, src/preview.rs): check the reply, then read the held
+  // phase back through the API before any UI step relies on it.
+  const reply = (await response.json()) as { error?: string };
+  expect(reply.error).toBeUndefined();
+  await expect
+    .poll(async () => readState(request), { timeout: 2_000 })
+    .toBe(state);
 }
 
-// A lenient read for the polling expectations, as demo-api.e2e.ts does: the
-// reply schema has dedicated tests there, and a poll sample must not fail
-// on an intermediate shape.
-async function readState(request: APIRequest) {
+// A strict read: a failed request, an error reply or a missing profile
+// throws, so no caller can mistake a broken read for a state.
+async function readState(request: APIRequest): Promise<string> {
   const response = await request.post("/api/command", {
     json: { id: "phase-read", command: { type: "get_snapshot" } },
   });
-  if (response.status !== 200) return undefined;
+  if (response.status !== 200) {
+    throw new Error(`get_snapshot answered HTTP ${response.status}`);
+  }
   const reply = (await response.json()) as {
+    error?: string;
     snapshot?: { vpns?: { profile: { id: string }; state?: string }[] };
   };
-  return reply.snapshot?.vpns?.find((vpn) => vpn.profile.id === OFFICE)?.state;
+  if (reply.error) throw new Error(`get_snapshot refused: ${reply.error}`);
+  const state = reply.snapshot?.vpns?.find(
+    (vpn) => vpn.profile.id === OFFICE,
+  )?.state;
+  if (state === undefined) throw new Error(`no ${OFFICE} profile in snapshot`);
+  return state;
 }
 
 describe("demo phases", () => {
@@ -150,15 +165,18 @@ describe("demo phases", () => {
 
     // The obligation is an absence: the snapshot read back through the API
     // must stay `connecting`. A click that got through would have answered
-    // Disconnecting synchronously (src/app.rs `stop`), so `expect.poll`
-    // converging on a changed state is the failure, and its timeout — a
-    // window covering several of the UI's 500 ms polls — is the proof
-    // nothing changed.
-    const changed = await expect
-      .poll(async () => readState(request), { timeout: 2_500 })
-      .not.toBe("connecting")
-      .then(() => "changed")
-      .catch(() => "unchanged");
-    expect(changed).toBe("unchanged");
+    // Disconnecting synchronously (src/app.rs `stop`). Sample the API over a
+    // window covering several of the UI's 500 ms polls; every sample must
+    // read `connecting`, and a failed read throws (readState) instead of
+    // passing as "unchanged". The 100 ms pause paces the samples of this
+    // observation window; it is not a wait for a state.
+    const windowEnds = Date.now() + 2_500;
+    let samples = 0;
+    while (Date.now() < windowEnds) {
+      expect(await readState(request)).toBe("connecting");
+      samples += 1;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(samples).toBeGreaterThan(5);
   });
 });
