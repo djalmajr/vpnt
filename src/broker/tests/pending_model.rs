@@ -296,7 +296,7 @@ fn action_gen() -> Gen<Action> {
 }
 
 #[derive(Default)]
-struct PendingSecrets;
+pub(super) struct PendingSecrets;
 
 impl SecretStore for PendingSecrets {
     fn contains(&self, _: &str, _: VpnKind) -> Result<bool, SecretError> {

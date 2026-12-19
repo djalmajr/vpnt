@@ -799,6 +799,16 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/pending_model.rs"]
 mod pending_model;
+// VPT-123: a propriedade da reconexão automática leva o mesmo cfg de
+// `perform_automatic` (desktop ou teste no macOS); como a suíte acima só
+// compila no macOS, no Linux ela monta aqui, a partir do mesmo arquivo.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(feature = "desktop", target_os = "macos")
+))]
+#[path = "tests/reconnect_model.rs"]
+mod reconnect_model;
 // The rest of the broker suite builds only on macOS; the app signer also runs
 // on Linux, so its tests run there with a minimal secret store.
 #[cfg(all(test, target_os = "linux"))]

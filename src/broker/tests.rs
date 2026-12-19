@@ -16,6 +16,8 @@ mod failure_note;
 mod ipsec_dispatch;
 mod manual_intent;
 mod pending_model;
+#[cfg(any(feature = "desktop", target_os = "macos"))]
+mod reconnect_model;
 mod recovery;
 #[derive(Clone)]
 struct Secrets {
