@@ -42,12 +42,29 @@ pub enum DemoQuitProgress {
 }
 
 /// Normal operation has no sample profiles. Timed fixtures require explicit demo mode.
-#[derive(Default)]
 pub struct App {
     demo: bool,
     preferences: crate::preferences::Preferences,
     connections: Vec<Connection>,
     scheduled: Vec<Scheduled>,
+    /// The wall clock the quit deadlines are measured against. Production is
+    /// `Instant::now`; the demo model tests (`app_model_tests.rs`) point it at
+    /// a controlled clock so they can pass `expires` without real time. Only
+    /// the three deadline checks read it — the demo schedule itself runs on
+    /// the `now` each call is given.
+    deadline_clock: fn() -> Instant,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            demo: false,
+            preferences: crate::preferences::Preferences::default(),
+            connections: Vec::new(),
+            scheduled: Vec::new(),
+            deadline_clock: Instant::now,
+        }
+    }
 }
 
 impl App {
@@ -366,7 +383,7 @@ impl App {
         expires: Instant,
     ) -> Result<DemoQuitProgress, &'static str> {
         self.tick(now);
-        if Instant::now() >= expires {
+        if (self.deadline_clock)() >= expires {
             return Err("backend_unavailable");
         }
         let targets = self.quit_selection();
@@ -395,7 +412,7 @@ impl App {
         }
         let mut stops: Vec<(String, u64)> = Vec::with_capacity(targets.len() + teardowns.len());
         for target in &targets {
-            if Instant::now() >= expires {
+            if (self.deadline_clock)() >= expires {
                 return Err("backend_unavailable");
             }
             let generation = self.stop(&target.id, now)?;
@@ -416,7 +433,7 @@ impl App {
         now: Instant,
         expires: Instant,
     ) -> Result<bool, &'static str> {
-        if Instant::now() >= expires {
+        if (self.deadline_clock)() >= expires {
             return Err("backend_unavailable");
         }
         self.tick(now);
@@ -1323,3 +1340,7 @@ mod demo_guard_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "app_model_tests.rs"]
+mod app_model_tests;
