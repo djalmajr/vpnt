@@ -398,7 +398,7 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         if !self.stopped {
             self.stopped = true;
             if self.session.has_session() {
-                self.stop_session();
+                self.stop_session(diagnostics);
             }
         }
         if !self.session.confirm_absent() {
@@ -408,9 +408,12 @@ impl<T: Tunnel, N: Network> Cycle<T, N> {
         dns_closed && network_closed
     }
 
-    fn stop_session(&mut self) {
+    fn stop_session(&mut self, diagnostics: &Diagnostics) {
         if let Err(error) = self.session.stop() {
-            eprintln!("ovpn_stop_failed: {:?}", error.kind());
+            // VPT-120: the line goes to the diagnostics sink (the ENGINE
+            // sink in production, `helper.log` on macOS). The runtime
+            // child's stderr goes to `/dev/null`, so `eprintln!` was lost.
+            diagnostics.record(format!("ovpn_stop_failed: {:?}", error.kind()));
             self.session.force_stop();
             return;
         }
@@ -450,13 +453,28 @@ fn rejected() -> Failure {
     }
 }
 
-#[derive(Default)]
 struct RealTunnel {
     session: Option<Session>,
     pid: Option<u32>,
     // Retained until absence is confirmed. Never used to signal a process.
     identity: Option<Process>,
     reaped: bool,
+    /// VPT-120: where this tunnel's lifecycle lines go — the `ENGINE` sink
+    /// in production (`helper.log` on macOS). The `Tunnel` trait methods
+    /// carry no `Diagnostics`, so the tunnel owns one, like the attempt.
+    diagnostics: Diagnostics,
+}
+
+impl Default for RealTunnel {
+    fn default() -> Self {
+        Self {
+            session: None,
+            pid: None,
+            identity: None,
+            reaped: false,
+            diagnostics: Diagnostics::Engine,
+        }
+    }
 }
 
 impl Tunnel for RealTunnel {
@@ -496,7 +514,9 @@ impl Tunnel for RealTunnel {
         if let Some(session) = self.session.take() {
             match session.wait() {
                 Ok(_) => self.reaped = true,
-                Err(error) => eprintln!("ovpn_wait_failed: {:?}", error.kind()),
+                Err(error) => self
+                    .diagnostics
+                    .record(format!("ovpn_wait_failed: {:?}", error.kind())),
             }
         }
     }
@@ -524,7 +544,8 @@ impl Tunnel for RealTunnel {
                 if current.identity == expected.identity
                     && current.executable != expected.executable
                 {
-                    eprintln!("ovpn_process_executable_changed");
+                    self.diagnostics
+                        .record("ovpn_process_executable_changed".to_owned());
                 }
                 current.identity != expected.identity
             }),
@@ -1259,3 +1280,292 @@ impl Drop for NativeOvpnAttempt<'_> {
 
 #[cfg(test)]
 mod tests;
+
+/// VPT-120: the session lifecycle lines reach the diagnostics sink through
+/// the production path that emits them, with the text the `eprintln!` used
+/// to write. The fakes live here because the shared ones in `tests` are
+/// private to that module. The `ovpn_wait_failed` line of `RealTunnel::reap`
+/// needs `Session::wait` to fail at the OS level (the child already reaped),
+/// which no fake can produce, so it stays unproven here.
+#[cfg(test)]
+mod lifecycle_sink {
+    use super::*;
+    use std::{cell::RefCell, io::Write, process::Child, process::Command, rc::Rc};
+
+    /// A tunnel whose `stop` fails: the production cleanup path logs
+    /// `ovpn_stop_failed` and force-stops.
+    struct StopFails {
+        effects: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Tunnel for StopFails {
+        fn next(&mut self) -> Option<Progress> {
+            None
+        }
+
+        fn approval_pending(&self) -> bool {
+            false
+        }
+
+        fn exited(&self) -> Option<Option<OvpnReason>> {
+            None
+        }
+
+        fn restart_hold_expired(&self) -> bool {
+            false
+        }
+
+        fn release_restart_hold(&mut self, _epoch: u64) {}
+
+        fn has_session(&self) -> bool {
+            true
+        }
+
+        fn stop(&mut self) -> io::Result<()> {
+            self.effects.borrow_mut().push("stop");
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        }
+
+        fn reap(&mut self) {
+            self.effects.borrow_mut().push("reap");
+        }
+
+        fn force_stop(&mut self) {
+            self.effects.borrow_mut().push("force_stop");
+        }
+
+        fn confirm_absent(&self) -> bool {
+            true
+        }
+    }
+
+    /// A network that only answers the cleanup path and records nothing
+    /// through it, so the sink holds exactly the lifecycle line.
+    struct SinkNet;
+
+    impl Network for SinkNet {
+        fn canceled(&self) -> bool {
+            false
+        }
+
+        fn interfaces(&mut self) -> io::Result<Interfaces> {
+            Ok(Interfaces::default())
+        }
+
+        fn address(
+            &mut self,
+            _: &OvpnUtun,
+            _: &NetworkConfig,
+            _: Instant,
+            _: &Diagnostics,
+        ) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn mtu(
+            &mut self,
+            _: &OvpnUtun,
+            _: u16,
+            _: Instant,
+            _: &Diagnostics,
+        ) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn routes(
+            &mut self,
+            _: &OvpnUtun,
+            _: &NetworkConfig,
+            _: Instant,
+            _: &Diagnostics,
+        ) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn publish_dns(
+            &mut self,
+            _: &ServiceId,
+            _: &[Ipv4Addr],
+            _: &[String],
+        ) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn close_dns(&mut self) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn withdraw_routes(&mut self, _: &Diagnostics) -> Result<bool, Failure> {
+            Ok(false)
+        }
+
+        fn finish(&mut self, _: &Diagnostics) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn validate_routes(&mut self) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn probe(
+            &mut self,
+            _: &OvpnUtun,
+            _: Ipv4Addr,
+            _: &Profile,
+            _: &AtomicBool,
+            _: Duration,
+        ) -> Result<bool, Failure> {
+            Ok(false)
+        }
+    }
+
+    /// Collects the lines the sink's writer thread writes.
+    struct Collect(Arc<Mutex<String>>);
+
+    impl Write for Collect {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The prepared sink pair the VPT-118 tests inject: prepared before the
+    /// first recorded line, observed through the buffer.
+    fn sink_pair() -> (Arc<Mutex<String>>, Diagnostics) {
+        let log = Arc::new(Mutex::new(String::new()));
+        let sink = crate::diagnostic_sink::StderrSink::new("vpnt-native-lifecycle-test");
+        let buffer = Arc::clone(&log);
+        sink.prepare(move || Collect(buffer));
+        (log, Diagnostics::Injected(Mutex::new(sink)))
+    }
+
+    /// The drain is asynchronous: poll the buffer for a whole line instead
+    /// of a fixed long sleep, exactly like the VPT-118 tests.
+    fn wait_for_sink_line(log: &Arc<Mutex<String>>, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let text = log
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if text.lines().any(|line| line == needle) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the sink never recorded {needle:?}; got: {text:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// No IP address and no home path rides a lifecycle line: these are the
+    /// needles a leak would carry.
+    const LEAK_NEEDLES: [&str; 4] = ["10.90.0.8", "10.90.0.53", "192.0.2.2", "/Users/"];
+
+    fn assert_privacy_safe(text: &str) {
+        for needle in LEAK_NEEDLES {
+            assert!(
+                !text.contains(needle),
+                "the lifecycle line must not carry {needle:?}: {text:?}"
+            );
+        }
+    }
+
+    /// Kills and reaps the fixture child even when an assertion fails.
+    struct ReapOnDrop(Child);
+
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// VPT-120: a failed session stop is announced through the sink with
+    /// the byte-identical text the `eprintln!` used, through the production
+    /// cleanup path (`Cycle::cleanup` -> `stop_session`), and the session
+    /// is still force-stopped.
+    #[test]
+    fn stop_failure_line_is_recorded_in_the_sink() {
+        let (log, diagnostics) = sink_pair();
+        let effects = Rc::new(RefCell::new(Vec::new()));
+        let mut cycle = Cycle::new(
+            StopFails {
+                effects: Rc::clone(&effects),
+            },
+            SinkNet,
+            Arc::new(SignContext::new(
+                INITIAL_EPOCH,
+                Arc::new(AtomicBool::new(false)),
+            )),
+        );
+        assert!(cycle.cleanup(&diagnostics));
+        assert_eq!(*effects.borrow(), ["stop", "force_stop"]);
+        let expected = "ovpn_stop_failed: Interrupted";
+        let text = wait_for_sink_line(&log, expected);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [expected],
+            "the sink must hold exactly the lifecycle line"
+        );
+        assert_privacy_safe(&text);
+    }
+
+    /// VPT-120: a retained identity whose executable differs — the PID-reuse
+    /// guard — is announced through the sink, through `Cycle::cleanup`, the
+    /// production caller of `confirm_absent`. The tunnel's sink is the
+    /// injected one; the cycle-level argument stays `Engine`, the production
+    /// shape where both are the same sink. Absence is not confirmed, so the
+    /// cleanup stops before finishing the network.
+    #[test]
+    fn executable_change_line_is_recorded_in_the_sink() {
+        let child = ReapOnDrop(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn the fixture child"),
+        );
+        let pid = child.0.id();
+        let current = Process::read(pid).expect("read the fixture child");
+        let expected = Process {
+            identity: current.identity.clone(),
+            parent: current.parent,
+            uid: current.uid,
+            real_uid: current.real_uid,
+            running: current.running,
+            // A different executable for the same identity: the reuse guard.
+            executable: PathBuf::from("/usr/bin/false"),
+        };
+        let (log, diagnostics) = sink_pair();
+        let tunnel = RealTunnel {
+            pid: Some(pid),
+            identity: Some(expected),
+            diagnostics,
+            ..RealTunnel::default()
+        };
+        let mut cycle = Cycle::new(
+            tunnel,
+            SinkNet,
+            Arc::new(SignContext::new(
+                INITIAL_EPOCH,
+                Arc::new(AtomicBool::new(false)),
+            )),
+        );
+        assert!(!cycle.cleanup(&Diagnostics::Engine));
+        let text = wait_for_sink_line(&log, "ovpn_process_executable_changed");
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            ["ovpn_process_executable_changed"],
+            "the sink must hold exactly the lifecycle line"
+        );
+        assert_privacy_safe(&text);
+    }
+}

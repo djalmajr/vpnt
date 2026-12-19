@@ -61,6 +61,9 @@ export const actionErrorKeys: Record<string, MessageKey> = {
   invalid_gateway: "invalidGateway",
   invalid_network: "invalidNetwork",
   invalid_probe: "invalidProbe",
+  // The host refuses the whole profile with one code for the fields the form
+  // cannot point at (id, username, internal domains, certificate).
+  invalid_profile: "invalidProfile",
   ovpnTooLarge: "ovpnTooLarge",
   backend_unavailable: "backendUnavailable",
   secret_denied: "secretDenied",

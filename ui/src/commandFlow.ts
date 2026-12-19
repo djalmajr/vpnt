@@ -16,6 +16,13 @@ export function commandFlow(
 ) {
   let running = 0;
   let revision = 0;
+  // VPT-127: polls never bump `revision`, so two overlapping poll callers —
+  // the 500 ms effect loop and the preferences-refresh poll (useAppState.ts)
+  // — cannot order themselves by the action revision. A poll sequence marks
+  // which poll committed last: a reply from a poll started before it is
+  // dropped instead of overwriting the newer snapshot.
+  let pollSeq = 0;
+  let appliedPollSeq = 0;
   let componentRevision: number | undefined;
   let progressRevision = 0;
   const componentBusy = () => componentRevision !== undefined;
@@ -89,13 +96,20 @@ export function commandFlow(
     async poll(live: () => boolean): Promise<boolean> {
       if (running) return false;
       const started = revision;
+      const seq = ++pollSeq;
       try {
         const snapshot = await invoke({ type: "get_snapshot" });
-        if (!live() || started !== revision) return false;
+        if (!live() || started !== revision || appliedPollSeq > seq) {
+          return false;
+        }
         receive(snapshot);
+        appliedPollSeq = seq;
         return true;
       } catch {
-        if (live() && started === revision) fail("backend_unavailable");
+        // A stale poll keeps its hands off the error banner too: the newer
+        // poll that committed already told the host the backend answered.
+        if (live() && started === revision && appliedPollSeq <= seq)
+          fail("backend_unavailable");
         return false;
       }
     },
