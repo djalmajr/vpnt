@@ -37,7 +37,8 @@ IPSEC_INSTANCE_PATHS = {
 }
 OPENFORTIVPN_PREFIXES = (b"scripts/linux/", b"tests/fixtures/openfortivpn/")
 
-# UI build and dependency configs enter the UI family, whose light checks run
+# UI build, dependency and lint configs, and the e2e suite (which lint and
+# typecheck now cover), enter the UI family, whose light checks run
 # lint, typecheck and the unit suite.
 UI_CONFIG_PATHS = {
     b"ui/index.html",
@@ -45,7 +46,9 @@ UI_CONFIG_PATHS = {
     b"ui/bun.lock",
     b"ui/tsconfig.json",
     b"ui/vite.config.ts",
+    b"ui/biome.json",
 }
+UI_E2E_PREFIX = b"ui/e2e/"
 
 # Fixed prefix allowlist for Rust slices with their own portable test filter.
 # The ipsec_instance family keeps its exact-path set above; all other Rust
@@ -560,7 +563,11 @@ def select_checks(paths, manifests_dir=None):
                 continue
         if path in IPSEC_INSTANCE_PATHS:
             flags["ipsec_instance"] = True
-        elif path in UI_CONFIG_PATHS or path.startswith(b"ui/src/"):
+        elif (
+            path in UI_CONFIG_PATHS
+            or path.startswith(b"ui/src/")
+            or path.startswith(UI_E2E_PREFIX)
+        ):
             flags["ui"] = True
         elif path.startswith(OPENFORTIVPN_PREFIXES):
             flags["openfortivpn"] = True

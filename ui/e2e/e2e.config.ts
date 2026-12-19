@@ -1,10 +1,10 @@
-import type { E2EConfig } from "e2e";
-import { web } from "@e2e-dev/web";
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { web } from "@e2e-dev/web";
+import type { E2EConfig } from "e2e";
 
 // The demo server (`vpnt --demo-server`, src/preview.rs) never constructs a
 // real VPN backend: it serves the UI over loopback with fictional profiles.
@@ -58,9 +58,7 @@ function apiKeyFrom(
     } catch {
       // Same rule as the profile read below: a fixed message naming only the
       // path, never the original error, so nothing from the key file leaks.
-      throw new Error(
-        `OpenCode API key file at ${path} could not be read`,
-      );
+      throw new Error(`OpenCode API key file at ${path} could not be read`);
     }
   };
 }
@@ -72,7 +70,8 @@ function demoAgentModel() {
   const useProfile = process.env.E2E_MODEL_BASE_URL === undefined;
   let provider: ProviderProfile | undefined;
   if (useProfile) {
-    const configHome = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
+    const configHome =
+      process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
     const profilePath = join(configHome, "opencode", "opencode.json");
     if (!existsSync(profilePath)) return undefined;
     let profile: { providers?: Record<string, ProviderProfile> };

@@ -120,6 +120,9 @@ class ReleaseScopeTests(unittest.TestCase):
             (b"ui/bun.lock", "ui"),
             (b"ui/tsconfig.json", "ui"),
             (b"ui/vite.config.ts", "ui"),
+            (b"ui/biome.json", "ui"),
+            (b"ui/e2e/e2e.config.ts", "ui"),
+            (b"ui/e2e/tests/demo-phases.e2e.ts", "ui"),
             (CLIENT, "openfortivpn"),
             (b"tests/fixtures/openfortivpn/local_ipcp_scope.c", "openfortivpn"),
             (b"src/tunneld/network.rs", "network"),
@@ -300,7 +303,7 @@ class ReleaseScopeTests(unittest.TestCase):
 
     def test_shared_and_unmapped_paths_preserve_families_and_request_the_fallback(self):
         for path in (
-            b"native/utun_socket.c", b"ui/biome.json", b"ui/.npmrc",
+            b"native/utun_socket.c", b"ui/.npmrc", b"ui/e2e-cache/foo.ts",
             b".github/workflows/check.yml", b"docs/release.md", b"AGENTS.md",
             b"packaging/arch/PKGBUILD", b"tests/notes.txt",
         ):
