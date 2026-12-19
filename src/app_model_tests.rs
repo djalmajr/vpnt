@@ -16,8 +16,8 @@
 use super::{App, Completion, ConnectionState, DemoPendingQuit, DemoQuitProgress};
 use crate::bridge::Command;
 use crate::model::Snapshot;
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 // Selective on purpose: `tear_pbt::prelude::*` also exports a `Profile` that
 // would collide with the `model::Profile` the `Command` variants carry.
@@ -41,10 +41,19 @@ thread_local! {
     /// The wall clock the demo quit deadlines are measured against while a
     /// property runs. The `ExpireDeadline` action moves it past `expires`.
     static DEADLINE_NOW: Cell<Instant> = Cell::new(Instant::now());
+    /// The scripted reads the deadline clock makes inside the action now
+    /// running, in order: every read pops the next entry, so one call can see
+    /// the deadline pass between two of its checks. Empty means every read
+    /// falls back to `DEADLINE_NOW`. Thread-local, and cleared at the start of
+    /// every action, so it never leaks across actions, properties or threads.
+    static DEADLINE_SCRIPT: RefCell<VecDeque<Instant>> = const { RefCell::new(VecDeque::new()) };
 }
 
 fn controlled_deadline_clock() -> Instant {
-    DEADLINE_NOW.with(|now| now.get())
+    DEADLINE_SCRIPT.with(|script| match script.borrow_mut().pop_front() {
+        Some(read) => read,
+        None => DEADLINE_NOW.with(|now| now.get()),
+    })
 }
 
 /// A scheduled completion, by name: `Completion` has no `PartialEq`.
@@ -203,6 +212,10 @@ enum Action {
     AdvancePreview,
     /// Move the deadline clock past `expires`, or back inside it.
     ExpireDeadline(bool),
+    /// `begin_quit` while the deadline clock passes inside the call: the
+    /// scripted clock reads inside the deadline at the entry check and past
+    /// `expires` at the per-target check.
+    ExpireDeadlineMidQuit,
 }
 
 /// The demo commands the queue generates: the connection ones, with no cancel
@@ -274,6 +287,10 @@ fn action_gen() -> tear_pbt::gens::Gen<Action> {
                 gens::constant(Action::ExpireDeadline(false)),
             ]),
         ),
+        // No random weight for `ExpireDeadlineMidQuit` on purpose: the two
+        // published replay tokens record this generator's shape, and a new
+        // variant would widen it and invalidate them (ReplayMismatch). The
+        // pinned example below carries the discriminating case.
     ])
 }
 
@@ -322,6 +339,7 @@ fn tear_demo_queue_order_and_generations() {
         let mut app = App::demo();
         app.deadline_clock = controlled_deadline_clock;
         DEADLINE_NOW.with(|now| now.set(base));
+        DEADLINE_SCRIPT.with(|script| script.borrow_mut().clear());
         let mut expired = false;
         // The pending quit the app holds, and what the last quit call answered.
         let mut pending: Option<DemoPendingQuit> = None;
@@ -337,6 +355,9 @@ fn tear_demo_queue_order_and_generations() {
         let mut polled: Option<(Result<bool, &'static str>, DemoPendingQuit)> = None;
         let mut advanced: Option<Proof> = None;
         for action in &actions {
+            // A scripted clock never survives the action that set it,
+            // whatever that action consumed of it.
+            DEADLINE_SCRIPT.with(|script| script.borrow_mut().clear());
             let before_snapshot = app.snapshot_at(sim);
             let before = observe(&app);
             let before_states = states(&before_snapshot);
@@ -387,6 +408,30 @@ fn tear_demo_queue_order_and_generations() {
                     }
                     None => cx.collect("no-pending"),
                 },
+                Action::ExpireDeadlineMidQuit => {
+                    let ids = selection(&before_snapshot);
+                    if ids.is_empty() {
+                        cx.collect("midquit-no-selection");
+                    } else {
+                        cx.collect("midquit");
+                        // The entry check reads inside the deadline; the
+                        // per-target check reads past it, inside one call.
+                        DEADLINE_SCRIPT.with(|script| {
+                            script
+                                .borrow_mut()
+                                .extend([base, expires + Duration::from_millis(1)]);
+                        });
+                        expired = true;
+                        quit = Some((
+                            app.begin_quit(Some(&ids), sim, expires),
+                            ids,
+                            QuitKind::Exact,
+                        ));
+                        // The call saw the deadline pass: keep the clock past
+                        // for the actions that follow, as the flag says.
+                        DEADLINE_NOW.with(|now| now.set(expires + Duration::from_millis(1)));
+                    }
+                }
                 action => {
                     let command =
                         command_of(action).expect("the remaining actions carry a command");
@@ -626,7 +671,13 @@ fn tear_demo_queue_order_and_generations() {
                             "quit: a concluded quit leaves no teardown pending"
                         );
                     }
-                    Ok(false) => cx.collect("quit-pending"),
+                    Ok(false) => {
+                        cx.collect("quit-pending");
+                        prop_assert!(
+                            !expired,
+                            "quit: inside the deadline never refuses, even pending"
+                        );
+                    }
                 }
                 polled = None;
             }
@@ -714,6 +765,26 @@ fn tear_demo_queue_order_and_generations() {
         Action::Connect { profile: 0 },
         Action::PollQuit,
     ])
+    // The discriminating case for the per-target deadline check: the clock
+    // passes inside `begin_quit`, so the entry check sees inside the deadline
+    // and the per-target check refuses with the state unchanged. Pinned, so
+    // the suppression at the per-target check fails before the random phase
+    // (README).
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Tick(1200),
+        Action::ExpireDeadlineMidQuit,
+    ])
+    // The discriminating case for the `poll_quit` deadline check: the clock is
+    // past when the poll runs while the pending stop is still in flight, so
+    // the poll refuses instead of collecting the pending case.
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Tick(1200),
+        Action::QuitExact,
+        Action::ExpireDeadline(true),
+        Action::PollQuit,
+    ])
     .check();
 }
 
@@ -758,6 +829,7 @@ fn tear_preview_advance_equals_stepping_the_clock() {
             app.deadline_clock = controlled_deadline_clock;
         }
         DEADLINE_NOW.with(|now| now.set(base));
+        DEADLINE_SCRIPT.with(|script| script.borrow_mut().clear());
         for action in &setup {
             if let Action::Tick(millis) = action {
                 sim += Duration::from_millis(u64::from(*millis));
@@ -800,18 +872,44 @@ fn tear_preview_advance_equals_stepping_the_clock() {
             return;
         };
         let before = observe(&apps[0]);
+        // The stop time the model expects: the latest scheduled `Stopped` of
+        // the pending stops, read from the calendar the app held before the
+        // advance — never from what the advance consumed, or the oracle would
+        // follow the implementation to a wrong `at`. A stop without a
+        // scheduled completion is the one refusal the advance makes.
+        let mut step_to: Option<Instant> = None;
+        let mut uncallable = false;
+        for (id, generation) in &held.stops {
+            let index = index_of(id);
+            match before[index]
+                .calendar
+                .iter()
+                .filter(|(entry, _, entry_generation)| {
+                    *entry == Event::Stopped && *entry_generation == *generation
+                })
+                .map(|(_, entry_at, _)| *entry_at)
+                .max()
+            {
+                Some(stop_at) => step_to = Some(step_to.map_or(stop_at, |prev| prev.max(stop_at))),
+                None => uncallable = true,
+            }
+        }
         let advanced = apps[0].advance_preview_quit(&held, sim, expires);
-        // The simulated time the advance moved to: the calendar it consumed.
-        let after = observe(&apps[0]);
-        let at = before
-            .iter()
-            .enumerate()
-            .flat_map(|(index, _)| drained(&before, &after, index))
-            .map(|entry| entry.1)
-            .max()
-            .unwrap_or(sim);
-        let stepped = apps[1].snapshot_at(at);
-        let polled = apps[1].poll_quit(&held, at, expires);
+        let Some(step_to) = step_to.filter(|_| !uncallable) else {
+            prop_assert!(
+                matches!(advanced, Err("backend_unavailable")),
+                "preview: a stop without a scheduled completion is refused"
+            );
+            cx.collect("preview-refused");
+            prop_assert_eq!(
+                observe(&apps[0]),
+                before,
+                "preview: a refused advance changes nothing"
+            );
+            return;
+        };
+        let stepped = apps[1].snapshot_at(step_to);
+        let polled = apps[1].poll_quit(&held, step_to, expires);
         match (&advanced, &polled) {
             (Ok(concluded), Ok(other)) => {
                 cx.collect(if *concluded {
@@ -825,36 +923,31 @@ fn tear_preview_advance_equals_stepping_the_clock() {
                     "preview: advancing the clock is stepping it, then polling"
                 );
             }
-            (Err("backend_unavailable"), _) => {
-                cx.collect("preview-refused");
-                prop_assert_eq!(
-                    observe(&apps[0]),
-                    before,
-                    "preview: a refused advance changes nothing"
-                );
-            }
-            (Ok(_), Err(other)) => {
-                panic!("poll_quit: the only refusal is the deadline, got {other}")
-            }
-            (Err(other), Ok(_)) => {
-                panic!("advance_preview_quit: the only refusal is the deadline, got {other}")
-            }
-            (Err(_), Err(other)) => {
-                panic!("poll_quit: the only refusal is the deadline, got {other}")
-            }
+            // The calendar the model read completes every stop and the
+            // deadline never passes in this property, so any refusal here is
+            // a divergence, not the contract's refusal.
+            (advanced, polled) => panic!(
+                "preview: the calendar completes every stop, got advanced={advanced:?}, polled={polled:?}"
+            ),
         }
-        if advanced.is_ok() {
-            prop_assert_eq!(
-                observe(&apps[0]),
-                observe(&apps[1]),
-                "preview: the advanced demo and the stepped twin end alike"
-            );
-            prop_assert_eq!(
-                states(&stepped),
-                states(&apps[1].snapshot_at(at)),
-                "preview: the twin's snapshot agrees with the advanced demo"
-            );
-        }
+        prop_assert_eq!(
+            observe(&apps[0]),
+            observe(&apps[1]),
+            "preview: the advanced demo and the stepped twin end alike"
+        );
+        // The advanced app's snapshot is the stepped twin's snapshot: the
+        // `Snapshot` itself has no `PartialEq`, so the states its vpns show
+        // are compared — the view the UI reads at the same simulated time.
+        prop_assert_eq!(
+            states(&apps[0].snapshot_at(step_to)),
+            states(&stepped),
+            "preview: the advanced demo's snapshot is the stepped twin's snapshot"
+        );
     })
+    // The discriminating case for the advance's stop time: the pending stop
+    // completes 200 ms after `begin_quit`, so the expected `at` comes from the
+    // calendar the model read before the advance — stepping to the caller's
+    // time instead would leave the stop in flight and the proof unconcluded.
+    .example((vec![Action::Connect { profile: 0 }, Action::Tick(1200)], true))
     .check();
 }

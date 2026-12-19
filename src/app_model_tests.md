@@ -5,8 +5,9 @@ Toggle, Reconnect, Probe, DisconnectAll pelo `dispatch_at` real; avanço do
 relógio simulado; `snapshot_at`; `begin_quit` sem confirmação, com a
 confirmação exata e com uma confirmação errada; `poll_quit`;
 `advance_preview_quit`; e o relógio de prazo passado para depois de
-`expires`) e as aplica ao `App` demo real, no próprio processo — sem threads,
-sem relógio real, sem sleep e sem helper. O `Session` (`src/session.rs`) é
+`expires` — `ExpireDeadlineMidQuit` faz o relógio passar dentro de uma única
+chamada de `begin_quit`) e as aplica ao `App` demo real, no próprio processo —
+sem threads, sem relógio real, sem sleep e sem helper. O `Session` (`src/session.rs`) é
 exercido através da fila: é ele que guarda geração e transições.
 
 A costura de produção é só `App::deadline_clock` (`src/app.rs`): as três
@@ -14,7 +15,10 @@ checagens de prazo — `begin_quit`, o laço de confirmação e `poll_quit`, hoj
 `src/app.rs:386`, `:415` e `:436` — leem esse ponteiro em vez de
 `Instant::now`. Em produção ele é `Instant::now` (`App::default`), então o
 comportamento não muda; os testes o apontam para um
-relógio por *thread-local* que a ação `ExpireDeadline` move. O relógio
+relógio por *thread-local* que a ação `ExpireDeadline` move. A ação
+`ExpireDeadlineMidQuit` ainda grava uma sequência de leituras nesse relógio
+(igual *thread-local*, limpa no início de cada ação), para que uma chamada veja
+o prazo passar entre a checagem de entrada e a checagem por alvo. O relógio
 **simulado** (`now` de cada chamada) continua sendo o das schedules — as
 conclusões agendadas não usam `deadline_clock`.
 
@@ -47,15 +51,20 @@ Conferidas após cada ação da fila:
   registrada, nada está ativo e nenhum teardown resta;
 - com o relógio de prazo depois de `expires`, `begin_quit` e `poll_quit`
   devolvem `Err("backend_unavailable")` e não mudam estado; dentro do prazo
-  nenhum dos dois recusa.
+  nenhum dos dois recusa. Cada uma das três checagens de prazo tem um
+  contraexemplo fixado que a discrimina sozinha (mutantes (c), (c2) e (c3));
 
 `tear_preview_advance_equals_stepping_the_clock` compara dois apps movidos
 pelas mesmas ações: `advance_preview_quit` num, e no outro `snapshot_at` até o
-mesmo tempo simulado (o tempo que o advance consumiu da agenda, lido depois)
-seguido de `poll_quit`. O booleano e o estado final têm de coincidir. Isso é o
-que prova que o advance não espera nem inventa tempo: ele é o caminho ao vivo
-com o relógio passo. ("Nunca dorme" também é leitura de código:
-`advance_preview_quit` só chama `tick` e `poll_quit`.)
+mesmo tempo simulado seguido de `poll_quit`. O tempo esperado é calculado a
+partir dos stops do quit e da agenda lida **antes** do advance — nunca do que o
+advance consumiu, para o oráculo não seguir a implementação até um `at` errado;
+um stop sem conclusão agendada é a recusa esperada (`Err`). O booleano, o estado
+final e o snapshot do app avançado — comparado diretamente com o snapshot do
+gêmeo passo — têm de coincidir. Isso é o que prova que o advance não espera nem
+inventa tempo: ele é o caminho ao vivo com o relógio passo. ("Nunca dorme"
+também é leitura de código: `advance_preview_quit` só chama `tick` e
+`poll_quit`.)
 
 ## Como rodar
 
@@ -82,23 +91,30 @@ mutantes e o que cada um deixou aparecer:
 | (a) tirar o cheque de geração em `Session::complete` | `src/session.rs` | `[Connect 0, Tick 50, Reconnect 0, Tick 650, Tick 50, Tick 350, Tick 50]` |
 | (b) `begin_quit` aceitar confirmação não exata (sem o cheque de tamanho) | `src/app.rs` | `[Connect 0, QuitWrong]` |
 | (c) o primeiro cheque de prazo de `begin_quit` lendo `now` em vez de `deadline_clock` | `src/app.rs` | `[ExpireDeadline(true), QuitNone]` |
+| (c2) o cheque de prazo por alvo de `begin_quit` lendo `now` | `src/app.rs` | `[Connect 0, Tick 1200, ExpireDeadlineMidQuit]` |
+| (c3) o cheque de prazo de `poll_quit` lendo `now` | `src/app.rs` | `[Connect 0, Tick 1200, QuitExact, ExpireDeadline(true), PollQuit]` |
 | (d) `poll_quit` sem o cheque de "nada ativo" | `src/app.rs` | `[Connect 1, Tick 1200, QuitExact, Tick 300, Connect 0, PollQuit]` |
+| (e) `advance_preview_quit` avançando para `now` em vez da agenda | `src/app.rs` | na propriedade do preview: `(vec![Connect 0, Tick 1200], true)` |
 
-(a) e (d) têm o contraexemplo fixado como `.example(...)` na propriedade, então
-falham antes da busca aleatória e o Tear imprime semente, não token:
+(a), (d), (c2) e (c3) têm o contraexemplo fixado como `.example(...)` na
+propriedade da fila, e (e) na do preview, então falham antes da busca
+aleatória e o Tear imprime semente, não token:
 
 ```text
 PBT_SEED=5202108512491762698 cargo test -p vpnt app::app_model_tests::tear_demo_queue_order_and_generations -- --exact
 PBT_SEED=10149849256548527615 cargo test -p vpnt app::app_model_tests::tear_demo_queue_order_and_generations -- --exact
 ```
 
-(b) e (c) saíram da busca aleatória e têm token; os dois reproduzem com o
-mutante plantado (verificado, logs
-`vpt125c4-impl-20261219T120408.mut-b-token-replay.log` e
-`…mut-c-token-replay.log`):
+(b) e (c) saíram da busca aleatória e têm token. O token de (b) foi corrompido
+ao ser transcrito para este arquivo na primeira rodada (CRC mismatch,
+`InvalidReplayToken`); abaixo ele é copiado direto do log
+`vpt125c4-impl-20261219T120408.mut-b-token-replay.log`. Os dois tokens e as
+duas sementes de (a) e (d) foram reproduzidos contra seus mutantes, na cópia
+guardada da rodada de correção (logs
+`vpt125c4-impl-20261219T124042.replay-*.log`), todos com `AssertionFailed`:
 
 ```sh
-PBT_REPLAY=tpbt2_VFBCVAIA30p7_-3reasBAwE7YXBwOjphcHBfbW9kZWxfdGVzdHM6OnRlYXJfZGVtb19xdWV1ZV9vcmRlcl9hbmRfZ2VuZXJhdGlvbnMCFnNyYy9hcHBfbW9kZWxfdGVzdHMucnMDEKGEy4PhFf1nu824KVllfz4GAQIAAA4AAAIAAQIACg4AAAIABwAABgEABgIAAwMBAgMCAQIDAwMEAV7-T-k cargo test -p vpnt app::app_model_tests::tear_demo_queue_order_and_generations -- --exact
+PBT_REPLAY=tpbt2_VFBCVAIA30p7_-3reasBAwE7YXBwOjphcHBfbW9kZWxfdGVzdHM6OnRlYXJfZGVtb19xdWV1ZV9vcmRlcl9hbmRfZ2VuZXJhdGlvbnMCFnNyYy9hcHBfbW9kZWxfdGVzdHMucnMDEKGEy4PhFf1nu824KVllfz4GAQIAAA4AAAIAAQIACg4AAAIABwAABgEABgIAAwMBAgMCAQIDAgMEAV7-T-k cargo test -p vpnt app::app_model_tests::tear_demo_queue_order_and_generations -- --exact
 PBT_REPLAY=tpbt2_VFBCVAIAi4MyHXR-JZMBAwE7YXBwOjphcHBfbW9kZWxfdGVzdHM6OnRlYXJfZGVtb19xdWV1ZV9vcmRlcl9hbmRfZ2VuZXJhdGlvbnMCFnNyYy9hcHBfbW9kZWxfdGVzdHMucnMDEKGEy4PhFf1nu824KVllfz4GAQIADQ4AAAIAAQIACA4AAAIABwAABgEABgIAAwMBAgMCAQIDAgMEAR5Wzmk cargo test -p vpnt app::app_model_tests::tear_demo_queue_order_and_generations -- --exact
 ```
 
