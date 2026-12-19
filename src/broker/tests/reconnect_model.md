@@ -16,9 +16,12 @@ drenado, notifier falso e `Policy::snapshot`), após **toda** ação:
   Reconnect pendente da fila e marca a política como tentada, mesmo que o
   dispatch recuse a ação depois; quem não é endereçado mantém a fila (sem
   perder entrada) e a política (geração/tentativa iguais; aviso e episódio
-  só podem ligar). O mesmo vale para `SetPreferences` com reconnect
-  desligado — o `observe_request` do actor interrompe antes do dispatch
-  (`src/desktop_actor.rs`). No Linux, InstallHelper/RemoveHelper não
+  só podem ligar). Todo comando manual — inclusive Connect/Disconnect — e
+  `SetPreferences` passam antes pelo `observe_request` do actor
+  (`src/desktop_actor.rs`); o teste não copia a regra de quais comandos
+  interrompem — isso fica com a produção (`interrupt_automatic`, com
+  reconnect ligado a interrupção de `SetPreferences` é no-op). No Linux,
+  InstallHelper/RemoveHelper não
   descartam nada (`unsupported`); no macOS descartam (trabalho real do
   component);
 - **aviso preservado:** a ação manual dirigida mantém na fila os avisos
@@ -57,14 +60,21 @@ ligado e tentativa aceita tem de entregar o aviso ou enviar o Connect.
 
 Os testes fixos do arquivo provam as obrigações positivas (a fila enfileira,
 a fila entrega o aviso, o segundo passo envia o Connect, o `defer` recomeça,
-os avisos de approval são enfileirados e entregues) e cada um mata um
-mutante nomeado do card.
+os avisos de approval são enfileirados e entregues, uma nota `Changed`
+enfileirada no canal do helper não engole a interrupção do comando manual) e
+cada um mata um mutante nomeado do card.
 
 A disputa manual passa pelo `observe_request` de produção do desktop actor:
 a costura só de teste `desktop_actor::observe_request_for_test` (sob
 `#[cfg(test)]`) delega ao trait privado `Runtime` que o ator usa, sem lógica
-própria; Connect e Disconnect continuam interrompendo dentro do
-`Broker::dispatch`.
+própria; Connect e Disconnect também passam por ele antes do dispatch — e o
+`Broker::dispatch` os interrompe de novo depois do `poll` (`commands.rs`), a
+ordem de produção. Com uma nota `Changed` enfileirada no canal do helper, a
+interrupção pré-dispatch é o que marca a tentativa na geração de antes da
+nota: o teste fixo
+`reconnect_queued_helper_note_does_not_swallow_the_manual_interrupt` prova
+isso e mata o mutante que tira Connect/Disconnect da interrupção do
+`observe_request`.
 
 ## Como rodar
 

@@ -48,13 +48,16 @@ enum Action {
         note: Option<protocol::FailureNote>,
     },
     /// Preferências (notify/reconnect) pelo dispatch real
-    /// (`Command::SetPreferences`), na ordem do actor: com `reconnect`
-    /// desligado, `observe_request` interrompe antes do dispatch
-    /// (`src/desktop_actor.rs`).
+    /// (`Command::SetPreferences`), na ordem do actor: todo comando passa
+    /// antes pelo `observe_request` (`src/desktop_actor.rs`); o que
+    /// interrompe é regra da produção (`interrupt_automatic`), não do
+    /// teste.
     SetPreferences { notify: bool, reconnect: bool },
-    /// Comando manual. Connect/Disconnect são interrompidos pelo próprio
-    /// `Broker::dispatch`; os outros passam antes por `interrupt_automatic`,
-    /// na ordem do `observe_request` do desktop actor.
+    /// Comando manual, na ordem do actor: todo comando passa antes pelo
+    /// `observe_request` do desktop actor (`src/desktop_actor.rs`) e
+    /// Connect/Disconnect são interrompidos de novo pelo próprio
+    /// `Broker::dispatch` depois do `poll` (`commands.rs`). A escolha de
+    /// quais comandos interrompem fica com a produção.
     Manual {
         profile: usize,
         command: ManualCommand,
@@ -660,15 +663,15 @@ impl ReconnectFixture {
             .dispatch(command, Instant::now() + Duration::from_secs(30))
     }
 
-    /// Preferências pelo dispatch real, na ordem do desktop actor: com
-    /// `reconnect` desligado, `observe_request` interrompe antes do
-    /// dispatch (`src/desktop_actor.rs`).
+    /// Preferências pelo dispatch real, na ordem do desktop actor: todo
+    /// comando passa antes pelo `observe_request` (`src/desktop_actor.rs`).
+    /// A fixture não copia a regra de quais comandos interrompem — com
+    /// `reconnect` ligado a interrupção é no-op na própria produção
+    /// (`interrupt_automatic`, `automatic.rs`).
     fn set_preferences(&mut self, notify: bool, reconnect: bool) -> Result<Snapshot, &'static str> {
-        if !reconnect {
-            actor_observe_request(self, || Command::SetPreferences {
-                preferences: fixture_preferences(notify, reconnect),
-            });
-        }
+        actor_observe_request(self, || Command::SetPreferences {
+            preferences: fixture_preferences(notify, reconnect),
+        });
         let command = Command::SetPreferences {
             preferences: fixture_preferences(notify, reconnect),
         };
@@ -684,13 +687,13 @@ impl ReconnectFixture {
         res
     }
 
-    /// Comando manual na ordem do desktop actor: `observe_request`
-    /// interrompe antes do dispatch (exceto Connect/Disconnect, que o
-    /// próprio `Broker::dispatch` interrompe, `commands.rs`).
+    /// Comando manual na ordem do desktop actor: todo comando passa antes
+    /// pelo `observe_request` (`src/desktop_actor.rs`) — inclusive
+    /// Connect/Disconnect, que o próprio `Broker::dispatch` interrompe de
+    /// novo depois do `poll` (`commands.rs`). A fixture não copia a regra
+    /// de quais comandos interrompem — isso fica com a produção.
     fn manual(&mut self, command: ManualCommand, profile: usize) -> Result<Snapshot, &'static str> {
-        if !matches!(command, ManualCommand::Connect | ManualCommand::Disconnect) {
-            actor_observe_request(self, || manual_command(command, profile));
-        }
+        actor_observe_request(self, || manual_command(command, profile));
         self.dispatch(manual_command(command, profile))
     }
 
@@ -767,9 +770,10 @@ fn manual_command(command: ManualCommand, profile: usize) -> Command {
 
 /// A disputa manual passa pelo `observe_request` de produção do desktop
 /// actor (`src/desktop_actor.rs`): a costura só de teste delega ao trait
-/// privado `Runtime` que o ator usa, sem lógica própria. Connect e
-/// Disconnect continuam interrompendo dentro do `Broker::dispatch`
-/// (ordem de produção, `commands.rs`).
+/// privado `Runtime` que o ator usa, sem lógica própria. Todo comando —
+/// inclusive Connect e Disconnect, que o `Broker::dispatch` interrompe de
+/// novo depois do `poll` (ordem de produção, `commands.rs`) — passa por
+/// aqui antes do dispatch; quais comandos interrompem é regra da produção.
 ///
 /// Lacuna de cfg (ver Open questions do relatório): `desktop_actor` só
 /// existe com a feature `desktop` (`src/lib.rs`), enquanto este módulo
@@ -857,14 +861,14 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
                     startup: false,
                 },
             };
-            // O desktop actor interrompe `SetPreferences` com reconnect
-            // desligado antes do dispatch (`observe_request`, na ordem do
-            // actor: a costura de teste delega ao trait `Runtime`).
-            if !*reconnect {
-                actor_observe_request(fx, || Command::SetPreferences {
-                    preferences: fixture_preferences(*notify, *reconnect),
-                });
-            }
+            // O desktop actor passa todo comando antes pelo
+            // `observe_request` (na ordem do actor: a costura de teste
+            // delega ao trait `Runtime`); com reconnect ligado a
+            // interrupção é no-op na produção (`interrupt_automatic`),
+            // então o resultado da ação não muda.
+            actor_observe_request(fx, || Command::SetPreferences {
+                preferences: fixture_preferences(*notify, *reconnect),
+            });
             let res = fx.dispatch(command);
             fx.drain();
             prop_assert!(res.is_ok(), "set-preferences-ok");
@@ -1793,6 +1797,75 @@ fn reconnect_manual_action_keeps_queued_notices() {
             reconnects_in_queue(&fx, "bravo"),
             vec![1],
             "{command:?} não toca o Reconnect do outro perfil"
+        );
+    }
+}
+
+/// Uma nota do helper enfileirada não engole a interrupção do comando
+/// manual (F2, `actor-order-bypass`): com `Changed(Off)` na geração do
+/// episódio no canal do helper, o `observe_request` do actor interrompe
+/// Connect e Disconnect antes do `dispatch` — a política fica marcada como
+/// tentada na geração de antes da nota — e o `poll` do dispatch só lê a
+/// nota depois (`src/desktop_actor.rs`, `src/broker/commands.rs`). A
+/// interrupção pós-`poll` do dispatch, sozinha, já veria o perfil `Off` e
+/// não marcaria nada (a fixture antiga deixava `attempted` em `None`); a
+/// ordem real marca `Some(1)`. Mata o mutante que tira Connect/Disconnect
+/// da interrupção do `observe_request`, que passou nos 15 testes antes
+/// deste teste.
+#[test]
+fn reconnect_queued_helper_note_does_not_swallow_the_manual_interrupt() {
+    for command in [ManualCommand::Connect, ManualCommand::Disconnect] {
+        let mut fx = ReconnectFixture::new();
+        fx.set_preferences(true, true).unwrap();
+        fx.manual(ManualCommand::Connect, 0).unwrap();
+        fx.drain();
+        fx.unresponsive(0, 1, 3);
+        assert_eq!(
+            reconnects_in_queue(&fx, "alpha"),
+            vec![1],
+            "{command:?}: precondição — o episódio está na fila"
+        );
+        // A nota entra pela outra ponta do canal do helper (onde o
+        // `Client::send` de produção escreveria), na geração atual do
+        // episódio: só o `poll` do dispatch a lê, depois da interrupção do
+        // actor.
+        fx._messages
+            .send(Message::Changed {
+                profile_id: "alpha".into(),
+                generation: 1,
+                state: State::Off,
+                failures: 0,
+                cleaning: false,
+                failure: None,
+            })
+            .unwrap();
+        let res = fx.manual(command, 0);
+        fx.drain();
+        assert!(res.is_ok(), "{command:?} aceito");
+        let after = observe_one(&fx, 0);
+        assert_eq!(
+            after.policy.3,
+            Some(1),
+            "{command:?}: a política fica marcada como tentada na geração anterior à nota"
+        );
+        assert!(
+            reconnects_in_queue(&fx, "alpha").is_empty(),
+            "{command:?}: a interrupção tira o Reconnect da fila"
+        );
+        // A nota foi aplicada e o comando correu depois dela: geração 1
+        // vira `Off` e o comando avança para a geração 2.
+        assert_eq!(
+            after.generation, 2,
+            "{command:?}: o comando correu depois da nota (geração 2)"
+        );
+        assert_eq!(
+            after.state,
+            if matches!(command, ManualCommand::Connect) {
+                State::Connecting
+            } else {
+                State::Disconnecting
+            },
+            "{command:?}: estado otimista depois da nota"
         );
     }
 }
