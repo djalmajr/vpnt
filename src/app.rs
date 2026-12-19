@@ -219,10 +219,15 @@ impl App {
             }
             Command::Probe { id } => {
                 let connection = self.connection(&id)?;
+                let before = connection.session.state();
                 if connection
                     .session
                     .complete(connection.session.generation(), Completion::ProbePassed)
+                    && connection.session.state() != before
                 {
+                    // The demo log records state changes only: a probe that
+                    // leaves the state unchanged appends nothing, mirroring
+                    // the broker's transition-only logging.
                     Self::log(connection);
                 }
             }
@@ -233,8 +238,12 @@ impl App {
                     .iter_mut()
                     .find(|connection| connection.profile.id == profile.id)
                 {
-                    if connection.session.state().active() {
-                        return Err("profile_active");
+                    // Mirrors the broker's admin guard: an active or
+                    // Disconnecting profile refuses the change with
+                    // "profile_busy", which the UI maps to its own message.
+                    let state = connection.session.state();
+                    if state.active() || state == ConnectionState::Disconnecting {
+                        return Err("profile_busy");
                     }
                     if profile.kind == VpnKind::Ovpn {
                         connection.has_password = false;
@@ -263,7 +272,14 @@ impl App {
                 }
             }
             Command::RemoveProfile { id } => {
-                self.connection(&id)?;
+                // The broker's admin path refuses removal of an active or
+                // Disconnecting profile with "profile_busy" too (the guard in
+                // begin_admin covers Save and Remove alike), so the demo
+                // refuses it under the same condition.
+                let state = self.connection(&id)?.session.state();
+                if state.active() || state == ConnectionState::Disconnecting {
+                    return Err("profile_busy");
+                }
                 self.connections
                     .retain(|connection| connection.profile.id != id);
                 self.scheduled.retain(|scheduled| scheduled.id != id);
@@ -534,12 +550,17 @@ impl App {
         self.scheduled = future;
         due.sort_by_key(|scheduled| scheduled.at);
         for scheduled in due {
-            if let Ok(connection) = self.connection(&scheduled.id)
-                && connection
+            if let Ok(connection) = self.connection(&scheduled.id) {
+                let before = connection.session.state();
+                if connection
                     .session
                     .complete(scheduled.generation, scheduled.completion)
-            {
-                Self::log(connection);
+                    && connection.session.state() != before
+                {
+                    // State changes only: a scheduled ProbePassed landing on
+                    // an already-Connected session appends nothing.
+                    Self::log(connection);
+                }
             }
         }
     }
@@ -1043,5 +1064,229 @@ mod quit_tests {
                 .unwrap_err(),
             "backend_unavailable"
         );
+    }
+}
+
+#[cfg(test)]
+mod demo_guard_tests {
+    use super::*;
+
+    /// A valid renamed copy of the demo "cluster" profile.
+    fn renamed_cluster(app: &mut App, now: Instant) -> Profile {
+        let mut profile = app.snapshot_at(now).vpns[0].profile.clone();
+        assert_eq!(profile.id, "cluster");
+        profile.name = "Cluster renomeado".into();
+        profile
+    }
+
+    fn connected(app: &mut App, now: Instant) -> Instant {
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        now + Duration::from_millis(1200)
+    }
+
+    #[test]
+    fn save_profile_on_active_profile_is_profile_busy() {
+        let mut app = App::demo();
+        let now = connected(&mut app, Instant::now());
+        assert_eq!(
+            app.snapshot_at(now).vpns[0].state,
+            ConnectionState::Connected
+        );
+        let profile = renamed_cluster(&mut app, now);
+        assert_eq!(
+            app.dispatch_at(
+                Command::SaveProfile {
+                    profile,
+                    ovpn_config: None
+                },
+                now
+            )
+            .err(),
+            Some("profile_busy")
+        );
+        // The refusal leaves the profile untouched.
+        assert_eq!(app.snapshot_at(now).vpns[0].profile.name, "Cluster");
+        // Control: the same save on a non-busy profile succeeds.
+        let mut office = app.snapshot_at(now).vpns[1].profile.clone();
+        office.name = "Escritório renomeado".into();
+        app.dispatch_at(
+            Command::SaveProfile {
+                profile: office,
+                ovpn_config: None,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            app.snapshot_at(now).vpns[1].profile.name,
+            "Escritório renomeado"
+        );
+    }
+
+    #[test]
+    fn save_profile_on_disconnecting_profile_is_profile_busy() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        app.dispatch_at(
+            Command::SetDemoState {
+                id: "cluster".into(),
+                state: ConnectionState::Disconnecting,
+            },
+            now,
+        )
+        .unwrap();
+        let profile = renamed_cluster(&mut app, now);
+        assert_eq!(
+            app.dispatch_at(
+                Command::SaveProfile {
+                    profile,
+                    ovpn_config: None
+                },
+                now
+            )
+            .err(),
+            Some("profile_busy")
+        );
+        assert_eq!(app.snapshot_at(now).vpns[0].profile.name, "Cluster");
+    }
+
+    #[test]
+    fn remove_profile_on_busy_profile_is_profile_busy_and_keeps_it() {
+        let mut app = App::demo();
+        let now = connected(&mut app, Instant::now());
+        assert_eq!(
+            app.dispatch_at(
+                Command::RemoveProfile {
+                    id: "cluster".into()
+                },
+                now
+            )
+            .err(),
+            Some("profile_busy")
+        );
+        assert_eq!(app.snapshot_at(now).vpns.len(), 2);
+        // The broker's guard covers Disconnecting alike.
+        let now = Instant::now();
+        app.dispatch_at(
+            Command::SetDemoState {
+                id: "cluster".into(),
+                state: ConnectionState::Disconnecting,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            app.dispatch_at(
+                Command::RemoveProfile {
+                    id: "cluster".into()
+                },
+                now
+            )
+            .err(),
+            Some("profile_busy")
+        );
+        // Control: a non-busy profile is removed.
+        app.dispatch_at(
+            Command::RemoveProfile {
+                id: "office".into(),
+            },
+            now,
+        )
+        .unwrap();
+        let ids: Vec<_> = app
+            .snapshot_at(now)
+            .vpns
+            .iter()
+            .map(|vpn| vpn.profile.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["cluster".to_string()]);
+    }
+
+    #[test]
+    fn probe_on_connected_profile_appends_nothing_to_the_log() {
+        let mut app = App::demo();
+        let now = connected(&mut app, Instant::now());
+        let before = app.snapshot_at(now);
+        assert_eq!(before.vpns[0].state, ConnectionState::Connected);
+        let length = before.vpns[0].log.len();
+        assert!(length > 0, "the connect sequence must log");
+        app.dispatch_at(
+            Command::Probe {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        let after = app.snapshot_at(now);
+        assert_eq!(after.vpns[0].log.len(), length);
+        assert_eq!(after.vpns[0].state, ConnectionState::Connected);
+    }
+
+    #[test]
+    fn scheduled_probe_passed_after_a_manual_probe_adds_no_duplicate() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        app.dispatch_at(
+            Command::Connect {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        // TunnelReady lands at +700 ms: Verifying.
+        let verifying = now + Duration::from_millis(700);
+        assert_eq!(
+            app.snapshot_at(verifying).vpns[0].state,
+            ConnectionState::Verifying
+        );
+        // "Test now" while Verifying: Connected, one entry appended.
+        app.dispatch_at(
+            Command::Probe {
+                id: "cluster".into(),
+            },
+            verifying,
+        )
+        .unwrap();
+        let after_manual = app.snapshot_at(verifying);
+        assert_eq!(after_manual.vpns[0].state, ConnectionState::Connected);
+        let length = after_manual.vpns[0].log.len();
+        // The scheduled ProbePassed at +1100 ms completes on the already
+        // Connected session: the demo log records state changes only.
+        let later = app.snapshot_at(now + Duration::from_millis(1100));
+        assert_eq!(later.vpns[0].state, ConnectionState::Connected);
+        assert_eq!(later.vpns[0].log.len(), length);
+    }
+
+    #[test]
+    fn probe_on_verifying_profile_appends_one_entry() {
+        let mut app = App::demo();
+        let now = Instant::now();
+        app.dispatch_at(
+            Command::SetDemoState {
+                id: "cluster".into(),
+                state: ConnectionState::Verifying,
+            },
+            now,
+        )
+        .unwrap();
+        let before = app.snapshot_at(now);
+        let length = before.vpns[0].log.len();
+        app.dispatch_at(
+            Command::Probe {
+                id: "cluster".into(),
+            },
+            now,
+        )
+        .unwrap();
+        let after = app.snapshot_at(now);
+        assert_eq!(after.vpns[0].state, ConnectionState::Connected);
+        assert_eq!(after.vpns[0].log.len(), length + 1);
+        assert_eq!(after.vpns[0].log[length].state, ConnectionState::Connected);
     }
 }
