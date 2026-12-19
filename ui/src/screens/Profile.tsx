@@ -44,6 +44,7 @@ export function Profile({
   t,
   secrets,
   remove,
+  demo = false,
 }: {
   vpn?: VpnView;
   kind?: VpnKind;
@@ -55,6 +56,10 @@ export function Profile({
   t: T;
   secrets: () => void;
   remove: () => void;
+  /** Snapshot demo flag: the demo has no admin path, so the form never
+   * shows the administrator hint. Optional so callers without a snapshot
+   * keep the real-app behavior. */
+  demo?: boolean;
 }) {
   const linux = isLinuxPlatform();
   const [initial] = useState(
@@ -76,6 +81,13 @@ export function Profile({
   );
   const [discard, setDiscard] = useState<() => void>();
   const [saving, setSaving] = useState(false);
+  // A field speaks only after the person edited it: a pristine new form is not
+  // scolded for the values it has not received yet.
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const touch = (field: string) =>
+    setTouched((current) =>
+      current[field] ? current : { ...current, [field]: true },
+    );
   const fileInput = useRef<HTMLInputElement>(null);
   // Retain only the browser's file handle. Read the text at each bridge request.
   const [importedFile, setImportedFile] = useState<File>();
@@ -151,8 +163,10 @@ export function Profile({
     networks !== networksInitial ||
     ovpnNetworks !== ovpnNetworksInitial ||
     dnsDomains !== (initial.dnsDomains ?? []).join(", ");
-  const set = <K extends keyof VpnProfile>(key: K, next: VpnProfile[K]) =>
+  const set = <K extends keyof VpnProfile>(key: K, next: VpnProfile[K]) => {
+    touch(String(key));
     setValue((profile) => ({ ...profile, [key]: next }));
+  };
   useLayoutEffect(() => {
     registerNavigationGuard({
       blocked: saving,
@@ -165,29 +179,132 @@ export function Profile({
     return () => registerNavigationGuard(undefined);
   }, [dirty, saving, registerNavigationGuard]);
   const back = () => navigate(profileOriginRoute(origin));
-  const usernameErrorId = useId();
+  const errorId = useId();
+  const fieldErrorId = (field: string) => `${errorId}-${field}`;
   // OVPN has no username: a value typed under another kind is hidden and not
   // sent, so it must not keep the form from saving.
   const usernameError = !isOvpn && hasShellExpression(value.username);
+  const networksList = splitNetworks(networks);
+  const ovpnRoutesList = splitNetworks(ovpnNetworks);
+  /**
+   * The rules `Profile::validate` (src/model.rs:81-153) applies to each field,
+   * mirrored here so the form refuses what the host would refuse. It is never
+   * stricter: a value the host accepts stays saveable, and the host's banner
+   * remains the last line of defense for the rules that depend on data the
+   * form does not hold (the profile id, the secrets, the OpenVPN settings).
+   * A rule applies only while its field renders for the current kind and
+   * platform, so a draft kept by a hidden field never disables Save without a
+   * message on screen.
+   */
+  const errors: Record<string, Parameters<T>[0] | undefined> = {
+    // src/model.rs:85-90 — a blank or whitespace-only name is refused. The
+    // name input renders for every kind, so the rule always applies.
+    name: value.name.trim() ? undefined : "invalidName",
+    // src/model.rs:91-93 — the remote port is 1-65535; 0 is refused, for every
+    // kind. The non-OVPN kinds edit it; OVPN shows the imported port as a
+    // read-only row, which carries the message.
+    port: value.port >= 1 && value.port <= 65535 ? undefined : "invalidPort",
+    // src/model.rs:91-93 and 133-139 — the host refuses an empty gateway and an
+    // empty destination. Save was already blocked on both with no word about
+    // it, so they join the map and speak with the host's own wording. The
+    // gateway input renders only for the non-OVPN kinds; on OVPN the gateway
+    // is a read-only row of the import, which carries the message.
+    gateway: value.gateway.trim() ? undefined : "invalidGateway",
+    // src/model.rs:133-139 with 186-200 — the host refuses a probe destination
+    // it cannot parse, for every kind. Save already checked the same predicate
+    // for OVPN with no word about it; the rule now covers every kind, so the
+    // message speaks whenever the field value blocks.
+    probeHost: validProbeHost(value.probeHost) ? undefined : "invalidProbe",
+    // src/model.rs:109-118 — at most 64 entries, each a canonical CIDR. Only
+    // the non-OVPN kinds render the networks input, so a draft left behind by
+    // a kind switch never blocks the OVPN form.
+    networks: isOvpn
+      ? undefined
+      : networksList.length > 64
+        ? "networksTooMany"
+        : networksList.some((network) => !validNetwork(network))
+          ? "invalidNetwork"
+          : undefined,
+    // src/model.rs:109-118 with 233-241 — on Linux the OpenVPN extra routes are
+    // the profile's networks, held to the same CIDR rule plus the UP route
+    // range. Off Linux the field does not exist and the profile keeps the list
+    // it was saved with, so the form must not refuse it.
+    ovpnNetworks:
+      !linux || !isOvpn
+        ? undefined
+        : ovpnRoutesList.length > 64
+          ? "networksTooMany"
+          : ovpnRoutesList.some((route) => !validNetwork(route))
+            ? "invalidNetwork"
+            : ovpnRoutesList.map(ovpnRouteError).find(Boolean),
+    // src/model.rs:140-151 — an SSL certificate is empty or 64 hex digits.
+    certificate:
+      value.kind === "ssl" &&
+      value.certificate &&
+      !/^[0-9a-f]{64}$/i.test(value.certificate)
+        ? "invalidCertificate"
+        : undefined,
+    // The OpenVPN certificate choice: canSave already refused an empty or
+    // malformed id with no word about it — the picker has no field of its own
+    // — so the choice itself speaks, under the same announce rule as the fields.
+    certificateId:
+      !isOvpn || validCertificateId(ovpn.certificateId)
+        ? undefined
+        : "ovpnChooseCertificate",
+    // src/model.rs:119-132 — at most 8 internal domains, without repeats, each
+    // a valid DNS domain; a Fortinet SSL domain also carries a dot.
+    domains:
+      domains.length > 8 || new Set(domains).size !== domains.length
+        ? "domainsLimit"
+        : domains.some(
+              (domain) =>
+                !validDnsName(domain) ||
+                (value.kind === "ssl" && !domain.includes(".")),
+            )
+          ? "invalidDomain"
+          : undefined,
+    // src/model.rs:133-139 — the tunnel-test port is 1-65535 and never 22;
+    // the host carries it as a u16 (src/model.rs:71-74), so a fraction or NaN
+    // never reaches it and the rule keeps canSave's integer check honest.
+    probePort:
+      Number.isInteger(value.probePort) &&
+      value.probePort >= 1 &&
+      value.probePort <= 65535 &&
+      value.probePort !== 22
+        ? undefined
+        : "invalidProbePort",
+    // The username rule is the shell check of shellExpression.ts, announced at
+    // once: it warns about a value that would reach a shell, not about a form
+    // left incomplete.
+    username: usernameError ? "usernameShellError" : undefined,
+    // The module rule is the one `validModule` already applied to the button and
+    // to Save; only the announcement changes, and it now waits for an edit like
+    // the other fields. Other kinds have no module field at all.
+    ovpnModule: !isOvpn || moduleValid ? undefined : "ovpnInvalidModule",
+  };
+  // An edit form announces from the start what the stored profile already
+  // fails, and a form an import just fed announces the same way: a disabled
+  // Save with no message is the defect this form exists to remove. A new form
+  // waits for each field to be edited, so a pristine one stays quiet.
+  const message = (field: string) =>
+    vpn || importedFile || touched[field] || field === "username"
+      ? errors[field]
+      : undefined;
+  const portError = message("port");
+  const networksError = message("networks");
+  const ovpnNetworksError = message("ovpnNetworks");
+  const moduleError = message("ovpnModule");
+  const certificateIdError = message("certificateId");
+  const domainsError = message("domains");
+  const probePortError = message("probePort");
   const canSave =
-    !usernameError &&
-    !!value.name.trim() &&
-    !!value.gateway.trim() &&
-    !!value.probeHost.trim() &&
-    value.port > 0 &&
-    value.port <= 65535 &&
-    value.probePort > 0 &&
-    value.probePort <= 65535 &&
-    value.probePort !== 22 &&
+    !Object.values(errors).some(Boolean) &&
     (!isOvpn ||
       ((!requiresImport || !!importedFile) &&
         moduleValid &&
         validCertificateId(ovpn.certificateId) &&
         validProbeHost(value.probeHost) &&
-        Number.isInteger(value.probePort) &&
-        domains.length <= 8 &&
-        new Set(domains).size === domains.length &&
-        domains.every(validDnsName))) &&
+        Number.isInteger(value.probePort))) &&
     !importing &&
     !listing &&
     !saving;
@@ -195,33 +312,26 @@ export function Profile({
     key: "name" | "gateway" | "username" | "certificate" | "probeHost",
     label: Parameters<T>[0],
     placeholder?: string,
-  ) => (
-    <label className="field">
-      <span>{t(label)}</span>
-      <input
-        value={value[key]}
-        aria-invalid={key === "username" && usernameError ? true : undefined}
-        aria-describedby={
-          key === "username" && usernameError ? usernameErrorId : undefined
-        }
-        disabled={saving}
-        placeholder={placeholder}
-        maxLength={key === "name" ? 120 : 253}
-        onChange={(event) => set(key, event.target.value)}
-        spellCheck={false}
-        autoComplete="off"
-      />
-      {key === "username" && usernameError && (
-        <small
-          id={usernameErrorId}
-          className="field-error danger-text"
-          role="alert"
-        >
-          {t("usernameShellError")}
-        </small>
-      )}
-    </label>
-  );
+  ) => {
+    const error = message(key);
+    return (
+      <label className="field">
+        <span>{t(label)}</span>
+        <input
+          value={value[key]}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? fieldErrorId(key) : undefined}
+          disabled={saving}
+          placeholder={placeholder}
+          maxLength={key === "name" ? 120 : 253}
+          onChange={(event) => set(key, event.target.value)}
+          spellCheck={false}
+          autoComplete="off"
+        />
+        {error && <FieldError id={fieldErrorId(key)} text={t(error)} />}
+      </label>
+    );
+  };
   return (
     <>
       <Header
@@ -335,11 +445,25 @@ export function Profile({
                   </p>
                 </Notice>
               )}
-              {!!value.gateway && (
-                <Row label={t("gateway")} hint={value.gateway} />
+              {/* Read-only rows of the import. They also show when the host
+                  would refuse the stored value, so a disabled Save always
+                  names the reason. */}
+              {(!!value.gateway || !!message("gateway")) && (
+                <Row label={t("gateway")} hint={value.gateway}>
+                  {message("gateway") && (
+                    <FieldError
+                      id={fieldErrorId("gateway")}
+                      text={t(message("gateway") as Parameters<T>[0])}
+                    />
+                  )}
+                </Row>
               )}
-              {!!value.gateway && (
-                <Row label={t("port")} hint={String(value.port)} />
+              {(!!value.gateway || !!portError) && (
+                <Row label={t("port")} hint={String(value.port)}>
+                  {portError && (
+                    <FieldError id={fieldErrorId("port")} text={t(portError)} />
+                  )}
+                </Row>
               )}
               {/* Only Linux edits the OpenVPN additional routes; other hosts
                   keep whatever the profile already carries. */}
@@ -351,8 +475,23 @@ export function Profile({
                       value={ovpnNetworks}
                       disabled={saving}
                       placeholder="192.0.2.10/32"
-                      onChange={(event) => setOvpnNetworks(event.target.value)}
+                      aria-invalid={ovpnNetworksError ? true : undefined}
+                      aria-describedby={
+                        ovpnNetworksError
+                          ? fieldErrorId("ovpnNetworks")
+                          : undefined
+                      }
+                      onChange={(event) => {
+                        touch("ovpnNetworks");
+                        setOvpnNetworks(event.target.value);
+                      }}
                     />
+                    {ovpnNetworksError && (
+                      <FieldError
+                        id={fieldErrorId("ovpnNetworks")}
+                        text={t(ovpnNetworksError)}
+                      />
+                    )}
                   </label>
                   <p className="hint">{t("ovpnAdditionalRoutesHint")}</p>
                 </>
@@ -369,8 +508,15 @@ export function Profile({
                   min={1}
                   max={65535}
                   value={value.port || ""}
+                  aria-invalid={portError ? true : undefined}
+                  aria-describedby={
+                    portError ? fieldErrorId("port") : undefined
+                  }
                   onChange={(event) => set("port", Number(event.target.value))}
                 />
+                {portError && (
+                  <FieldError id={fieldErrorId("port")} text={t(portError)} />
+                )}
               </label>
               {input("username", "username")}
               {value.kind === "ssl" && (
@@ -385,8 +531,21 @@ export function Profile({
                   value={networks}
                   disabled={saving}
                   placeholder="10.20.0.0/24"
-                  onChange={(event) => setNetworks(event.target.value)}
+                  aria-invalid={networksError ? true : undefined}
+                  aria-describedby={
+                    networksError ? fieldErrorId("networks") : undefined
+                  }
+                  onChange={(event) => {
+                    touch("networks");
+                    setNetworks(event.target.value);
+                  }}
                 />
+                {networksError && (
+                  <FieldError
+                    id={fieldErrorId("networks")}
+                    text={t(networksError)}
+                  />
+                )}
               </label>
               <p className="hint">
                 {t(value.kind === "ssl" ? "networksHintSsl" : "networksHint")}
@@ -401,10 +560,23 @@ export function Profile({
                   value={dnsDomains}
                   disabled={saving}
                   placeholder={isOvpn ? "corp.example" : "corp.example.com"}
-                  onChange={(event) => setDnsDomains(event.target.value)}
+                  aria-invalid={domainsError ? true : undefined}
+                  aria-describedby={
+                    domainsError ? fieldErrorId("domains") : undefined
+                  }
+                  onChange={(event) => {
+                    touch("domains");
+                    setDnsDomains(event.target.value);
+                  }}
                   spellCheck={false}
                   autoComplete="off"
                 />
+                {domainsError && (
+                  <FieldError
+                    id={fieldErrorId("domains")}
+                    text={t(domainsError)}
+                  />
+                )}
               </label>
               <p className="hint">{t("dnsDomainsHint")}</p>
             </>
@@ -432,6 +604,12 @@ export function Profile({
               <Notice tone="error">
                 <p role="alert">{t(certificateError)}</p>
               </Notice>
+            )}
+            {certificateIdError && (
+              <FieldError
+                id={fieldErrorId("certificateId")}
+                text={t(certificateIdError)}
+              />
             )}
             {certificates?.length === 0 && (
               <p className="hint" role="status">
@@ -462,6 +640,12 @@ export function Profile({
                           ? `${certificate.subject} (${certificate.id})`
                           : certificate.id
                       }
+                      aria-invalid={certificateIdError ? true : undefined}
+                      aria-describedby={
+                        certificateIdError
+                          ? fieldErrorId("certificateId")
+                          : undefined
+                      }
                       disabled={saving}
                       checked={certificate.id === ovpn.certificateId}
                       onChange={() =>
@@ -483,9 +667,13 @@ export function Profile({
                   <input
                     value={ovpn.module}
                     disabled={saving || listing}
-                    aria-invalid={!moduleValid}
+                    aria-invalid={moduleError ? true : undefined}
+                    aria-describedby={
+                      moduleError ? fieldErrorId("ovpnModule") : undefined
+                    }
                     placeholder="/usr/lib/libpkcs11-module.so"
                     onChange={(event) => {
+                      touch("ovpnModule");
                       set("ovpn", {
                         ...ovpn,
                         module: event.target.value,
@@ -497,12 +685,13 @@ export function Profile({
                     spellCheck={false}
                     autoComplete="off"
                   />
+                  {moduleError && (
+                    <FieldError
+                      id={fieldErrorId("ovpnModule")}
+                      text={t(moduleError)}
+                    />
+                  )}
                 </label>
-                {!moduleValid && (
-                  <p className="hint" role="alert">
-                    {t("ovpnInvalidModule")}
-                  </p>
-                )}
                 {/* biome-ignore lint/a11y/noLabelWithoutControl: Select contains its native labeled control. */}
                 <label className="field">
                   <span>{t("ovpnTls")}</span>
@@ -555,12 +744,27 @@ export function Profile({
               min={1}
               max={65535}
               value={value.probePort || ""}
-              aria-invalid={value.probePort === 22}
+              aria-invalid={probePortError ? true : undefined}
+              aria-describedby={
+                probePortError ? fieldErrorId("probePort") : undefined
+              }
               onChange={(event) => set("probePort", Number(event.target.value))}
             />
+            {probePortError && (
+              <FieldError
+                id={fieldErrorId("probePort")}
+                text={t(probePortError)}
+              />
+            )}
           </label>
           <p className="hint">{t("probePortHint")}</p>
         </Group>
+        {/* The creation form collects no secret: the card asks for it after the
+            profile exists (design/components.md, the secrets dialog of the
+            card). Only the kinds that carry one say so. */}
+        {!vpn && !isOvpn && (
+          <p className="hint">{t("newProfileSecretsHint")}</p>
+        )}
         {!!vpn && !isOvpn && vpn.profile.kind !== "ovpn" && (
           <>
             <div className="spread">
@@ -589,11 +793,14 @@ export function Profile({
         )}
         {/* Only macOS asks for an administrator password; Linux writes the
             profile as the logged-in user. Linux is silent while idle and
-            shows the plain pending text only while saving. */}
-        {(!linux || saving) && (
+            shows the plain pending text only while saving. The demo has no
+            admin path and saves without a password: it behaves like Linux
+            here, never showing the administrator texts but keeping the
+            plain pending text while saving. */}
+        {(!(linux || demo) || saving) && (
           <p className="hint" role="status">
             {t(
-              linux
+              linux || demo
                 ? "savePending"
                 : saving
                   ? "adminPending"
@@ -676,6 +883,69 @@ function splitNetworks(text: string): string[] {
     .filter(Boolean);
 }
 
+/** The inline message of one invalid field: announced, and linked to its
+ *  control by `aria-describedby`. */
+function FieldError({ id, text }: { id: string; text: string }) {
+  return (
+    <small id={id} className="field-error danger-text" role="alert">
+      {text}
+    </small>
+  );
+}
+
+/** `valid_network` (src/model.rs:203-215): at most 49 characters, an
+ *  `address/prefix` pair, and a prefix that is the canonical decimal text of a
+ *  number fitting the address family — 32 for IPv4, 128 for IPv6. */
+function validNetwork(network: string): boolean {
+  if (network.length > 49) return false;
+  const slash = network.indexOf("/");
+  if (slash < 0) return false;
+  const address = network.slice(0, slash);
+  const prefix = network.slice(slash + 1);
+  if (!/^\d{1,3}$/.test(prefix) || String(Number(prefix)) !== prefix)
+    return false;
+  const number = Number(prefix);
+  if (validIpv4(address)) return number <= 32;
+  return validIpv6(address) && number <= 128;
+}
+
+/** The IPv4 text `IpAddr::from_str` accepts (src/model.rs:207): four decimal
+ *  octets, none with a leading zero, each 0-255. */
+function validIpv4(address: string): boolean {
+  const octets = address.split(".");
+  return (
+    octets.length === 4 &&
+    octets.every(
+      (octet) => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255,
+    )
+  );
+}
+
+/** The IPv6 text `IpAddr::from_str` accepts (src/model.rs:208): at most eight
+ *  groups, a single `::`, and an IPv4 tail — which counts as two groups — only
+ *  at the very end. */
+function validIpv6(address: string): boolean {
+  const halves = address.split("::");
+  if (halves.length > 2) return false;
+  const groups = [
+    ...(halves[0] ? halves[0].split(":") : []),
+    ...(halves[1] ? halves[1].split(":") : []),
+  ];
+  let count = 0;
+  for (const [index, group] of groups.entries()) {
+    if (index === groups.length - 1 && group.includes(".")) {
+      if (!validIpv4(group) || address.endsWith(":")) return false;
+      count += 2;
+      continue;
+    }
+    if (!/^[0-9a-f]{1,4}$/i.test(group)) return false;
+    count += 1;
+  }
+  // `::` stands for at least one group, so a compressed address carries fewer
+  // than eight of them in text.
+  return halves.length === 2 ? count <= 7 : count === 8;
+}
+
 function validModule(module: string): boolean {
   return (
     module.startsWith("/") &&
@@ -686,6 +956,47 @@ function validModule(module: string): boolean {
   );
 }
 
+/** The ranges `valid_route_network` (src/model.rs:222-231) refuses whatever the
+ *  prefix says: 0/8, loopback and multicast. */
+function reservedRoute(address: string): boolean {
+  const first = Number(address.split(".")[0]);
+  return first === 0 || first === 127 || (first >= 224 && first <= 239);
+}
+
+/** The host-bits half of `valid_route_network` (src/model.rs:222-231): the
+ *  address has to be the network itself, so no bit below the prefix is set. */
+function canonicalRoute(address: string, prefix: number): boolean {
+  const octets = address.split(".").map(Number);
+  const bits =
+    ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>>
+    0;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  return (bits & (0xffffffff ^ mask)) === 0;
+}
+
+/** `valid_ovpn_network` (src/model.rs:233-241): an IPv4 route in the UP range
+ *  /8-/32, with a canonical address and prefix text, outside the reserved
+ *  ranges. It returns the key the form shows, so one function decides both. */
+function ovpnRouteError(network: string): Parameters<T>[0] | undefined {
+  const slash = network.indexOf("/");
+  const address = slash < 0 ? "" : network.slice(0, slash);
+  const prefix = slash < 0 ? "" : network.slice(slash + 1);
+  if (
+    !validIpv4(address) ||
+    !/^\d{1,3}$/.test(prefix) ||
+    String(Number(prefix)) !== prefix
+  )
+    return "invalidOvpnRoute";
+  const number = Number(prefix);
+  if (number < 8 || number > 32 || !canonicalRoute(address, number))
+    return "invalidOvpnRoute";
+  return reservedRoute(address) ? "ovpnRouteReserved" : undefined;
+}
+
+/** `valid_dns_domain` (src/model.rs:165-176): at most 253 characters, each
+ *  label 1-63 characters, no leading or trailing hyphen, lowercase letters,
+ *  digits and hyphens only. The host lowercases the domains before validating
+ *  them (src/model.rs:156-163), and so does the form. */
 function validDnsName(host: string): boolean {
   return (
     host.length <= 253 &&

@@ -12,6 +12,7 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
 - dst: `cargo test --locked --lib tear_` (tear-pbt; a busca longa é `PBT_PROFILE=nightly cargo test --locked --lib tear_`)
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
+- tear-ui: `cd ui && bun run test:tear`
 
 ## PRs de release
 

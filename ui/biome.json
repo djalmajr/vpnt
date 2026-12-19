@@ -3,6 +3,9 @@
   "files": {
     "includes": [
       "src/**",
+      "e2e/**",
+      "!e2e/.e2e",
+      "tear/**",
       "vite.config.ts",
       "package.json",
       "tsconfig.json",
