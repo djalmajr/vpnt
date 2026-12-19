@@ -1,0 +1,119 @@
+{
+  "schemaVersion": "trace-1",
+  "createdAt": "2026-12-18T19:35:16.534Z",
+  "payload": {
+    "actions": [
+      {
+        "name": "tap",
+        "summary": "tap button \"Options\"",
+        "target": {
+          "role": "button",
+          "name": "Options"
+        }
+      },
+      {
+        "name": "tap",
+        "summary": "tap menuitem \"View log\"",
+        "target": {
+          "role": "menuitem",
+          "name": "View log"
+        }
+      }
+    ],
+    "executor": {
+      "name": "e2e-default-agent",
+      "version": "2"
+    },
+    "recordedFor": {
+      "testId": "tests/demo-agent.e2e.ts::demo%20agent::opens%20the%20log%20from%20the%20options%20menu",
+      "targetId": "web",
+      "instructionDigest": "a1d0e76aafbab674c60b79eecaeb13075c8a7948838cde71885af12c2c502476",
+      "paramsDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "callIndex": 0,
+      "agent": "default"
+    },
+    "recordedBy": {
+      "provider": "ai-01.chat",
+      "model": "qwen4-35b-a3b"
+    },
+    "summary": "Opened the Options menu at the bottom and tapped \"View log\"; the Log screen now shows with Back/Refresh buttons, VPN tabs (Cluster selected, showing \"No log yet\"), and the app footer.",
+    "startPath": "/",
+    "endPath": "/",
+    "endAnchors": [
+      {
+        "role": "button",
+        "name": "Back"
+      },
+      {
+        "role": "heading",
+        "name": "Log"
+      },
+      {
+        "role": "button",
+        "name": "Refresh"
+      },
+      {
+        "role": "tab",
+        "name": "Cluster",
+        "states": [
+          "selected"
+        ]
+      },
+      {
+        "role": "tab",
+        "name": "Escritório"
+      },
+      {
+        "role": "tab",
+        "name": "E2E Lab"
+      },
+      {
+        "text": "No log yet"
+      },
+      {
+        "text": "No connections have been made with this VPN."
+      }
+    ],
+    "goneAnchors": [
+      {
+        "role": "heading",
+        "name": "VPNs"
+      },
+      {
+        "role": "button",
+        "name": "Preferences"
+      },
+      {
+        "text": "Cluster"
+      },
+      {
+        "text": "IPsec IKEv2 · 10.20.0.0/24"
+      },
+      {
+        "role": "button",
+        "name": "Cluster: Disconnected"
+      },
+      {
+        "role": "button",
+        "name": "Details for Cluster"
+      },
+      {
+        "text": "Disconnected"
+      },
+      {
+        "text": "Escritório"
+      }
+    ],
+    "endWaitMs": 10726,
+    "keyedBy": {
+      "cacheSchema": "trace-1",
+      "policyVersion": "conservative/6",
+      "project": "4b5c93c8565ddafe4d24959ddafdfa5e232c24b01d44ea8993992080bf8c6800",
+      "platform": "web",
+      "engineName": "web",
+      "engineSpiVersion": 1,
+      "appIdentity": "f9f49ed79c2662c7f6e0522da33af26cd0588919fce8b674530ba7c83e5d217c",
+      "agentContextDigest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+}
