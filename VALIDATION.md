@@ -10,6 +10,7 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - contract: `cargo test --locked --no-default-features && cargo test --locked --test runtime_policy --test profiles`
 - e2e: manual: o app instalado com o componente, ligando e desligando as VPNs reais e conferindo rotas, DNS e o acesso aos hosts internos de cada perfil; uma fixture não prova uma VPN; demo UI: `cd ui && bun run test:e2e` (fluxos da UI e contratos HTTP da demo server; na CI os passos `agent.act` rodam por replay estrito do cache commitado — `E2E_REPLAY_ONLY=1` + `--strict-cache`, sem segredo de modelo — e ao vivo onde há modelo de operador)
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
+- dst: `cargo test --locked --lib tear_` (tear-pbt; a busca longa é `PBT_PROFILE=nightly cargo test --locked --lib tear_`)
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 - tear-ui: `cd ui && bun run test:tear`
 
