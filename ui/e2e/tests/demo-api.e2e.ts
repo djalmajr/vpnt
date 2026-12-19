@@ -1,6 +1,6 @@
 import { describe, test } from "@e2e-dev/web";
-import { expect } from "e2e";
 import type { APIRequest } from "e2e";
+import { expect } from "e2e";
 import { z } from "zod";
 
 // HTTP contracts of `vpnt --demo-server` over the socket, against the web
@@ -88,9 +88,7 @@ const FailureView = z.object({
     "verify",
     "health",
   ]),
-  conflict: z
-    .object({ address: z.string(), interface: z.string() })
-    .optional(),
+  conflict: z.object({ address: z.string(), interface: z.string() }).optional(),
 });
 
 const VpnView = z.object({
@@ -230,7 +228,8 @@ async function readSnapshot(request: APIRequest) {
   expect(response).toBeOK();
   const reply = expect(await response.json()).toMatchSchema(Reply);
   expect(reply.snapshot).toBeDefined();
-  return reply.snapshot!;
+  if (!reply.snapshot) throw new Error("snapshot missing from reply");
+  return reply.snapshot;
 }
 
 // A lenient read for expect.poll: the schema is checked by the dedicated
@@ -258,20 +257,21 @@ describe("demo API", () => {
 
     const reply = expect(await response.json()).toMatchSchema(Reply);
     expect(reply.id).toBe("snapshot-initial");
-    const snapshot = reply.snapshot!;
+    const snapshot = reply.snapshot;
+    if (!snapshot) throw new Error("snapshot missing from reply");
     expect(snapshot.demo).toBe(true);
     expect(snapshot.helper).toBe("installed");
     expect(snapshot.vpns.map((vpn) => vpn.profile.id).sort()).toEqual([
       "cluster",
       "office",
     ]);
-    const cluster = snapshot.vpns.find(
-      (vpn) => vpn.profile.id === "cluster",
-    )!;
+    const cluster = snapshot.vpns.find((vpn) => vpn.profile.id === "cluster");
+    if (!cluster) throw new Error("cluster profile missing");
     expect(cluster.profile.name).toBe("Cluster");
     expect(cluster.profile.kind).toBe("ipsec");
     expect(cluster.hasPsk).toBe(true);
-    const office = snapshot.vpns.find((vpn) => vpn.profile.id === "office")!;
+    const office = snapshot.vpns.find((vpn) => vpn.profile.id === "office");
+    if (!office) throw new Error("office profile missing");
     expect(office.profile.name).toBe("Escritório");
     expect(office.profile.kind).toBe("ssl");
   });
@@ -282,7 +282,10 @@ describe("demo API", () => {
     await resetDemoState(request);
 
     const connect = await request.post("/api/command", {
-      json: { id: "connect-office", command: { type: "connect", id: "office" } },
+      json: {
+        id: "connect-office",
+        command: { type: "connect", id: "office" },
+      },
     });
     expect(connect).toBeOK();
     const connecting = expect(await connect.json()).toMatchSchema(Reply);
@@ -400,7 +403,10 @@ describe("demo API", () => {
     // on unix the contract is the inspection itself, and `unsupported` only
     // exists in non-unix builds (src/bridge/ovpn.rs).
     const badOvpn = await request.post("/api/command", {
-      json: { id: "inspect-bad", command: { type: "inspect_ovpn", content: "c" } },
+      json: {
+        id: "inspect-bad",
+        command: { type: "inspect_ovpn", content: "c" },
+      },
     });
     expect(badOvpn).toBeOK();
     const badOvpnReply = expect(await badOvpn.json()).toMatchSchema(Reply);
@@ -442,9 +448,11 @@ describe("demo API", () => {
     const value = (await response.json()) as {
       snapshot?: { vpns: { failure?: unknown }[] };
     };
-    value.snapshot!.vpns[0].failure = { code: "not_a_real_code", step: "profile" };
+    const snapshot = value.snapshot;
+    if (!snapshot) throw new Error("snapshot missing from reply");
+    snapshot.vpns[0].failure = { code: "not_a_real_code", step: "profile" };
     expect(Reply.safeParse(value).success).toBe(false);
-    value.snapshot!.vpns[0].failure = { code: "backend_failure", step: "profile" };
+    snapshot.vpns[0].failure = { code: "backend_failure", step: "profile" };
     expect(Reply.safeParse(value).success).toBe(true);
   });
 
@@ -455,24 +463,30 @@ describe("demo API", () => {
     // the scheduled simulation steps complete); the idle fixture has none,
     // and the timestamp bound needs one. Same flow as the connect test.
     const connect = await request.post("/api/command", {
-      json: { id: "schema-log-connect", command: { type: "connect", id: "office" } },
+      json: {
+        id: "schema-log-connect",
+        command: { type: "connect", id: "office" },
+      },
     });
     expect(connect).toBeOK();
     await expect
-      .poll(async () => {
-        const probe = await request.post("/api/command", {
-          json: { id: "schema-log-poll", command: { type: "get_snapshot" } },
-        });
-        const snap = (await probe.json()) as {
-          snapshot?: {
-            vpns?: { profile: { id: string }; log: unknown[] }[];
+      .poll(
+        async () => {
+          const probe = await request.post("/api/command", {
+            json: { id: "schema-log-poll", command: { type: "get_snapshot" } },
+          });
+          const snap = (await probe.json()) as {
+            snapshot?: {
+              vpns?: { profile: { id: string }; log: unknown[] }[];
+            };
           };
-        };
-        return (
-          snap.snapshot?.vpns?.find((vpn) => vpn.profile.id === "office")
-            ?.log.length ?? 0
-        );
-      }, { timeout: 15_000 })
+          return (
+            snap.snapshot?.vpns?.find((vpn) => vpn.profile.id === "office")?.log
+              .length ?? 0
+          );
+        },
+        { timeout: 15_000 },
+      )
       .toBeGreaterThan(0);
     const disconnect = await request.post("/api/command", {
       json: {
@@ -494,9 +508,10 @@ describe("demo API", () => {
         }[];
       };
     };
-    const office = value.snapshot!.vpns.find(
-      (vpn) => vpn.profile.id === "office",
-    )!;
+    const snapshot = value.snapshot;
+    if (!snapshot) throw new Error("snapshot missing from reply");
+    const office = snapshot.vpns.find((vpn) => vpn.profile.id === "office");
+    if (!office) throw new Error("office profile missing");
     const profile = office.profile;
     const timestamp = office.log[0];
     expect(timestamp).toBeDefined();
@@ -536,9 +551,11 @@ describe("demo API", () => {
       ovpn?: { name: string | null; gateway: string; port: number };
     };
     expect(inspected.ovpn).toBeDefined();
-    inspected.ovpn!.port = -1;
+    const ovpn = inspected.ovpn;
+    if (!ovpn) throw new Error("inspection reply missing the ovpn result");
+    ovpn.port = -1;
     expect(Reply.safeParse(inspected).success).toBe(false);
-    inspected.ovpn!.port = 1194;
+    ovpn.port = 1194;
     expect(Reply.safeParse(inspected).success).toBe(true);
   });
 

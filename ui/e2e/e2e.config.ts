@@ -1,10 +1,10 @@
-import type { E2EConfig } from "e2e";
-import { web } from "@e2e-dev/web";
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { web } from "@e2e-dev/web";
+import type { E2EConfig } from "e2e";
 
 // The demo server (`vpnt --demo-server`, src/preview.rs) never constructs a
 // real VPN backend: it serves the UI over loopback with fictional profiles.
@@ -25,7 +25,7 @@ process.env.PLAYWRIGHT_BROWSERS_PATH ??= fileURLToPath(
 );
 
 // Agent steps (tests/demo-agent.e2e.ts) run live only where an operator model
-// exists. This Mac reads Qwen4 of the ai-01 provider from the OpenCode
+// exists. This Mac reads Qwen4 of the ai-eveo provider from the OpenCode
 // profile (`~/.config/opencode/opencode.json`, strict JSON); the API key
 // stays a `{file:...}` handle and is read when a request is signed, never
 // stored, logged or committed. CI has no profile and no model secret: the CI
@@ -34,7 +34,7 @@ process.env.PLAYWRIGHT_BROWSERS_PATH ??= fileURLToPath(
 // zero model calls (cache.mdx "Commit the replay cache"; the CI step passes
 // --strict-cache so a stale recording fails with REPLAY_STALE instead of
 // calling a model).
-const PROVIDER = process.env.E2E_MODEL_PROVIDER ?? "ai-01";
+const PROVIDER = process.env.E2E_MODEL_PROVIDER ?? "ai-eveo";
 const MODEL_ID = process.env.E2E_MODEL_ID ?? "qwen4-35b-a3b";
 
 type ProviderProfile = {
@@ -58,9 +58,7 @@ function apiKeyFrom(
     } catch {
       // Same rule as the profile read below: a fixed message naming only the
       // path, never the original error, so nothing from the key file leaks.
-      throw new Error(
-        `OpenCode API key file at ${path} could not be read`,
-      );
+      throw new Error(`OpenCode API key file at ${path} could not be read`);
     }
   };
 }
@@ -72,7 +70,8 @@ function demoAgentModel() {
   const useProfile = process.env.E2E_MODEL_BASE_URL === undefined;
   let provider: ProviderProfile | undefined;
   if (useProfile) {
-    const configHome = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
+    const configHome =
+      process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
     const profilePath = join(configHome, "opencode", "opencode.json");
     if (!existsSync(profilePath)) return undefined;
     let profile: { providers?: Record<string, ProviderProfile> };
