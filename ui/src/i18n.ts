@@ -210,7 +210,7 @@ const en = {
   quitError: "Could not confirm the disconnection. VPN Tray remains open.",
   quitErrorClose: "Close notice",
   emptyTitle: "No VPNs configured",
-  emptyHint: "Add an IPsec IKEv2 or Fortinet SSL VPN to connect here.",
+  emptyHint: "Add an IPsec IKEv2, Fortinet SSL VPN or OpenVPN to connect here.",
   helperBanner:
     "Install the component that starts tunnels. It requires your administrator password once.",
   welcomeTitle: "One step to go",
@@ -522,7 +522,7 @@ const pt: Record<MessageKey, string> = {
   quitErrorClose: "Fechar aviso",
   emptyTitle: "Nenhuma VPN cadastrada",
   emptyHint:
-    "Cadastre uma VPN IPsec IKEv2 ou SSL VPN Fortinet para ligar por aqui.",
+    "Cadastre uma VPN IPsec IKEv2, SSL VPN Fortinet ou OpenVPN para ligar por aqui.",
   helperBanner:
     "Falta instalar o componente que liga os túneis. É uma vez só, com a senha de administrador.",
   welcomeTitle: "Falta um passo",

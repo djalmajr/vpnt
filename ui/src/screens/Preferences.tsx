@@ -199,7 +199,11 @@ export function Preferences({
               )}
               <Help text={t("componentHelp")} />
             </span>
-            {finishing ? null : installed ? (
+            {/* The demo has no component and no admin path: keep the status
+                text, but never offer Install/Remove (or Enroll above, already
+                gated) — the removal confirmation dialog only opens through
+                the Remove action, so it stays unreachable too. */}
+            {finishing || snapshot.demo ? null : installed ? (
               <>
                 <small className="component-version">{snapshot.version}</small>
                 <button
