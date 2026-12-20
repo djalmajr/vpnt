@@ -25,18 +25,22 @@ Invariantes conferidas sobre o estado que o broker expõe, após cada ação:
 - id inexistente em `Accepted`/`Failed` é ignorado: nem pendente nem visão
   mudam.
 - cada transição de estado sobe `transitions` em 1 e acrescenta ao log uma
-  entrada com o estado e a falha da visão, carimbada durante a ação; a
-  política de reconexão acompanha a geração da transição e recomeça fora de
-  `Unresponsive`; um comando manual recusado só muda a interrupção da
-  reconexão automática do perfil alvo.
+  entrada com o estado e a falha da visão, carimbada com o relógio lido em
+  volta da ação; as entradas anteriores do log ficam idênticas, carimbo
+  incluído; sem mudança de estado o log inteiro fica igual, cada entrada com
+  o horário que já tinha; a política de reconexão acompanha a geração da
+  transição e recomeça fora de `Unresponsive`; um comando manual recusado só
+  muda a interrupção da reconexão automática do perfil alvo.
 
 ## Fora do escopo
 
 A política de reconexão (`Policy`, `behavior.rs`) só é conferida nas ações
-que mudam o estado. Nas ações sem mudança de estado, e no horário das
-entradas antigas do log, a propriedade não olha: a política de reconexão é o
-assunto do VPT-123, e o horário antigo fica num card próprio. Decisão do dono
-em 18/12/2026, depois da verificação pontual da revisão 3.
+que mudam o estado: a política de reconexão é o assunto do VPT-123. O
+horário das entradas antigas do log estava fora da propriedade por decisão do
+dono em 18/12/2026, depois da verificação pontual da revisão 3; o VPT-129 o
+trouxe para dentro (invariante do log acima): o prefixo fica idêntico, com
+horário, a entrada nova é carimbada dentro do relógio lido em volta da ação e,
+sem mudança de estado, o log inteiro fica igual, com horário.
 
 ## Como rodar
 
@@ -56,7 +60,7 @@ PBT_PROFILE=nightly cargo test --locked --lib tear_
 
 Plantar `if true` no lugar de `if !pending.accepted` no braço `Message::Failed`
 (`src/broker/mod.rs`) derruba a propriedade em
-`failed-depois-de-accepted-nao-reverte-estado`; o encolhimento chega em
+`failed-transicao-exata`; o encolhimento chega em
 `[Connect, Accept, Fail]` (perfil 0) e o token é:
 
 ```text
