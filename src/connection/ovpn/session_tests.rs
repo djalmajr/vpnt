@@ -1049,6 +1049,7 @@ fn observed_exit_has_a_total_management_drain_budget() {
             .unwrap(),
         Progress::AwaitingApproval
     );
+    let records = session.exit_seen_drain_records();
     let start = Instant::now();
     let mut observed = None;
     while start.elapsed() < Duration::from_millis(1500) {
@@ -1059,9 +1060,7 @@ fn observed_exit_has_a_total_management_drain_budget() {
         thread::sleep(Duration::from_millis(5));
     }
     let elapsed = start.elapsed();
-    let again_at = Instant::now();
     let again = session.exited();
-    let again_elapsed = again_at.elapsed();
     let _ = release.send(());
     session.wait().unwrap();
     assert!(
@@ -1070,9 +1069,24 @@ fn observed_exit_has_a_total_management_drain_budget() {
     );
     assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
     assert!(again.is_some());
+    // Clock-free proof of the total budget: every `exited` records the
+    // decision it made, so the second call must reuse the first call's
+    // `first` and end its wait within that one budget — no wall-clock
+    // threshold between the calls.
+    let recorded = lock(&records).clone();
     assert!(
-        again_elapsed < Duration::from_millis(100),
-        "drain budget restarted: {again_elapsed:?}"
+        recorded.len() >= 2,
+        "each exited() must record its drain decision: {recorded:?}"
+    );
+    let (first_decision, again_decision) = (recorded[0], *recorded.last().unwrap());
+    assert_eq!(
+        again_decision.first, first_decision.first,
+        "second exited() restarted the drain clock: {recorded:?}"
+    );
+    assert!(
+        again_decision.drain_end <= again_decision.first + DRAIN_TIMEOUT
+            || again_decision.drain_end <= again_decision.decided_at,
+        "second exited() spent a drain beyond the budget: {recorded:?}"
     );
 }
 

@@ -143,20 +143,23 @@ pub(crate) fn drain_timeout() -> Duration {
     DRAIN_TIMEOUT
 }
 
-/// What `wait` decided about its drain budget, recorded only under
-/// `cfg(test)` so the Linux controller's cleanup test can prove `wait` does
-/// not spend a second drain on an exit already observed without a wall-clock
-/// threshold. The record is shared through an `Arc` handed out while the
-/// session is still held: `wait` runs on the controller's `vpnt-ovpn-wait`
-/// thread, not on the thread that asked for the cleanup, so a thread-local
-/// would be written where the test cannot read it.
+/// What a drain decision is: the budget a call gives the drain of openvpn's
+/// last lines, recorded only under `cfg(test)` so the tests can prove a
+/// second drain is not spent on an exit already observed without a
+/// wall-clock threshold. `wait` records its decision in `drain_record`; each
+/// `exit_seen` call records its own in `exit_seen_drain_records`. The record
+/// is shared through an `Arc` handed out while the session is still held:
+/// these run on the controller's `vpnt-ovpn-wait` thread or on whichever
+/// thread asked for the observation, not on the thread that reads the
+/// record, so a thread-local would be written where the test cannot read
+/// it.
 #[cfg(all(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DrainDecision {
-    /// The first moment the exit was seen: the `exit_observed` value `wait`
-    /// used as the start of the drain.
+    /// The first moment the exit was seen: the `exit_observed` value the
+    /// call used as the start of the drain.
     pub first: Instant,
-    /// When `wait` computed the budget.
+    /// When the call computed the budget.
     pub decided_at: Instant,
     /// When the drain wait ends at the latest: `first + DRAIN_TIMEOUT` while
     /// the budget is open, `decided_at` once it was already spent (the drain
@@ -482,6 +485,11 @@ pub struct Session {
     /// which consumes the session.
     #[cfg(all(test, target_os = "linux"))]
     drain_record: Arc<Mutex<Option<DrainDecision>>>,
+    /// Test seam: the drain decision each `exit_seen` call makes (see
+    /// `DrainDecision`), one entry per call, shared with the holder so the
+    /// records outlive the calls.
+    #[cfg(all(test, target_os = "linux"))]
+    exit_seen_drain_records: Arc<Mutex<Vec<DrainDecision>>>,
     #[cfg(target_os = "macos")]
     exit_watch: Mutex<Option<ExitWatch>>,
 }
@@ -777,6 +785,8 @@ impl Session {
             exit_observed: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             drain_record: Arc::new(Mutex::new(None)),
+            #[cfg(all(test, target_os = "linux"))]
+            exit_seen_drain_records: Arc::new(Mutex::new(Vec::new())),
             #[cfg(target_os = "macos")]
             exit_watch: Mutex::new(None),
         })
@@ -800,7 +810,16 @@ impl Session {
     fn exit_seen(&self) -> Option<Option<Reason>> {
         let first = *lock(&self.exit_observed).get_or_insert_with(Instant::now);
         self.restart_hold.0.stop();
-        let remaining = (first + DRAIN_TIMEOUT).saturating_duration_since(Instant::now());
+        let decided_at = Instant::now();
+        let remaining = (first + DRAIN_TIMEOUT).saturating_duration_since(decided_at);
+        // Record the budget actually handed to the recv_timeout below, not a
+        // copy of the formula, like `wait` does.
+        #[cfg(all(test, target_os = "linux"))]
+        lock(&self.exit_seen_drain_records).push(DrainDecision {
+            first,
+            decided_at,
+            drain_end: decided_at + remaining,
+        });
         let _ = self.finished.recv_timeout(remaining);
         Some(*lock(&self.reason))
     }
@@ -926,6 +945,13 @@ impl Session {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn drain_record(&self) -> Arc<Mutex<Option<DrainDecision>>> {
         Arc::clone(&self.drain_record)
+    }
+
+    /// Test seam: the shared records of the drain decisions each `exit_seen`
+    /// call made, one entry per call (see `DrainDecision`).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn exit_seen_drain_records(&self) -> Arc<Mutex<Vec<DrainDecision>>> {
+        Arc::clone(&self.exit_seen_drain_records)
     }
 }
 
