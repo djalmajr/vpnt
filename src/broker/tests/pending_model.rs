@@ -59,9 +59,11 @@ struct PendingObs {
 }
 
 /// A visão completa de um perfil: todos os campos que um braço do `receive`
-/// pode mudar, mais o pendente, o contador de transições e o histórico de
-/// estados — projeção determinística `(state, failure)` das entradas, sem o
-/// `timestamp` de tempo real (`LogEntry` em `model.rs`).
+/// pode mudar, mais o pendente, o contador de transições e o log inteiro com
+/// o carimbo de cada entrada, `(timestamp, state, failure)` (`LogEntry` em
+/// `model.rs`). O `timestamp` é tempo real: só é conferido por igualdade com
+/// o que já estava no log ou contra o relógio lido em volta da ação, nunca
+/// contra um valor calculado no teste.
 #[derive(Clone, Debug, PartialEq)]
 struct ViewObs {
     state: State,
@@ -71,10 +73,7 @@ struct ViewObs {
     generation: u64,
     pending: Option<PendingObs>,
     transitions: u64,
-    log: Vec<(State, Option<FailureView>)>,
-    /// `timestamp` da última entrada do log (tempo real, só comparado com o
-    /// relógio lido em volta da ação, nunca por igualdade).
-    last_timestamp: Option<u64>,
+    log: Vec<(u64, State, Option<FailureView>)>,
     /// Episódio da política de reconexão (`behavior.rs`, `Policy::snapshot`):
     /// `(generation, notified, queued, attempted, notice held)`.
     policy: (u64, bool, bool, Option<u64>, bool),
@@ -100,9 +99,8 @@ fn observe(fx: &PendingFixture) -> [ViewObs; 2] {
                 .view
                 .log
                 .iter()
-                .map(|e| (e.state, e.failure.clone()))
+                .map(|e| (e.timestamp, e.state, e.failure.clone()))
                 .collect(),
-            last_timestamp: c.view.log.last().map(|e| e.timestamp),
             policy: c.policy.snapshot(),
         }
     })
@@ -136,13 +134,15 @@ fn core_all(views: &[ViewObs; 2]) -> [Core; 2] {
     [core(&views[0]), core(&views[1])]
 }
 
-/// Contrato de `transition` (mod.rs:765-787) afirmado só do antes/depois
+/// Contrato de `transition` (mod.rs:765-788) afirmado só do antes/depois
 /// observado: se o estado da visão mudou, `transitions` sobe exatamente 1 e o
 /// log ganha exatamente uma entrada no fim, com `(state, failure)` iguais aos
-/// da visão depois da ação, e as entradas anteriores ficam iguais; se o
-/// estado não mudou, `transitions` e o log ficam iguais. Sequências têm no
-/// máximo 10 ações e o log nasce vazio, então o teto de 60 entradas
-/// (mod.rs:785-786) não é alcançado.
+/// da visão depois da ação e o carimbo dentro do relógio lido em volta da
+/// ação; as entradas anteriores ficam idênticas, horário incluído; se o
+/// estado não mudou, `transitions` e o log inteiro — cada entrada com o
+/// horário que já tinha — ficam iguais. Sequências têm no máximo 10 ações e o
+/// log nasce vazio, então o teto de 60 entradas (mod.rs:785-786) não é
+/// alcançado.
 fn check_transition_contract(
     before: &[ViewObs; 2],
     after: &[ViewObs; 2],
@@ -151,11 +151,13 @@ fn check_transition_contract(
     for (index, id) in PROFILES.iter().enumerate() {
         let (b, a) = (&before[index], &after[index]);
         if b.state != a.state {
-            // A entrada nova é carimbada durante a ação.
+            // A entrada nova é carimbada durante a ação: o carimbo só é
+            // conferido contra o relógio lido em volta da ação, nunca contra
+            // um valor calculado no teste.
+            let stamped = a.log.last().map(|entry| entry.0);
             prop_assert!(
-                a.last_timestamp.is_some_and(|t| clock.contains(&t)),
-                "log-entrada-final-carimbada-durante-a-acao: {id} {:?} fora de {clock:?}",
-                a.last_timestamp
+                stamped.is_some_and(|t| clock.contains(&t)),
+                "log-entrada-final-carimbada-durante-a-acao: {id} {stamped:?} fora de {clock:?}",
             );
             // A política acompanha a transição: o episódio passa para a
             // geração da conexão e, fora de Unresponsive, recomeça.
@@ -191,8 +193,8 @@ fn check_transition_contract(
                 "log-entradas-anteriores-iguais: {id}"
             );
             prop_assert_eq!(
-                a.log.last(),
-                Some(&(a.state, a.failure.clone())),
+                a.log.last().map(|entry| (&entry.1, &entry.2)),
+                Some((&a.state, &a.failure)),
                 "log-entrada-final-igual-a-visao: {id}"
             );
         } else {
@@ -900,6 +902,20 @@ fn tear_pending_operation_lifecycle() {
             note: None,
         },
         Action::Connect { profile: 0 },
+    ])
+    // Nota `Changed` com o estado já vigente depois de uma transição: o
+    // retorno antecipado de `transition` não pode tocar no log — cada
+    // entrada inteira, carimbo incluído, fica igual (VPT-129).
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Changed {
+            profile: 0,
+            offset: 0,
+            state: State::Connecting,
+            failures: 0,
+            cleaning: false,
+            note: None,
+        },
     ])
     // Limpeza não confirmada: a recusa do Connect (`profile_busy`) é legítima.
     .example(vec![
