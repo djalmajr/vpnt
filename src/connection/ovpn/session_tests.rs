@@ -1083,11 +1083,19 @@ fn observed_exit_has_a_total_management_drain_budget() {
         again_decision.first, first_decision.first,
         "second exited() restarted the drain clock: {recorded:?}"
     );
-    assert!(
-        again_decision.drain_end <= again_decision.first + DRAIN_TIMEOUT
-            || again_decision.drain_end <= again_decision.decided_at,
-        "second exited() spent a drain beyond the budget: {recorded:?}"
-    );
+    // Every call, not only the second, ends its wait within the one budget
+    // that starts at the first observation.
+    for (index, decision) in recorded.iter().enumerate() {
+        assert_eq!(
+            decision.first, first_decision.first,
+            "exited() call {index} restarted the drain clock: {recorded:?}"
+        );
+        assert!(
+            decision.drain_end <= decision.first + DRAIN_TIMEOUT
+                || decision.drain_end <= decision.decided_at,
+            "exited() call {index} spent a drain beyond the budget: {recorded:?}"
+        );
+    }
 }
 
 struct RestartPeer {
