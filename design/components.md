@@ -59,9 +59,12 @@ campo só depois que ele é editado — um formulário novo, intocado, não é
 cobrado — com `aria-invalid="true"` e `aria-describedby` ligando o controle ao
 texto `field-error danger-text`, e Salvar fica indisponível enquanto qualquer
 campo estiver inválido. Gateway e endereço do teste seguem aceitando nome de
-host. O aviso do host continua a última linha: `invalid_profile` ganhou texto
-próprio no catálogo. Só na criação, uma dica informa que a senha e a chave
-são informadas no cartão da VPN depois de salvar.
+host e avisam no campo quando o host recusaria o valor. Cada tipo de VPN guarda
+a própria porta: um tipo ainda não aberto começa na porta padrão dele, e voltar
+a um tipo restaura a porta digitada, salva ou lida do `.ovpn` (VPT-143). O
+aviso do host continua a última linha: `invalid_profile` ganhou texto próprio no
+catálogo. Só na criação, uma dica informa que a senha e a chave são informadas
+no cartão da VPN depois de salvar.
 
 Preferências, perfis, log e confirmações ocupam o mesmo popover. Controles têm
 nome acessível, foco visível e caminho por teclado. Diálogos usam dialog nativo,

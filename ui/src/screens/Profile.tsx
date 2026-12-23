@@ -30,7 +30,7 @@ import {
   type Run,
 } from "../navigation";
 import { isLinuxPlatform } from "../platform";
-import { blankOvpn, blankProfile } from "../profileDefaults";
+import { blankOvpn, blankProfile, defaultPorts } from "../profileDefaults";
 import { hasShellExpression } from "../shellExpression";
 
 export function Profile({
@@ -76,6 +76,10 @@ export function Profile({
     initial.kind === "ovpn" ? initial.networks.join(", ") : "";
   const [networks, setNetworks] = useState(networksInitial);
   const [ovpnNetworks, setOvpnNetworks] = useState(ovpnNetworksInitial);
+  // Each kind keeps its own port too: a kind not opened yet starts from its
+  // default, and leaving a kind stores its port — typed, saved or read from the
+  // imported file — so going back restores it.
+  const [ports, setPorts] = useState<Record<VpnKind, number>>(defaultPorts);
   const [dnsDomains, setDnsDomains] = useState(
     (initial.dnsDomains ?? []).join(", "),
   );
@@ -162,6 +166,10 @@ export function Profile({
     JSON.stringify(value) !== JSON.stringify(initial) ||
     networks !== networksInitial ||
     ovpnNetworks !== ovpnNetworksInitial ||
+    // A port left in another kind is unsaved work, like the routes drafts.
+    (Object.keys(ports) as VpnKind[]).some(
+      (kind) => kind !== initial.kind && ports[kind] !== defaultPorts[kind],
+    ) ||
     dnsDomains !== (initial.dnsDomains ?? []).join(", ");
   const set = <K extends keyof VpnProfile>(key: K, next: VpnProfile[K]) => {
     touch(String(key));
@@ -204,17 +212,16 @@ export function Profile({
     // kind. The non-OVPN kinds edit it; OVPN shows the imported port as a
     // read-only row, which carries the message.
     port: value.port >= 1 && value.port <= 65535 ? undefined : "invalidPort",
-    // src/model.rs:91-93 and 133-139 — the host refuses an empty gateway and an
-    // empty destination. Save was already blocked on both with no word about
-    // it, so they join the map and speak with the host's own wording. The
+    // src/model.rs:91-93 with 186-201 — the host refuses a gateway it cannot
+    // parse, the same `valid_host` rule of the probe destination below. The
     // gateway input renders only for the non-OVPN kinds; on OVPN the gateway
     // is a read-only row of the import, which carries the message.
-    gateway: value.gateway.trim() ? undefined : "invalidGateway",
+    gateway: validHost(value.gateway) ? undefined : "invalidGateway",
     // src/model.rs:133-139 with 186-200 — the host refuses a probe destination
     // it cannot parse, for every kind. Save already checked the same predicate
     // for OVPN with no word about it; the rule now covers every kind, so the
     // message speaks whenever the field value blocks.
-    probeHost: validProbeHost(value.probeHost) ? undefined : "invalidProbe",
+    probeHost: validHost(value.probeHost) ? undefined : "invalidProbe",
     // src/model.rs:109-118 — at most 64 entries, each a canonical CIDR. Only
     // the non-OVPN kinds render the networks input, so a draft left behind by
     // a kind switch never blocks the OVPN form.
@@ -303,7 +310,7 @@ export function Profile({
       ((!requiresImport || !!importedFile) &&
         moduleValid &&
         validCertificateId(ovpn.certificateId) &&
-        validProbeHost(value.probeHost) &&
+        validHost(value.probeHost) &&
         Number.isInteger(value.probePort))) &&
     !importing &&
     !listing &&
@@ -396,9 +403,14 @@ export function Profile({
               disabled={saving || importing || listing}
               onChange={(event) => {
                 const kind = event.target.value as VpnKind;
+                setPorts((current) => ({
+                  ...current,
+                  [value.kind]: value.port,
+                }));
                 setValue((profile) => ({
                   ...profile,
                   kind,
+                  port: ports[kind],
                   ...(kind === "ovpn" && !profile.ovpn
                     ? { ovpn: blankOvpn() }
                     : {}),
@@ -1010,7 +1022,7 @@ function validDnsName(host: string): boolean {
   );
 }
 
-function validProbeHost(host: string): boolean {
+function validHost(host: string): boolean {
   if (validDnsName(host)) return true;
   if (!host.includes(":") || !/^[0-9a-f:.]+$/i.test(host)) return false;
   try {
