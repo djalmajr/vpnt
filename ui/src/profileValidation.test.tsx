@@ -5,6 +5,7 @@ import type { Root } from "react-dom/client";
 import type { T } from "./components/common";
 import { type Locale, type MessageKey, translate } from "./i18n";
 import type { Command, Snapshot, TokenCertificate, VpnView } from "./model";
+import type { NavigationGuard } from "./navigation";
 import { blankOvpn, blankProfile } from "./profileDefaults";
 import { Profile } from "./screens/Profile";
 import { defaultPreferences } from "./settings";
@@ -546,6 +547,32 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     await setKind("ovpn");
     await setKind("ipsec");
     expect(field(locale, "port").value).toBe("443");
+  });
+
+  test(`${locale}: sair pergunta quando outro tipo guarda uma porta digitada`, async () => {
+    let guard: NavigationGuard | undefined;
+    const leaves = async () => {
+      let left = false;
+      await act(async () => guard?.request(() => (left = true)));
+      return left;
+    };
+    const props = {
+      vpn: withProfile({ port: 4500 }),
+      registerNavigationGuard: (next?: NavigationGuard) => {
+        guard = next;
+      },
+    };
+    // Only visiting another kind leaves nothing to lose.
+    await mountScreen(locale, props);
+    await setKind("ssl");
+    await setKind("ipsec");
+    expect(await leaves()).toBe(true);
+
+    await mountScreen(locale, props);
+    await setKind("ssl");
+    await edit(locale, "port", "10443");
+    await setKind("ipsec");
+    expect(await leaves()).toBe(false);
   });
 
   test(`${locale}: a porta do .ovpn importado volta depois de trocar o tipo`, async () => {

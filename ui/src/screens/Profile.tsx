@@ -166,6 +166,10 @@ export function Profile({
     JSON.stringify(value) !== JSON.stringify(initial) ||
     networks !== networksInitial ||
     ovpnNetworks !== ovpnNetworksInitial ||
+    // A port left in another kind is unsaved work, like the routes drafts.
+    (Object.keys(ports) as VpnKind[]).some(
+      (kind) => kind !== initial.kind && ports[kind] !== defaultPorts[kind],
+    ) ||
     dnsDomains !== (initial.dnsDomains ?? []).join(", ");
   const set = <K extends keyof VpnProfile>(key: K, next: VpnProfile[K]) => {
     touch(String(key));
