@@ -236,6 +236,7 @@ async function importOvpn(
   locale: Locale,
   name: string | null,
   certificates?: TokenCertificate[],
+  port = 1194,
 ) {
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const request = JSON.parse(String(init?.body)) as {
@@ -244,7 +245,7 @@ async function importOvpn(
     };
     const reply =
       request.command.type === "inspect_ovpn"
-        ? { ovpn: { name, gateway: "vpn.example.test", port: 1194 } }
+        ? { ovpn: { name, gateway: "vpn.example.test", port } }
         : { certificates };
     return new Response(JSON.stringify({ id: request.id, ...reply }), {
       status: 200,
@@ -499,6 +500,67 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       expect(announced(locale, "probeHost")).toBeUndefined();
       expect(save().disabled).toBe(false);
     }
+  });
+
+  test(`${locale}: o gateway que o host recusa avisa no campo e bloqueia salvar`, async () => {
+    await mountScreen(locale, { kind: "ipsec" });
+    await fillValid(locale);
+    for (const host of ["não é um host!!", "vpn example", "-vpn.test", " "]) {
+      await edit(locale, "gateway", host);
+      expect(announced(locale, "gateway")).toBe(
+        translate(locale, "invalidGateway"),
+      );
+      expect(save().disabled).toBe(true);
+    }
+    // `valid_host` takes these as names or addresses; the form is no stricter.
+    for (const host of ["999.999.999.999", "fd00::1"]) {
+      await edit(locale, "gateway", host);
+      expect(announced(locale, "gateway")).toBeUndefined();
+      expect(save().disabled).toBe(false);
+    }
+  });
+
+  test(`${locale}: trocar o tipo usa a porta padrão do tipo novo`, async () => {
+    await mountScreen(locale, { kind: "ovpn" });
+    await setKind("ipsec");
+    expect(field(locale, "port").value).toBe("500");
+    await setKind("ssl");
+    expect(field(locale, "port").value).toBe("443");
+    await setKind("ipsec");
+    expect(field(locale, "port").value).toBe("500");
+  });
+
+  test(`${locale}: cada tipo guarda a porta digitada ou salva`, async () => {
+    await mountScreen(locale, { kind: "ipsec" });
+    await edit(locale, "port", "4500");
+    await setKind("ssl");
+    expect(field(locale, "port").value).toBe("443");
+    await edit(locale, "port", "10443");
+    await setKind("ipsec");
+    expect(field(locale, "port").value).toBe("4500");
+    await setKind("ssl");
+    expect(field(locale, "port").value).toBe("10443");
+
+    // The stored port equals another kind's default and still comes back.
+    await mountScreen(locale, { vpn: withProfile({ port: 443 }) });
+    await setKind("ovpn");
+    await setKind("ipsec");
+    expect(field(locale, "port").value).toBe("443");
+  });
+
+  test(`${locale}: a porta do .ovpn importado volta depois de trocar o tipo`, async () => {
+    await importOvpn(locale, "Example", undefined, 443);
+    const port = () =>
+      [...document.querySelectorAll(".setting-row")].find((row) =>
+        row.textContent?.includes(translate(locale, "port")),
+      )?.textContent;
+    expect(port()).toContain("443");
+    await setKind("ssl");
+    await setKind("ipsec");
+    expect(field(locale, "port").value).toBe("500");
+    await setKind("ovpn");
+    expect(port()).toContain("443");
+    expect(port()).not.toContain("1194");
   });
 
   test(`${locale}: um perfil salvo e válido abre sem aviso nenhum`, async () => {
