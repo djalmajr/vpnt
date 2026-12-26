@@ -15,6 +15,8 @@ mod wait_tests;
 pub use agent_view::AttemptOptions;
 pub use listener::{Listener, Pending};
 
+use agent_view::{Verb, run_command};
+
 use serde::Deserialize;
 use std::{
     io::{self, IsTerminal, Read, Write},
@@ -68,6 +70,7 @@ pub enum Action {
     },
     Disconnect {
         profile: String,
+        json: bool,
     },
     ProfileGet {
         profile: String,
@@ -116,6 +119,7 @@ pub enum Action {
     },
     Probe {
         profile: String,
+        json: bool,
     },
     Log {
         profile: String,
@@ -158,9 +162,10 @@ impl Invocation {
                 let (profile, options) = parse_attempt(rest)?;
                 Action::Connect { profile, options }
             }
-            "disconnect" => Action::Disconnect {
-                profile: selector(rest)?,
-            },
+            "disconnect" => {
+                let (profile, json) = parse_report(rest)?;
+                Action::Disconnect { profile, json }
+            }
             "disconnect-all" => match rest {
                 [] => Action::DisconnectAll { json: false },
                 [flag] if flag == "--json" => Action::DisconnectAll { json: true },
@@ -170,9 +175,10 @@ impl Invocation {
                 let (profile, options) = parse_attempt(rest)?;
                 Action::Reconnect { profile, options }
             }
-            "probe" => Action::Probe {
-                profile: selector(rest)?,
-            },
+            "probe" => {
+                let (profile, json) = parse_report(rest)?;
+                Action::Probe { profile, json }
+            }
             "log" => parse_log(rest)?,
             "dismiss" => Action::Dismiss {
                 profile: selector(rest)?,
@@ -242,6 +248,14 @@ fn selector(args: &[String]) -> Result<String, &'static str> {
 fn parse_attempt(rest: &[String]) -> Result<(String, AttemptOptions), &'static str> {
     let profile = selector(&rest[..rest.len().min(1)])?;
     Ok((profile, AttemptOptions::parse(&rest[1..])?))
+}
+
+/// `<profile> [--json]`, shared by `disconnect` and `probe`.
+fn parse_report(rest: &[String]) -> Result<(String, bool), &'static str> {
+    match rest {
+        [profile, flag] if flag == "--json" => Ok((selector(std::slice::from_ref(profile))?, true)),
+        _ => Ok((selector(rest)?, false)),
+    }
 }
 
 /// `vpnt ctl profile save --file <path|-> [--ovpn-file <path>]`: each flag
@@ -1096,17 +1110,11 @@ fn execute_with(
             Ok(output)
         }
         Action::Connect { profile, options } => {
-            agent_view::run_attempt(exchange, inputs.clock, &profile, connect_line, options)
+            run_command(exchange, inputs.clock, &profile, Verb::Connect, options)
         }
-        Action::Disconnect { profile } => {
-            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
-            if view.demo {
-                return Err(Failure::code("demo_mode"));
-            }
-            let id = select(&view.vpns, &profile)?;
-            let reply = call(exchange, &disconnect_line(&id), LONG_TIMEOUT)?;
-            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
-            state_line(snapshot, &id)
+        Action::Disconnect { profile, json } => {
+            let options = AttemptOptions { wait: None, json };
+            run_command(exchange, inputs.clock, &profile, Verb::Disconnect, options)
         }
         Action::DisconnectAll { json } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
@@ -1130,9 +1138,12 @@ fn execute_with(
             Ok(output)
         }
         Action::Reconnect { profile, options } => {
-            agent_view::run_attempt(exchange, inputs.clock, &profile, reconnect_line, options)
+            run_command(exchange, inputs.clock, &profile, Verb::Reconnect, options)
         }
-        Action::Probe { profile } => send_profile_command(exchange, &profile, probe_line),
+        Action::Probe { profile, json } => {
+            let options = AttemptOptions { wait: None, json };
+            run_command(exchange, inputs.clock, &profile, Verb::Probe, options)
+        }
         Action::ProfileRemove { profile } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
             if view.demo {
@@ -1728,6 +1739,10 @@ struct VpnEntry {
     has_password: bool,
     #[serde(default, rename = "hasPsk")]
     has_psk: bool,
+    /// The number of the profile's current attempt. Kept as received, so an
+    /// app without it still answers every command that does not wait.
+    #[serde(default)]
+    attempt: serde_json::Value,
     /// The app's note for the current state, kept as received.
     #[serde(default)]
     failure: serde_json::Value,
@@ -1797,24 +1812,6 @@ fn find_vpn<'a>(view: &'a SnapshotView, id: &str) -> Result<&'a VpnEntry, Failur
         }
     }
     Err(Failure::invalid_response())
-}
-
-/// The one-profile command shape of `probe`: resolve the selector against a
-/// snapshot (refusing demo mode there), send the one-profile command and
-/// print its state from the reply snapshot.
-fn send_profile_command(
-    exchange: &Exchange<'_>,
-    profile: &str,
-    line: fn(&str) -> String,
-) -> Result<String, Failure> {
-    let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
-    if view.demo {
-        return Err(Failure::code("demo_mode"));
-    }
-    let id = select(&view.vpns, profile)?;
-    let reply = call(exchange, &line(&id), LONG_TIMEOUT)?;
-    let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
-    state_line(snapshot, &id)
 }
 
 /// One text field, escaped so a tab, newline or other control character
@@ -2018,12 +2015,6 @@ fn format_iso8601(
     )
 }
 
-fn state_line(snapshot: serde_json::Value, id: &str) -> Result<String, Failure> {
-    let view = SnapshotView::from_value(snapshot)?;
-    let vpn = find_vpn(&view, id)?;
-    Ok(format!("{id}\t{}\n", vpn.state))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2159,7 +2150,8 @@ mod tests {
             panic!("expected connect");
         };
         assert_eq!(profile, "Alpha");
-        let Action::Disconnect { profile } = parse(&["disconnect", "fixture-a"]).unwrap().action
+        let Action::Disconnect { profile, .. } =
+            parse(&["disconnect", "fixture-a"]).unwrap().action
         else {
             panic!("expected disconnect");
         };
@@ -2233,7 +2225,7 @@ mod tests {
             panic!("expected reconnect");
         };
         assert_eq!(profile, "Beta");
-        let Action::Probe { profile } = parse(&["probe", "fixture-a"]).unwrap().action else {
+        let Action::Probe { profile, .. } = parse(&["probe", "fixture-a"]).unwrap().action else {
             panic!("expected probe");
         };
         assert_eq!(profile, "fixture-a");
@@ -2364,6 +2356,7 @@ mod tests {
         let output = script
             .run(Action::Probe {
                 profile: "Alpha".to_owned(),
+                json: false,
             })
             .unwrap();
         assert_eq!(output, "fixture-a\tconnected\n");
@@ -2705,6 +2698,7 @@ mod tests {
         let output = script
             .run(Action::Disconnect {
                 profile: "fixture-a".to_owned(),
+                json: false,
             })
             .unwrap();
         assert_eq!(output, "fixture-a\tdisconnecting\n");
@@ -2724,6 +2718,7 @@ mod tests {
             },
             Action::Disconnect {
                 profile: "Alpha".to_owned(),
+                json: false,
             },
             Action::ProfileSetNetworks {
                 profile: "Alpha".to_owned(),
@@ -2736,6 +2731,7 @@ mod tests {
             },
             Action::Probe {
                 profile: "Alpha".to_owned(),
+                json: false,
             },
             Action::ProfileRemove {
                 profile: "Alpha".to_owned(),

@@ -1714,11 +1714,11 @@ fn spawn_attempt_fixture(
         let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
         let view = if body["command"]["type"] == "connect" {
             started.store(true, Ordering::SeqCst);
-            r#""state":"connecting","log":[{"timestamp":1700000000,"state":"connecting"}]"#
+            r#""attempt":2,"state":"connecting","log":[{"timestamp":1700000000,"state":"connecting"}]"#
         } else if started.load(Ordering::SeqCst) {
             end
         } else {
-            r#""state":"off","log":[]"#
+            r#""attempt":1,"state":"off","log":[]"#
         };
         let vpns = format!(r#"{{"profile":{PROFILE},{view}}}"#);
         let reply = format!(
@@ -1753,7 +1753,7 @@ fn run_attempt(end: &'static str, options: &[&str]) -> (Option<i32>, String, Str
 
 #[test]
 fn connect_wait_exits_zero_when_the_attempt_connects() {
-    let end = r#""state":"connected","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"verifying"},{"timestamp":1700000002,"state":"connected"}]"#;
+    let end = r#""attempt":2,"state":"connected","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"verifying"},{"timestamp":1700000002,"state":"connected"}]"#;
     let (code, stdout, stderr) = run_attempt(end, &["--wait", "20"]);
     assert_eq!(
         (code, stdout.as_str(), stderr.as_str()),
@@ -1769,7 +1769,7 @@ fn connect_wait_exits_zero_when_the_attempt_connects() {
 
 #[test]
 fn connect_wait_exits_one_when_the_attempt_fails() {
-    let end = r#""state":"dropped","failure":{"code":"backend_failure","step":"routes"},"log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"dropped","failure":{"code":"backend_failure","step":"routes"}}]"#;
+    let end = r#""attempt":2,"state":"dropped","failure":{"code":"backend_failure","step":"routes"},"log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"dropped","failure":{"code":"backend_failure","step":"routes"}}]"#;
     let (code, stdout, stderr) = run_attempt(end, &["--wait", "20", "--json"]);
     assert_eq!(
         (code, stderr.as_str()),
@@ -1783,7 +1783,8 @@ fn connect_wait_exits_one_when_the_attempt_fails() {
 
 #[test]
 fn connect_wait_exits_five_when_the_deadline_passes() {
-    let end = r#""state":"connecting","log":[{"timestamp":1700000000,"state":"connecting"}]"#;
+    let end =
+        r#""attempt":2,"state":"connecting","log":[{"timestamp":1700000000,"state":"connecting"}]"#;
     let (code, stdout, stderr) = run_attempt(end, &["--wait", "1", "--json"]);
     assert_eq!((code, stderr.as_str()), (Some(5), "error: wait_timeout\n"));
     assert_eq!(
@@ -1794,7 +1795,7 @@ fn connect_wait_exits_five_when_the_deadline_passes() {
 
 #[test]
 fn connect_wait_exits_six_when_a_person_has_to_act() {
-    let end = r#""state":"missing_secret","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"missing_secret"}]"#;
+    let end = r#""attempt":2,"state":"missing_secret","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"missing_secret"}]"#;
     let (code, stdout, stderr) = run_attempt(end, &["--wait", "20", "--json"]);
     assert_eq!(
         (code, stderr.as_str()),
@@ -1804,7 +1805,7 @@ fn connect_wait_exits_six_when_a_person_has_to_act() {
     assert_eq!(printed["outcome"], "needs_person");
     assert_eq!(printed["session"]["needsPerson"], "credentials");
 
-    let end = r#""state":"awaiting_approval","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"awaiting_approval"}]"#;
+    let end = r#""attempt":2,"state":"awaiting_approval","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"awaiting_approval"}]"#;
     let (code, stdout, stderr) = run_attempt(end, &["--wait", "1"]);
     assert_eq!(
         (code, stdout.as_str(), stderr.as_str()),
@@ -1821,4 +1822,53 @@ fn connect_wait_out_of_range_is_a_usage_error_before_the_socket() {
         assert_eq!(output.status.code(), Some(2), "{wait}");
         assert!(output.stdout.is_empty());
     }
+}
+
+#[test]
+fn connect_wait_names_a_refused_or_replaced_attempt() {
+    for (end, error) in [
+        (
+            r#""attempt":1,"state":"off","log":[]"#,
+            "error: attempt_refused\n",
+        ),
+        (
+            r#""attempt":3,"state":"reconnecting","log":[]"#,
+            "error: attempt_replaced\n",
+        ),
+    ] {
+        let (code, stdout, stderr) = run_attempt(end, &["--wait", "20"]);
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (Some(1), "", error)
+        );
+    }
+}
+
+#[test]
+fn wait_against_an_app_without_the_attempt_number_sends_no_command() {
+    let fixture = Fixture::new("old-app");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    // The verb fixture answers like an app from before the field.
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["reconnect", "Beta", "--wait", "5", "--json"]);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stdout.is_empty());
+    assert_eq!(stderr(&output), "error: unsupported_app_version\n");
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands, [serde_json::json!({"type": "get_snapshot"})]);
+    drop(listener);
+}
+
+#[test]
+fn probe_json_prints_the_report_of_the_request() {
+    let fixture = Fixture::new("probe-json");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_verb_fixture(&fixture.socket(), Arc::clone(&recorded), false);
+    let output = fixture.run(&["probe", "Alpha", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"id\":\"fixture-a\",\"name\":\"Alpha\",\"state\":\"connected\",\"outcome\":\"requested\",\"failure\":null,\"session\":{\"connectedSince\":null,\"connectedSeconds\":null,\"lastDrop\":{\"timestamp\":1700000000,\"state\":\"failed\",\"failure\":{\"code\":\"backend_failure\",\"step\":\"routes\"}},\"needsPerson\":null}}\n"
+    );
+    drop(listener);
 }

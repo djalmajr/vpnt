@@ -5,7 +5,8 @@
 
 use super::{
     Exchange, Failure, LONG_TIMEOUT, SHORT_TIMEOUT, SnapshotView, VpnEntry, call, client,
-    escape_field, find_vpn, get_snapshot_line, parse_reply, select, snapshot_value,
+    connect_line, disconnect_line, escape_field, find_vpn, get_snapshot_line, parse_reply,
+    probe_line, reconnect_line, select, snapshot_value,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -240,104 +241,120 @@ pub(super) fn add_sessions(snapshot: &mut Value, clock: &dyn Clock) -> Result<()
     Ok(())
 }
 
-/// Follows the profile's log to tell a `connected` of the requested attempt
-/// from any other one. The snapshot has no attempt number, so this relies on
-/// what the app guarantees about its reply (`src/broker/commands.rs`):
-///
-/// - A `reconnect`, or a `connect` on an inactive profile, enters
-///   `reconnecting`/`connecting` before the reply snapshot is built
-///   (`submit_with_send` calls `set_state`), and every state change appends
-///   one log entry. So an attempt this command started shows that state in
-///   the reply, with a new last entry in the log.
-/// - A `connect` on an active profile starts nothing and answers with the
-///   state that was already there, `connected` included. Its log has no new
-///   entry, and no later `connected` belongs to this command.
-/// - The reply comes before the helper accepts the attempt. When the helper
-///   refuses it, the app puts the previous state back (`Message::Failed` in
-///   `src/broker/mod.rs`), so the entry after the start repeats the state
-///   before it, and a `connected` there may be the old tunnel.
-///
-/// When the log cannot prove the attempt, a `connected` does not count. What
-/// the snapshot cannot show is another client replacing this attempt while
-/// it is still in progress, or starting one between the two exchanges of
-/// this command: the helper itself repeats `connecting` and `reconnecting`
-/// inside one attempt, so a second start in the log is not evidence of a
-/// second attempt.
-struct Attempt {
-    log: Vec<Value>,
-    phase: Phase,
+/// The one-profile commands that answer with a [`Report`].
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Verb {
+    Connect,
+    Reconnect,
+    Disconnect,
+    Probe,
 }
 
-enum Phase {
-    /// The reply showed a new start; `previous` is the state before it.
-    Started {
-        previous: String,
-    },
-    /// The attempt left its first state, and not back to the previous one.
-    Underway,
-    Unproven,
+impl Verb {
+    fn line(self, id: &str) -> String {
+        match self {
+            Self::Connect => connect_line(id),
+            Self::Reconnect => reconnect_line(id),
+            Self::Disconnect => disconnect_line(id),
+            Self::Probe => probe_line(id),
+        }
+    }
+}
+
+/// The attempt a wait follows, by the snapshot's `attempt` number.
+///
+/// The app gives each accepted request a new number before it builds the
+/// reply (`submit_with_send` in `src/broker/commands.rs`), so the reply
+/// carries the number of the attempt this command made. When the helper
+/// refuses the request, the app puts the previous number and state back
+/// (`Message::Failed` in `src/broker/mod.rs`); the reply may already show
+/// that. A `connect` on an active profile makes no attempt: the number stays
+/// and the wait follows the attempt already there.
+struct Attempt {
+    verb: Verb,
+    /// The number before the command.
+    before: u64,
+    /// The number to follow, or `None` when the reply shows that this
+    /// command has no attempt.
+    number: Option<u64>,
+}
+
+/// What one snapshot says about the followed attempt.
+enum Verdict {
+    /// Still in progress, `awaiting_approval` included.
+    Running,
+    Ended(Ending),
 }
 
 impl Attempt {
-    fn requested(before: &VpnEntry, reply: &VpnEntry) -> Self {
-        let log = entries(&reply.log).to_vec();
-        let new = appended(entries(&before.log), &log).unwrap_or(&[]);
-        let started = matches!(reply.state.as_str(), "connecting" | "reconnecting")
-            && new.last().and_then(entry_state) == Some(reply.state.as_str());
-        let phase = if started {
-            let previous = log
-                .iter()
-                .rev()
-                .nth(1)
-                .and_then(entry_state)
-                .unwrap_or(&before.state)
-                .to_owned();
-            Phase::Started { previous }
-        } else {
-            Phase::Unproven
+    fn requested(verb: Verb, before: &VpnEntry, reply: &VpnEntry) -> Result<Self, Failure> {
+        let was_active = classify(&before.state) != Class::Failed;
+        let (before, number) = (attempt_number(before)?, attempt_number(reply)?);
+        let followed = match verb {
+            // A tunnel that is up in the reply was up before the command.
+            Verb::Reconnect => number != before && classify(&reply.state) != Class::Connected,
+            // On an active profile the number stays: that attempt is followed,
+            // even when it ended before the reply was built.
+            _ => number != before || was_active,
         };
-        Self { log, phase }
+        Ok(Self {
+            verb,
+            before,
+            number: followed.then_some(number),
+        })
     }
 
-    fn observe(&mut self, vpn: &VpnEntry) {
-        let log = entries(&vpn.log).to_vec();
-        match appended(&self.log, &log) {
-            // The log restarted: the app or its helper session did too.
-            None => self.phase = Phase::Unproven,
-            Some(new) => {
-                if let (Phase::Started { previous }, Some(first)) = (&self.phase, new.first()) {
-                    self.phase = if entry_state(first) == Some(previous.as_str()) {
-                        Phase::Unproven
-                    } else {
-                        Phase::Underway
-                    };
-                }
-            }
+    fn judge(&self, vpn: &VpnEntry) -> Result<Verdict, Failure> {
+        let number = attempt_number(vpn)?;
+        let class = classify(&vpn.state);
+        // `connect` asks for the tunnel to be up, whoever brought it up.
+        if self.verb == Verb::Connect && class == Class::Connected {
+            return Ok(Verdict::Ended(Ending::Connected));
         }
-        self.log = log;
-    }
-
-    fn connected(&self, vpn: &VpnEntry) -> bool {
-        classify(&vpn.state) == Class::Connected && matches!(self.phase, Phase::Underway)
+        if self.number != Some(number) {
+            // The app itself gives up before the helper starts anything:
+            // these states are the answer to this command, not a restored
+            // one.
+            let own = matches!(vpn.state.as_str(), "missing_secret" | "missing_program");
+            return Ok(Verdict::Ended(if number != self.before {
+                Ending::Replaced
+            } else if own {
+                Ending::Failed
+            } else {
+                Ending::Refused
+            }));
+        }
+        Ok(match class {
+            Class::Connected => Verdict::Ended(Ending::Connected),
+            Class::Failed => Verdict::Ended(Ending::Failed),
+            Class::InProgress => Verdict::Running,
+        })
     }
 }
 
-/// The entries `new` has after the ones it shares with `old`, or `None` when
-/// `new` does not continue `old`. Only a full log may have lost its oldest
-/// entries.
-fn appended<'a>(old: &[Value], new: &'a [Value]) -> Option<&'a [Value]> {
-    let droppable = if new.len() >= LOG_CAPACITY {
-        old.len()
-    } else {
-        1
-    };
-    if old.is_empty() {
-        return Some(new);
-    }
-    (0..droppable).find_map(|dropped| new.strip_prefix(&old[dropped..]))
+/// The app always sends the number; one that does not is an older version
+/// still open, or answers something this client cannot follow.
+fn attempt_number(vpn: &VpnEntry) -> Result<u64, Failure> {
+    vpn.attempt
+        .as_u64()
+        .ok_or_else(|| Failure::Io("unsupported_app_version".to_owned()))
 }
 
-/// How one `connect`/`reconnect` ended.
+/// Why a command stopped following its attempt.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// No `--wait`: the reply is the whole answer.
+    Requested,
+    Connected,
+    Failed,
+    /// The helper refused the request and the previous state is back.
+    Refused,
+    /// The profile is on an attempt this command did not make.
+    Replaced,
+    Timeout,
+}
+
+/// The `outcome` of a [`Report`].
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -358,14 +375,15 @@ struct Report<'a> {
     session: Session<'a>,
 }
 
-/// `connect` and `reconnect`: resolve the selector (refusing demo mode
-/// there), send the command once, and with `--wait` follow the attempt by
-/// reading snapshots until it ends or the deadline passes.
-pub(super) fn run_attempt(
+/// `connect`, `reconnect`, `disconnect` and `probe`: resolve the selector
+/// (refusing demo mode there), send the command once, and with `--wait`
+/// follow the attempt by reading snapshots until it ends or the deadline
+/// passes.
+pub(super) fn run_command(
     exchange: &Exchange<'_>,
     clock: &dyn Clock,
     profile: &str,
-    line: fn(&str) -> String,
+    verb: Verb,
     options: AttemptOptions,
 ) -> Result<String, Failure> {
     let deadline = options.wait.map(|wait| clock.now() + wait);
@@ -382,43 +400,28 @@ pub(super) fn run_attempt(
         return Err(Failure::code("demo_mode"));
     }
     let id = select(&view.vpns, profile)?;
-    let reply = call(exchange, &line(&id), budget()?)?;
+    let before = find_vpn(&view, &id)?;
+    if options.wait.is_some() {
+        // A wait that could not follow its attempt must not start one.
+        attempt_number(before)?;
+    }
+    let reply = call(exchange, &verb.line(&id), budget()?)?;
     let mut current =
         SnapshotView::from_value(reply.snapshot.ok_or_else(Failure::invalid_response)?)?;
     let Some(deadline) = deadline else {
-        return finish(
-            &id,
-            find_vpn(&current, &id)?,
-            Outcome::Requested,
-            options,
-            clock,
-        );
+        let vpn = find_vpn(&current, &id)?;
+        return finish(&id, vpn, Ending::Requested, options, clock);
     };
-    let mut attempt = Attempt::requested(find_vpn(&view, &id)?, find_vpn(&current, &id)?);
+    let attempt = Attempt::requested(verb, before, find_vpn(&current, &id)?)?;
     loop {
         let vpn = find_vpn(&current, &id)?;
         let left = deadline.saturating_duration_since(clock.now());
-        let person = needs_person(&vpn.state, &vpn.failure).is_some();
-        let outcome = if attempt.connected(vpn) {
-            Some(Outcome::Connected)
-        } else if classify(&vpn.state) == Class::Failed {
-            Some(if person {
-                Outcome::NeedsPerson
-            } else {
-                Outcome::Failed
-            })
-        } else if left <= LAST_READ_BUDGET {
-            // An approval may still arrive while there is time left.
-            Some(if person {
-                Outcome::NeedsPerson
-            } else {
-                Outcome::Timeout
-            })
-        } else {
-            None
-        };
-        if let Some(outcome) = outcome {
-            return finish(&id, vpn, outcome, options, clock);
+        match attempt.judge(vpn)? {
+            Verdict::Ended(ending) => return finish(&id, vpn, ending, options, clock),
+            Verdict::Running if left <= LAST_READ_BUDGET => {
+                return finish(&id, vpn, Ending::Timeout, options, clock);
+            }
+            Verdict::Running => {}
         }
         clock.sleep(POLL_INTERVAL.min(left - LAST_READ_BUDGET));
         let left = deadline.saturating_duration_since(clock.now());
@@ -446,17 +449,33 @@ pub(super) fn run_attempt(
             other => other,
         })?;
         current = SnapshotView::from_value(reply.snapshot.ok_or_else(Failure::invalid_response)?)?;
-        attempt.observe(find_vpn(&current, &id)?);
     }
 }
 
 fn finish(
     id: &str,
     vpn: &VpnEntry,
-    outcome: Outcome,
+    ending: Ending,
     options: AttemptOptions,
     clock: &dyn Clock,
 ) -> Result<String, Failure> {
+    let person = needs_person(&vpn.state, &vpn.failure).is_some();
+    let note = || escape_field(failure_code(&vpn.failure).unwrap_or(&vpn.state));
+    let (outcome, error) = match ending {
+        Ending::Requested => (Outcome::Requested, None),
+        Ending::Connected => (Outcome::Connected, None),
+        Ending::Failed if person => (Outcome::NeedsPerson, Some((6, note()))),
+        Ending::Failed => (Outcome::Failed, Some((1, note()))),
+        Ending::Refused => (Outcome::Failed, Some((1, "attempt_refused".to_owned()))),
+        Ending::Replaced => (Outcome::Failed, Some((1, "attempt_replaced".to_owned()))),
+        // The only state in progress that needs a person: the approval could
+        // still arrive while there was time left.
+        Ending::Timeout if person => (
+            Outcome::NeedsPerson,
+            Some((6, "needs_person:approval".to_owned())),
+        ),
+        Ending::Timeout => (Outcome::Timeout, Some((5, "wait_timeout".to_owned()))),
+    };
     let output = if options.json {
         let report = Report {
             id,
@@ -470,19 +489,13 @@ fn finish(
             "{}\n",
             serde_json::to_string(&report).map_err(|_| Failure::invalid_response())?
         )
+    } else if error.is_none() {
+        format!("{id}\t{}\n", vpn.state)
     } else {
         String::new()
     };
-    let reason = || escape_field(failure_code(&vpn.failure).unwrap_or(&vpn.state));
-    let (exit, code) = match outcome {
-        Outcome::Requested | Outcome::Connected if options.json => return Ok(output),
-        Outcome::Requested | Outcome::Connected => return Ok(format!("{id}\t{}\n", vpn.state)),
-        Outcome::Failed => (1, reason()),
-        Outcome::Timeout => (5, "wait_timeout".to_owned()),
-        Outcome::NeedsPerson if vpn.state == "awaiting_approval" => {
-            (6, "needs_person:approval".to_owned())
-        }
-        Outcome::NeedsPerson => (6, reason()),
-    };
-    Err(Failure::Attempt { exit, code, output })
+    match error {
+        None => Ok(output),
+        Some((exit, code)) => Err(Failure::Attempt { exit, code, output }),
+    }
 }

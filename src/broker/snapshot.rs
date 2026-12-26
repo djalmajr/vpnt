@@ -216,6 +216,8 @@ impl<S: SecretStore> Broker<S> {
                             has_password: present,
                             has_psk: present && profile.kind == VpnKind::Ipsec,
                             profile,
+                            // `Broker::snapshot` stamps the generation.
+                            attempt: 0,
                             state: if requires_credentials && status.state == State::Off && !present
                             {
                                 State::MissingSecret
