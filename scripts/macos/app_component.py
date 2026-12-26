@@ -3,12 +3,20 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
+import tempfile
 from identifiers import identifier, require_developer_team
 from installation_package import canonical_fingerprint, identity_team, require_distribution_identity
 
 SIGNED_KEYS = ('appIdentity', 'developerTeam', 'installerIdentity', 'installerCertSha256')
+
+# The app loads the PKCS#11 module the user picks, signed by the token vendor.
+# The hardened runtime refuses a library from another Team without this one
+# exception. Only the app carries it: it runs as the user. The component runs
+# as root and is signed without any entitlement.
+APP_ENTITLEMENTS = {'com.apple.security.cs.disable-library-validation': True}
 
 
 def builder_module():
@@ -113,12 +121,26 @@ def verify_distribution_arguments(artifact, team):
             '-R=' + distribution_requirement(team), str(artifact)]
 
 
+def require_app_entitlements(output):
+    """Strict consumer of codesign -d --entitlements - --xml output."""
+    try:
+        entitlements = plistlib.loads(output)
+    except Exception as error:
+        raise RuntimeError('Signed app entitlements cannot be read') from error
+    if entitlements != APP_ENTITLEMENTS:
+        raise RuntimeError('Signed app entitlements do not match the approved set')
+
+
 def finalize_signed(bundle, config):
     """Sign the finished bundle last and prove Team/identifier before publishing."""
     env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'}
-    subprocess.run(['/usr/bin/codesign', '--force', '--options', 'runtime', '--timestamp',
-                    '--identifier', identifier('app'), '--sign', config['appIdentity'], str(bundle)],
-                   check=True, capture_output=True, timeout=120, env=env)
+    with tempfile.TemporaryDirectory() as directory:
+        entitlements = Path(directory) / 'app.entitlements'
+        entitlements.write_bytes(plistlib.dumps(APP_ENTITLEMENTS))
+        subprocess.run(['/usr/bin/codesign', '--force', '--options', 'runtime', '--timestamp',
+                        '--entitlements', str(entitlements),
+                        '--identifier', identifier('app'), '--sign', config['appIdentity'], str(bundle)],
+                       check=True, capture_output=True, timeout=120, env=env)
     # codesign prints the verification detail and the display fields on stderr.
     verified = subprocess.run(verify_arguments(bundle, config['developerTeam']),
                               capture_output=True, timeout=120, env=env)
@@ -129,6 +151,11 @@ def finalize_signed(bundle, config):
     if displayed.returncode != 0:
         raise RuntimeError('Signed app bundle cannot be displayed')
     require_bundle_seal(displayed.stderr, config['developerTeam'])
+    granted = subprocess.run(['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', str(bundle)],
+                             capture_output=True, timeout=120, env=env)
+    if granted.returncode != 0:
+        raise RuntimeError('Signed app entitlements cannot be displayed')
+    require_app_entitlements(granted.stdout)
 
 
 def include(payload, resources, executable, signed=None):

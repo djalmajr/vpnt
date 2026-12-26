@@ -1,6 +1,7 @@
 """Signed packaging contract through fixture consumers only; no Installer identity is used."""
 import os
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import sys
@@ -173,6 +174,68 @@ class SignedConfig(unittest.TestCase):
             app_component.require_bundle_seal(seal.replace(b'Timestamp=Dec', b'Timestamp=N/A\nX=Dec'), TEAM)
         with self.assertRaisesRegex(RuntimeError, 'Application'):
             app_component.require_bundle_seal(seal.replace(b'Application', b'Installer'), TEAM)
+
+    def finalize(self, granted, returncode=0):
+        """Run finalize_signed over fakes; return each codesign call and the file it signed with."""
+        seal = (b'Identifier=dev.djalmajr.vpnt-dev.app\nAuthority=Developer ID Application: Example Org (ABCDE12345)\n'
+                b'TeamIdentifier=ABCDE12345\nTimestamp=Dec 1, 2026 at 12:00:00 PM\n')
+        calls = []
+
+        def run(arguments, **options):
+            document = None
+            if '--sign' in arguments:
+                document = plistlib.loads(Path(arguments[arguments.index('--entitlements') + 1]).read_bytes())
+            calls.append((arguments, document))
+            if '--xml' in arguments:
+                return subprocess.CompletedProcess(arguments, returncode, granted, b'')
+            return subprocess.CompletedProcess(arguments, 0, b'', seal)
+
+        with patch.object(app_component.subprocess, 'run', side_effect=run):
+            app_component.finalize_signed(Path('/tmp/vpnt-fixture.app'), self.config())
+        return calls
+
+    def test_the_app_is_signed_with_the_token_module_exception_and_nothing_else(self):
+        only = {'com.apple.security.cs.disable-library-validation': True}
+        calls = self.finalize(plistlib.dumps(only))
+        arguments, document = calls[0]
+        self.assertEqual(document, only)
+        self.assertEqual(arguments[arguments.index('--options') + 1], 'runtime')
+        self.assertIn('--timestamp', arguments)
+        self.assertEqual([call for call, signed_with in calls if signed_with is not None], [arguments])
+
+    def test_a_bundle_with_other_entitlements_is_refused(self):
+        only = {'com.apple.security.cs.disable-library-validation': True}
+        for label, granted in {
+            'none': b'',
+            'empty': plistlib.dumps({}),
+            'denied': plistlib.dumps(dict.fromkeys(only, False)),
+            'extra': plistlib.dumps({**only, 'com.apple.security.cs.allow-dyld-environment-variables': True}),
+        }.items():
+            with self.subTest(label), self.assertRaisesRegex(RuntimeError, 'entitlements'):
+                self.finalize(granted)
+        with self.assertRaisesRegex(RuntimeError, 'entitlements cannot be displayed'):
+            self.finalize(plistlib.dumps(only), returncode=1)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'needs the macOS loader and codesign')
+    def test_the_loader_accepts_a_foreign_module_only_with_the_app_entitlements(self):
+        # Ad hoc signatures share no Team, so the hardened runtime treats the
+        # library as foreign, as it does with a token vendor's module.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'module.c').write_text('int C_GetFunctionList(void) { return 0; }\n')
+            (root / 'host.c').write_text('#include <dlfcn.h>\nint main(int c, char **v) {'
+                                         ' return dlopen(v[1], RTLD_NOW) ? 0 : 7; }\n')
+            module, host = root / 'module.dylib', root / 'host'
+            entitlements = root / 'app.entitlements'
+            entitlements.write_bytes(plistlib.dumps(app_component.APP_ENTITLEMENTS))
+            subprocess.run(['/usr/bin/clang', '-dynamiclib', '-o', module, root / 'module.c'], check=True)
+            subprocess.run(['/usr/bin/clang', '-o', host, root / 'host.c'], check=True)
+            sign = ['/usr/bin/codesign', '--force', '--sign', '-']
+            subprocess.run([*sign, module], check=True, capture_output=True)
+            for extra, expected in [([], 7), (['--entitlements', entitlements], 0)]:
+                with self.subTest(entitlements=bool(extra)):
+                    subprocess.run([*sign, '--options', 'runtime', *extra, host], check=True, capture_output=True)
+                    self.assertEqual(subprocess.run([host, module]).returncode, expected)
 
     def test_bundle_requirement_pins_apple_policies_team_and_identifier(self):
         requirement = app_component.bundle_requirement(TEAM)
