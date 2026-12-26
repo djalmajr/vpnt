@@ -3308,6 +3308,11 @@ baixe o navegador headless com `ui/node_modules/.bin/e2e-web install chromium`
 (cache `.tmp/e2e-browsers/`, fora do controle de versão). O runner grava
 report e traces em `ui/e2e/.e2e/`.
 
+O alvo desktop macOS do `e2e` não se aplica (VPT-109). A documentação do
+`@e2e-dev/desktop`, lida em 26/12/2026, diz que webviews não são suportadas e
+que a barra de menus ainda não é lida; a janela do VPN Tray é uma webview. A
+janela real, a bandeja e a VPN real continuam manuais.
+
 ## VPN real
 
 Ainda pendente. Antes de declarar essa camada pronta, testar o consumidor real
@@ -3319,6 +3324,26 @@ segredos por arquivos, argumentos, logs ou snapshots de UI.
 
 Instalação privilegiada e conexão com configurações reais exigem a autorização
 específica aplicável. Fixtures e simulações devem ser identificadas como tais.
+
+### Atualização da 0.3.0 para a 0.5.0 e saída externa no macOS (26/12/2026)
+
+[real VPN, manual] App 0.5.0 assinado e notarizado, gerado em `f65f073` e
+instalado por cima da 0.3.0. O componente foi atualizado, a conta foi autorizada
+e os três perfis continuaram lá.
+
+Para o VPT-79, o app recebeu o Apple Event de saída (`osascript`, `quit`) com a
+VPN ligada e testada pelo `vpnt ctl probe`. Interfaces `utun` e `ppp`, rotas
+IPv4 e IPv6, DNS e processos foram comparados com a linha de base, tirada com o
+app fechado e sem VPN.
+
+| Rodada | App fechou em | Rede depois |
+|---|---|---|
+| IPsec | 0,5 s | igual à linha de base |
+| Fortinet | 1,0 s | igual à linha de base |
+| IPsec e Fortinet juntas | 1,1 s | igual à linha de base |
+
+[não executado] O logout de verdade, que chega ao app pelo mesmo
+`applicationShouldTerminate:`, e a saída com a OpenVPN ligada.
 
 ### OpenVPN com token PKCS#11 em nuvem no macOS (21/11/2026)
 
