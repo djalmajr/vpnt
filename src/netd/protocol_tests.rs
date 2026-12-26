@@ -377,3 +377,435 @@ fn transport_encoders_round_trip_and_reject_inconsistent_responses() {
         );
     }
 }
+
+/// VPT-148: generated input against the readers. See `src/tear_protocols.md`.
+mod tear {
+    use super::super::*;
+    use std::ops::Range;
+    use tear_pbt::prelude::*;
+
+    /// A valid request in plain values: `Request` is neither `Clone` nor
+    /// comparable, and the generated values are what the reader must return.
+    #[derive(Clone, Debug)]
+    enum Spec {
+        Hello(u32),
+        OpenTun,
+        Configure(Tunnel),
+        CloseTun(u8),
+    }
+
+    #[derive(Clone, Debug)]
+    struct Tunnel {
+        index: u8,
+        host: u8,
+        prefix: u8,
+        mtu: u16,
+        routes: Vec<(u8, u8)>,
+        servers: Vec<u8>,
+        domains: Vec<&'static str>,
+        transport: Option<u8>,
+    }
+
+    impl Tunnel {
+        fn config(&self) -> Config {
+            Config {
+                name: TunName::parse(&format!("vpnt{}", self.index)).unwrap(),
+                address: Ipv4Addr::new(10, 1, 2, self.host),
+                prefix: self.prefix,
+                mtu: self.mtu,
+                routes: self
+                    .routes
+                    .iter()
+                    .map(|&(net, prefix)| Route {
+                        network: Ipv4Addr::new(10, net, 0, 0),
+                        prefix,
+                    })
+                    .collect(),
+                dns: Dns {
+                    servers: self
+                        .servers
+                        .iter()
+                        .map(|&host| Ipv4Addr::new(192, 0, 2, host))
+                        .collect(),
+                    domains: self.domains.iter().map(ToString::to_string).collect(),
+                },
+                transport: self.transport.map(|host| Ipv4Addr::new(198, 51, 100, host)),
+            }
+        }
+    }
+
+    impl Spec {
+        fn label(&self) -> &'static str {
+            match self {
+                Self::Hello(_) => "hello",
+                Self::OpenTun => "open_tun",
+                Self::Configure(_) => "configure",
+                Self::CloseTun(_) => "close_tun",
+            }
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            encode_request(&match self {
+                Self::Hello(version) => Request::Hello { version: *version },
+                Self::OpenTun => Request::OpenTun,
+                Self::Configure(tunnel) => Request::Configure(Configure::from(&tunnel.config())),
+                Self::CloseTun(index) => Request::CloseTun {
+                    ifname: format!("vpnt{index}"),
+                },
+            })
+        }
+
+        /// Every decoded field against the generated value.
+        fn check(&self, request: &Request) {
+            match (self, request) {
+                (Self::Hello(sent), Request::Hello { version }) => {
+                    prop_assert_eq!(version, sent, "round-trip-version");
+                }
+                (Self::OpenTun, Request::OpenTun) => {}
+                (Self::CloseTun(index), Request::CloseTun { ifname }) => {
+                    prop_assert_eq!(ifname, &format!("vpnt{index}"), "round-trip-ifname");
+                }
+                (Self::Configure(tunnel), Request::Configure(configure)) => {
+                    let sent = tunnel.config();
+                    let got = configure.validate();
+                    prop_assert!(got.is_ok(), "round-trip-valid: {got:?}");
+                    let got = got.unwrap();
+                    prop_assert_eq!(got.name, sent.name, "round-trip-name");
+                    prop_assert_eq!(got.address, sent.address, "round-trip-address");
+                    prop_assert_eq!(got.prefix, sent.prefix, "round-trip-prefix");
+                    prop_assert_eq!(got.mtu, sent.mtu, "round-trip-mtu");
+                    prop_assert_eq!(got.routes, sent.routes, "round-trip-routes");
+                    prop_assert_eq!(got.dns.servers, sent.dns.servers, "round-trip-servers");
+                    prop_assert_eq!(got.dns.domains, sent.dns.domains, "round-trip-domains");
+                    prop_assert_eq!(got.transport, sent.transport, "round-trip-transport");
+                }
+                _ => prop_assert!(false, "round-trip-kind: {self:?} came back as {request:?}"),
+            }
+        }
+    }
+
+    fn specs() -> Gen<Spec> {
+        // Domains without a server are invalid, so the pair is drawn together.
+        let dns = gens::one_of([
+            gens::constant((vec![], vec![])),
+            gens::tuple((
+                gens::unique_vec(gens::u8_range(1..=9), 1..=3),
+                gens::unique_vec(
+                    gens::constant_from(["corp", "a.example", "x-1.test"]),
+                    0..=2,
+                ),
+            )),
+        ]);
+        let route = gens::tuple((gens::u8_range(0..=5), gens::u8_range(16..=18)));
+        let tunnel = gens::tuple((
+            gens::u8_range(0..=99),
+            gens::u8_range(1..=254),
+            gens::u8_range(1..=32),
+            gens::u16_range(576..=9000),
+            gens::unique_vec(route, 0..=3),
+            dns,
+            gens::option(gens::u8_range(1..=254)),
+        ))
+        .map(|(index, host, prefix, mtu, routes, dns, transport)| {
+            Spec::Configure(Tunnel {
+                index,
+                host,
+                prefix,
+                mtu,
+                routes,
+                servers: dns.0,
+                domains: dns.1,
+                transport,
+            })
+        });
+        gens::frequency([
+            (1, gens::u32_range(1..=2).map(Spec::Hello)),
+            (1, gens::constant(Spec::OpenTun)),
+            (4, tunnel),
+            (1, gens::u8_range(0..=99).map(Spec::CloseTun)),
+        ])
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Replace(u8),
+        Insert(u8),
+        Remove,
+        Cut,
+    }
+
+    /// Input for a reader. `Edited` and `Padded` start from a valid line,
+    /// since pure bytes almost never get past the JSON parser.
+    #[derive(Clone, Debug)]
+    enum Input<S> {
+        Raw(Vec<u8>),
+        Edited {
+            from: S,
+            at: usize,
+            edit: Edit,
+        },
+        /// Spaces before the LF up to `over` bytes past the limit: still
+        /// valid JSON, so only the size can refuse it.
+        Padded {
+            from: S,
+            over: isize,
+        },
+    }
+
+    fn inputs<S: Clone + std::fmt::Debug + 'static>(valid: Gen<S>) -> Gen<Input<S>> {
+        // Blanks and digits often keep the line valid, so both sides are reached.
+        let byte = || {
+            gens::frequency([
+                (3, gens::constant(b' ')),
+                (2, gens::u8_range(b'0'..=b'9')),
+                (
+                    2,
+                    gens::constant_from(
+                        *b"a\"{}[],:\
+",
+                    ),
+                ),
+                (1, gens::u8_range(0..=255)),
+            ])
+        };
+        let edit = gens::frequency([
+            (3, byte().map(Edit::Replace)),
+            (3, byte().map(Edit::Insert)),
+            (2, gens::constant(Edit::Remove)),
+            (1, gens::constant(Edit::Cut)),
+        ]);
+        gens::frequency([
+            (2, gens::vec(byte(), 0..=64).map(Input::Raw)),
+            (
+                6,
+                gens::tuple((valid.clone(), gens::usize_range(0..=400), edit))
+                    .map(|(from, at, edit)| Input::Edited { from, at, edit }),
+            ),
+            (
+                2,
+                gens::tuple((valid, gens::isize_range(-2..=2)))
+                    .map(|(from, over)| Input::Padded { from, over }),
+            ),
+        ])
+    }
+
+    impl<S> Input<S> {
+        /// `limit` counts the whole line, LF included.
+        fn bytes(&self, limit: usize, encode: impl Fn(&S) -> Vec<u8>) -> Vec<u8> {
+            match self {
+                Self::Raw(bytes) => bytes.clone(),
+                Self::Edited { from, at, edit } => {
+                    let mut line = encode(from);
+                    let at = at % line.len();
+                    match edit {
+                        Edit::Replace(byte) => line[at] = *byte,
+                        Edit::Insert(byte) => line.insert(at, *byte),
+                        Edit::Remove => drop(line.remove(at)),
+                        Edit::Cut => line.truncate(at),
+                    }
+                    line
+                }
+                Self::Padded { from, over } => {
+                    let mut line = encode(from);
+                    line.pop();
+                    line.resize(limit.strict_add_signed(*over) - 1, b' ');
+                    line.push(b'\n');
+                    line
+                }
+            }
+        }
+
+        fn label(&self) -> &'static str {
+            match self {
+                Self::Raw(_) => "raw",
+                Self::Edited { .. } => "edited",
+                Self::Padded { over: 1.., .. } => "too long",
+                Self::Padded { .. } => "at the limit",
+            }
+        }
+    }
+
+    /// Where each object of a well-formed JSON text opens, and the span of
+    /// each `"key":value` member. Textual, because a map cannot repeat a key.
+    fn members(text: &str) -> (Vec<usize>, Vec<Range<usize>>) {
+        let bytes = text.as_bytes();
+        let (mut opens, mut spans, mut stack) = (vec![], vec![], vec![]);
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while bytes[i] != b'"' {
+                        i += 1 + usize::from(bytes[i] == b'\\');
+                    }
+                }
+                b'{' => {
+                    opens.push(i + 1);
+                    stack.push(Some(i + 1));
+                }
+                b'[' => stack.push(None),
+                b',' => {
+                    if let Some(Some(start)) = stack.last_mut() {
+                        spans.push(*start..i);
+                        *start = i + 1;
+                    }
+                }
+                b'}' | b']' => {
+                    if let Some(Some(start)) = stack.pop() {
+                        spans.push(start..i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        (opens, spans)
+    }
+
+    /// Every way of opening a closed form, one at a time: an unknown field in
+    /// each object, each field repeated, and each proper prefix.
+    /// No object of these requests is empty.
+    fn opened_forms(text: &str, value: &str) -> Vec<(&'static str, String)> {
+        let spliced = |at: usize, piece: String| format!("{}{piece}{}", &text[..at], &text[at..]);
+        let (opens, spans) = members(text);
+        let unknown = opens.into_iter().map(|at| {
+            (
+                "unknown-field",
+                spliced(at, format!("\"unknown_field\":{value},")),
+            )
+        });
+        let repeated = spans.into_iter().map(|span| {
+            (
+                "repeated-field",
+                spliced(span.end, format!(",{}", &text[span])),
+            )
+        });
+        let truncated = (0..text.len())
+            .filter(|end| text.is_char_boundary(*end))
+            .map(|end| ("truncated", text[..end].to_owned()));
+        unknown.chain(repeated).chain(truncated).collect()
+    }
+
+    fn unknown_values() -> Gen<&'static str> {
+        gens::constant_from(["0", "null", "\"x\"", "{}", "[]"])
+    }
+
+    /// What each input form must give. `read` returns the second encoding of
+    /// an accepted value; `version` says whether a refusal may be about it.
+    fn check_reader<S>(
+        cx: &mut PropCx,
+        input: &Input<S>,
+        encode: impl Fn(&S) -> Vec<u8>,
+        read: impl Fn(&[u8]) -> Result<Vec<u8>, ErrorCode>,
+        version: bool,
+    ) {
+        let bytes = input.bytes(MAX_LINE, &encode);
+        let result = read(&bytes);
+        let side = if result.is_ok() {
+            "accepted"
+        } else {
+            "refused"
+        };
+        cx.collect(format!("{}: {side}", input.label()));
+        if let Input::Padded { from, over } = input {
+            if *over > 0 {
+                prop_assert_eq!(result, Err(ErrorCode::BadRequest), "size-refused");
+            } else {
+                prop_assert_eq!(result, Ok(encode(from)), "size-accepted");
+            }
+            return;
+        }
+        if !bytes.ends_with(b"\n") {
+            prop_assert_eq!(result, Err(ErrorCode::BadRequest), "unterminated-refused");
+            return;
+        }
+        match result {
+            // Whatever is accepted can be said again by the encoder.
+            Ok(again) => prop_assert_eq!(read(&again), Ok(again), "accepted-is-stable"),
+            // An edited digit can leave a well-formed hello, so a request has
+            // two valid refusals; a response has only one.
+            Err(code) => prop_assert!(
+                code == ErrorCode::BadRequest || (version && code == ErrorCode::UnsupportedVersion),
+                "refusal-code: {code:?}"
+            ),
+        }
+    }
+
+    #[tear_pbt::test]
+    fn tear_netd_request_reader_takes_any_bytes() {
+        property(inputs(specs()), |cx, input| {
+            let read = |bytes: &[u8]| parse_request(bytes).map(|request| encode_request(&request));
+            check_reader(cx, &input, Spec::encode, read, true);
+        })
+        // Caught `parse_request` without its `MAX_LINE` check.
+        .example(Input::Padded {
+            from: Spec::OpenTun,
+            over: 1,
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_netd_response_reader_takes_any_bytes() {
+        #[derive(Clone, Debug)]
+        enum Reply {
+            Ok,
+            Version(u32),
+            Opened(u8),
+            Error(ErrorCode),
+        }
+        fn encode(reply: &Reply) -> Vec<u8> {
+            encode_response(&match reply {
+                Reply::Ok => Response::Ok,
+                Reply::Version(version) => Response::Version(*version),
+                Reply::Opened(index) => {
+                    Response::Opened(TunName::parse(&format!("vpnt{index}")).unwrap())
+                }
+                Reply::Error(code) => Response::Error(*code),
+            })
+        }
+        let codes = [ErrorCode::NotOwned, ErrorCode::Limit, ErrorCode::Backend];
+        let replies = gens::one_of([
+            gens::constant(Reply::Ok),
+            gens::u32_range(0..=3).map(Reply::Version),
+            gens::u8_range(0..=99).map(Reply::Opened),
+            gens::constant_from(codes).map(Reply::Error),
+        ]);
+        property(inputs(replies), |cx, input| {
+            let read = |bytes: &[u8]| decode_response(bytes).map(|reply| encode_response(&reply));
+            check_reader(cx, &input, encode, read, false);
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_netd_request_round_trips() {
+        property(specs(), |cx, spec| {
+            cx.collect(spec.label());
+            let line = spec.encode();
+            let request = parse_request(&line);
+            prop_assert!(request.is_ok(), "round-trip-accepted: {request:?}");
+            let request = request.unwrap();
+            spec.check(&request);
+            prop_assert_eq!(encode_request(&request), line, "round-trip-bytes");
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_netd_request_form_is_closed() {
+        property((specs(), unknown_values()), |cx, (spec, value)| {
+            cx.collect(spec.label());
+            let line = spec.encode();
+            prop_assert!(parse_request(&line).is_ok(), "closed-form-control");
+            let text = std::str::from_utf8(&line).unwrap().trim_end();
+            let result = parse_request(text.as_bytes()).err();
+            prop_assert_eq!(result, Some(ErrorCode::BadRequest), "missing-lf: {text}");
+            for (rule, text) in opened_forms(text, value) {
+                let result = parse_request(format!("{text}\n").as_bytes()).err();
+                prop_assert_eq!(result, Some(ErrorCode::BadRequest), "{rule}: {text}");
+            }
+        })
+        .check();
+    }
+}
