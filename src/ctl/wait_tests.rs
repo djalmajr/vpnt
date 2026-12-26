@@ -1,0 +1,778 @@
+//! `connect`/`reconnect` with `--wait` and `--json`, and the `session` of
+//! `status --json`, through `Invocation::parse` and `execute_with` with a
+//! scripted app and a clock that never sleeps for real.
+
+use super::{Failure, Inputs, Invocation, agent_view::Clock, client::ClientError, execute_with};
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    io,
+    time::{Duration, Instant},
+};
+
+const NOW: u64 = 1_800_000_000;
+
+struct FakeClock {
+    base: Instant,
+    elapsed: Cell<Duration>,
+    unix: u64,
+}
+
+impl FakeClock {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            elapsed: Cell::new(Duration::ZERO),
+            unix: NOW,
+        }
+    }
+    fn advance(&self, duration: Duration) {
+        self.elapsed.set(self.elapsed.get() + duration);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        self.base + self.elapsed.get()
+    }
+    fn unix_seconds(&self) -> u64 {
+        self.unix
+    }
+    fn sleep(&self, duration: Duration) {
+        assert!(!duration.is_zero(), "a wait must not spin");
+        self.advance(duration);
+    }
+}
+
+/// One scripted answer of the app.
+enum Step {
+    Vpn(Value),
+    Raw(String),
+    NotRunning,
+    Broken,
+    /// The read uses its whole timeout and then fails, as a stalled app does.
+    Stall,
+}
+
+struct App {
+    clock: FakeClock,
+    steps: RefCell<VecDeque<Step>>,
+    /// Answers every read after the script ends.
+    last: RefCell<Option<Value>>,
+    /// Each command type with its start and its timeout.
+    calls: RefCell<Vec<(String, Duration, Duration)>>,
+}
+
+impl App {
+    fn new(steps: Vec<Step>) -> Self {
+        Self {
+            clock: FakeClock::new(),
+            steps: RefCell::new(steps.into()),
+            last: RefCell::new(None),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn states(vpns: Vec<Value>) -> Self {
+        Self::new(vpns.into_iter().map(Step::Vpn).collect())
+    }
+
+    fn exchange(&self, line: &str, timeout: Duration) -> Result<String, ClientError> {
+        let request: Value = serde_json::from_str(line).unwrap();
+        self.calls.borrow_mut().push((
+            request["request"]["command"]["type"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            self.clock.elapsed.get(),
+            timeout,
+        ));
+        let step = self.steps.borrow_mut().pop_front().unwrap_or_else(|| {
+            Step::Vpn(
+                self.last
+                    .borrow()
+                    .clone()
+                    .expect("a read before any scripted state"),
+            )
+        });
+        match step {
+            Step::Vpn(vpn) => {
+                *self.last.borrow_mut() = Some(vpn.clone());
+                Ok(json!({"protocol": 1, "reply": {"id": "x", "snapshot": {
+                    "demo": false, "vpns": [vpn],
+                }}})
+                .to_string())
+            }
+            Step::Raw(raw) => Ok(raw),
+            Step::NotRunning => Err(ClientError::NotRunning),
+            Step::Broken => Err(ClientError::Io(io::Error::other("fixture read error"))),
+            Step::Stall => {
+                self.clock.advance(timeout);
+                Err(ClientError::Io(io::Error::from(io::ErrorKind::WouldBlock)))
+            }
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, Failure> {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let inputs = Inputs {
+            clock: &self.clock,
+            ..Inputs::real()
+        };
+        execute_with(
+            Invocation::parse(&args).unwrap().action,
+            &|line: &str, timeout: Duration| self.exchange(line, timeout),
+            &inputs,
+        )
+    }
+
+    fn sent(&self, command: &str) -> usize {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|(kind, _, _)| kind == command)
+            .count()
+    }
+}
+
+/// Alpha in `state`; the log has one entry per name, one second apart.
+fn vpn(state: &str, log: &[&str]) -> Value {
+    let log: Vec<Value> = log
+        .iter()
+        .enumerate()
+        .map(|(index, state)| json!({"timestamp": 1_000 + index, "state": state}))
+        .collect();
+    json!({
+        "profile": {"id": "a", "name": "Alpha", "kind": "ipsec"},
+        "state": state,
+        "log": log,
+    })
+}
+
+fn failed(state: &str, log: &[&str], code: &str) -> Value {
+    let mut vpn = vpn(state, log);
+    vpn["failure"] = json!({"code": code, "step": "tunnel"});
+    vpn
+}
+
+/// Exit code, stderr line and stdout of a run that must not succeed.
+fn ended(result: Result<String, Failure>) -> (i32, String, String) {
+    let failure = result.unwrap_err();
+    let output = match &failure {
+        Failure::Attempt { output, .. } => output.clone(),
+        _ => String::new(),
+    };
+    (super::exit_code(&failure), failure.message(), output)
+}
+
+fn report(output: &str) -> Value {
+    assert!(output.ends_with('\n'), "{output:?}");
+    assert_eq!(output.lines().count(), 1, "{output:?}");
+    serde_json::from_str(output.trim_end()).unwrap()
+}
+
+#[test]
+fn wait_ends_when_the_requested_attempt_connects() {
+    let app = App::states(vec![
+        vpn("off", &[]),
+        vpn("connecting", &["connecting"]),
+        vpn("awaiting_approval", &["connecting", "awaiting_approval"]),
+        vpn(
+            "connecting",
+            &["connecting", "awaiting_approval", "connecting"],
+        ),
+        vpn(
+            "connected",
+            &[
+                "connecting",
+                "awaiting_approval",
+                "connecting",
+                "verifying",
+                "connected",
+            ],
+        ),
+    ]);
+    assert_eq!(
+        app.run(&["connect", "Alpha", "--wait", "30"]).unwrap(),
+        "a\tconnected\n"
+    );
+    assert_eq!(app.sent("connect"), 1);
+    // Three reads, 500 ms apart, after the reply.
+    let starts: Vec<u128> = app.calls.borrow()[2..]
+        .iter()
+        .map(|(_, start, _)| start.as_millis())
+        .collect();
+    assert_eq!(starts, [500, 1000, 1500]);
+}
+
+#[test]
+fn wait_json_reports_the_connected_session_on_one_line() {
+    let app = App::states(vec![
+        vpn("connected", &["connecting", "verifying", "connected"]),
+        vpn(
+            "reconnecting",
+            &["connecting", "verifying", "connected", "reconnecting"],
+        ),
+        vpn(
+            "connected",
+            &[
+                "connecting",
+                "verifying",
+                "connected",
+                "reconnecting",
+                "verifying",
+                "connected",
+            ],
+        ),
+    ]);
+    let output = app
+        .run(&["reconnect", "Alpha", "--json", "--wait", "30"])
+        .unwrap();
+    assert_eq!(
+        output,
+        "{\"id\":\"a\",\"name\":\"Alpha\",\"state\":\"connected\",\"outcome\":\"connected\",\"failure\":null,\"session\":{\"connectedSince\":1005,\"connectedSeconds\":1799998995,\"lastDrop\":null,\"needsPerson\":null}}\n"
+    );
+    assert_eq!(app.sent("reconnect"), 1);
+}
+
+#[test]
+fn a_connected_state_from_before_the_command_never_counts() {
+    // The app answers `connect` on an active profile without an attempt.
+    let app = App::states(vec![
+        vpn("connected", &["connecting", "verifying", "connected"]),
+        vpn("connected", &["connecting", "verifying", "connected"]),
+    ]);
+    let (exit, code, output) = ended(app.run(&["connect", "Alpha", "--wait", "2", "--json"]));
+    assert_eq!((exit, code.as_str()), (5, "wait_timeout"));
+    assert_eq!(report(&output)["outcome"], "timeout");
+    assert_eq!(report(&output)["state"], "connected");
+}
+
+#[test]
+fn a_connection_the_command_only_joined_never_counts() {
+    let app = App::states(vec![
+        vpn("connecting", &["connecting"]),
+        vpn("connecting", &["connecting"]),
+        vpn("connected", &["connecting", "verifying", "connected"]),
+    ]);
+    assert_eq!(
+        ended(app.run(&["connect", "Alpha", "--wait", "2"])).0,
+        5,
+        "the reply shows no new start"
+    );
+}
+
+#[test]
+fn a_refused_reconnect_that_restores_the_old_tunnel_never_counts() {
+    // `Message::Failed` puts the previous state back.
+    let app = App::states(vec![
+        vpn("connected", &["connected"]),
+        vpn("reconnecting", &["connected", "reconnecting"]),
+        vpn("connected", &["connected", "reconnecting", "connected"]),
+        vpn(
+            "connected",
+            &[
+                "connected",
+                "reconnecting",
+                "connected",
+                "unresponsive",
+                "connected",
+            ],
+        ),
+    ]);
+    assert_eq!(
+        ended(app.run(&["reconnect", "Alpha", "--wait", "3"])),
+        (5, "wait_timeout".to_owned(), String::new())
+    );
+    assert_eq!(app.sent("reconnect"), 1);
+}
+
+#[test]
+fn a_connected_state_after_the_log_restarted_never_counts() {
+    let app = App::states(vec![
+        vpn("off", &[]),
+        vpn("connecting", &["connecting"]),
+        vpn("verifying", &["connecting", "verifying"]),
+        vpn("connected", &["connected"]),
+    ]);
+    assert_eq!(ended(app.run(&["connect", "Alpha", "--wait", "3"])).0, 5);
+}
+
+#[test]
+fn a_full_log_that_drops_its_oldest_entries_still_proves_the_attempt() {
+    let old: Vec<&str> = std::iter::repeat_n(["connected", "unresponsive"], 30)
+        .flatten()
+        .collect();
+    let full = vpn("unresponsive", &old);
+    // The app appends one entry and removes the first.
+    let step = |from: &Value, state: &str, timestamp: u64| {
+        let mut next = from.clone();
+        next["state"] = json!(state);
+        let log = next["log"].as_array_mut().unwrap();
+        log.remove(0);
+        log.push(json!({"timestamp": timestamp, "state": state}));
+        assert_eq!(log.len(), 60);
+        next
+    };
+    let started = step(&full, "reconnecting", 2_000);
+    let verifying = step(&started, "verifying", 2_001);
+    let connected = step(&verifying, "connected", 2_002);
+    let app = App::states(vec![full, started, connected]);
+    let output = app
+        .run(&["reconnect", "Alpha", "--wait", "5", "--json"])
+        .unwrap();
+    assert_eq!(report(&output)["session"]["connectedSince"], 2_002);
+}
+
+#[test]
+fn a_failed_attempt_has_exit_one_and_the_failure_code() {
+    let script = || {
+        App::states(vec![
+            vpn("off", &[]),
+            vpn("connecting", &["connecting"]),
+            failed("dropped", &["connecting", "dropped"], "backend_failure"),
+        ])
+    };
+    let (exit, code, output) = ended(script().run(&["connect", "Alpha", "--wait", "9", "--json"]));
+    assert_eq!((exit, code.as_str()), (1, "backend_failure"));
+    let printed = report(&output);
+    assert_eq!(printed["outcome"], "failed");
+    assert_eq!(
+        printed["failure"],
+        json!({"code": "backend_failure", "step": "tunnel"})
+    );
+    assert_eq!(printed["session"]["needsPerson"], Value::Null);
+    // Without `--json` the same end prints nothing on stdout.
+    assert_eq!(
+        ended(script().run(&["connect", "Alpha", "--wait", "9"])),
+        (1, "backend_failure".to_owned(), String::new())
+    );
+}
+
+#[test]
+fn a_failure_without_a_note_reports_the_state_name() {
+    for state in [
+        "off",
+        "dropped",
+        "gateway_timeout",
+        "offline",
+        "cleanup_unconfirmed",
+        "a_later_state",
+    ] {
+        let app = App::states(vec![
+            vpn("off", &[]),
+            vpn("connecting", &["connecting"]),
+            vpn(state, &["connecting", state]),
+        ]);
+        let (exit, code, _) = ended(app.run(&["connect", "Alpha", "--wait", "9"]));
+        assert_eq!((exit, code.as_str()), (1, state));
+        assert_eq!(app.calls.borrow().len(), 3, "{state} must end the wait");
+    }
+}
+
+#[test]
+fn a_failure_only_a_person_can_solve_has_exit_six() {
+    for (state, code, reason) in [
+        ("missing_secret", None, "credentials"),
+        ("credentials_rejected", None, "credentials"),
+        (
+            "credentials_rejected",
+            Some("approval_not_received"),
+            "approval",
+        ),
+        ("helper_missing", None, "component"),
+        ("missing_program", None, "component"),
+        ("dropped", Some("policy_reapproval_required"), "policy"),
+    ] {
+        let log = ["connecting", state];
+        let end = code.map_or_else(|| vpn(state, &log), |code| failed(state, &log, code));
+        let app = App::states(vec![
+            vpn("off", &[]),
+            vpn("connecting", &["connecting"]),
+            end,
+        ]);
+        let (exit, message, output) =
+            ended(app.run(&["connect", "Alpha", "--wait", "9", "--json"]));
+        assert_eq!((exit, message.as_str()), (6, code.unwrap_or(state)));
+        let printed = report(&output);
+        assert_eq!(printed["outcome"], "needs_person", "{state}");
+        assert_eq!(printed["session"]["needsPerson"], reason, "{state}");
+    }
+}
+
+#[test]
+fn a_missing_secret_in_the_reply_ends_the_wait_at_once() {
+    let app = App::states(vec![
+        vpn("off", &[]),
+        vpn("missing_secret", &["missing_secret"]),
+    ]);
+    assert_eq!(
+        ended(app.run(&["connect", "Alpha", "--wait", "9"])),
+        (6, "missing_secret".to_owned(), String::new())
+    );
+    assert_eq!(app.calls.borrow().len(), 2);
+}
+
+#[test]
+fn an_attempt_still_running_at_the_deadline_has_exit_five() {
+    for state in [
+        "connecting",
+        "verifying",
+        "unresponsive",
+        "reconnecting",
+        "disconnecting",
+    ] {
+        let app = App::states(vec![
+            vpn("off", &[]),
+            vpn("connecting", &["connecting"]),
+            vpn(state, &["connecting", state]),
+        ]);
+        let (exit, code, output) = ended(app.run(&["connect", "Alpha", "--wait", "2", "--json"]));
+        assert_eq!((exit, code.as_str()), (5, "wait_timeout"), "{state}");
+        assert_eq!(report(&output)["outcome"], "timeout");
+        assert_eq!(report(&output)["state"], state);
+    }
+}
+
+#[test]
+fn a_pending_approval_waits_for_the_deadline_and_then_needs_a_person() {
+    let app = App::states(vec![
+        vpn("off", &[]),
+        vpn("connecting", &["connecting"]),
+        vpn("awaiting_approval", &["connecting", "awaiting_approval"]),
+    ]);
+    let (exit, code, output) = ended(app.run(&["connect", "Alpha", "--wait", "2", "--json"]));
+    assert_eq!((exit, code.as_str()), (6, "needs_person:approval"));
+    assert_eq!(report(&output)["outcome"], "needs_person");
+    assert_eq!(report(&output)["session"]["needsPerson"], "approval");
+    // The last read starts just inside the deadline, not at the first sight
+    // of the pending approval.
+    let last = app.calls.borrow().last().unwrap().1;
+    assert!(
+        last >= Duration::from_millis(1_800) && last < Duration::from_secs(2),
+        "{last:?}"
+    );
+}
+
+#[test]
+fn an_app_that_goes_away_during_the_wait_keeps_its_exit_codes() {
+    for (step, exit, message) in [
+        (Step::NotRunning, 3, "VPN Tray is not running"),
+        (Step::Broken, 4, "fixture read error"),
+        (Step::Raw("not json".to_owned()), 4, "invalid_response"),
+        (
+            Step::Raw(r#"{"protocol":1,"error":"busy"}"#.to_owned()),
+            4,
+            "busy",
+        ),
+    ] {
+        let app = App::new(vec![
+            Step::Vpn(vpn("off", &[])),
+            Step::Vpn(vpn("connecting", &["connecting"])),
+            step,
+        ]);
+        assert_eq!(
+            ended(app.run(&["connect", "Alpha", "--wait", "9", "--json"])),
+            (exit, message.to_owned(), String::new())
+        );
+        assert_eq!(app.sent("connect"), 1);
+        assert_eq!(app.calls.borrow().len(), 3, "a failed read is not retried");
+    }
+}
+
+#[test]
+fn no_exchange_may_outlast_the_deadline() {
+    let app = App::states(vec![vpn("off", &[]), vpn("connecting", &["connecting"])]);
+    assert_eq!(ended(app.run(&["connect", "Alpha", "--wait", "3"])).0, 5);
+    for (command, start, timeout) in app.calls.borrow().iter() {
+        assert!(
+            *start + *timeout <= Duration::from_secs(3),
+            "{command} at {start:?} with {timeout:?}"
+        );
+    }
+    assert_eq!(app.sent("connect"), 1);
+
+    // A read the deadline cuts short is the deadline, not a read error.
+    let app = App::new(vec![
+        Step::Vpn(vpn("off", &[])),
+        Step::Vpn(vpn("connecting", &["connecting"])),
+        Step::Stall,
+    ]);
+    assert_eq!(
+        ended(app.run(&["connect", "Alpha", "--wait", "3"])),
+        (5, "wait_timeout".to_owned(), String::new())
+    );
+    assert_eq!(app.clock.elapsed.get(), Duration::from_secs(3));
+
+    // A read that stalls with time left is still a read error.
+    let app = App::new(vec![
+        Step::Vpn(vpn("off", &[])),
+        Step::Vpn(vpn("connecting", &["connecting"])),
+        Step::Stall,
+    ]);
+    assert_eq!(
+        ended(app.run(&["connect", "Alpha", "--wait", "600"])),
+        (4, "timed out".to_owned(), String::new())
+    );
+}
+
+#[test]
+fn json_without_wait_reports_the_request_and_never_polls() {
+    let app = App::states(vec![vpn("off", &[]), vpn("connecting", &["connecting"])]);
+    let output = app.run(&["connect", "Alpha", "--json"]).unwrap();
+    assert_eq!(
+        output,
+        "{\"id\":\"a\",\"name\":\"Alpha\",\"state\":\"connecting\",\"outcome\":\"requested\",\"failure\":null,\"session\":{\"connectedSince\":null,\"connectedSeconds\":null,\"lastDrop\":null,\"needsPerson\":null}}\n"
+    );
+    assert_eq!(app.calls.borrow().len(), 2);
+}
+
+#[test]
+fn without_options_the_output_is_the_state_line() {
+    for verb in ["connect", "reconnect"] {
+        let app = App::states(vec![
+            vpn("off", &[]),
+            vpn("missing_secret", &["missing_secret"]),
+        ]);
+        assert_eq!(app.run(&[verb, "Alpha"]).unwrap(), "a\tmissing_secret\n");
+        assert_eq!(app.sent(verb), 1);
+        assert_eq!(app.calls.borrow().len(), 2);
+    }
+}
+
+#[test]
+fn errors_before_an_attempt_stay_on_stderr_with_their_codes() {
+    let busy = r#"{"protocol":1,"reply":{"id":"x","error":"profile_busy"}}"#;
+    let demo = r#"{"protocol":1,"reply":{"id":"x","snapshot":{"demo":true,"vpns":[]}}}"#;
+    for (steps, exit, message) in [
+        (vec![Step::NotRunning], 3, "VPN Tray is not running"),
+        (vec![Step::Raw(demo.to_owned())], 1, "demo_mode"),
+        (
+            vec![Step::Vpn(
+                json!({"profile": {"id": "b", "name": "Beta", "kind": "ssl"}, "state": "off"}),
+            )],
+            1,
+            "not_found",
+        ),
+        (
+            vec![Step::Vpn(vpn("off", &[])), Step::Raw(busy.to_owned())],
+            1,
+            "profile_busy",
+        ),
+    ] {
+        assert_eq!(
+            ended(App::new(steps).run(&["reconnect", "Alpha", "--wait", "5", "--json"])),
+            (exit, message.to_owned(), String::new())
+        );
+    }
+}
+
+#[test]
+fn attempt_options_are_bounded_and_given_once() {
+    let parse = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        Invocation::parse(&args)
+    };
+    for verb in ["connect", "reconnect"] {
+        for good in [
+            &["--wait", "1"][..],
+            &["--wait", "600", "--json"][..],
+            &["--json", "--wait", "30"][..],
+        ] {
+            assert!(
+                parse(&[&[verb, "Alpha"], good].concat()).is_ok(),
+                "{good:?}"
+            );
+        }
+        for bad in [
+            &["--wait"][..],
+            &["--wait", "0"][..],
+            &["--wait", "601"][..],
+            &["--wait", "-1"][..],
+            &["--wait", "+5"][..],
+            &["--wait", "1.5"][..],
+            &["--wait", ""][..],
+            &["--wait", "99999999999999999999999"][..],
+            &["--wait", "5", "--wait", "5"][..],
+            &["--json", "--json"][..],
+            &["--bogus"][..],
+        ] {
+            assert!(
+                parse(&[&[verb, "Alpha"], bad].concat()).is_err(),
+                "{verb} {bad:?}"
+            );
+        }
+        assert!(parse(&[verb]).is_err());
+    }
+}
+
+/// The `session` that `status --json` prints for one VPN.
+fn session(vpn: Value, unix: u64) -> Value {
+    let mut app = App::states(vec![vpn.clone()]);
+    app.clock.unix = unix;
+    let mut printed = report(&app.run(&["status", "--json"]).unwrap());
+    let session = printed["vpns"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("session")
+        .unwrap();
+    assert_eq!(
+        printed,
+        json!({"demo": false, "vpns": [vpn]}),
+        "only `session` may be added"
+    );
+    session
+}
+
+#[test]
+fn session_measures_the_current_period_across_unresponsive_probes() {
+    let log = [
+        "connecting",
+        "verifying",
+        "connected",
+        "unresponsive",
+        "connected",
+        "unresponsive",
+    ];
+    assert_eq!(
+        session(vpn("unresponsive", &log), 1_102),
+        json!({
+            "connectedSince": 1_002,
+            "connectedSeconds": 100,
+            "lastDrop": null,
+            "needsPerson": null,
+        })
+    );
+    // The period begins at `connected`, not at a failed first probe.
+    let log = ["verifying", "unresponsive", "connected"];
+    assert_eq!(
+        session(vpn("connected", &log), 1_102)["connectedSince"],
+        1_002
+    );
+    let log = ["verifying", "unresponsive"];
+    assert_eq!(
+        session(vpn("unresponsive", &log), 1_102)["connectedSince"],
+        Value::Null
+    );
+}
+
+#[test]
+fn session_of_a_full_log_without_the_start_is_unknown() {
+    let up: Vec<&str> = std::iter::repeat_n(["connected", "unresponsive"], 30)
+        .flatten()
+        .collect();
+    let unknown = session(vpn("unresponsive", &up), NOW);
+    assert_eq!(unknown["connectedSince"], Value::Null);
+    assert_eq!(unknown["connectedSeconds"], Value::Null);
+    // One entry less, or a visible start, and the period is known again.
+    assert_eq!(
+        session(vpn("connected", &up[..59]), NOW)["connectedSince"],
+        1_000
+    );
+    let mut visible = up;
+    visible[0] = "verifying";
+    visible[1] = "connected";
+    assert_eq!(
+        session(vpn("unresponsive", &visible), NOW)["connectedSince"],
+        1_001
+    );
+}
+
+#[test]
+fn session_reports_the_last_drop_but_never_a_requested_off() {
+    let mut up = vpn(
+        "connected",
+        &[
+            "gateway_timeout",
+            "connecting",
+            "connected",
+            "dropped",
+            "off",
+            "connecting",
+            "connected",
+        ],
+    );
+    up["log"][3]["failure"] = json!({"code": "backend_failure", "step": "routes"});
+    let printed = session(up, NOW);
+    assert_eq!(
+        printed["lastDrop"],
+        json!({
+            "timestamp": 1_003,
+            "state": "dropped",
+            "failure": {"code": "backend_failure", "step": "routes"},
+        })
+    );
+    assert_eq!(printed["connectedSince"], 1_006);
+    let off = session(vpn("off", &["connected", "disconnecting", "off"]), NOW);
+    assert_eq!(off["lastDrop"], Value::Null);
+    assert_eq!(off["connectedSince"], Value::Null);
+    assert_eq!(
+        session(vpn("dropped", &["dropped"]), NOW)["lastDrop"],
+        json!({"timestamp": 1_000, "state": "dropped", "failure": null})
+    );
+}
+
+#[test]
+fn session_never_goes_negative_when_the_clock_went_back() {
+    let printed = session(vpn("connected", &["verifying", "connected"]), 500);
+    assert_eq!(printed["connectedSince"], 1_001);
+    assert_eq!(printed["connectedSeconds"], 0);
+}
+
+#[test]
+fn hostile_snapshots_give_null_or_a_typed_error() {
+    let empty = json!({
+        "connectedSince": null, "connectedSeconds": null, "lastDrop": null, "needsPerson": null,
+    });
+    let profile = json!({"id": "a", "name": "Al\npha", "kind": "ipsec"});
+    for log in [
+        Value::Null,
+        json!("text"),
+        json!([1, null, {}]),
+        json!([{"timestamp": -5, "state": "connected"}]),
+        json!([{"timestamp": "soon", "state": "connected"}]),
+        json!([{"timestamp": 5, "state": 7}]),
+    ] {
+        assert_eq!(
+            session(
+                json!({"profile": profile, "state": "connected", "log": log}),
+                NOW
+            ),
+            empty,
+            "{log}"
+        );
+    }
+    let no_log = json!({"profile": profile, "state": "connected"});
+    assert_eq!(session(no_log.clone(), NOW), empty);
+
+    // Without a log no `connected` can be proved, and a line break in the
+    // name stays escaped inside the one line.
+    let app = App::states(vec![no_log.clone(), no_log]);
+    let (exit, _, output) = ended(app.run(&["reconnect", "a", "--wait", "1", "--json"]));
+    assert_eq!(exit, 5);
+    assert_eq!(report(&output)["name"], "Al\npha");
+
+    // A line break in an unknown state cannot add a line to stderr.
+    let app = App::states(vec![
+        vpn("off", &[]),
+        vpn("connecting", &["connecting"]),
+        vpn("new\nstate", &["connecting", "new\nstate"]),
+    ]);
+    assert_eq!(
+        ended(app.run(&["connect", "Alpha", "--wait", "9"])),
+        (1, "new\\nstate".to_owned(), String::new())
+    );
+
+    // The profile can vanish during the wait.
+    let gone = r#"{"protocol":1,"reply":{"id":"x","snapshot":{"demo":false,"vpns":[]}}}"#;
+    let app = App::new(vec![
+        Step::Vpn(vpn("off", &[])),
+        Step::Vpn(vpn("connecting", &["connecting"])),
+        Step::Raw(gone.to_owned()),
+    ]);
+    assert_eq!(
+        ended(app.run(&["connect", "Alpha", "--wait", "9"])),
+        (4, "invalid_response".to_owned(), String::new())
+    );
+}

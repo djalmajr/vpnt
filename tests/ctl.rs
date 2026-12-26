@@ -1699,3 +1699,126 @@ fn an_answered_error_code_exits_one_with_the_code_on_stderr() {
     );
     drop(listener);
 }
+
+/// An app that is off, answers the attempt with a new `connecting` entry,
+/// and then shows `end` in every later snapshot.
+fn spawn_attempt_fixture(
+    path: &Path,
+    recorded: Arc<Mutex<Vec<String>>>,
+    end: &'static str,
+) -> Listener {
+    let started = std::sync::atomic::AtomicBool::new(false);
+    Listener::spawn(path, move |pending: Pending| {
+        use std::sync::atomic::Ordering;
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
+        let view = if body["command"]["type"] == "connect" {
+            started.store(true, Ordering::SeqCst);
+            r#""state":"connecting","log":[{"timestamp":1700000000,"state":"connecting"}]"#
+        } else if started.load(Ordering::SeqCst) {
+            end
+        } else {
+            r#""state":"off","log":[]"#
+        };
+        let vpns = format!(r#"{{"profile":{PROFILE},{view}}}"#);
+        let reply = format!(
+            r#"{{"id":"{}","snapshot":{}}}"#,
+            pending.id,
+            verb_snapshot(false, BASE_PREFS, &vpns)
+        );
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap()
+}
+
+/// Runs `connect Alpha <options>` against [`spawn_attempt_fixture`] and
+/// checks that the command went out exactly once.
+fn run_attempt(end: &'static str, options: &[&str]) -> (Option<i32>, String, String) {
+    let fixture = Fixture::new("attempt");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_attempt_fixture(&fixture.socket(), Arc::clone(&recorded), end);
+    let output = fixture.run(&[&["connect", "Alpha"], options].concat());
+    let connects = recorded_commands(&recorded)
+        .iter()
+        .filter(|command| command["type"] == "connect")
+        .count();
+    assert_eq!(connects, 1, "{}", stderr(&output));
+    drop(listener);
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        stderr(&output),
+    )
+}
+
+#[test]
+fn connect_wait_exits_zero_when_the_attempt_connects() {
+    let end = r#""state":"connected","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"verifying"},{"timestamp":1700000002,"state":"connected"}]"#;
+    let (code, stdout, stderr) = run_attempt(end, &["--wait", "20"]);
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(0), "fixture-a\tconnected\n", "")
+    );
+    let (code, stdout, stderr) = run_attempt(end, &["--wait", "20", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(printed["outcome"], "connected");
+    assert_eq!(printed["session"]["connectedSince"], 1_700_000_002);
+}
+
+#[test]
+fn connect_wait_exits_one_when_the_attempt_fails() {
+    let end = r#""state":"dropped","failure":{"code":"backend_failure","step":"routes"},"log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"dropped","failure":{"code":"backend_failure","step":"routes"}}]"#;
+    let (code, stdout, stderr) = run_attempt(end, &["--wait", "20", "--json"]);
+    assert_eq!(
+        (code, stderr.as_str()),
+        (Some(1), "error: backend_failure\n")
+    );
+    assert_eq!(
+        stdout,
+        "{\"id\":\"fixture-a\",\"name\":\"Alpha\",\"state\":\"dropped\",\"outcome\":\"failed\",\"failure\":{\"code\":\"backend_failure\",\"step\":\"routes\"},\"session\":{\"connectedSince\":null,\"connectedSeconds\":null,\"lastDrop\":{\"timestamp\":1700000001,\"state\":\"dropped\",\"failure\":{\"code\":\"backend_failure\",\"step\":\"routes\"}},\"needsPerson\":null}}\n"
+    );
+}
+
+#[test]
+fn connect_wait_exits_five_when_the_deadline_passes() {
+    let end = r#""state":"connecting","log":[{"timestamp":1700000000,"state":"connecting"}]"#;
+    let (code, stdout, stderr) = run_attempt(end, &["--wait", "1", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(5), "error: wait_timeout\n"));
+    assert_eq!(
+        stdout,
+        "{\"id\":\"fixture-a\",\"name\":\"Alpha\",\"state\":\"connecting\",\"outcome\":\"timeout\",\"failure\":null,\"session\":{\"connectedSince\":null,\"connectedSeconds\":null,\"lastDrop\":null,\"needsPerson\":null}}\n"
+    );
+}
+
+#[test]
+fn connect_wait_exits_six_when_a_person_has_to_act() {
+    let end = r#""state":"missing_secret","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"missing_secret"}]"#;
+    let (code, stdout, stderr) = run_attempt(end, &["--wait", "20", "--json"]);
+    assert_eq!(
+        (code, stderr.as_str()),
+        (Some(6), "error: missing_secret\n")
+    );
+    let printed: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(printed["outcome"], "needs_person");
+    assert_eq!(printed["session"]["needsPerson"], "credentials");
+
+    let end = r#""state":"awaiting_approval","log":[{"timestamp":1700000000,"state":"connecting"},{"timestamp":1700000001,"state":"awaiting_approval"}]"#;
+    let (code, stdout, stderr) = run_attempt(end, &["--wait", "1"]);
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(6), "", "error: needs_person:approval\n")
+    );
+}
+
+#[test]
+fn connect_wait_out_of_range_is_a_usage_error_before_the_socket() {
+    let fixture = Fixture::new("wait-usage");
+    for wait in ["0", "601", "soon"] {
+        // No listener: reaching the socket would exit 3.
+        let output = fixture.run(&["connect", "Alpha", "--wait", wait]);
+        assert_eq!(output.status.code(), Some(2), "{wait}");
+        assert!(output.stdout.is_empty());
+    }
+}
