@@ -3028,3 +3028,6 @@ fn a_channel_can_confirm_all_of_its_outstanding_delegated_closes() {
     drop(wire);
     worker.unwrap().join().unwrap();
 }
+
+#[path = "server_model_tests.rs"]
+mod model_tests;
