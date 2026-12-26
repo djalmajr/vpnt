@@ -55,10 +55,13 @@ contraexemplo mínimo, hoje fixado com `.example(...)`:
 O segundo `.example(...)` pega uma vaga de cota que não volta depois da queda
 (`Drop` de `OwnedSlot` sem efeito), ordem rara na busca aleatória.
 
+O terceiro pega a queda de uma conexão que libera todas as vagas do usuário, e o
+quarto mira o quinto nome entregue, raro em 12 ações.
+
 Com o defeito plantado, esta linha reproduz a falha:
 
 ```sh
-PBT_REPLAY=tpbt2_VFBCVAIALpM_werNLIoBAwFAbmV0ZDo6c2VydmVyOjp0ZXN0czo6bW9kZWxfdGVzdHM6OnRlYXJfbmV0ZF9jbGllbnRzX2luX2FueV9vcmRlcgIec3JjL25ldGQvc2VydmVyX21vZGVsX3Rlc3RzLnJzAxCxGorFpHVZaJ_XfF0A4Jx1CAECAAEFAAAEAAECAAMFAAEEAAAEAAACAAcAAAgBAAgCAAMDAQICAwQDBAMEBQKbFrl4 cargo test -p vpnt netd::server::tests::model_tests::tear_netd_clients_in_any_order -- --exact
+PBT_REPLAY=tpbt2_VFBCVAIAmI5KVvMSaIUBAwFAbmV0ZDo6c2VydmVyOjp0ZXN0czo6bW9kZWxfdGVzdHM6OnRlYXJfbmV0ZF9jbGllbnRzX2luX2FueV9vcmRlcgIec3JjL25ldGQvc2VydmVyX21vZGVsX3Rlc3RzLnJzAxCxGorFpHVZaJ_XfF0A4Jx1CAECAAEFAAAEAAECAAMFAAEEAAAIAAACAAcAAAgBAAgCAAMDAQICAwQDBAMEBQJnTdZl cargo test -p vpnt netd::server::tests::model_tests::tear_netd_clients_in_any_order -- --exact
 ```
 
 O token vale enquanto os geradores não mudarem. `.tear-failures/` é local e

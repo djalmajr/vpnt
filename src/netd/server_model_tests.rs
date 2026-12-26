@@ -13,6 +13,8 @@ use tear_pbt::prelude::*;
 /// Generous on purpose: no step waits for a deadline, so these only keep a
 /// loaded machine from failing the property.
 const AMPLE: Duration = Duration::from_secs(120);
+/// How long a failed case waits for a session thread before leaving it behind.
+const ABANDON: Duration = Duration::from_secs(5);
 
 /// `client` and `name` are picks, reduced over the live clients and over every
 /// name delivered so far, whoever holds it now.
@@ -27,7 +29,8 @@ enum Action {
 
 fn action_gen() -> Gen<Action> {
     let client = || gens::usize_range(0..=3);
-    let name = || gens::usize_range(0..=3);
+    // Four clients hold at most two names each.
+    let name = || gens::usize_range(0..=7);
     gens::frequency([
         (
             3,
@@ -66,7 +69,19 @@ impl Client {
 }
 impl Drop for Client {
     fn drop(&mut self) {
-        // Also on a failed assert: no session outlives its case.
+        // Also on a failed assert: no session outlives its case. A session that
+        // is itself stuck is left behind, so the failure is still reported.
+        drop(self.wire.take());
+        if thread::panicking() {
+            let deadline = Instant::now() + ABANDON;
+            while self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+                if Instant::now() >= deadline {
+                    self.thread.take();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         let _ = self.hang_up();
     }
 }
@@ -324,6 +339,24 @@ fn tear_netd_clients_in_any_order() {
         Action::Connect { uid: 1001 },
         Action::Disconnect { client: 1 },
         Action::Connect { uid: 1001 },
+    ])
+    // Catches a drop that frees every slot of the user: under half the seeds saw it.
+    .example(vec![
+        Action::Connect { uid: 1000 },
+        Action::Disconnect { client: 0 },
+        Action::Connect { uid: 1000 },
+        Action::Connect { uid: 1000 },
+    ])
+    // Reaches a fifth name, which twelve random steps rarely do.
+    .example(vec![
+        Action::Connect { uid: 1000 },
+        Action::Connect { uid: 1001 },
+        Action::Open { client: 0 },
+        Action::Open { client: 0 },
+        Action::Open { client: 1 },
+        Action::Open { client: 1 },
+        Action::Open { client: 2 },
+        Action::Close { client: 3, name: 4 },
     ])
     .check();
 }
