@@ -201,6 +201,8 @@ class SignedConfig(unittest.TestCase):
         self.assertEqual(document, only)
         self.assertEqual(arguments[arguments.index('--options') + 1], 'runtime')
         self.assertIn('--timestamp', arguments)
+        self.assertNotIn('--deep', arguments)
+        self.assertTrue(all(call[-1] == '/tmp/vpnt-fixture.app' for call, _ in calls))
         self.assertEqual([call for call, signed_with in calls if signed_with is not None], [arguments])
 
     def test_a_bundle_with_other_entitlements_is_refused(self):
