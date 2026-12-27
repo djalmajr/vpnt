@@ -775,6 +775,17 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                 };
             }
             prop_assert_eq!(core_all(&observe(fx)), expected, "failed-transicao-exata");
+            // No app, todo comando aceito termina em `refresh_actions`, que
+            // reabre o aviso do perfil restaurado para Unresponsive. A leitura
+            // de estado faz isso aqui, para que a próxima ação, talvez em outro
+            // perfil, não pareça ter mudado este.
+            let read = fx.dispatch(Command::GetSnapshot {});
+            prop_assert!(read.is_ok(), "leitura-depois-da-falha-ok");
+            prop_assert_eq!(
+                core_all(&observe(fx)),
+                expected,
+                "leitura-depois-da-falha-so-atualiza-a-politica"
+            );
             fx.expected_pending[index] = None;
             if fx.open_connect[index].as_deref() == Some(pending.id.as_str()) {
                 fx.open_connect[index] = None;
@@ -916,6 +927,34 @@ fn tear_pending_operation_lifecycle() {
             cleaning: false,
             note: None,
         },
+    ])
+    // Disconnect recusado devolve o perfil a Unresponsive; um Connect sem
+    // efeito no outro perfil não pode levar a culpa pelo aviso reaberto
+    // (contraexemplo do CI, semente 7297850092175459973).
+    .example(vec![
+        Action::Connect { profile: 1 },
+        Action::Changed {
+            profile: 0,
+            offset: 0,
+            state: State::Connected,
+            failures: 0,
+            cleaning: false,
+            note: None,
+        },
+        Action::Changed {
+            profile: 1,
+            offset: 0,
+            state: State::Unresponsive,
+            failures: 0,
+            cleaning: false,
+            note: None,
+        },
+        Action::Disconnect { profile: 1 },
+        Action::Fail {
+            profile: 1,
+            busy: false,
+        },
+        Action::Connect { profile: 0 },
     ])
     // Limpeza não confirmada: a recusa do Connect (`profile_busy`) é legítima.
     .example(vec![
