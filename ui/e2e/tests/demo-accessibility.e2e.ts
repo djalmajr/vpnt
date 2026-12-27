@@ -51,8 +51,8 @@ const KNOWN: Record<string, Record<string, number>> = {
     "color-contrast #808080 on #ffffff": 1,
   },
   "preferences | light": {
-    "color-contrast #797979 on #f2f2f2": 5,
-    "color-contrast #808080 on #ffffff": 5,
+    "color-contrast #797979 on #f2f2f2": 6,
+    "color-contrast #808080 on #ffffff": 6,
   },
   "form, IPsec | light": {
     "color-contrast #797979 on #f2f2f2": 3,
@@ -79,8 +79,8 @@ const KNOWN: Record<string, Record<string, number>> = {
     "color-contrast #808080 on #ffffff": 2,
   },
   "help balloon | light": {
-    "color-contrast #797979 on #f2f2f2": 5,
-    "color-contrast #808080 on #ffffff": 5,
+    "color-contrast #797979 on #f2f2f2": 6,
+    "color-contrast #808080 on #ffffff": 6,
   },
 };
 

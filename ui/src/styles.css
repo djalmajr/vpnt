@@ -584,6 +584,10 @@ h2 {
 .actions.fill > button {
   flex: 1;
 }
+/* An info notice can offer a plain button, which keeps the text colour. */
+.notice.info > .actions {
+  color: var(--text);
+}
 .block {
   width: 100%;
 }

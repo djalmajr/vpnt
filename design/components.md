@@ -180,6 +180,26 @@ há ação de cópia. O rodapé conserva apenas o texto das últimas 60 linhas.
 Reutiliza o alvo de clique dos ícones de cabeçalho (`control-height`), sem novos
 tokens, e mantém o fluxo atual de cópia e de seleção das abas.
 
+### Aviso de versão nova e grupo Atualizações
+
+O aviso (VPT-154) é um `Notice` `info` logo abaixo do cabeçalho do painel,
+antes de qualquer outro aviso e dos cartões, só quando o host manda
+`update.notice`. Tem o título em 600 e duas ações, nesta ordem: “Ver a versão”
+(primária), que abre a página, e “Depois”, que esconde aquela versão. Num
+`Notice` `info`, a ação sem destaque usa a cor `text`, não a cor do aviso; nos
+tons `warn` e `error`, continua herdando a do aviso. Se o aviso sai da página
+com o foco dentro dele, o foco vai ao primeiro controle do painel. O anúncio
+vem de uma região `role="status"` visualmente oculta, montada em todas as
+telas: trocar de tela não repete o anúncio, e o aviso não toma o foco.
+
+Em Preferências, o grupo “Atualizações” fica entre “Geral” e “Teste do túnel” e
+só existe quando o snapshot traz `update`. A primeira linha escolhe o modo num
+`Select`, com `busy` enquanto salva. A segunda mostra a versão do app, o estado
+como dica e um botão só: “Ver a versão” quando há versão nova, “Verificar
+agora” nos demais estados. Durante a verificação, o botão usa `aria-disabled`,
+que conserva o foco do teclado, e mantém rótulo e lugar. A idade da última
+conferência usa uma unidade só (s, min, h ou d) e avança sozinha.
+
 ### Edição por teclado (menu Editar nativo)
 
 Os atalhos padrão de edição (⌘Z, ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌘A) vêm do menu Editar nativo
