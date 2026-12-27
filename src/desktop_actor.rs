@@ -221,6 +221,9 @@ fn is_mutable_request(command: &Command) -> bool {
             | Command::SetDemoState { .. }
             | Command::SetUpdateMode { .. }
             | Command::SnoozeUpdate { .. }
+            | Command::InstallUpdate { .. }
+            | Command::ConfirmUpdate { .. }
+            | Command::CancelUpdate {}
     )
 }
 
@@ -238,6 +241,9 @@ fn dispatch_update(
                 | Command::SnoozeUpdate { .. }
                 | Command::SetUpdateMode { .. }
                 | Command::OpenRelease {}
+                | Command::InstallUpdate { .. }
+                | Command::ConfirmUpdate { .. }
+                | Command::CancelUpdate {}
         )
         .then_some(Err("unsupported")),
     }

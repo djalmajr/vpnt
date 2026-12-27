@@ -137,6 +137,8 @@ impl State {
             notice: self.record.mode == Mode::Notify
                 && self.latest.is_some()
                 && self.latest > self.record.snoozed,
+            installable: false,
+            install: None,
         }
     }
 }

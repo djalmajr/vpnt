@@ -115,6 +115,20 @@ pub enum Command {
     },
     /// Opens the page of the present `latest`. The host builds the address.
     OpenRelease {},
+    /// Brings the present `latest` and checks it, with the VPNs still up. It
+    /// stops at `ready`. Asked again for the same version, it changes nothing,
+    /// or tries again after a failure.
+    InstallUpdate {
+        version: String,
+    },
+    /// Turns off the VPNs of `targets` and replaces the app. Refused with
+    /// `update_changed` when `confirmed_ids` is not exactly that list any more.
+    ConfirmUpdate {
+        version: String,
+        confirmed_ids: Vec<String>,
+    },
+    /// Goes back to the notice. The package that was already checked is kept.
+    CancelUpdate {},
 }
 
 /// The typed quit outcome carried by a confirmation or finalization reply.

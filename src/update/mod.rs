@@ -77,6 +77,77 @@ pub struct UpdateView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<u64>,
     pub notice: bool,
+    /// This app can bring and install `latest` by itself. Without it, the way
+    /// is the page of the release.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub installable: bool,
+    /// The installation under way or the one that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallView>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallPhase {
+    /// `received` of `size` bytes arrived.
+    Downloading,
+    /// The package is being opened, checked and copied.
+    Checking,
+    /// Waiting for the confirmation; nothing changed yet.
+    Ready,
+    /// The VPNs are going down. It cannot be canceled from here on.
+    Disconnecting,
+    /// The app is being replaced and opened again.
+    Installing,
+    Failed,
+}
+
+/// Why nothing was replaced, or why the former app is back.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallFailure {
+    Download,
+    Damaged,
+    Untrusted,
+    /// It needs a newer system.
+    System,
+    /// This app cannot be replaced where it is.
+    Location,
+    Space,
+    Install,
+    /// The VPNs were not proved to be off.
+    Vpn,
+    /// The new version did not open.
+    Restart,
+}
+
+/// `InstallView` in `ui/src/model.ts`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallView {
+    pub version: String,
+    pub phase: InstallPhase,
+    pub received: u64,
+    pub size: u64,
+    /// The new version also brings another administrator component: macOS will
+    /// ask for the password, and no VPN connects before that.
+    pub component: bool,
+    /// With `ready`: the VPNs that the installation turns off, now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<InstallTarget>,
+    /// With `failed`, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<InstallFailure>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallTarget {
+    pub id: String,
+    pub name: String,
+    /// The app turns it on again afterwards. False for one that asks for an
+    /// approval on the phone.
+    pub returns: bool,
 }
 
 /// The one failure of a check or of the store. It carries no text: what the

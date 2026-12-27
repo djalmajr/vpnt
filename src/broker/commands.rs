@@ -195,7 +195,10 @@ impl<S: SecretStore> Broker<S> {
             Command::CheckUpdate {}
             | Command::SnoozeUpdate { .. }
             | Command::SetUpdateMode { .. }
-            | Command::OpenRelease {} => return Err("invalid_request"),
+            | Command::OpenRelease {}
+            | Command::InstallUpdate { .. }
+            | Command::ConfirmUpdate { .. }
+            | Command::CancelUpdate {} => return Err("invalid_request"),
             #[cfg(target_os = "linux")]
             Command::InspectOvpnRoute { id, destination } => {
                 self.inspect_ovpn_route(&id, &destination, expires)?;

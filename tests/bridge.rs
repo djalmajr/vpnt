@@ -341,6 +341,19 @@ fn update_commands_have_closed_fields_and_values() {
         command(r#"{"type":"snooze_update","version":"0.6.1"}"#),
         Command::SnoozeUpdate { version } if version == "0.6.1"
     ));
+    assert!(matches!(
+        command(r#"{"type":"install_update","version":"0.6.1"}"#),
+        Command::InstallUpdate { version } if version == "0.6.1"
+    ));
+    assert!(matches!(
+        command(r#"{"type":"confirm_update","version":"0.6.1","confirmed_ids":["a","b"]}"#),
+        Command::ConfirmUpdate { version, confirmed_ids }
+            if version == "0.6.1" && confirmed_ids == ["a", "b"]
+    ));
+    assert!(matches!(
+        command(r#"{"type":"cancel_update"}"#),
+        Command::CancelUpdate {}
+    ));
     for (mode, expected) in [("notify", Mode::Notify), ("off", Mode::Off)] {
         let text = format!(r#"{{"type":"set_update_mode","mode":"{mode}"}}"#);
         assert!(matches!(command(&text), Command::SetUpdateMode { mode } if mode == expected));
@@ -351,6 +364,11 @@ fn update_commands_have_closed_fields_and_values() {
         r#"{"type":"snooze_update"}"#,
         r#"{"type":"snooze_update","version":6}"#,
         r#"{"type":"snooze_update","version":"0.6.1","forever":true}"#,
+        r#"{"type":"install_update"}"#,
+        r#"{"type":"install_update","version":"0.6.1","url":"https://example.com"}"#,
+        r#"{"type":"confirm_update","version":"0.6.1"}"#,
+        r#"{"type":"confirm_update","version":"0.6.1","confirmed_ids":null}"#,
+        r#"{"type":"cancel_update","version":"0.6.1"}"#,
         r#"{"type":"set_update_mode"}"#,
         r#"{"type":"set_update_mode","mode":"auto"}"#,
         r#"{"type":"set_update_mode","mode":"Off"}"#,

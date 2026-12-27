@@ -345,6 +345,9 @@ impl App {
             Command::OpenRelease {} => {
                 self.update()?.page().ok_or("unavailable")?;
             }
+            Command::InstallUpdate { .. }
+            | Command::ConfirmUpdate { .. }
+            | Command::CancelUpdate {} => return Err("unsupported"),
             Command::InstallHelper {} | Command::RemoveHelper {} | Command::EnrollHelper {} => {
                 return Err("not_implemented");
             }

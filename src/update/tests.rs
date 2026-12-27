@@ -1001,3 +1001,78 @@ mod requests {
         }
     }
 }
+
+#[test]
+fn the_installation_has_a_closed_contract() {
+    use super::{InstallFailure, InstallPhase, InstallTarget, InstallView};
+    let phases = [
+        InstallPhase::Downloading,
+        InstallPhase::Checking,
+        InstallPhase::Ready,
+        InstallPhase::Disconnecting,
+        InstallPhase::Installing,
+        InstallPhase::Failed,
+    ];
+    assert_eq!(
+        json!(phases),
+        json!([
+            "downloading",
+            "checking",
+            "ready",
+            "disconnecting",
+            "installing",
+            "failed"
+        ])
+    );
+    let failures = [
+        InstallFailure::Download,
+        InstallFailure::Damaged,
+        InstallFailure::Untrusted,
+        InstallFailure::System,
+        InstallFailure::Location,
+        InstallFailure::Space,
+        InstallFailure::Install,
+        InstallFailure::Vpn,
+        InstallFailure::Restart,
+    ];
+    assert_eq!(
+        json!(failures),
+        json!([
+            "download",
+            "damaged",
+            "untrusted",
+            "system",
+            "location",
+            "space",
+            "install",
+            "vpn",
+            "restart"
+        ])
+    );
+    let mut view = InstallView {
+        version: "0.6.1".into(),
+        phase: InstallPhase::Ready,
+        received: 5,
+        size: 5,
+        component: true,
+        targets: vec![InstallTarget {
+            id: "a".into(),
+            name: "Matriz".into(),
+            returns: false,
+        }],
+        reason: None,
+    };
+    assert_eq!(
+        json!(view),
+        json!({"version": "0.6.1", "phase": "ready", "received": 5, "size": 5, "component": true,
+               "targets": [{"id": "a", "name": "Matriz", "returns": false}]})
+    );
+    view.phase = InstallPhase::Failed;
+    view.targets.clear();
+    view.reason = Some(InstallFailure::Vpn);
+    assert_eq!(
+        json!(view),
+        json!({"version": "0.6.1", "phase": "failed", "received": 5, "size": 5, "component": true,
+               "reason": "vpn"})
+    );
+}

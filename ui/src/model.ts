@@ -118,6 +118,41 @@ export type UpdateView = {
   /** Unix seconds of the last check that got an answer. */
   checkedAt?: number;
   notice: boolean;
+  /** This app can bring and install `latest` by itself; otherwise the way is
+   * the page of the release. */
+  installable?: boolean;
+  /** The installation under way or the one that failed. */
+  install?: InstallView;
+};
+export type InstallFailure =
+  | "download"
+  | "damaged"
+  | "untrusted"
+  | "system"
+  | "location"
+  | "space"
+  | "install"
+  | "vpn"
+  | "restart";
+export type InstallView = {
+  version: string;
+  phase:
+    | "downloading"
+    | "checking"
+    | "ready"
+    | "disconnecting"
+    | "installing"
+    | "failed";
+  received: number;
+  size: number;
+  /** macOS will ask for the password after the app opens again, and no VPN
+   * connects before that. */
+  component: boolean;
+  /** With `ready`: the VPNs that the installation turns off, now. `returns`
+   * says which of them the app turns on again. */
+  targets?: { id: string; name: string; returns: boolean }[];
+  /** With `failed`, and only then. */
+  reason?: InstallFailure;
 };
 export type Snapshot = {
   version: string;
@@ -158,6 +193,7 @@ export type Command =
         | "open_project"
         | "check_update"
         | "open_release"
+        | "cancel_update"
         | "quit";
     }
   // The typed quit contract, mirroring the backend: without `confirmed_ids` the
@@ -183,6 +219,10 @@ export type Command =
   | { type: "set_preferences"; preferences: NativePreferences }
   // Accepted only for the snapshot's present `latest`.
   | { type: "snooze_update"; version: string }
+  | { type: "install_update"; version: string }
+  // `confirmed_ids` is exactly the list of `targets`; otherwise the answer is
+  // `update_changed` and the snapshot has the new list.
+  | { type: "confirm_update"; version: string; confirmed_ids: string[] }
   | { type: "set_update_mode"; mode: UpdateMode }
   | { type: "set_demo_state"; id: string; state: ConnectionState }
   | { type: "resize"; height: number }

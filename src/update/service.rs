@@ -127,6 +127,9 @@ impl Updates {
                 let page = self.shared.state().page();
                 page.map(&self.open).ok_or("unavailable")
             }
+            Command::InstallUpdate { .. }
+            | Command::ConfirmUpdate { .. }
+            | Command::CancelUpdate {} => Err("unsupported"),
             _ => return None,
         })
     }
