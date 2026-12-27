@@ -316,6 +316,17 @@ export function useAppState() {
     },
     [flow],
   );
+  /** A command whose error belongs to the dialog that sent it, not to the page.
+   * Resolves to the message of that error, or to nothing when it was done, also
+   * when a newer command took over the snapshot meanwhile. */
+  const runInDialog = useCallback(
+    async (command: Command): Promise<MessageKey | undefined> => {
+      const result = await flow.dispatch(command, () => {});
+      if (result.ok || result.code === undefined) return undefined;
+      return actionErrorKeys[result.code] ?? "error";
+    },
+    [flow],
+  );
   // Live only while the screen is mounted: the cleanup discards queued changes
   // and the setup revives the same instance (React StrictMode re-runs both).
   useEffect(() => {
@@ -507,6 +518,7 @@ export function useAppState() {
     installFailure,
     installComponent,
     run: flow.run,
+    runInDialog,
     quit,
     requestQuit,
     confirmQuit,

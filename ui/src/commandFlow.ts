@@ -42,7 +42,12 @@ export function commandFlow(
       return { ok: false, superseded: !current() };
     }
   }
-  const dispatch = async (command: Command): Promise<RunResult> => {
+  /** `report` takes the errors of this command away from the page. Only the
+   * result says what a superseded command got: no `code` means it was done. */
+  const dispatch = async (
+    command: Command,
+    report: (code?: string) => void = fail,
+  ): Promise<RunResult> => {
     if (command.type === "get_snapshot" && componentBusy())
       return pollComponent(() => true);
     const component =
@@ -59,7 +64,7 @@ export function commandFlow(
       componentRevision = started;
       onComponentBusy?.(true);
     }
-    if (current()) fail();
+    if (current()) report();
     running += 1;
     try {
       const snapshot = await invoke(command);
@@ -69,7 +74,7 @@ export function commandFlow(
     } catch (error) {
       const code = error instanceof Error ? error.message : "error";
       const superseded = !current();
-      if (!superseded) fail(code);
+      if (!superseded) report(code);
       return { ok: false, code, superseded };
     } finally {
       running -= 1;

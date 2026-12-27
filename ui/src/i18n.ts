@@ -125,7 +125,7 @@ const en = {
   updateManual: "Download manually",
   updateKeepsWorking: "Version {version} keeps working.",
   updateVpnsReturn:
-    "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
+    "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone or a password.",
   "updateFailure.download": "The download did not finish.",
   "updateFailure.damaged":
     "The downloaded file is not the announced one and was discarded.",
@@ -517,7 +517,7 @@ const pt: Record<MessageKey, string> = {
   updateManual: "Baixar à mão",
   updateKeepsWorking: "A versão {version} continua funcionando.",
   updateVpnsReturn:
-    "Se alguma VPN desligou, ela volta sozinha, menos a que pede aprovação no celular.",
+    "Se alguma VPN desligou, ela volta sozinha, menos a que precisa de aprovação no celular ou de uma senha.",
   "updateFailure.download": "O download não terminou.",
   "updateFailure.damaged":
     "O arquivo baixado não é o anunciado e foi descartado.",

@@ -742,6 +742,8 @@ describe("installation under way", () => {
       await act(async () => {
         dialog()?.dispatchEvent(new Event("cancel", { cancelable: true }));
       });
+      expect(button("Close").disabled).toBe(true);
+      await click(button("Close"));
       expect(commands).toEqual([]);
       expect(dialog()).not.toBeNull();
     },
@@ -814,7 +816,7 @@ describe("installation under way", () => {
       "Update to 0.6.1? Cluster will disconnect now and reconnect by itself when the app reopens.",
       "Disconnecting the VPNs…",
       "Installing. The app will reopen…",
-      "The update failed. The new version did not open, and the previous one is back. Version 0.6.0 keeps working. Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
+      "The update failed. The new version did not open, and the previous one is back. Version 0.6.0 keeps working. Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone or a password.",
     ]);
   });
 
@@ -1246,6 +1248,131 @@ describe("the main action waits for a screen that stayed", () => {
     },
   );
 
+  // What a browser sends: the release, and then a click that counts presses.
+  const release = (target: EventTarget, type = "pointerup") =>
+    act(async () => {
+      target.dispatchEvent(new PointerEvent(type, { bubbles: true }));
+    });
+  const mouseClick = (element: HTMLElement) =>
+    act(async () => {
+      element.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }),
+      );
+    });
+  const spaceDown = (element: HTMLElement) =>
+    act(async () => {
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", bubbles: true }),
+      );
+    });
+
+  test("a mouse press that began in the wait confirms nothing, however long", async () => {
+    await mount(during({ phase: "checking" }));
+    await publish(ready({ targets: [CLUSTER] }));
+    await press(main());
+    await pass(60_000);
+    expect(main().getAttribute("aria-disabled")).toBeNull();
+    await release(main());
+    await mouseClick(main());
+    expect(commands).toEqual([]);
+
+    await press(main());
+    await release(main());
+    await mouseClick(main());
+    expect(commands).toEqual([confirmed(["a"])]);
+  });
+
+  test("a Space that began in the wait confirms nothing, however long", async () => {
+    await mount(during({ phase: "checking" }));
+    await publish(ready({ targets: [CLUSTER] }));
+    main().focus();
+    await spaceDown(main());
+    await pass(60_000);
+    await click(main());
+    expect(commands).toEqual([]);
+
+    await spaceDown(main());
+    await click(main());
+    expect(commands).toEqual([confirmed(["a"])]);
+  });
+
+  test.each([
+    [
+      "a press released outside the button",
+      async () => {
+        await press(main());
+        await release(document.body);
+      },
+    ],
+    [
+      "a press the system canceled",
+      async () => {
+        await press(main());
+        await release(document.body, "pointercancel");
+      },
+    ],
+    [
+      "a Space that left the button",
+      async () => {
+        main().focus();
+        await spaceDown(main());
+        await act(async () => button("Cancel").focus());
+      },
+    ],
+    [
+      "a Tab over the button",
+      async () => {
+        await act(async () => {
+          main().dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+          );
+        });
+      },
+    ],
+  ])("%s leaves nothing for a click without a press", async (_, leave) => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    await leave();
+    await publish(ready({ targets: [OFFICE] }));
+    await pass(5_000);
+    expect(commands).toEqual([]);
+    await click(main());
+    expect(commands).toEqual([confirmed(["b"])]);
+  });
+
+  test.each([
+    ["stops returning by itself", { ...CLUSTER, returns: false }],
+    ["has another name", { ...CLUSTER, name: "Cluster 2" }],
+  ])("a VPN that %s is news and starts over", async (_, target) => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    await publish(ready({ targets: [target] }));
+    expect(errors()).toEqual([
+      "The list of VPNs changed. Check it before updating.",
+    ]);
+    await takesOnlyAfterTheHold(confirmed(["a"]));
+  });
+
+  test("the same VPNs in another order are no news", async () => {
+    await mount(ready({ targets: [CLUSTER, OFFICE, HQ] }), "en-US", VPNS);
+    await pass(5_000);
+    await publish(ready({ targets: [HQ, OFFICE, CLUSTER] }));
+    expect(errors()).toEqual([]);
+    expect(main().getAttribute("aria-disabled")).toBeNull();
+    await click(main());
+    expect(commands).toHaveLength(1);
+  });
+
+  test("the wait of a list that left does not free it when it comes back", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await publish(ready({ targets: [OFFICE] }));
+    // Before the first 600 ms end, an answer brings the first list again.
+    snapshot = { ...snapshot, update: ready({ targets: [CLUSTER] }) };
+    await click(button("Cancel"));
+    commands = [];
+    await takesOnlyAfterTheHold(confirmed(["a"]));
+  });
+
   test("a key held down since another list does not press again", async () => {
     await mount(ready({ targets: [CLUSTER] }));
     await pass(5_000);
@@ -1392,6 +1519,57 @@ describe("messages of the update dialog", () => {
   });
 });
 
+test.each([
+  [
+    "a VPN",
+    "remove_profile",
+    async () => {
+      await click(button("Details for Fixture VPN"));
+      await click(button("Remove VPN"));
+    },
+  ],
+  [
+    "the component",
+    "remove_helper",
+    async () => {
+      await openPreferences();
+      await click(button("Remove"));
+    },
+  ],
+] as const)(
+  "the dialog that removes %s announces the wait and has no way out",
+  async (_, type, open) => {
+    await mount(undefined);
+    await open();
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    const region = dialog()?.querySelector('[role="status"]');
+    const before = region?.textContent;
+    await click(all(".danger-fill")[0]);
+
+    expect(commands.map((command) => command.type)).toEqual([type]);
+    expect(region?.isConnected).toBe(true);
+    expect(region?.textContent).not.toBe(before);
+    // Inside aria-busy a screen reader may never say the wait.
+    expect(region?.closest('[aria-busy="true"]')).toBeNull();
+    expect(all(".danger-fill")[0].getAttribute("aria-busy")).toBe("true");
+    for (const name of ["Cancel", "Close"]) {
+      expect(button(name).disabled).toBe(true);
+      await click(button(name));
+    }
+    await pressEscape();
+    await act(async () => {
+      dialog()?.dispatchEvent(new Event("cancel", { cancelable: true }));
+    });
+    expect(dialog()).not.toBeNull();
+    expect(document.activeElement).toBe(dialog());
+    expect(commands).toHaveLength(1);
+
+    await act(async () => gate.resolve(undefined));
+    expect(dialog()).toBeNull();
+  },
+);
+
 test("Escape that ends a text composition keeps the dialog of secrets", async () => {
   await mount(undefined, "en-US", [
     { ...vpn, state: "missing_secret", hasPassword: false },
@@ -1421,8 +1599,8 @@ describe("update that failed", () => {
     en: "Version 0.6.0 keeps working.",
   };
   const RETURN = {
-    pt: "Se alguma VPN desligou, ela volta sozinha, menos a que pede aprovação no celular.",
-    en: "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
+    pt: "Se alguma VPN desligou, ela volta sozinha, menos a que precisa de aprovação no celular ou de uma senha.",
+    en: "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone or a password.",
   };
   test.each([
     [

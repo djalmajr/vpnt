@@ -251,13 +251,30 @@ export function UpdateDialog({
   const { version, phase } = install;
   const step = `${phase} ${version}`;
   const targets = install.targets ?? [];
+  // The same VPNs in another order are the same question.
   const list = JSON.stringify(
-    targets.map(({ id, name, returns }) => [id, name, returns]),
+    targets
+      .map(({ id, name, returns }) => [id, name, returns] as const)
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
   );
   const screen = `${step} ${install.reason} ${list}`;
   const steady = useSteady(screen);
-  /** The screen on which a press began; it may change before the release. */
-  const pressedOn = useRef<string | undefined>(undefined);
+  /** Where a press that begins now counts: nowhere while the screen is new. */
+  const began = steady ? screen : "";
+  const pointer = useRef<{ began: string; down: boolean }>(undefined);
+  const space = useRef<string>(undefined);
+  useEffect(() => {
+    // The release may be anywhere, and only sometimes becomes a click.
+    const release = () => {
+      if (pointer.current) pointer.current.down = false;
+    };
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    return () => {
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+    };
+  }, []);
   const actions = useRef<HTMLDivElement>(null);
   const { pending, once } = useOneAtATime();
   const [changedIn, setChangedIn] = useState<string>();
@@ -306,17 +323,27 @@ export function UpdateDialog({
       className="primary"
       aria-disabled={pending || !steady || undefined}
       onPointerDown={() => {
-        pressedOn.current = screen;
+        pointer.current = { began, down: true };
       }}
       onKeyDown={(event) => {
         // A key held down since another screen is not a new press.
         if (event.repeat) event.preventDefault();
-        else pressedOn.current = screen;
+        // Space clicks at its release; Enter clicks at once.
+        else if (event.key === " ") space.current = began;
       }}
-      onClick={() => {
-        // Assistive technology may click without a press.
-        const from = pressedOn.current ?? screen;
-        pressedOn.current = undefined;
+      onBlur={() => {
+        space.current = undefined;
+      }}
+      onClick={(event) => {
+        // Assistive technology may click without a press, and such a click has
+        // no `detail`: a press that ended elsewhere says nothing about it.
+        const press =
+          event.detail > 0 || pointer.current?.down
+            ? pointer.current?.began
+            : undefined;
+        const from = space.current ?? press ?? screen;
+        space.current = undefined;
+        if (event.detail > 0) pointer.current = undefined;
         if (steady && from === screen) void once(action);
       }}
     >

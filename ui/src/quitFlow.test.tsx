@@ -438,6 +438,11 @@ for (const locale of ["en-US", "pt-BR"] as const) {
     expect(confirm.disabled).toBe(true);
     expect(confirm.querySelector("svg")).not.toBeNull();
     expect(cancelButton(locale).disabled).toBe(true);
+    // The Close for a screen reader must not leave the wait either.
+    const close = dialog()?.querySelector<HTMLButtonElement>(".sr-only");
+    expect(close?.disabled).toBe(true);
+    await click(close as HTMLButtonElement);
+    expect(dialog()).not.toBeNull();
     const dialogEl = dialog();
     if (!dialogEl) throw new Error("Dialog not found");
     await act(async () => {

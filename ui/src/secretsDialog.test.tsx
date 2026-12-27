@@ -102,11 +102,14 @@ const vpn = (
 type Answer = { error: string } | "ok";
 
 /** Mounts the App over two VPNs, "Matriz" (IPsec) and "Escritório" (SSL). */
-async function mount(state: VpnView["state"] = "missing_secret") {
-  const snapshot: Snapshot = {
+async function mount(
+  state: VpnView["state"] = "missing_secret",
+  helper: Snapshot["helper"] = "installed",
+) {
+  let snapshot: Snapshot = {
     version: "0.1.0",
     demo: false,
-    helper: "installed",
+    helper,
     preferences: defaultPreferences,
     vpns: [
       vpn("matriz-id", "Matriz", "ipsec", state),
@@ -123,7 +126,11 @@ async function mount(state: VpnView["state"] = "missing_secret") {
     let answer: Answer = "ok";
     if (command.type !== "get_snapshot" && command.type !== "resize")
       sent.push(command);
-    if (command.type === "save_secrets" || command.type === "connect")
+    if (command.type === "request_quit")
+      return new Response(
+        JSON.stringify({ id, snapshot, quit: { type: "exit" } }),
+      );
+    if (["save_secrets", "connect", "install_helper"].includes(command.type))
       answer = await new Promise<Answer>((resolve) =>
         waiting.push({ type: command.type, answer: resolve }),
       );
@@ -146,6 +153,25 @@ async function mount(state: VpnView["state"] = "missing_secret") {
       expect(waiting.map((request) => request.type)).toEqual([type]);
       const [request] = waiting.splice(0);
       await act(async () => request.answer(answer));
+    },
+    /** Answers the oldest request of this type, when others wait too. */
+    answerFirst: async (type: string, answer: Answer) => {
+      const index = waiting.findIndex((request) => request.type === type);
+      expect(index, `a waiting ${type}`).toBeGreaterThanOrEqual(0);
+      const [request] = waiting.splice(index, 1);
+      await act(async () => request.answer(answer));
+    },
+    waiting: () => waiting.map((request) => request.type),
+    /** Another program removed the VPN, and an answer that is not the one of
+     * the dialog brings the news: no poll runs while a command waits. */
+    removeElsewhere: async (id: string) => {
+      snapshot = {
+        ...snapshot,
+        vpns: snapshot.vpns.filter((item) => item.profile.id !== id),
+      };
+      await act(async () => {
+        window.dispatchEvent(new Event("vpnt:quit"));
+      });
     },
   };
 }
@@ -209,6 +235,16 @@ const alerts = () =>
   [...document.querySelectorAll('[role="alert"]')].map(
     (item) => item.textContent,
   );
+
+/** Each message, and whether it is inside the dialog. */
+const messages = () =>
+  [...document.querySelectorAll('[role="alert"]')].map((item) => [
+    item.textContent,
+    !!item.closest("dialog"),
+  ]);
+const DENIED =
+  "The system denied access to the saved password. Try again and allow access.";
+const BUSY = "Disconnect this VPN before changing its profile.";
 
 const SHELL_WARNING =
   "This looks like a shell expression. Secrets are used literally; check that this is the intended value.";
@@ -421,4 +457,261 @@ test("a shell expression shows the warning and is still sent as typed", async ()
     },
   ]);
   await app.answer("save_secrets", "ok");
+});
+
+const WAYS_OUT = [
+  ["Cancel", () => click(button("Cancel", dialog()))],
+  [
+    "Esc",
+    () =>
+      act(async () => {
+        dialog().dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }),
+  ],
+  ["the hidden Close", () => click(button("Close", dialog()))],
+] as const;
+
+async function submitMatriz(password = "password") {
+  await type(KEY, "key");
+  await type(PASSWORD, password);
+  await click(button("Store and connect", dialog()));
+}
+
+for (const [name, leave] of WAYS_OUT) {
+  test(`${name} while it saves closes at once, and the late answer connects nothing`, async () => {
+    const app = await mount();
+    await openFromCard("Matriz");
+    await submitMatriz();
+    await leave();
+    expect(dialogs()).toEqual([]);
+
+    await app.answer("save_secrets", "ok");
+
+    expect(app.sent.map((command) => command.type)).toEqual(["save_secrets"]);
+    expect(app.waiting()).toEqual([]);
+    expect(dialogs()).toEqual([]);
+    expect(messages()).toEqual([]);
+  });
+
+  test(`${name} while it connects lets the connection go on`, async () => {
+    const app = await mount();
+    await openFromCard("Matriz");
+    await submitMatriz();
+    await app.answer("save_secrets", "ok");
+    await leave();
+    expect(dialogs()).toEqual([]);
+
+    await openFromCard("Escritório");
+    await type(PASSWORD, "office");
+    await app.answer("connect", "ok");
+
+    expect(field(PASSWORD).value).toBe("office");
+    expect(app.sent.map((command) => command.type)).toEqual([
+      "save_secrets",
+      "connect",
+    ]);
+  });
+}
+
+test("a late refusal, with no dialog open, shows on the page", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz();
+  await click(button("Cancel", dialog()));
+  await app.answer("save_secrets", { error: "secret_denied" });
+
+  expect(messages()).toEqual([[DENIED, false]]);
+  expect(app.sent.map((command) => command.type)).toEqual(["save_secrets"]);
+});
+
+test("a late answer leaves the dialog of another VPN as it is", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz();
+  await click(button("Cancel", dialog()));
+  await openFromCard("Escritório");
+  await type(PASSWORD, "typed for the office");
+  await app.answer("save_secrets", "ok");
+
+  expect(dialog().getAttribute("aria-label")).toBe("Secrets for Escritório");
+  expect(field(PASSWORD).value).toBe("typed for the office");
+  expect(app.sent.map((command) => command.type)).toEqual(["save_secrets"]);
+});
+
+test("a late refusal behind the dialog of another VPN waits on the page", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz();
+  await click(button("Cancel", dialog()));
+  await openFromCard("Escritório");
+  await type(PASSWORD, "office");
+  await app.answer("save_secrets", { error: "secret_denied" });
+  expect(messages()).toEqual([[DENIED, false]]);
+  expect(field(PASSWORD).value).toBe("office");
+
+  // Nobody has read it yet: the command of this dialog does not take it away.
+  await click(button("Store and connect", dialog()));
+  await app.answer("save_secrets", "ok");
+  await app.answer("connect", "ok");
+  expect(dialogs()).toEqual([]);
+  expect(messages()).toEqual([[DENIED, false]]);
+});
+
+test("the same VPN again: the first answer neither connects nor closes the new dialog", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz("first");
+  await click(button("Cancel", dialog()));
+  await openFromCard("Matriz");
+  await type(KEY, "key");
+  await type(PASSWORD, "second");
+  await app.answer("save_secrets", "ok");
+
+  expect(field(PASSWORD).value).toBe("second");
+  expect(button("Store and connect", dialog()).disabled).toBe(false);
+  expect(app.sent.map((command) => command.type)).toEqual(["save_secrets"]);
+});
+
+test("the same VPN again: a first refusal shows, although a second save was sent", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz("first");
+  await click(button("Cancel", dialog()));
+  await openFromCard("Matriz");
+  await submitMatriz("second");
+  expect(app.waiting()).toEqual(["save_secrets", "save_secrets"]);
+
+  await app.answerFirst("save_secrets", { error: "secret_denied" });
+  expect(messages()).toEqual([[DENIED, false]]);
+  expect(button("Store and connect", dialog()).disabled).toBe(true);
+  expect(app.sent).toHaveLength(2);
+
+  await app.answer("save_secrets", "ok");
+  expect(app.sent.at(-1)).toEqual({ type: "connect", id: "matriz-id" });
+  await app.answer("connect", "ok");
+  expect(dialogs()).toEqual([]);
+});
+
+test("a VPN removed while its dialog saves connects nothing, and a refusal shows", async () => {
+  for (const [answer, shown] of [
+    ["ok", []],
+    [{ error: "secret_denied" }, [[DENIED, false]]],
+  ] as const) {
+    const app = await mount();
+    await openFromCard("Matriz");
+    await submitMatriz();
+    await app.removeElsewhere("matriz-id");
+    expect(dialogs()).toEqual([]);
+    await app.answer("save_secrets", answer);
+
+    expect(
+      app.sent.filter((command) => command.type !== "request_quit"),
+    ).toHaveLength(1);
+    expect(messages()).toEqual(shown.map((message) => [...message]));
+    await act(async () => root?.unmount());
+    root = undefined;
+    container?.remove();
+  }
+});
+
+for (const [from, open, submit] of [
+  ["the card", openFromCard, "Store and connect"],
+  ["the profile", openFromProfile, "Store"],
+] as const) {
+  test(`opened from ${from}: a refusal shows in the dialog, and leaves on typing or a new try`, async () => {
+    const app = await mount();
+    await open("Matriz");
+    await type(KEY, "key");
+    await type(PASSWORD, "password");
+    const refuse = async () => {
+      await click(button(submit, dialog()));
+      expect(messages()).toEqual([]);
+      await app.answer("save_secrets", { error: "secret_denied" });
+      expect(messages()).toEqual([[DENIED, true]]);
+    };
+    await refuse();
+    // Above the actions.
+    expect(
+      dialog().querySelector(".actions")?.previousElementSibling?.textContent,
+    ).toBe(DENIED);
+    await type(PASSWORD, "another");
+    expect(messages()).toEqual([]);
+    await refuse();
+    await type(KEY, "another key");
+    expect(messages()).toEqual([]);
+    await refuse();
+    // The new try takes the message away before its answer.
+    await refuse();
+    expect(field(KEY).value).toBe("another key");
+    expect(field(PASSWORD).value).toBe("another");
+    expect(app.sent).toHaveLength(4);
+  });
+}
+
+test("a refused connection shows in the dialog, and a new try stores and connects", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz();
+  await app.answer("save_secrets", "ok");
+  await app.answer("connect", { error: "profile_busy" });
+
+  expect(messages()).toEqual([[BUSY, true]]);
+  expect(field(KEY).value).toBe("key");
+  expect(field(PASSWORD).value).toBe("password");
+
+  await click(button("Store and connect", dialog()));
+  expect(messages()).toEqual([]);
+  await app.answer("save_secrets", "ok");
+  await app.answer("connect", "ok");
+  expect(dialogs()).toEqual([]);
+  expect(app.sent.map((command) => command.type)).toEqual([
+    "save_secrets",
+    "connect",
+    "save_secrets",
+    "connect",
+  ]);
+});
+
+test("a refused connection after the dialog closed shows on the page", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz();
+  await app.answer("save_secrets", "ok");
+  await click(button("Cancel", dialog()));
+  await app.answer("connect", { error: "profile_busy" });
+  expect(messages()).toEqual([[BUSY, false]]);
+});
+
+test("an old error of the page leaves when the dialog sends a command", async () => {
+  const app = await mount();
+  await openFromCard("Matriz");
+  await submitMatriz();
+  await click(button("Cancel", dialog()));
+  await app.answer("save_secrets", { error: "secret_denied" });
+  await openFromCard("Matriz");
+  expect(messages()).toEqual([[DENIED, false]]);
+  await submitMatriz();
+  expect(messages()).toEqual([]);
+  await app.answer("save_secrets", "ok");
+  await app.answer("connect", "ok");
+});
+
+test("a password stored while the component installs still connects", async () => {
+  const app = await mount("missing_secret", "outdated");
+  await click(button("Update"));
+  await openFromCard("Matriz");
+  await submitMatriz();
+  expect(app.waiting()).toEqual(["install_helper", "save_secrets"]);
+  await app.answerFirst("save_secrets", "ok");
+  expect(app.sent.at(-1)).toEqual({ type: "connect", id: "matriz-id" });
+  await app.answerFirst("connect", { error: "component_busy" });
+  expect(messages().map(([, inside]) => inside)).toEqual([true]);
+  expect(messages()[0][0]).not.toBe("Could not complete the action.");
+  await app.answerFirst("install_helper", "ok");
 });

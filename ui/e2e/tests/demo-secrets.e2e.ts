@@ -189,4 +189,126 @@ describe("demo secrets", () => {
     await expect(screen.getByText("Not provided")).toHaveCount(2);
     await expect(screen.getByText("Stored in the keychain")).toHaveCount(0);
   });
+
+  for (const from of ["card", "profile"] as const) {
+    test(`a refusal is read in the dialog opened from the ${from}`, async ({
+      app,
+      screen,
+      browser,
+      request,
+    }) => {
+      await send(request, {
+        type: "set_demo_state",
+        id: MATRIZ,
+        state: "missing_secret",
+      });
+      await app.open("/");
+      if (from === "card")
+        await screen.getByRole("button", "Matriz: Password required").tap();
+      else {
+        await screen.getByRole("button", "Details for Matriz").tap();
+        await screen.getByRole("button", "Provide").tap();
+      }
+      const dialog = screen.getByRole("dialog", "Secrets for Matriz");
+      const store = dialog.getByRole(
+        "button",
+        from === "card" ? "Store and connect" : "Store",
+      );
+      const password = dialog.getByLabel("User password");
+      await dialog.getByLabel("Gateway key (PSK)").fill(KEY);
+      // The field takes 4096 letters; the server takes 4096 bytes.
+      await password.fill("é".repeat(4096));
+      await store.tap();
+
+      await expect(dialog.getByRole("alert")).toBeVisible();
+      await expect(screen.getByRole("alert")).toHaveCount(1);
+      // What a person sees at the place of the message is the message.
+      expect(
+        await browser.evaluate(() => {
+          const alert = document.querySelector('dialog [role="alert"]');
+          if (!alert) return false;
+          const { x, y, width, height } = alert.getBoundingClientRect();
+          return (
+            document.elementFromPoint(x + width / 2, y + height / 2) === alert
+          );
+        }),
+      ).toBe(true);
+      // Both fields keep what was typed: an empty one would disable this.
+      await expect(store).toBeEnabled();
+
+      await password.fill(PASSWORD);
+      await expect(dialog.getByRole("alert")).toHaveCount(0);
+      await store.tap();
+      await expect(dialog).toHaveCount(0);
+      await expect(screen.getByRole("alert")).toHaveCount(0);
+    });
+  }
+
+  test("a cancel while it saves connects nothing and leaves the next dialog alone", async ({
+    app,
+    screen,
+    browser,
+    request,
+  }) => {
+    for (const id of [MATRIZ, "office"])
+      await send(request, {
+        type: "set_demo_state",
+        id,
+        state: "missing_secret",
+      });
+    const sent: string[] = [];
+    const saved = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<void>();
+    await browser.route("**/api/command", async (route) => {
+      const { command } = JSON.parse(route.request.postData ?? "{}");
+      sent.push(command.type);
+      const response = await route.fetch();
+      if (command.type === "save_secrets") {
+        saved.resolve();
+        await late.promise;
+      }
+      await route.fulfill({
+        status: response.status,
+        contentType: "application/json",
+        body: await response.text(),
+      });
+    });
+    try {
+      await app.open("/");
+      await screen.getByRole("button", "Matriz: Password required").tap();
+      const matriz = screen.getByRole("dialog", "Secrets for Matriz");
+      await matriz.getByLabel("Gateway key (PSK)").fill(KEY);
+      await matriz.getByLabel("User password").fill(PASSWORD);
+      await matriz.getByRole("button", "Store and connect").tap();
+      await saved.promise;
+      await matriz.getByRole("button", "Cancel").tap();
+      await expect(matriz).toHaveCount(0);
+      await screen.getByRole("button", "Escritório: Password required").tap();
+      const office = screen.getByRole("dialog", "Secrets for Escritório");
+      await office.getByLabel("User password").fill(PASSWORD);
+
+      sent.length = 0;
+      late.resolve();
+      // The page reads the state again only after the late answer.
+      await expect.poll(() => sent.length).toBeGreaterThan(1);
+      expect(new Set(sent)).toEqual(new Set(["get_snapshot"]));
+      await expect(office).toBeVisible();
+      // Enabled only while the password is there.
+      await expect(
+        office.getByRole("button", "Store and connect"),
+      ).toBeEnabled();
+      await office.getByRole("button", "Cancel").tap();
+      // Stored, and off.
+      await expect(
+        screen.getByRole("button", "Matriz: Disconnected"),
+      ).toBeVisible();
+    } finally {
+      late.resolve();
+      await send(request, {
+        type: "set_demo_state",
+        id: "office",
+        state: "off",
+      });
+    }
+  });
 });

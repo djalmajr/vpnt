@@ -727,6 +727,10 @@ dialog p {
 .empty p {
   color: var(--secondary);
 }
+/* A notice keeps the colour that reads on its own background. */
+dialog .notice p {
+  color: inherit;
+}
 .profile-row {
   display: flex;
   width: 100%;

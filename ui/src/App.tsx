@@ -49,6 +49,7 @@ export function App() {
     selected,
     modalVpn,
     run,
+    runInDialog,
     quit,
     requestQuit,
     confirmQuit,
@@ -503,7 +504,9 @@ export function App() {
                   <SecretsDialog
                     vpn={modalVpn}
                     connect={!!modal.connect}
-                    run={run}
+                    run={runInDialog}
+                    pageError={error}
+                    setPageError={setError}
                     close={() => setModal(undefined)}
                     t={t}
                   />

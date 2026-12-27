@@ -232,9 +232,17 @@ const SCREENS: {
     reach: async (screen) => {
       await screen.getByRole("button", "Details for Cluster").tap();
       await screen.getByRole("button", "Change").tap();
-      await expect(
-        screen.getByRole("dialog", "Secrets for Cluster"),
-      ).toBeVisible();
+      const dialog = screen.getByRole("dialog", "Secrets for Cluster");
+      await expect(dialog).toBeVisible();
+      // Both notices of the dialog: the warning about shell expressions, and
+      // the refusal of a key that has more than 4096 bytes in 4096 letters.
+      await dialog.getByLabel("User password").fill("$(pass vpn)");
+      await dialog.getByLabel("Gateway key (PSK)").fill("é".repeat(4096));
+      await expect(dialog.getByRole("status")).toHaveText(
+        "This looks like a shell expression. Secrets are used literally; check that this is the intended value.",
+      );
+      await dialog.getByRole("button", "Store").tap();
+      await expect(dialog.getByRole("alert")).toBeVisible();
     },
   },
   {

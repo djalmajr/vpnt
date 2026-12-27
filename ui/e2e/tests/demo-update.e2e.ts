@@ -375,7 +375,7 @@ describe("demo update", () => {
       await failed.waitFor({ timeout: 15_000 });
       await expect(paragraphs(browser)).toHaveText([
         /^It was not possible to confirm that the VPNs are off, so nothing was replaced\. Version \d+\.\d+\.\d+ keeps working\.$/,
-        "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
+        "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone or a password.",
       ]);
       await expect(failed.getByRole("button", "Close")).toBeFocused();
       if (way === "Try again") break;
@@ -520,6 +520,78 @@ describe("demo update", () => {
     }
 
     await keyboard.press("Space");
+    await expect.poll(() => held.sent.length).toBe(1);
+    expect(held.sent).toEqual([
+      { type: "confirm_update", version, confirmed_ids: ["cluster"] },
+    ]);
+  });
+
+  test("a press confirms only what it began on, and one that ended elsewhere nothing", async ({
+    app,
+    browser,
+    request,
+  }) => {
+    const { clock, keyboard, mouse } = browser;
+    const version = await findVersion(request);
+    await setCluster(request, "connected");
+    await send(request, { type: "install_update", version });
+    await expect.poll(() => phase(request), { timeout: 15_000 }).toBe("ready");
+    const held = await hold(browser);
+    const main = browser.locator("dialog .actions .primary");
+    const isHeld = () => main.getAttribute("aria-disabled");
+    const center = () =>
+      browser.evaluate(() => {
+        const box = document
+          .querySelector("dialog .actions .primary")
+          ?.getBoundingClientRect();
+        if (!box) throw new Error("no main action");
+        return [box.x + box.width / 2, box.y + box.height / 2];
+      });
+    await clock.install();
+    for (const how of ["mouse", "Space"]) {
+      held.show = inStep({ phase: "checking" });
+      await app.open("/");
+      await expect(progress(browser)).toBeVisible();
+      await clock.pauseAt((await browser.evaluate(() => Date.now())) + 5_000);
+      held.show = (real) => real;
+      await clock.runFor(500);
+      await expect(main).toHaveText("Disconnect and update");
+      expect(await isHeld()).toBe("true");
+
+      // Pressed in the wait, released long after it.
+      const [x, y] = await center();
+      await mouse.move(x, y);
+      await main.focus();
+      if (how === "mouse") await mouse.down();
+      else await keyboard.down("Space");
+      await clock.runFor(5_000);
+      expect(await isHeld()).toBe(null);
+      if (how === "mouse") await mouse.up();
+      else await keyboard.up("Space");
+      await clock.runFor(500);
+      expect(held.sent).toEqual([]);
+      await clock.resume();
+    }
+
+    // Released outside the button; then the list changes, and a click comes
+    // without a press, as from assistive technology.
+    const [x, y] = await center();
+    await mouse.move(x, y);
+    await mouse.down();
+    await mouse.move(x, 2);
+    await mouse.up();
+    held.show = (real) =>
+      real && {
+        ...real,
+        targets: [{ id: "cluster", name: "Cluster 2", returns: true }],
+      };
+    await expect(paragraphs(browser).first()).toContainText("Cluster 2");
+    await expect.poll(isHeld).toBe(null);
+    expect(held.sent).toEqual([]);
+    await browser.evaluate(() => {
+      document.querySelector<HTMLElement>("dialog .actions .primary")?.click();
+      return true;
+    });
     await expect.poll(() => held.sent.length).toBe(1);
     expect(held.sent).toEqual([
       { type: "confirm_update", version, confirmed_ids: ["cluster"] },

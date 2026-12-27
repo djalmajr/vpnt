@@ -381,7 +381,7 @@ describe("sequência dos comandos interativos", () => {
     const dialog = source("./components/SecretsDialog.tsx");
     expect(dialog).not.toContain('type: "toggle"');
     expect(dialog).toMatch(
-      /if \(ok\)[\s\S]*if \(connect\)[\s\S]*type: "connect"/,
+      /if \(!failure && connect && open\.current\)\s*failure = await run\(\{ type: "connect"/,
     );
   });
 

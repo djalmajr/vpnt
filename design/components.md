@@ -49,6 +49,14 @@ um único botão no cabeçalho: Trocar quando algum segredo aplicável existe,
 Informar quando nenhum existe. O mesmo diálogo atende IPsec (PSK e senha) e
 SSL (senha).
 
+Nesse diálogo, Cancelar e Escape fecham na hora, também enquanto ele guarda. A
+resposta que chega depois não conecta nem fecha outro diálogo; o que já estava a
+caminho fica guardado, e uma conexão já pedida segue. Com o diálogo aberto, o
+erro do comando dele aparece dentro dele, num `Notice` `error` acima das ações,
+com `role="alert"`, e não na página atrás; sai quando a pessoa digita ou tenta
+de novo, e o que foi digitado fica. Se o diálogo já fechou, o erro aparece na
+página. Um `Notice` conserva a cor do próprio tom dentro de qualquer diálogo.
+
 Por correção do Djalma em 2026-12-18 (VPT-131), o formulário do perfil cobra
 campo a campo o que o host cobra em `Profile::validate`, nunca mais estrito:
 nome em branco, porta fora de 1–65535, rede que não é CIDR canônico (no
@@ -228,13 +236,15 @@ A pergunta diz por que uma VPN fica desligada só quando ela é OpenVPN (nova
 aprovação no celular); as outras têm uma frase própria, sem motivo. Com
 `component`, “As VPNs só ligam depois disso.” aparece sempre. Nas falhas `vpn`,
 `install` e `restart`, um segundo parágrafo diz que as VPNs desligadas voltam
-sozinhas, menos a que pede aprovação no celular.
+sozinhas, menos a que precisa de aprovação no celular ou de uma senha.
 
 A ação principal (a da direita na pergunta e na falha) só aceita clique ou tecla
 depois de 600 ms com o mesmo passo, a mesma versão e a mesma lista de VPNs na
 tela; na falha, também o mesmo motivo. Até lá usa `aria-disabled`, sem mudar de
-lugar nem perder o foco. Um aperto que começou em outra tela não vale, e fechar
-e abrir o painel recomeça a espera. Cancelar, Fechar e Escape nunca esperam.
+lugar nem perder o foco. Um aperto que começou em outra tela ou durante a espera
+não vale, por mais que dure; o que não virou clique não afeta o clique seguinte.
+A ordem das VPNs na lista não conta como mudança. Fechar e abrir o painel
+recomeça a espera. Cancelar, Fechar e Escape nunca esperam.
 
 “Baixar à mão” abre a página e, se ela foi aceita, sai da falha; recusada, o
 diálogo fica com a mensagem. Na falha, a ação principal é a da direita.
@@ -248,8 +258,9 @@ da página, ao primeiro controle do painel. Uma região `role="status"` oculta,
 dentro do diálogo, anuncia cada passo uma vez, sem os bytes. Se a lista de VPNs
 mudou, sozinha ou na resposta `update_changed`, o diálogo fica, com a lista nova
 e um `role="alert"`, que sai no próximo clique aceito.
-Os passos sem botão, e a espera do diálogo de sair, usam `noWayOut` no `Dialog`,
-sem `aria-busy="true"`: um leitor de tela pode calar a região dentro dele.
+Os passos sem botão, e a espera dos diálogos de sair, de remover uma VPN e de
+remover o componente, usam `noWayOut` no `Dialog`, sem `aria-busy="true"`: um
+leitor de tela pode calar a região dentro dele.
 Um erro de comando aparece dentro do diálogo, não no painel atrás dele.
 
 ### Edição por teclado (menu Editar nativo)
