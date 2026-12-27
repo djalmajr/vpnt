@@ -10,7 +10,13 @@ import {
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { act, createElement } from "react";
 import type { Root } from "react-dom/client";
-import type { Command, Snapshot, UpdateView, VpnView } from "./model";
+import type {
+  Command,
+  InstallView,
+  Snapshot,
+  UpdateView,
+  VpnView,
+} from "./model";
 import { defaultPreferences } from "./settings";
 
 /* The notice of a new version and the Updates group, on the mounted App over a
@@ -498,4 +504,813 @@ describe("notice of a new version", () => {
     expect(region.isConnected).toBe(true);
     expect(document.querySelector('.notice [role="status"]')).toBeNull();
   });
+});
+
+const installable: UpdateView = { ...available, installable: true };
+const base: InstallView = {
+  version: "0.6.1",
+  phase: "downloading",
+  received: 6_200_000,
+  size: 14_800_000,
+  component: false,
+};
+const during = (install: Partial<InstallView>): UpdateView => ({
+  ...installable,
+  install: { ...base, ...install },
+});
+const CLUSTER = { id: "a", name: "Cluster", returns: true };
+const OFFICE = { id: "b", name: "Escritório", returns: true };
+const LAB = { id: "c", name: "Lab", returns: true };
+const HQ = { id: "d", name: "Matriz", returns: false };
+const BRANCH = { id: "e", name: "Filial", returns: false };
+
+const dialog = () => document.querySelector("dialog");
+const texts = (selector: string) =>
+  [...(dialog()?.querySelectorAll(selector) ?? [])].map(
+    (item) => item.textContent,
+  );
+/** What a person reads: title, paragraphs and buttons, without the parts that
+ * are only for a screen reader. */
+const shown = () => ({
+  title: dialog()?.querySelector("h2")?.textContent,
+  body: texts("p:not(.sr-only)"),
+  buttons: texts(".actions button"),
+});
+const pressEscape = () =>
+  act(async () => {
+    (document.activeElement ?? document.body).dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+/** Records every text a region speaks from now on. */
+function listen(region: Element | null | undefined) {
+  if (!region) throw new Error("no live region");
+  const spoken: (string | null)[] = [];
+  const observer = new MutationObserver(() => spoken.push(region.textContent));
+  observer.observe(region, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  return { spoken, stop: () => observer.disconnect() };
+}
+
+describe("notice of a version the app can install", () => {
+  test.each([
+    ["pt-BR", "Ver o que mudou", "Atualizar", "Depois"],
+    ["en-US", "See what changed", "Update", "Later"],
+  ] as const)(
+    "in %s offers the update",
+    async (locale, page, update, later) => {
+      await mount(installable, locale);
+      const buttons = all<HTMLButtonElement>(".notice button");
+      expect(buttons.map((item) => [item.textContent, item.className])).toEqual(
+        [
+          [page, "link"],
+          [update, "primary"],
+          [later, ""],
+        ],
+      );
+      for (const item of buttons) await click(item);
+      expect(commands).toEqual([
+        { type: "open_release" },
+        { type: "install_update", version: "0.6.1" },
+        { type: "snooze_update", version: "0.6.1" },
+      ]);
+    },
+  );
+
+  test("two clicks send one command, and a refusal allows another", async () => {
+    await mount(installable);
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    const update = button("Update");
+    await act(async () => {
+      update.click();
+      update.click();
+    });
+    await click(update);
+    expect(commands).toHaveLength(1);
+    await act(async () => gate.resolve("unavailable"));
+    expect(errors()).toEqual(["Could not complete the action."]);
+    host = async () => undefined;
+    await click(update);
+    expect(commands).toHaveLength(2);
+  });
+
+  test("a notice that leaves with the focus on its link gives it to the panel", async () => {
+    await mount(installable);
+    button("See what changed").focus();
+    await publish({ ...installable, notice: false });
+    expect(document.activeElement).toBe(button("Preferences"));
+  });
+});
+
+describe("installation under way", () => {
+  test.each([
+    [
+      "downloading",
+      ["Atualizando para a 0.6.1", "Baixando: 6 de 15 MB", ["Cancelar"]],
+      ["Updating to 0.6.1", "Downloading: 6 of 15 MB", ["Cancel"]],
+    ],
+    [
+      "checking",
+      ["Atualizando para a 0.6.1", "Conferindo…", ["Cancelar"]],
+      ["Updating to 0.6.1", "Verifying…", ["Cancel"]],
+    ],
+    [
+      "disconnecting",
+      ["Atualizando para a 0.6.1", "Desligando as VPNs…", []],
+      ["Updating to 0.6.1", "Disconnecting the VPNs…", []],
+    ],
+    [
+      "installing",
+      ["Atualizando para a 0.6.1", "Instalando. O app vai reabrir…", []],
+      ["Updating to 0.6.1", "Installing. The app will reopen…", []],
+    ],
+  ] as const)("%s in both languages", async (phase, pt, en) => {
+    for (const [locale, [title, text, buttons]] of [
+      ["pt-BR", pt],
+      ["en-US", en],
+    ] as const) {
+      await mount(during({ phase }), locale);
+      expect(shown()).toEqual({ title, body: [text], buttons: [...buttons] });
+      await act(async () => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  test("the megabytes are rounded and never go back in one download", async () => {
+    await mount(during({ received: 0 }));
+    const read = async (install: Partial<InstallView>) => {
+      await publish(during(install));
+      return shown().body[0];
+    };
+    expect(shown().body).toEqual(["Downloading: 0 of 15 MB"]);
+    expect(await read({ received: 8_500_000 })).toBe("Downloading: 9 of 15 MB");
+    expect(await read({ received: 7_000_000 })).toBe("Downloading: 9 of 15 MB");
+    expect(await read({ received: 99_000_000 })).toBe(
+      "Downloading: 15 of 15 MB",
+    );
+    // Another version is another download.
+    expect(await read({ version: "0.6.2", received: 1_000_000 })).toBe(
+      "Downloading: 1 of 15 MB",
+    );
+    expect(shown().title).toBe("Updating to 0.6.2");
+    // And so is a new try.
+    await publish(during({ version: "0.6.2", phase: "failed" }));
+    expect(await read({ version: "0.6.2", received: 0 })).toBe(
+      "Downloading: 0 of 15 MB",
+    );
+  }, 15_000);
+
+  test("a download of unknown size shows no number", async () => {
+    await mount(during({ size: 0 }));
+    expect(shown().body).toEqual(["Downloading…"]);
+  });
+
+  test.each(["downloading", "checking", "ready", "failed"] as const)(
+    "Escape in %s cancels once, and the focus goes back",
+    async (phase) => {
+      await mount(installable);
+      const update = button("Update");
+      update.focus();
+      await publish(during({ phase }));
+      expect(dialog()?.contains(document.activeElement)).toBe(true);
+      const gate = Promise.withResolvers<string | undefined>();
+      host = () => gate.promise;
+      await pressEscape();
+      await pressEscape();
+      expect(commands).toEqual([{ type: "cancel_update" }]);
+      // The answer decides, not the click.
+      expect(dialog()).not.toBeNull();
+      snapshot = { ...snapshot, update: installable };
+      await act(async () => gate.resolve(undefined));
+      expect(dialog()).toBeNull();
+      expect(document.activeElement).toBe(update);
+    },
+  );
+
+  test.each(["disconnecting", "installing"] as const)(
+    "Escape in %s does nothing",
+    async (phase) => {
+      await mount(during({ phase }));
+      expect(document.activeElement).toBe(dialog());
+      await pressEscape();
+      await act(async () => {
+        dialog()?.dispatchEvent(new Event("cancel", { cancelable: true }));
+      });
+      expect(commands).toEqual([]);
+      expect(dialog()).not.toBeNull();
+    },
+  );
+
+  test("Cancel sends one command and shows a refusal inside the dialog", async () => {
+    await mount(during({}));
+    host = async () => "unavailable";
+    const cancel = button("Cancel");
+    await act(async () => {
+      cancel.click();
+      cancel.click();
+    });
+    expect(commands).toEqual([{ type: "cancel_update" }]);
+    expect(
+      all('[role="alert"]').map((item) => [
+        item.textContent,
+        !!item.closest("dialog"),
+      ]),
+    ).toEqual([["Could not complete the action.", true]]);
+    // The message was about that step.
+    await publish(during({ phase: "checking" }));
+    expect(errors()).toEqual([]);
+  });
+
+  test("the focus stays in the dialog through every step", async () => {
+    await mount(installable);
+    const update = button("Update");
+    update.focus();
+    const steps = [
+      ["downloading", "Cancel"],
+      ["checking", "Cancel"],
+      ["ready", "Cancel"],
+      ["disconnecting", undefined],
+      ["failed", "Close"],
+    ] as const;
+    for (const [phase, name] of steps) {
+      await publish(during({ phase, reason: "vpn" }));
+      expect(document.activeElement).toBe(name ? button(name) : dialog());
+    }
+    await publish(installable);
+    expect(document.activeElement).toBe(update);
+  }, 15_000);
+
+  test("the panel takes the focus when the control that had it is gone", async () => {
+    await mount(installable);
+    button("Update").focus();
+    await publish(during({}));
+    await publish({ ...during({}), notice: false });
+    await publish({ ...installable, notice: false });
+    expect(document.activeElement).toBe(button("Preferences"));
+  });
+
+  test("each step is announced once, and the bytes are not", async () => {
+    await mount(installable);
+    await publish(during({ received: 1_000_000 }));
+    const region = dialog()?.querySelector('[role="status"]');
+    expect(region?.textContent).toBe("Downloading…");
+    const { spoken, stop } = listen(region);
+    await publish(during({ received: 5_000_000 }));
+    await publish(during({ received: 9_000_000 }));
+    await publish(during({ phase: "checking" }));
+    await publish(during({ phase: "ready", targets: [CLUSTER] }));
+    await publish(during({ phase: "disconnecting" }));
+    await publish(during({ phase: "installing" }));
+    await publish(during({ phase: "failed", reason: "restart" }));
+    stop();
+    expect(spoken).toEqual([
+      "Verifying…",
+      "Update to 0.6.1? Cluster will disconnect now and reconnect by itself when the app reopens.",
+      "Disconnecting the VPNs…",
+      "Installing. The app will reopen…",
+      "The update failed. The new version did not open, and the previous one is back. Version 0.6.0 keeps working.",
+    ]);
+  }, 15_000);
+
+  test("a panel that opens again shows the present step on any screen", async () => {
+    await mount(installable);
+    await openPreferences();
+    await publish(during({ phase: "checking" }));
+    expect(shown().body).toEqual(["Verifying…"]);
+    await act(async () => root?.unmount());
+    container?.remove();
+    expect(commands).toEqual([]);
+
+    await mount(during({ received: 12_000_000 }));
+    expect(shown().body).toEqual(["Downloading: 12 of 15 MB"]);
+    expect(commands).toEqual([]);
+  });
+});
+
+describe("confirmation of the update", () => {
+  const ready = (install: Partial<InstallView>) =>
+    during({ phase: "ready", ...install });
+
+  test.each([
+    [
+      "nothing to turn off",
+      {},
+      ["O app vai fechar e reabrir."],
+      ["The app will close and reopen."],
+      ["Atualizar", "Update"],
+    ],
+    [
+      "one that returns",
+      { targets: [CLUSTER] },
+      ["Cluster vai desligar agora e liga sozinha quando o app reabrir."],
+      [
+        "Cluster will disconnect now and reconnect by itself when the app reopens.",
+      ],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "three that return",
+      { targets: [CLUSTER, OFFICE, LAB] },
+      [
+        "Cluster, Escritório e Lab vão desligar agora e ligam sozinhas quando o app reabrir.",
+      ],
+      [
+        "Cluster, Escritório, and Lab will disconnect now and reconnect by themselves when the app reopens.",
+      ],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "one that stays off",
+      { targets: [HQ] },
+      [
+        "Matriz desliga e fica desligada, porque precisa de nova aprovação no celular.",
+      ],
+      [
+        "Matriz will disconnect and stay off, because it needs a new approval on the phone.",
+      ],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "two that stay off",
+      { targets: [HQ, BRANCH] },
+      [
+        "Matriz e Filial desligam e ficam desligadas, porque precisam de nova aprovação no celular.",
+      ],
+      [
+        "Matriz and Filial will disconnect and stay off, because they need a new approval on the phone.",
+      ],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "both kinds, two that stay off",
+      { targets: [HQ, CLUSTER, BRANCH] },
+      [
+        "Cluster vai desligar agora e liga sozinha quando o app reabrir.",
+        "Matriz e Filial também desligam e ficam desligadas, porque precisam de nova aprovação no celular.",
+      ],
+      [
+        "Cluster will disconnect now and reconnect by itself when the app reopens.",
+        "Matriz and Filial will also disconnect and stay off, because they need a new approval on the phone.",
+      ],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "everything at once",
+      { targets: [CLUSTER, OFFICE, HQ], component: true },
+      [
+        "Cluster e Escritório vão desligar agora e ligam sozinhas quando o app reabrir.",
+        "Matriz também desliga e fica desligada, porque precisa de nova aprovação no celular.",
+        "Esta versão também atualiza o componente de administrador. O macOS vai pedir a sua senha.",
+        "As VPNs só ligam depois disso.",
+      ],
+      [
+        "Cluster and Escritório will disconnect now and reconnect by themselves when the app reopens.",
+        "Matriz will also disconnect and stay off, because it needs a new approval on the phone.",
+        "This version also updates the administrator component. macOS will ask for your password.",
+        "The VPNs connect only after that.",
+      ],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "a component and none that returns",
+      { targets: [], component: true },
+      [
+        "Esta versão também atualiza o componente de administrador. O macOS vai pedir a sua senha.",
+      ],
+      [
+        "This version also updates the administrator component. macOS will ask for your password.",
+      ],
+      ["Atualizar", "Update"],
+    ],
+  ] as [string, Partial<InstallView>, string[], string[], [string, string]][])(
+    "says %s",
+    async (_, install, pt, en, [confirmPt, confirmEn]) => {
+      await mount(ready(install), "pt-BR");
+      expect(shown()).toEqual({
+        title: "Atualizar para a 0.6.1?",
+        body: pt,
+        buttons: ["Cancelar", confirmPt],
+      });
+      await act(async () => root?.unmount());
+      container?.remove();
+      await mount(ready(install), "en-US");
+      expect(shown()).toEqual({
+        title: "Update to 0.6.1?",
+        body: en,
+        buttons: ["Cancel", confirmEn],
+      });
+      await click(all<HTMLButtonElement>("dialog .primary")[0]);
+      expect(commands).toEqual([
+        {
+          type: "confirm_update",
+          version: "0.6.1",
+          confirmed_ids: (install.targets ?? []).map(({ id }) => id),
+        },
+      ]);
+    },
+  );
+
+  test("a list that changed keeps the dialog, shows the new one and sends it", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    host = async () => {
+      snapshot = { ...snapshot, update: ready({ targets: [CLUSTER, HQ] }) };
+      return "update_changed";
+    };
+    const confirm = button("Disconnect and update");
+    confirm.focus();
+    await act(async () => {
+      confirm.click();
+      confirm.click();
+    });
+    expect(commands).toHaveLength(1);
+    expect(shown().body).toEqual([
+      "Cluster will disconnect now and reconnect by itself when the app reopens.",
+      "Matriz will also disconnect and stay off, because it needs a new approval on the phone.",
+      "The list of VPNs changed. Check it before updating.",
+    ]);
+    expect(errors()).toEqual([
+      "The list of VPNs changed. Check it before updating.",
+    ]);
+    expect(document.activeElement).toBe(confirm);
+
+    host = async () => {
+      snapshot = { ...snapshot, update: during({ phase: "disconnecting" }) };
+      return undefined;
+    };
+    await click(confirm);
+    expect(commands.at(-1)).toEqual({
+      type: "confirm_update",
+      version: "0.6.1",
+      confirmed_ids: ["a", "d"],
+    });
+    expect(shown().body).toEqual(["Disconnecting the VPNs…"]);
+  });
+
+  test("a list that changes without a click is the one that is sent", async () => {
+    await mount(ready({ targets: [CLUSTER, OFFICE] }));
+    await publish(ready({ targets: [OFFICE] }));
+    await click(button("Disconnect and update"));
+    expect(commands).toEqual([
+      { type: "confirm_update", version: "0.6.1", confirmed_ids: ["b"] },
+    ]);
+  });
+
+  test("the dialog follows a snapshot that goes to another version or away", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await publish(during({ version: "0.6.2", received: 0 }));
+    expect(shown()).toEqual({
+      title: "Updating to 0.6.2",
+      body: ["Downloading: 0 of 15 MB"],
+      buttons: ["Cancel"],
+    });
+    await publish(installable);
+    expect(dialog()).toBeNull();
+    expect(button("Update").closest(".notice")).not.toBeNull();
+  });
+
+  test("an answer that comes after the dialog left does not bring it back", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    await click(button("Disconnect and update"));
+    snapshot = { ...snapshot, update: installable };
+    await act(async () => gate.resolve("update_changed"));
+    await publish(installable);
+    expect(dialog()).toBeNull();
+    expect(errors()).toEqual([]);
+  });
+});
+
+describe("update that failed", () => {
+  const KEEPS = {
+    pt: "A versão 0.6.0 continua funcionando.",
+    en: "Version 0.6.0 keeps working.",
+  };
+  test.each([
+    [
+      "download",
+      true,
+      "O download não terminou.",
+      "The download did not finish.",
+    ],
+    [
+      "damaged",
+      true,
+      "O arquivo baixado não é o anunciado e foi descartado.",
+      "The downloaded file is not the announced one and was discarded.",
+    ],
+    [
+      "untrusted",
+      false,
+      "O arquivo baixado não passou na conferência de segurança e foi descartado.",
+      "The downloaded file did not pass the security check and was discarded.",
+    ],
+    [
+      "system",
+      false,
+      "A versão nova precisa de um macOS mais recente.",
+      "The new version needs a newer macOS.",
+    ],
+    [
+      "location",
+      false,
+      "O app não pode ser trocado na pasta em que está.",
+      "The app cannot be replaced in the folder where it is.",
+    ],
+    [
+      "space",
+      true,
+      "Não há espaço livre suficiente. Libere espaço antes de tentar de novo.",
+      "There is not enough free space. Free up some space before trying again.",
+    ],
+    [
+      "install",
+      true,
+      "Não foi possível trocar o app.",
+      "The app could not be replaced.",
+    ],
+    [
+      "vpn",
+      true,
+      "Não foi possível confirmar que as VPNs desligaram, e nada foi trocado.",
+      "It was not possible to confirm that the VPNs are off, so nothing was replaced.",
+    ],
+    [
+      "restart",
+      false,
+      "A versão nova não abriu, e a anterior voltou.",
+      "The new version did not open, and the previous one is back.",
+    ],
+    [
+      "a reason of a newer app",
+      false,
+      "Não foi possível concluir a atualização.",
+      "The update could not be completed.",
+    ],
+    [
+      "toString",
+      false,
+      "Não foi possível concluir a atualização.",
+      "The update could not be completed.",
+    ],
+    [
+      undefined,
+      false,
+      "Não foi possível concluir a atualização.",
+      "The update could not be completed.",
+    ],
+  ])("%s has its text, and a new try is %p", async (reason, retry, pt, en) => {
+    const failed = during({
+      phase: "failed",
+      reason: reason as InstallView["reason"],
+    });
+    await mount(failed, "pt-BR");
+    expect(shown()).toEqual({
+      title: "A atualização falhou",
+      body: [`${pt} ${KEEPS.pt}`],
+      buttons: ["Fechar", retry ? "Tentar de novo" : "Baixar à mão"],
+    });
+    expect(texts(".link")).toEqual(retry ? ["Baixar à mão"] : []);
+    await act(async () => root?.unmount());
+    container?.remove();
+
+    await mount(failed);
+    expect(shown()).toEqual({
+      title: "The update failed",
+      body: [`${en} ${KEEPS.en}`],
+      buttons: ["Close", retry ? "Try again" : "Download manually"],
+    });
+    expect(texts(".link")).toEqual(retry ? ["Download manually"] : []);
+    // One Close only, also for a screen reader.
+    expect(texts("button")).toHaveLength(retry ? 3 : 2);
+    await click(button("Download manually"));
+    if (retry) await click(button("Try again"));
+    expect(commands).toEqual([
+      { type: "open_release" },
+      { type: "cancel_update" },
+      ...(retry ? [{ type: "install_update" as const, version: "0.6.1" }] : []),
+    ]);
+  });
+});
+
+describe("ways out of a failure", () => {
+  const failed = (install: Partial<InstallView> = {}) =>
+    during({ phase: "failed", reason: "download", ...install });
+
+  test("Close goes back to the notice, once", async () => {
+    await mount(installable);
+    const update = button("Update");
+    update.focus();
+    await publish(failed());
+    host = async () => {
+      snapshot = { ...snapshot, update: installable };
+      return undefined;
+    };
+    const close = button("Close");
+    await act(async () => {
+      close.click();
+      close.click();
+    });
+    expect(commands).toEqual([{ type: "cancel_update" }]);
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(update);
+  });
+
+  test.each(["download", "untrusted"] as const)(
+    "Download manually after %s opens the page and leaves",
+    async (reason) => {
+      await mount(failed({ reason }));
+      host = async ({ type }) => {
+        if (type === "cancel_update")
+          snapshot = { ...snapshot, update: installable };
+        return undefined;
+      };
+      const manual = button("Download manually");
+      await act(async () => {
+        manual.click();
+        manual.click();
+      });
+      expect(commands).toEqual([
+        { type: "open_release" },
+        { type: "cancel_update" },
+      ]);
+      expect(dialog()).toBeNull();
+    },
+  );
+
+  test("a page that did not open keeps the failure and says so", async () => {
+    await mount(failed());
+    host = async () => "unavailable";
+    await click(button("Download manually"));
+    expect(commands).toEqual([{ type: "open_release" }]);
+    expect(shown().title).toBe("The update failed");
+    expect(errors()).toEqual(["Could not complete the action."]);
+  });
+
+  test.each([
+    ["the notice", installable],
+    ["a download of the same version", during({})],
+    ["the failure of another version", failed({ version: "0.6.2" })],
+  ])("a late answer that finds %s cancels nothing", async (_, update) => {
+    await mount(failed());
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    await click(button("Download manually"));
+    snapshot = { ...snapshot, update };
+    await act(async () => gate.resolve(undefined));
+    await publish(update);
+    expect(commands).toEqual([{ type: "open_release" }]);
+  });
+});
+
+describe("Updates group with a version the app can install", () => {
+  test("offers the action of the notice, once, and keeps the focus", async () => {
+    await mount({ ...installable, notice: false }, "pt-BR");
+    await openPreferences("Preferências");
+    expect(row()).toEqual(["Versão 0.6.0", "0.6.1 disponível", "Atualizar"]);
+    const update = button("Atualizar");
+    update.focus();
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    await act(async () => {
+      update.click();
+      update.click();
+    });
+    expect(commands).toEqual([{ type: "install_update", version: "0.6.1" }]);
+    snapshot = { ...snapshot, update: during({}) };
+    await act(async () => gate.resolve(undefined));
+    expect(shown().title).toBe("Atualizando para a 0.6.1");
+    await publish({ ...installable, notice: false });
+    expect(document.activeElement).toBe(update);
+  });
+
+  test("without a new version it still checks", async () => {
+    await mount({ ...current, installable: true });
+    await openPreferences();
+    await click(button("Check now"));
+    expect(commands).toEqual([{ type: "check_update" }]);
+  });
+});
+
+describe("one save at a time in Preferences", () => {
+  test("the other choices wait while the mode is saved, and its refusal shows", async () => {
+    await mount(current);
+    await openPreferences();
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    await choose("off");
+    const others = [
+      button("Open at login"),
+      button("Notify when unresponsive"),
+      button("Reconnect automatically"),
+      document.querySelector<HTMLSelectElement>(
+        'select[aria-label="Test every"]',
+      ),
+    ];
+    expect(others.map((item) => item?.disabled)).toEqual(Array(4).fill(true));
+    // Kept in this Mac's browser store, without a command.
+    expect(
+      document.querySelector<HTMLSelectElement>('select[aria-label="Theme"]')
+        ?.disabled,
+    ).toBe(false);
+    await click(button("Open at login"));
+    await click(button("Check now"));
+    expect(commands).toHaveLength(1);
+    await act(async () => gate.resolve("preferences_unavailable"));
+    expect(errors()).toEqual(["Could not save the preferences."]);
+    expect(others.map((item) => item?.disabled)).toEqual(Array(4).fill(false));
+  });
+
+  test.each([
+    ["Check now", current],
+    ["Update", { ...installable, notice: false }],
+  ] as const)(
+    "%s has no action while a preference is saved, and its refusal shows",
+    async (name, update) => {
+      await mount(update);
+      await openPreferences();
+      const gate = Promise.withResolvers<string | undefined>();
+      host = () => gate.promise;
+      await click(button("Open at login"));
+      const action = button(name);
+      action.focus();
+      expect(action.getAttribute("aria-disabled")).toBe("true");
+      await click(action);
+      expect(commands.map(({ type }) => type)).toEqual(["set_preferences"]);
+      await act(async () => gate.resolve("preferences_unavailable"));
+      expect(errors()).toEqual(["Could not save the preferences."]);
+      expect(action.getAttribute("aria-disabled")).toBeNull();
+      expect(document.activeElement).toBe(action);
+      await click(action);
+      expect(commands).toHaveLength(2);
+    },
+  );
+
+  /** Saves the mode, and a command of the panel goes ahead of its answer. */
+  async function overtaken(answer: string | undefined) {
+    await mount(current);
+    await openPreferences();
+    const gate = Promise.withResolvers<string | undefined>();
+    host = async (command) =>
+      command.type === "set_update_mode" ? gate.promise : "unavailable";
+    await choose("off");
+    await click(button("Back"));
+    await click(button("Fixture VPN: Disconnected"));
+    expect(commands.map(({ type }) => type)).toEqual([
+      "set_update_mode",
+      "connect",
+    ]);
+    expect(errors()).toEqual(["Could not complete the action."]);
+    await act(async () => gate.resolve(answer));
+  }
+
+  test("the mode does not stay busy when another command goes ahead", async () => {
+    await overtaken(undefined);
+    await openPreferences();
+    expect(mode().disabled).toBe(false);
+    expect(mode().getAttribute("aria-busy")).toBeNull();
+  });
+
+  test("an expired save of the mode keeps the message of a newer command", async () => {
+    await overtaken("backend_unavailable");
+    expect(errors()).toEqual(["Could not complete the action."]);
+  });
+
+  test("the announcement empties when the person chooses Later", async () => {
+    await mount(available);
+    const region = document.querySelector('main > [role="status"]');
+    expect(region?.textContent).toBe("VPN Tray 0.6.1 is available");
+    host = async () => {
+      snapshot = { ...snapshot, update: { ...available, notice: false } };
+      return undefined;
+    };
+    await click(button("Later"));
+    expect(region?.textContent).toBe("");
+  });
+
+  test.each(["panel", "preferences"])(
+    "View release keeps the focus in the %s",
+    async (screen) => {
+      await mount(available);
+      if (screen === "preferences") await openPreferences();
+      const view = button("View release");
+      view.focus();
+      const gate = Promise.withResolvers<string | undefined>();
+      host = () => gate.promise;
+      await click(view);
+      expect(document.activeElement).toBe(view);
+      expect(view.disabled).toBe(false);
+      await act(async () => gate.resolve(undefined));
+      expect(document.activeElement).toBe(view);
+      expect(commands).toEqual([{ type: "open_release" }]);
+    },
+  );
 });

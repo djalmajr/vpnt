@@ -93,6 +93,51 @@ const en = {
   updateAvailable: "{version} is available",
   updateFailed: "Couldn't check",
   checkNow: "Check now",
+  updateWhatsNew: "See what changed",
+  updateRunningTitle: "Updating to {version}",
+  updateReadyTitle: "Update to {version}?",
+  updateDownloading: "Downloading…",
+  updateDownloadingSize: "Downloading: {received} of {size} MB",
+  updateVerifying: "Verifying…",
+  updateReturnOne:
+    "{names} will disconnect now and reconnect by itself when the app reopens.",
+  updateReturnMany:
+    "{names} will disconnect now and reconnect by themselves when the app reopens.",
+  updateStayOne:
+    "{names} will disconnect and stay off, because it needs a new approval on the phone.",
+  updateStayMany:
+    "{names} will disconnect and stay off, because they need a new approval on the phone.",
+  updateStayAlsoOne:
+    "{names} will also disconnect and stay off, because it needs a new approval on the phone.",
+  updateStayAlsoMany:
+    "{names} will also disconnect and stay off, because they need a new approval on the phone.",
+  updateComponent:
+    "This version also updates the administrator component. macOS will ask for your password.",
+  updateComponentFirst: "The VPNs connect only after that.",
+  updateReopens: "The app will close and reopen.",
+  updateListChanged: "The list of VPNs changed. Check it before updating.",
+  updateConfirm: "Disconnect and update",
+  updateDisconnecting: "Disconnecting the VPNs…",
+  updateInstalling: "Installing. The app will reopen…",
+  updateInstallFailed: "The update failed",
+  updateManual: "Download manually",
+  updateKeepsWorking: "Version {version} keeps working.",
+  "updateFailure.download": "The download did not finish.",
+  "updateFailure.damaged":
+    "The downloaded file is not the announced one and was discarded.",
+  "updateFailure.untrusted":
+    "The downloaded file did not pass the security check and was discarded.",
+  "updateFailure.system": "The new version needs a newer macOS.",
+  "updateFailure.location":
+    "The app cannot be replaced in the folder where it is.",
+  "updateFailure.space":
+    "There is not enough free space. Free up some space before trying again.",
+  "updateFailure.install": "The app could not be replaced.",
+  "updateFailure.vpn":
+    "It was not possible to confirm that the VPNs are off, so nothing was replaced.",
+  "updateFailure.restart":
+    "The new version did not open, and the previous one is back.",
+  "updateFailure.other": "The update could not be completed.",
   notifyStale: "Notify when unresponsive",
   autoReconnect: "Reconnect automatically",
   afterThree: "After 3 failed checks or a drop",
@@ -436,6 +481,49 @@ const pt: Record<MessageKey, string> = {
   updateAvailable: "{version} disponível",
   updateFailed: "Não foi possível verificar",
   checkNow: "Verificar agora",
+  updateWhatsNew: "Ver o que mudou",
+  updateRunningTitle: "Atualizando para a {version}",
+  updateReadyTitle: "Atualizar para a {version}?",
+  updateDownloading: "Baixando…",
+  updateDownloadingSize: "Baixando: {received} de {size} MB",
+  updateVerifying: "Conferindo…",
+  updateReturnOne:
+    "{names} vai desligar agora e liga sozinha quando o app reabrir.",
+  updateReturnMany:
+    "{names} vão desligar agora e ligam sozinhas quando o app reabrir.",
+  updateStayOne:
+    "{names} desliga e fica desligada, porque precisa de nova aprovação no celular.",
+  updateStayMany:
+    "{names} desligam e ficam desligadas, porque precisam de nova aprovação no celular.",
+  updateStayAlsoOne:
+    "{names} também desliga e fica desligada, porque precisa de nova aprovação no celular.",
+  updateStayAlsoMany:
+    "{names} também desligam e ficam desligadas, porque precisam de nova aprovação no celular.",
+  updateComponent:
+    "Esta versão também atualiza o componente de administrador. O macOS vai pedir a sua senha.",
+  updateComponentFirst: "As VPNs só ligam depois disso.",
+  updateReopens: "O app vai fechar e reabrir.",
+  updateListChanged: "A lista de VPNs mudou. Confira antes de atualizar.",
+  updateConfirm: "Desligar e atualizar",
+  updateDisconnecting: "Desligando as VPNs…",
+  updateInstalling: "Instalando. O app vai reabrir…",
+  updateInstallFailed: "A atualização falhou",
+  updateManual: "Baixar à mão",
+  updateKeepsWorking: "A versão {version} continua funcionando.",
+  "updateFailure.download": "O download não terminou.",
+  "updateFailure.damaged":
+    "O arquivo baixado não é o anunciado e foi descartado.",
+  "updateFailure.untrusted":
+    "O arquivo baixado não passou na conferência de segurança e foi descartado.",
+  "updateFailure.system": "A versão nova precisa de um macOS mais recente.",
+  "updateFailure.location": "O app não pode ser trocado na pasta em que está.",
+  "updateFailure.space":
+    "Não há espaço livre suficiente. Libere espaço antes de tentar de novo.",
+  "updateFailure.install": "Não foi possível trocar o app.",
+  "updateFailure.vpn":
+    "Não foi possível confirmar que as VPNs desligaram, e nada foi trocado.",
+  "updateFailure.restart": "A versão nova não abriu, e a anterior voltou.",
+  "updateFailure.other": "Não foi possível concluir a atualização.",
   notifyStale: "Avisar se ficar sem resposta",
   autoReconnect: "Reconectar sozinho",
   afterThree: "Depois de 3 testes sem resposta ou de uma queda",

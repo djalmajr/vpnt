@@ -15,7 +15,11 @@ import { Dialog, Group, Header, Icon, Notice } from "./components/common";
 import { Footer } from "./components/Footer";
 import { RemoveDialog } from "./components/RemoveDialog";
 import { SecretsDialog } from "./components/SecretsDialog";
-import { noticedVersion, UpdateNotice } from "./components/Updates";
+import {
+  noticedVersion,
+  UpdateDialog,
+  UpdateNotice,
+} from "./components/Updates";
 import { VpnCard } from "./components/VpnCard";
 import { states } from "./model";
 import {
@@ -57,6 +61,8 @@ export function App() {
     nativePreferencesBusy,
     updateModeBusy,
     setUpdateMode,
+    confirmUpdate,
+    downloadManually,
   } = useAppState();
   const panelRef = useRef<HTMLElement>(null);
   const focusFirstControl = useCallback(() => {
@@ -66,6 +72,8 @@ export function App() {
     (firstControl ?? panelRef.current)?.focus();
   }, []);
   const newVersion = noticedVersion(snapshot);
+  const install = snapshot?.update?.install;
+  const clearError = useCallback(() => setError(undefined), [setError]);
   const quitCancelRef = useRef<HTMLButtonElement>(null);
   const quitCloseRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -138,7 +146,8 @@ export function App() {
             {t("demo")}
           </aside>
         )}
-        {error && (
+        {/* Behind the update dialog nobody could read it: that dialog shows it. */}
+        {error && !install && (
           <Notice
             tone="error"
             t={t}
@@ -182,6 +191,7 @@ export function App() {
                 {newVersion && (
                   <UpdateNotice
                     version={newVersion}
+                    installable={!!snapshot.update?.installable}
                     run={run}
                     focusPanel={focusFirstControl}
                     t={t}
@@ -519,6 +529,20 @@ export function App() {
               <ComponentDialog
                 run={run}
                 close={() => setComponentAction(undefined)}
+                t={t}
+              />
+            )}
+            {install && (
+              <UpdateDialog
+                install={install}
+                current={snapshot.version}
+                error={error}
+                clearError={clearError}
+                run={run}
+                confirm={confirmUpdate}
+                downloadManually={downloadManually}
+                focusPanel={focusFirstControl}
+                locale={locale}
                 t={t}
               />
             )}

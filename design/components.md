@@ -184,8 +184,11 @@ tokens, e mantém o fluxo atual de cópia e de seleção das abas.
 
 O aviso (VPT-154) é um `Notice` `info` logo abaixo do cabeçalho do painel,
 antes de qualquer outro aviso e dos cartões, só quando o host manda
-`update.notice`. Tem o título em 600 e duas ações, nesta ordem: “Ver a versão”
-(primária), que abre a página, e “Depois”, que esconde aquela versão. Num
+`update.notice`. Tem o título em 600. Com `update.installable`, vêm o link “Ver
+o que mudou”, que abre a página, e as ações “Atualizar” (primária,
+`install_update`) e “Depois”, que esconde aquela versão. Sem `installable`, são
+duas ações, nesta ordem: “Ver a versão” (primária), que abre a página, e
+“Depois”. Num
 `Notice` `info`, a ação sem destaque usa a cor `text`, não a cor do aviso; nos
 tons `warn` e `error`, continua herdando a do aviso. Se o aviso sai da página
 com o foco dentro dele, o foco vai ao primeiro controle do painel. O anúncio
@@ -195,10 +198,44 @@ telas: trocar de tela não repete o anúncio, e o aviso não toma o foco.
 Em Preferências, o grupo “Atualizações” fica entre “Geral” e “Teste do túnel” e
 só existe quando o snapshot traz `update`. A primeira linha escolhe o modo num
 `Select`, com `busy` enquanto salva. A segunda mostra a versão do app, o estado
-como dica e um botão só: “Ver a versão” quando há versão nova, “Verificar
-agora” nos demais estados. Durante a verificação, o botão usa `aria-disabled`,
-que conserva o foco do teclado, e mantém rótulo e lugar. A idade da última
+como dica e um botão só: com versão nova, a mesma ação do aviso (“Atualizar” ou
+“Ver a versão”); nos demais estados, “Verificar agora”. Durante a verificação, e
+enquanto uma preferência é salva, o botão usa `aria-disabled`, que conserva o
+foco do teclado, e mantém rótulo e lugar. Enquanto o modo é salvo, os outros
+controles que gravam no app também ficam `busy`: um comando mais novo descartaria
+a resposta do primeiro e, com ela, a mensagem de uma recusa. A idade da última
 conferência usa uma unidade só (s, min, h ou d) e avança sozinha.
+
+### Diálogo da atualização
+
+Um `Dialog` só, em qualquer tela, enquanto o snapshot traz `update.install`. O
+passo vem sempre do snapshot; a interface não guarda o passo.
+
+| `phase` | Título | Corpo | Ações |
+|---|---|---|---|
+| `downloading` | Atualizando para a X | Icon loader e “Baixando: 6 de 15 MB” | Cancelar |
+| `checking` | Atualizando para a X | Icon loader e “Conferindo…” | Cancelar |
+| `ready` | Atualizar para a X? | um parágrafo por consequência ou, sem nenhuma, “O app vai fechar e reabrir.” | Cancelar; “Desligar e atualizar” ou, sem VPN a desligar, “Atualizar” |
+| `disconnecting`, `installing` | Atualizando para a X | Icon loader e o passo | nenhuma |
+| `failed`, nova tentativa ajuda | A atualização falhou | motivo, a versão que continua funcionando e o link “Baixar à mão” | Fechar; “Tentar de novo” |
+| `failed`, nos outros casos | A atualização falhou | motivo e a versão que continua funcionando | Fechar; “Baixar à mão” |
+
+Os números são em MB (milhão de bytes), arredondados, e não recuam no mesmo
+download; sem tamanho, o texto é “Baixando…”. A linha de andamento usa
+`progress-line`: o loader em `blue` e o texto em `secondary`.
+
+“Baixar à mão” abre a página e, se ela foi aceita, sai da falha; recusada, o
+diálogo fica com a mensagem. Na falha, a ação principal é a da direita.
+
+Escape equivale a Cancelar e, na falha, a Fechar (`cancel_update`); em
+`disconnecting` e `installing` não faz nada. Ao abrir, o foco vai à primeira
+ação; se um passo tira o botão focado, vai à primeira ação do passo novo ou, sem
+ações, ao diálogo, que não desenha o anel de foco: o anel é dos controles. Ao
+fechar, volta para onde estava ou, se aquele controle saiu
+da página, ao primeiro controle do painel. Uma região `role="status"` oculta,
+dentro do diálogo, anuncia cada passo uma vez, sem os bytes. Se a lista de VPNs
+mudou (`update_changed`), o diálogo fica, com a lista nova e um `role="alert"`.
+Um erro de comando aparece dentro do diálogo, não no painel atrás dele.
 
 ### Edição por teclado (menu Editar nativo)
 

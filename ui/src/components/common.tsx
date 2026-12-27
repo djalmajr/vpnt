@@ -309,15 +309,23 @@ export function Dialog({
   children,
   close,
   busy = false,
+  focusFallback,
+  showsClose = false,
   t,
 }: {
   title: string;
   children: ReactNode;
   close: () => void;
   busy?: boolean;
+  /** Takes the focus when the control that had it left the page meanwhile. */
+  focusFallback?: () => void;
+  /** The content has its own Close, so the one for a screen reader goes. */
+  showsClose?: boolean;
   t: T;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const fallback = useRef(focusFallback);
+  fallback.current = focusFallback;
   useLayoutEffect(() => {
     const dialog = ref.current;
     const previous = document.activeElement;
@@ -326,6 +334,7 @@ export function Dialog({
       dialog?.close();
       if (previous instanceof HTMLElement && previous.isConnected)
         previous.focus({ preventScroll: true });
+      else fallback.current?.();
     };
   }, []);
   useLayoutEffect(() => {
@@ -335,6 +344,13 @@ export function Dialog({
     <dialog
       ref={ref}
       tabIndex={-1}
+      onKeyDown={(event) => {
+        // Chromium closes a modal dialog on a second Escape without asking
+        // `cancel` again; the key itself can always be refused.
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        if (!busy) close();
+      }}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) close();
@@ -344,9 +360,16 @@ export function Dialog({
     >
       <h2>{title}</h2>
       {children}
-      <button type="button" className="sr-only" onClick={close} disabled={busy}>
-        {t("close")}
-      </button>
+      {!showsClose && (
+        <button
+          type="button"
+          className="sr-only"
+          onClick={close}
+          disabled={busy}
+        >
+          {t("close")}
+        </button>
+      )}
     </dialog>
   );
 }

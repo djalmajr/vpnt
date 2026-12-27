@@ -82,6 +82,28 @@ const KNOWN: Record<string, Record<string, number>> = {
     "color-contrast #797979 on #f2f2f2": 6,
     "color-contrast #808080 on #ffffff": 6,
   },
+  "update, notice | light": {
+    "color-contrast #797979 on #f2f2f2": 2,
+    "color-contrast #808080 on #ffffff": 2,
+  },
+  "update, downloading | light": {
+    "color-contrast #808080 on #ffffff": 1,
+  },
+  "update, checking | light": {
+    "color-contrast #808080 on #ffffff": 1,
+  },
+  "update, confirmation | light": {
+    "color-contrast #808080 on #ffffff": 4,
+  },
+  "update, disconnecting | light": {
+    "color-contrast #808080 on #ffffff": 1,
+  },
+  "update, installing | light": {
+    "color-contrast #808080 on #ffffff": 1,
+  },
+  "update, failure | light": {
+    "color-contrast #808080 on #ffffff": 1,
+  },
 };
 
 /** Sets the state of a profile in the demo controls, closed until now. */
@@ -99,7 +121,47 @@ async function openNewProfile(screen: Screen, description: string) {
   await expect(screen.getByRole("heading", "New VPN")).toBeVisible();
 }
 
-const SCREENS: { name: string; reach: (screen: Screen) => Promise<void> }[] = [
+/** Shows one step of an update. The page is the demo, but the test writes the
+ * `update` of each snapshot on its way: a step stays still while axe reads it,
+ * the administrator component (which the demo has not) shows too, and the
+ * shared server never learns of a version. demo-update.e2e.ts walks the real
+ * steps of the demo. */
+async function showUpdate(browser: Browser, install?: object) {
+  await browser.route("**/api/command", async (route) => {
+    const response = await route.fetch();
+    const reply = (await response.json()) as { snapshot?: object };
+    if (reply.snapshot)
+      reply.snapshot = {
+        ...reply.snapshot,
+        update: {
+          mode: "notify",
+          status: "available",
+          latest: "9.9.9",
+          notice: true,
+          installable: true,
+          ...(install && {
+            install: {
+              version: "9.9.9",
+              received: 6_000_000,
+              size: 15_000_000,
+              component: false,
+              ...install,
+            },
+          }),
+        },
+      };
+    await route.fulfill({
+      status: response.status,
+      contentType: "application/json",
+      body: JSON.stringify(reply),
+    });
+  });
+}
+
+const SCREENS: {
+  name: string;
+  reach: (screen: Screen, browser: Browser) => Promise<void>;
+}[] = [
   {
     name: "panel",
     reach: async (screen) => {
@@ -236,6 +298,80 @@ const SCREENS: { name: string; reach: (screen: Screen) => Promise<void> }[] = [
       await expect(screen.getByRole("tooltip")).toHaveText(text);
     },
   },
+  {
+    name: "update, notice",
+    reach: async (screen, browser) => {
+      await showUpdate(browser);
+      await expect(
+        screen.getByRole("button", "See what changed"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, downloading",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, { phase: "downloading" });
+      await expect(screen.getByText("Downloading: 6 of 15 MB")).toBeVisible();
+    },
+  },
+  {
+    name: "update, checking",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "checking" });
+      await expect(
+        browser.locator("dialog .progress-line").getByText("Verifying…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, confirmation",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, {
+        phase: "ready",
+        component: true,
+        targets: [
+          { id: "cluster", name: "Cluster", returns: true },
+          { id: "office", name: "Escritório", returns: false },
+        ],
+      });
+      await expect(
+        screen.getByRole("button", "Disconnect and update"),
+      ).toBeVisible();
+      await expect(browser.locator("dialog p:not(.sr-only)")).toHaveCount(4);
+    },
+  },
+  {
+    name: "update, disconnecting",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "disconnecting" });
+      await expect(
+        browser
+          .locator("dialog .progress-line")
+          .getByText("Disconnecting the VPNs…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, installing",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "installing" });
+      await expect(
+        browser
+          .locator("dialog .progress-line")
+          .getByText("Installing. The app will reopen…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, failure",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, { phase: "failed", reason: "download" });
+      await expect(
+        screen.getByRole("dialog", "The update failed"),
+      ).toBeVisible();
+      await expect(screen.getByRole("button", "Try again")).toBeVisible();
+    },
+  },
 ];
 const THEMES: Theme[] = ["light", "dark"];
 const CASES = SCREENS.flatMap(({ name, reach }) =>
@@ -354,6 +490,20 @@ describe("demo accessibility", () => {
       "log | dark",
       "help balloon | light",
       "help balloon | dark",
+      "update, notice | light",
+      "update, notice | dark",
+      "update, downloading | light",
+      "update, downloading | dark",
+      "update, checking | light",
+      "update, checking | dark",
+      "update, confirmation | light",
+      "update, confirmation | dark",
+      "update, disconnecting | light",
+      "update, disconnecting | dark",
+      "update, installing | light",
+      "update, installing | dark",
+      "update, failure | light",
+      "update, failure | dark",
     ]);
     // A known defect of a screen nobody scans would never be compared.
     for (const known of Object.keys(KNOWN)) expect(covered).toContain(known);
@@ -364,7 +514,7 @@ describe("demo accessibility", () => {
     async ({ name, theme, reach }, { app, screen, browser }) => {
       await openIdlePanel(app, screen);
       await setTheme(screen, browser, theme);
-      await reach(screen);
+      await reach(screen, browser);
 
       const { failures, undecided, details } = await scan(browser);
 

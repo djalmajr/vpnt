@@ -588,6 +588,18 @@ h2 {
 .notice.info > .actions {
   color: var(--text);
 }
+/* The way to the release page reads as a line of text. */
+dialog > .link,
+.notice > .link {
+  align-self: flex-start;
+  min-height: 0;
+  padding: 0;
+}
+.progress-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
 .block {
   width: 100%;
 }
@@ -845,6 +857,11 @@ dialog[open] {
   flex-direction: column;
   gap: var(--space-md);
 }
+/* A step without a button keeps the focus here for a screen reader. The ring
+   belongs to controls. */
+dialog:focus-visible {
+  outline: none;
+}
 dialog::backdrop {
   background: var(--scrim);
 }
@@ -1013,6 +1030,9 @@ button:has(> .spin) {
   .spin {
     animation: none;
   }
+}
+.progress-line > .spin {
+  color: var(--blue);
 }
 /* Pending spinners live inside their action button, before the label. */
 .primary > .spin,
