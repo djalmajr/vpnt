@@ -426,8 +426,8 @@ fn is_stopped_during(call: &str) {
         prepared.map(|_| ()).err()
     });
     assert_eq!(found, Some(Reason::Stopped));
-    // hdiutil alone would take 600 s.
-    assert!(stopped.get().unwrap().elapsed() < Duration::from_secs(120));
+    // Without the stop, hdiutil is killed only after CLOSE_LIMIT, 30 s.
+    assert!(stopped.get().unwrap().elapsed() < Duration::from_secs(15));
     assert_eq!(calls(&desk).last().map(String::as_str), Some(call));
     // What the stop left goes with the next cleaning.
     desk.installer.hdiutil = real;
