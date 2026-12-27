@@ -234,8 +234,14 @@ class SignedConfig(unittest.TestCase):
             subprocess.run(['/usr/bin/clang', '-o', host, root / 'host.c'], check=True)
             sign = ['/usr/bin/codesign', '--force', '--sign', '-']
             subprocess.run([*sign, module], check=True, capture_output=True)
+            # Library validation is only expected with System Integrity Protection
+            # fully on; hosted CI images may turn it off.
+            status = subprocess.run(['/usr/bin/csrutil', 'status'], check=True, capture_output=True, text=True)
+            protected = 'Protection status: enabled.' in status.stdout
             for extra, expected in [([], 7), (['--entitlements', entitlements], 0)]:
                 with self.subTest(entitlements=bool(extra)):
+                    if expected and not protected:
+                        self.skipTest('the refusal needs SIP fully enabled: ' + status.stdout.strip())
                     subprocess.run([*sign, '--options', 'runtime', *extra, host], check=True, capture_output=True)
                     self.assertEqual(subprocess.run([host, module]).returncode, expected)
 
