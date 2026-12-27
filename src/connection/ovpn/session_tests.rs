@@ -1579,6 +1579,10 @@ fn signature_waits_for_withdrawal_after_validation() {
         peer.session.progress().try_recv().is_err(),
         "approval was announced before the withdrawal"
     );
+    assert!(
+        !peer.session.approval_pending(),
+        "approval was marked pending before the withdrawal"
+    );
 
     peer.session.release_restart_hold(epoch);
     assert_eq!(peer.signing.recv_timeout(Duration::from_secs(2)), Ok(()));

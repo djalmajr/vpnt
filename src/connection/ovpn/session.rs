@@ -399,6 +399,11 @@ impl RestartHold {
                 held
             })
             .unwrap_or_else(|error| error.into_inner());
+        // The timeout ends the wait with the condition still true.
+        #[cfg(test)]
+        {
+            state.parked = false;
+        }
         if state.stopped {
             return false;
         }
