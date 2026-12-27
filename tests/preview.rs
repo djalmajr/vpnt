@@ -255,7 +255,9 @@ fn the_demo_simulates_updates_in_memory() {
     assert!(checked_at.is_some_and(|at| at.as_u64() > Some(1_700_000_000)));
     assert_eq!(
         start,
-        serde_json::json!({"mode": "notify", "status": "current", "notice": false})
+        serde_json::json!({
+            "mode": "notify", "status": "current", "notice": false, "installable": true
+        })
     );
     assert_eq!(ask(open.clone())["error"], "unavailable");
 
@@ -285,4 +287,22 @@ fn the_demo_simulates_updates_in_memory() {
     );
     assert_eq!(update(snooze(&next))["notice"], false);
     assert_eq!(update(snapshot)["notice"], false);
+
+    let install = |version: &str| serde_json::json!({"type": "install_update", "version": version});
+    assert_eq!(ask(install("999.0.0"))["error"], "unavailable");
+    let begun = update(install(&next))["install"].clone();
+    assert_eq!(
+        (&begun["version"], &begun["phase"], &begun["size"]),
+        (
+            &next.as_str().into(),
+            &"downloading".into(),
+            &15_000_000.into()
+        )
+    );
+    let early = serde_json::json!({
+        "type": "confirm_update", "version": next, "confirmed_ids": []
+    });
+    assert_eq!(ask(early)["error"], "unavailable");
+    let canceled = update(serde_json::json!({"type": "cancel_update"}));
+    assert_eq!(canceled["install"], serde_json::Value::Null);
 }

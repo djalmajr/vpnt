@@ -22,67 +22,8 @@ const AXE_SOURCE = readFileSync(
 
 // The defects open today, exactly: a new one fails, and so does one that was
 // fixed and is still listed here. Each entry is the rule, the colours axe
-// measured and the number of elements. All are text contrast below 4.5:1.
-const KNOWN: Record<string, Record<string, number>> = {
-  "panel | light": {
-    "color-contrast #797979 on #f2f2f2": 2,
-    "color-contrast #808080 on #ffffff": 2,
-  },
-  "panel, connected | light": {
-    "color-contrast #787878 on #f0f0f0": 3,
-    "color-contrast #797979 on #f2f2f2": 2,
-    "color-contrast #808080 on #ffffff": 4,
-  },
-  "panel, failure notice | light": {
-    "color-contrast #787878 on #f0f0f0": 2,
-    "color-contrast #797979 on #f2f2f2": 2,
-    "color-contrast #808080 on #ffffff": 5,
-  },
-  "panel, not responding | light": {
-    "color-contrast #787878 on #f0f0f0": 2,
-    "color-contrast #797979 on #f2f2f2": 2,
-    "color-contrast #808080 on #ffffff": 5,
-  },
-  "options menu | light": {
-    "color-contrast #797979 on #f2f2f2": 2,
-    "color-contrast #808080 on #ffffff": 2,
-  },
-  "dialog | light": {
-    "color-contrast #808080 on #ffffff": 1,
-  },
-  "preferences | light": {
-    "color-contrast #797979 on #f2f2f2": 6,
-    "color-contrast #808080 on #ffffff": 6,
-  },
-  "form, IPsec | light": {
-    "color-contrast #797979 on #f2f2f2": 3,
-    "color-contrast #808080 on #ffffff": 3,
-  },
-  "form, Fortinet SSL | light": {
-    "color-contrast #797979 on #f2f2f2": 5,
-    "color-contrast #808080 on #ffffff": 3,
-  },
-  "form, OpenVPN | light": {
-    "color-contrast #797979 on #f2f2f2": 4,
-    "color-contrast #808080 on #ffffff": 3,
-  },
-  "form, errors | light": {
-    "color-contrast #797979 on #f2f2f2": 3,
-    "color-contrast #808080 on #ffffff": 3,
-    "color-contrast #ff3b30 on #f2f2f2": 5,
-  },
-  "form, errors | dark": {
-    "color-contrast #ff453a on #292929": 5,
-  },
-  "log | light": {
-    "color-contrast #787878 on #f0f0f0": 1,
-    "color-contrast #808080 on #ffffff": 2,
-  },
-  "help balloon | light": {
-    "color-contrast #797979 on #f2f2f2": 6,
-    "color-contrast #808080 on #ffffff": 6,
-  },
-};
+// measured and the number of elements.
+const KNOWN: Record<string, Record<string, number>> = {};
 
 /** Sets the state of a profile in the demo controls, closed until now. */
 async function setDemoState(screen: Screen, name: string, state: string) {
@@ -99,7 +40,47 @@ async function openNewProfile(screen: Screen, description: string) {
   await expect(screen.getByRole("heading", "New VPN")).toBeVisible();
 }
 
-const SCREENS: { name: string; reach: (screen: Screen) => Promise<void> }[] = [
+/** Shows one step of an update. The page is the demo, but the test writes the
+ * `update` of each snapshot on its way: a step stays still while axe reads it,
+ * the administrator component (which the demo has not) shows too, and the
+ * shared server never learns of a version. demo-update.e2e.ts walks the real
+ * steps of the demo. */
+async function showUpdate(browser: Browser, install?: object) {
+  await browser.route("**/api/command", async (route) => {
+    const response = await route.fetch();
+    const reply = (await response.json()) as { snapshot?: object };
+    if (reply.snapshot)
+      reply.snapshot = {
+        ...reply.snapshot,
+        update: {
+          mode: "notify",
+          status: "available",
+          latest: "9.9.9",
+          notice: true,
+          installable: true,
+          ...(install && {
+            install: {
+              version: "9.9.9",
+              received: 6_000_000,
+              size: 15_000_000,
+              component: false,
+              ...install,
+            },
+          }),
+        },
+      };
+    await route.fulfill({
+      status: response.status,
+      contentType: "application/json",
+      body: JSON.stringify(reply),
+    });
+  });
+}
+
+const SCREENS: {
+  name: string;
+  reach: (screen: Screen, browser: Browser) => Promise<void>;
+}[] = [
   {
     name: "panel",
     reach: async (screen) => {
@@ -156,6 +137,32 @@ const SCREENS: { name: string; reach: (screen: Screen) => Promise<void> }[] = [
       await expect(
         screen.getByRole("dialog", "Remove Escritório?"),
       ).toBeVisible();
+    },
+  },
+  {
+    name: "password dialog",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Details for Cluster").tap();
+      await screen.getByRole("button", "Change").tap();
+      const dialog = screen.getByRole("dialog", "Secrets for Cluster");
+      await expect(dialog).toBeVisible();
+      // Both notices of the dialog: the warning about shell expressions, and
+      // the refusal of a key that has more than 4096 bytes in 4096 letters.
+      await dialog.getByLabel("User password").fill("$(pass vpn)");
+      await dialog.getByLabel("Gateway key (PSK)").fill("é".repeat(4096));
+      await expect(dialog.getByRole("status")).toHaveText(
+        "This looks like a shell expression. Secrets are used literally; check that this is the intended value.",
+      );
+      await dialog.getByRole("button", "Store").tap();
+      await expect(dialog.getByRole("alert")).toBeVisible();
+    },
+  },
+  {
+    name: "about",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Options").tap();
+      await screen.getByRole("menuitem", "About").tap();
+      await expect(screen.getByRole("heading", "About")).toBeVisible();
     },
   },
   {
@@ -234,6 +241,80 @@ const SCREENS: { name: string; reach: (screen: Screen) => Promise<void> }[] = [
       await screen.getByRole("button", "Preferences").tap();
       await screen.getByRole("img", text).hover();
       await expect(screen.getByRole("tooltip")).toHaveText(text);
+    },
+  },
+  {
+    name: "update, notice",
+    reach: async (screen, browser) => {
+      await showUpdate(browser);
+      await expect(
+        screen.getByRole("button", "See what changed"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, downloading",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, { phase: "downloading" });
+      await expect(screen.getByText("Downloading: 6 of 15 MB")).toBeVisible();
+    },
+  },
+  {
+    name: "update, checking",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "checking" });
+      await expect(
+        browser.locator("dialog .progress-line").getByText("Verifying…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, confirmation",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, {
+        phase: "ready",
+        component: true,
+        targets: [
+          { id: "cluster", name: "Cluster", returns: true },
+          { id: "office", name: "Escritório", returns: false },
+        ],
+      });
+      await expect(
+        screen.getByRole("button", "Disconnect and update"),
+      ).toBeVisible();
+      await expect(browser.locator("dialog p:not(.sr-only)")).toHaveCount(4);
+    },
+  },
+  {
+    name: "update, disconnecting",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "disconnecting" });
+      await expect(
+        browser
+          .locator("dialog .progress-line")
+          .getByText("Disconnecting the VPNs…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, installing",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "installing" });
+      await expect(
+        browser
+          .locator("dialog .progress-line")
+          .getByText("Installing. The app will reopen…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, failure",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, { phase: "failed", reason: "download" });
+      await expect(
+        screen.getByRole("dialog", "The update failed"),
+      ).toBeVisible();
+      await expect(screen.getByRole("button", "Try again")).toBeVisible();
     },
   },
 ];
@@ -340,6 +421,10 @@ describe("demo accessibility", () => {
       "options menu | dark",
       "dialog | light",
       "dialog | dark",
+      "password dialog | light",
+      "password dialog | dark",
+      "about | light",
+      "about | dark",
       "preferences | light",
       "preferences | dark",
       "form, IPsec | light",
@@ -354,6 +439,20 @@ describe("demo accessibility", () => {
       "log | dark",
       "help balloon | light",
       "help balloon | dark",
+      "update, notice | light",
+      "update, notice | dark",
+      "update, downloading | light",
+      "update, downloading | dark",
+      "update, checking | light",
+      "update, checking | dark",
+      "update, confirmation | light",
+      "update, confirmation | dark",
+      "update, disconnecting | light",
+      "update, disconnecting | dark",
+      "update, installing | light",
+      "update, installing | dark",
+      "update, failure | light",
+      "update, failure | dark",
     ]);
     // A known defect of a screen nobody scans would never be compared.
     for (const known of Object.keys(KNOWN)) expect(covered).toContain(known);
@@ -364,7 +463,7 @@ describe("demo accessibility", () => {
     async ({ name, theme, reach }, { app, screen, browser }) => {
       await openIdlePanel(app, screen);
       await setTheme(screen, browser, theme);
-      await reach(screen);
+      await reach(screen, browser);
 
       const { failures, undecided, details } = await scan(browser);
 

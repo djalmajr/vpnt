@@ -50,7 +50,10 @@ export function Preferences({
   installFailed: boolean;
   t: T;
 }) {
-  const pending = settings.preferencesPending || nativePreferencesBusy;
+  // One save at a time: a newer command would drop the answer of the first, and
+  // with it the message of a refusal.
+  const saving =
+    settings.preferencesPending || nativePreferencesBusy || updateModeBusy;
   const enrollment = snapshot.demo ? undefined : snapshot.enrollment;
   const installed =
     snapshot.helper === "installed" && !installPending && !enrollment;
@@ -70,7 +73,7 @@ export function Preferences({
           <Toggle
             label={t("startAtLogin")}
             checked={settings.startup}
-            busy={pending}
+            busy={saving}
             onChange={(value) => set("startup", value)}
           />
         </Row>
@@ -105,7 +108,7 @@ export function Preferences({
         <UpdateGroup
           update={snapshot.update}
           version={snapshot.version}
-          busy={pending || updateModeBusy}
+          busy={saving}
           setMode={setUpdateMode}
           run={run}
           t={t}
@@ -117,7 +120,7 @@ export function Preferences({
           <Select
             aria-label={t("testEvery")}
             value={settings.interval}
-            busy={pending}
+            busy={saving}
             onChange={(event) =>
               set(
                 "interval",
@@ -136,7 +139,7 @@ export function Preferences({
           <Toggle
             label={t("notifyStale")}
             checked={settings.notify}
-            busy={pending}
+            busy={saving}
             onChange={(value) => set("notify", value)}
           />
         </Row>
@@ -148,7 +151,7 @@ export function Preferences({
           <Toggle
             label={t("autoReconnect")}
             checked={settings.reconnect}
-            busy={pending}
+            busy={saving}
             onChange={(value) => set("reconnect", value)}
           />
         </Row>

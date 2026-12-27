@@ -5,6 +5,7 @@ import type { T } from "./components/common";
 import { type MessageKey, resolveLocale, translate } from "./i18n";
 import {
   active,
+  type Command,
   type QuitTarget,
   type Snapshot,
   type UpdateMode,
@@ -72,6 +73,7 @@ export const actionErrorKeys: Record<string, MessageKey> = {
   ovpnTooLarge: "ovpnTooLarge",
   backend_unavailable: "backendUnavailable",
   secret_denied: "secretDenied",
+  invalid_secret: "invalidSecret",
   admin_busy: "adminBusy",
   profile_busy: "profileBusy",
   preferences_unavailable: "preferencesUnavailable",
@@ -185,6 +187,8 @@ export function useAppState() {
         invoke,
         receive,
         (code) => {
+          // The dialog that asked shows the new list and says it changed.
+          if (code === "update_changed") return;
           setError(code ? (actionErrorKeys[code] ?? "error") : undefined);
         },
         setComponentPending,
@@ -287,6 +291,40 @@ export function useAppState() {
       )
         setError("preferencesNotConfirmed");
       setUpdateModeBusy(false);
+    },
+    [flow],
+  );
+  /** Sends the confirmation of an update. True when the list of VPNs is not the
+   * confirmed one any more; the snapshot already has the new list then. */
+  const confirmUpdate = useCallback(
+    async (command: Extract<Command, { type: "confirm_update" }>) => {
+      const result = await flow.dispatch(command);
+      if (result.ok || result.code !== "update_changed") return false;
+      await flow.poll(() => liveRef.current);
+      return true;
+    },
+    [flow],
+  );
+  /** Opens the page of the release and leaves the failure that offered it. The
+   * answer may be late: another installation is not this one to cancel. */
+  const downloadManually = useCallback(
+    async (version: string) => {
+      const result = await flow.dispatch({ type: "open_release" });
+      if (!result.ok || !liveRef.current) return;
+      const install = result.snapshot.update?.install;
+      if (install?.phase === "failed" && install.version === version)
+        await flow.dispatch({ type: "cancel_update" });
+    },
+    [flow],
+  );
+  /** A command whose error belongs to the dialog that sent it, not to the page.
+   * Resolves to the message of that error, or to nothing when it was done, also
+   * when a newer command took over the snapshot meanwhile. */
+  const runInDialog = useCallback(
+    async (command: Command): Promise<MessageKey | undefined> => {
+      const result = await flow.dispatch(command, () => {});
+      if (result.ok || result.code === undefined) return undefined;
+      return actionErrorKeys[result.code] ?? "error";
     },
     [flow],
   );
@@ -462,6 +500,8 @@ export function useAppState() {
     nativePreferencesBusy,
     updateModeBusy,
     setUpdateMode,
+    confirmUpdate,
+    downloadManually,
     locale,
     t,
     snapshot,
@@ -479,6 +519,7 @@ export function useAppState() {
     installFailure,
     installComponent,
     run: flow.run,
+    runInDialog,
     quit,
     requestQuit,
     confirmQuit,

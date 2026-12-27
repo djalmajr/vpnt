@@ -126,9 +126,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       if (invalid) {
         const id = html.match(/aria-describedby="([^"]+)"/)?.[1];
         expect(id).toBeTruthy();
-        expect(html).toContain(
-          `id="${id}" class="field-error danger-text" role="alert"`,
-        );
+        expect(html).toContain(`id="${id}" class="field-error" role="alert"`);
       }
     }
   });
