@@ -3331,6 +3331,11 @@ específica aplicável. Fixtures e simulações devem ser identificadas como tai
 instalado por cima da 0.3.0. O componente foi atualizado, a conta foi autorizada
 e os três perfis continuaram lá.
 
+Nesse build a OpenVPN com token falhou em menos de 1 s, sem enviar o pedido ao
+celular: o hardened runtime recusava o módulo PKCS#11, assinado por outro time
+(VPT-156). O segundo build traz a correção. Nele o pedido chegou, a VPN conectou
+23 s depois e o `vpnt ctl probe` passou, com IPsec e Fortinet também ligadas.
+
 Para o VPT-79, o app recebeu o Apple Event de saída (`osascript`, `quit`) com a
 VPN ligada e testada pelo `vpnt ctl probe`. Interfaces `utun` e `ppp`, rotas
 IPv4 e IPv6, DNS e processos foram comparados com a linha de base, tirada com o
@@ -3341,9 +3346,10 @@ app fechado e sem VPN.
 | IPsec | 0,5 s | igual à linha de base |
 | Fortinet | 1,0 s | igual à linha de base |
 | IPsec e Fortinet juntas | 1,1 s | igual à linha de base |
+| IPsec, Fortinet e OpenVPN juntas (segundo build) | 2,8 s | igual à linha de base |
 
 [não executado] O logout de verdade, que chega ao app pelo mesmo
-`applicationShouldTerminate:`, e a saída com a OpenVPN ligada.
+`applicationShouldTerminate:`, e o pedido de aprovação que vence sem resposta.
 
 ### OpenVPN com token PKCS#11 em nuvem no macOS (21/11/2026)
 
