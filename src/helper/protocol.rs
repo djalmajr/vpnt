@@ -1012,6 +1012,10 @@ fn write_frame(
 }
 
 #[cfg(test)]
+#[path = "protocol_tear_tests.rs"]
+mod tear_tests;
+
+#[cfg(test)]
 mod cleanup_tests {
     use super::*;
     #[test]

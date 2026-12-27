@@ -42,6 +42,12 @@ fn networks(cidr: &[(&str, u8)]) -> serde_json::Value {
     )
 }
 
+/// The properties below use the constant, so the number itself is fixed here.
+#[test]
+fn line_limit_is_16_kib() {
+    assert_eq!(MAX_LINE, 16_384);
+}
+
 #[test]
 fn validates_host_port_and_user_limits() {
     let routes = networks(&[("10.8.0.0", 16)]);
@@ -661,5 +667,540 @@ fn v2_ready_binding_has_a_generation_nonzero_index_and_bounded_ipv4_scope() {
         frame(7, "10.99.0.2", routes(65)),
     ] {
         assert!(decode_response(invalid.as_bytes()).is_err());
+    }
+}
+
+/// VPT-148: generated input against the readers. See `src/tear_protocols.md`.
+mod tear {
+    use super::super::*;
+    use std::ops::Range;
+    use tear_pbt::prelude::*;
+
+    /// A valid request in plain values: `Request` is neither `Clone` nor
+    /// comparable, and the generated values are what the reader must return.
+    #[derive(Clone, Debug)]
+    enum Spec {
+        Hello(u32),
+        Ipsec(Target, Vec<(u8, u8)>),
+        Fortinet(Target, u8),
+        Status,
+        Confirm(u64),
+        Stop,
+        CleanupStatus(u8),
+    }
+
+    #[derive(Clone, Debug)]
+    struct Target {
+        host: &'static str,
+        port: u16,
+        username: String,
+    }
+
+    impl Target {
+        fn endpoint(&self) -> Endpoint {
+            Endpoint::new(self.host.to_owned(), self.port).unwrap()
+        }
+
+        fn check(&self, endpoint: &Endpoint, username: &str) {
+            prop_assert_eq!(endpoint.host(), self.host, "round-trip-host");
+            prop_assert_eq!(endpoint.port(), self.port, "round-trip-port");
+            prop_assert_eq!(username, self.username, "round-trip-username");
+        }
+    }
+
+    fn generation(byte: u8) -> Generation {
+        Generation::parse(format!("{byte:02x}").repeat(16)).unwrap()
+    }
+
+    fn cidrs(networks: &[(u8, u8)]) -> Vec<CidrV4> {
+        networks
+            .iter()
+            .map(|&(net, prefix)| CidrV4::new(Ipv4Addr::new(10, net, 0, 0), prefix).unwrap())
+            .collect()
+    }
+
+    fn control(message: &impl Serialize) -> Vec<u8> {
+        let mut line = Vec::new();
+        write_control(&mut line, message).unwrap();
+        line
+    }
+
+    impl Spec {
+        fn label(&self) -> &'static str {
+            match self {
+                Self::Hello(_) => "hello",
+                Self::Ipsec(..) => "prepare_ipsec",
+                Self::Fortinet(..) => "prepare_fortinet",
+                Self::Status => "status",
+                Self::Confirm(_) => "confirm",
+                Self::Stop => "stop",
+                Self::CleanupStatus(_) => "cleanup_status",
+            }
+        }
+
+        fn encode(&self) -> Vec<u8> {
+            control(&match self {
+                Self::Hello(version) => Request::Hello { version: *version },
+                Self::Ipsec(target, networks) => Request::PrepareIpsec(
+                    IpsecRequest::new(target.endpoint(), target.username.clone(), cidrs(networks))
+                        .unwrap(),
+                ),
+                Self::Fortinet(target, pin) => Request::PrepareFortinet(
+                    FortinetRequest::new(target.endpoint(), target.username.clone(), [*pin; 32])
+                        .unwrap(),
+                ),
+                Self::Status => Request::Status {},
+                Self::Confirm(expires_ms) => Request::Confirm {
+                    expires_ms: *expires_ms,
+                },
+                Self::Stop => Request::Stop {},
+                Self::CleanupStatus(byte) => Request::CleanupStatus {
+                    generation: generation(*byte),
+                },
+            })
+        }
+
+        /// Every decoded field against the generated value.
+        fn check(&self, request: &Request) {
+            match (self, request) {
+                (Self::Hello(sent), Request::Hello { version }) => {
+                    prop_assert_eq!(version, sent, "round-trip-version");
+                }
+                (Self::Ipsec(target, networks), Request::PrepareIpsec(request)) => {
+                    target.check(request.endpoint(), request.username());
+                    prop_assert_eq!(request.networks(), cidrs(networks), "round-trip-networks");
+                }
+                (Self::Fortinet(target, pin), Request::PrepareFortinet(request)) => {
+                    target.check(request.endpoint(), request.username());
+                    prop_assert_eq!(request.certificate_sha256(), &[*pin; 32], "round-trip-pin");
+                }
+                (Self::Confirm(sent), Request::Confirm { expires_ms }) => {
+                    prop_assert_eq!(expires_ms, sent, "round-trip-expires");
+                }
+                (Self::CleanupStatus(byte), Request::CleanupStatus { generation: got }) => {
+                    prop_assert_eq!(got, &generation(*byte), "round-trip-generation");
+                }
+                (Self::Status, Request::Status {}) | (Self::Stop, Request::Stop {}) => {}
+                _ => prop_assert!(false, "round-trip-kind: {self:?} came back as {request:?}"),
+            }
+        }
+    }
+
+    /// Unique `10.<n>.0.0/16..=18` networks, which never overlap.
+    fn networks(minimum: usize) -> Gen<Vec<(u8, u8)>> {
+        let network = gens::tuple((gens::u8_range(0..=5), gens::u8_range(16..=18)));
+        gens::unique_vec_by(network, minimum..=3, |network: &(u8, u8)| network.0)
+    }
+
+    fn specs() -> Gen<Spec> {
+        let target = || {
+            gens::tuple((
+                gens::constant_from(["vpn.example", "192.0.2.1", "a-1.test"]),
+                gens::u16_range(1..=u16::MAX),
+                gens::string_of(
+                    gens::constant_from(['a', '"', '\\', 'é', '{', '}', ',', ':', ' ']),
+                    1..=8,
+                ),
+            ))
+            .map(|(host, port, username)| Target {
+                host,
+                port,
+                username,
+            })
+        };
+        gens::frequency([
+            (1, gens::u32_range(1..=2).map(Spec::Hello)),
+            (
+                3,
+                gens::tuple((target(), networks(1)))
+                    .map(|(target, nets)| Spec::Ipsec(target, nets)),
+            ),
+            (
+                3,
+                gens::tuple((target(), gens::u8_range(0..=255)))
+                    .map(|(target, pin)| Spec::Fortinet(target, pin)),
+            ),
+            (1, gens::constant(Spec::Status)),
+            (1, gens::u64_range(0..=u64::MAX).map(Spec::Confirm)),
+            (1, gens::constant(Spec::Stop)),
+            (1, gens::u8_range(0..=255).map(Spec::CleanupStatus)),
+        ])
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Replace(u8),
+        Insert(u8),
+        Remove,
+        Cut,
+    }
+
+    /// Input for a reader. `Edited` and `Padded` start from a valid line,
+    /// since pure bytes almost never get past the JSON parser.
+    #[derive(Clone, Debug)]
+    enum Input<S> {
+        Raw(Vec<u8>),
+        Edited {
+            from: S,
+            at: usize,
+            edit: Edit,
+        },
+        /// Spaces before the LF up to `over` bytes past the limit: still
+        /// valid JSON, so only the size can refuse it.
+        Padded {
+            from: S,
+            over: isize,
+        },
+    }
+
+    fn inputs<S: Clone + std::fmt::Debug + 'static>(valid: Gen<S>) -> Gen<Input<S>> {
+        // Blanks and digits often keep the line valid, so both sides are reached.
+        let byte = || {
+            gens::frequency([
+                (3, gens::constant(b' ')),
+                (2, gens::u8_range(b'0'..=b'9')),
+                (2, gens::constant_from(*b"a\"{}[],:\\\n")),
+                (1, gens::u8_range(0..=255)),
+            ])
+        };
+        let edit = gens::frequency([
+            (3, byte().map(Edit::Replace)),
+            (3, byte().map(Edit::Insert)),
+            (2, gens::constant(Edit::Remove)),
+            (1, gens::constant(Edit::Cut)),
+        ]);
+        gens::frequency([
+            (2, gens::vec(byte(), 0..=64).map(Input::Raw)),
+            (
+                6,
+                gens::tuple((valid.clone(), gens::usize_range(0..=400), edit))
+                    .map(|(from, at, edit)| Input::Edited { from, at, edit }),
+            ),
+            (
+                2,
+                gens::tuple((valid, gens::isize_range(-2..=2)))
+                    .map(|(from, over)| Input::Padded { from, over }),
+            ),
+        ])
+    }
+
+    impl<S> Input<S> {
+        /// `limit` counts the whole line, LF included.
+        fn bytes(&self, limit: usize, encode: impl Fn(&S) -> Vec<u8>) -> Vec<u8> {
+            match self {
+                Self::Raw(bytes) => bytes.clone(),
+                Self::Edited { from, at, edit } => {
+                    let mut line = encode(from);
+                    let at = at % line.len();
+                    match edit {
+                        Edit::Replace(byte) => line[at] = *byte,
+                        Edit::Insert(byte) => line.insert(at, *byte),
+                        Edit::Remove => drop(line.remove(at)),
+                        Edit::Cut => line.truncate(at),
+                    }
+                    line
+                }
+                Self::Padded { from, over } => {
+                    let mut line = encode(from);
+                    line.pop();
+                    line.resize(limit.strict_add_signed(*over) - 1, b' ');
+                    line.push(b'\n');
+                    line
+                }
+            }
+        }
+
+        fn label(&self) -> &'static str {
+            match self {
+                Self::Raw(_) => "raw",
+                Self::Edited { .. } => "edited",
+                Self::Padded { over: 1.., .. } => "too long",
+                Self::Padded { .. } => "at the limit",
+            }
+        }
+    }
+
+    /// Where each object of a well-formed JSON text opens, and the span of
+    /// each `"key":value` member. Textual, because a map cannot repeat a key.
+    fn members(text: &str) -> (Vec<usize>, Vec<Range<usize>>) {
+        let bytes = text.as_bytes();
+        let (mut opens, mut spans, mut stack) = (vec![], vec![], vec![]);
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i += 1;
+                    while bytes[i] != b'"' {
+                        i += 1 + usize::from(bytes[i] == b'\\');
+                    }
+                }
+                b'{' => {
+                    opens.push(i + 1);
+                    stack.push(Some(i + 1));
+                }
+                b'[' => stack.push(None),
+                b',' => {
+                    if let Some(Some(start)) = stack.last_mut() {
+                        spans.push(*start..i);
+                        *start = i + 1;
+                    }
+                }
+                b'}' | b']' => {
+                    if let Some(Some(start)) = stack.pop() {
+                        spans.push(start..i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        (opens, spans)
+    }
+
+    /// Every way of opening a closed form, one at a time: an unknown field in
+    /// each object, each field repeated, and each proper prefix.
+    /// No object of these requests is empty.
+    fn opened_forms(text: &str, value: &str) -> Vec<(&'static str, String)> {
+        let spliced = |at: usize, piece: String| format!("{}{piece}{}", &text[..at], &text[at..]);
+        let (opens, spans) = members(text);
+        let unknown = opens.into_iter().map(|at| {
+            (
+                "unknown-field",
+                spliced(at, format!("\"unknown_field\":{value},")),
+            )
+        });
+        let repeated = spans.into_iter().map(|span| {
+            (
+                "repeated-field",
+                spliced(span.end, format!(",{}", &text[span])),
+            )
+        });
+        let truncated = (0..text.len())
+            .filter(|end| text.is_char_boundary(*end))
+            .map(|end| ("truncated", text[..end].to_owned()));
+        unknown.chain(repeated).chain(truncated).collect()
+    }
+
+    fn unknown_values() -> Gen<&'static str> {
+        gens::constant_from(["0", "null", "\"x\"", "{}", "[]"])
+    }
+
+    /// What each input form must give. `read` returns the second encoding of
+    /// an accepted value; `version` says whether a refusal may be about it.
+    fn check_reader<S>(
+        cx: &mut PropCx,
+        input: &Input<S>,
+        encode: impl Fn(&S) -> Vec<u8>,
+        read: impl Fn(&[u8]) -> Result<Vec<u8>, ErrorCode>,
+        version: bool,
+    ) {
+        let bytes = input.bytes(MAX_LINE, &encode);
+        let result = read(&bytes);
+        let side = if result.is_ok() {
+            "accepted"
+        } else {
+            "refused"
+        };
+        cx.collect(format!("{}: {side}", input.label()));
+        if let Input::Padded { from, over } = input {
+            if *over > 0 {
+                prop_assert_eq!(result, Err(ErrorCode::BadRequest), "size-refused");
+            } else {
+                prop_assert_eq!(result, Ok(encode(from)), "size-accepted");
+            }
+            return;
+        }
+        if !bytes.ends_with(b"\n") {
+            prop_assert_eq!(result, Err(ErrorCode::BadRequest), "unterminated-refused");
+            return;
+        }
+        match result {
+            // Whatever is accepted can be said again by the encoder.
+            Ok(again) => prop_assert_eq!(read(&again), Ok(again), "accepted-is-stable"),
+            // An edited digit can leave a well-formed hello, so a request has
+            // two valid refusals; a response has only one.
+            Err(code) => prop_assert!(
+                code == ErrorCode::BadRequest || (version && code == ErrorCode::UnsupportedVersion),
+                "refusal-code: {code:?}"
+            ),
+        }
+    }
+
+    /// A stream that hands over at most the next generated size per read.
+    struct Chunks<'a> {
+        left: &'a [u8],
+        sizes: Vec<usize>,
+        turn: usize,
+    }
+
+    impl<'a> Chunks<'a> {
+        fn new(left: &'a [u8], sizes: Vec<usize>) -> Self {
+            Self {
+                left,
+                sizes,
+                turn: 0,
+            }
+        }
+    }
+
+    impl std::io::Read for Chunks<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let size = self.sizes[self.turn % self.sizes.len()].min(buffer.len());
+            self.turn += 1;
+            std::io::Read::read(&mut self.left, &mut buffer[..size])
+        }
+    }
+
+    fn sizes() -> Gen<Vec<usize>> {
+        gens::vec(gens::usize_range(1..=40), 1..=6)
+    }
+
+    #[tear_pbt::test]
+    fn tear_tunneld_request_reader_takes_any_bytes() {
+        property(inputs(specs()), |cx, input| {
+            let read = |bytes: &[u8]| decode_request(bytes).map(|request| control(&request));
+            check_reader(cx, &input, Spec::encode, read, true);
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_tunneld_response_reader_takes_any_bytes() {
+        #[derive(Clone, Debug)]
+        enum Reply {
+            Version(u32),
+            Prepared(Option<u8>),
+            CleanupStatus(CleanupState),
+            NetworkReady(u8, u32, Vec<(u8, u8)>),
+            Status(State),
+            Error(ErrorCode),
+        }
+        fn encode(reply: &Reply) -> Vec<u8> {
+            control(&match reply {
+                Reply::Version(version) => Response::Version { version: *version },
+                Reply::Prepared(byte) => Response::Prepared {
+                    generation: byte.map(generation),
+                },
+                Reply::CleanupStatus(state) => Response::CleanupStatus { state: *state },
+                Reply::NetworkReady(byte, ifindex, routes) => Response::NetworkReady {
+                    binding: ProbeBinding::new(
+                        generation(*byte),
+                        *ifindex,
+                        Ipv4Addr::new(10, 9, 0, 2),
+                        cidrs(routes),
+                    )
+                    .unwrap(),
+                },
+                Reply::Status(state) => Response::Status { state: *state },
+                Reply::Error(code) => Response::Error { code: *code },
+            })
+        }
+        let replies = gens::one_of([
+            gens::u32_range(0..=3).map(Reply::Version),
+            gens::option(gens::u8_range(0..=255)).map(Reply::Prepared),
+            gens::constant_from([CleanupState::Pending, CleanupState::Unknown])
+                .map(Reply::CleanupStatus),
+            gens::tuple((
+                gens::u8_range(0..=255),
+                gens::u32_range(1..=99),
+                networks(0),
+            ))
+            .map(|(byte, ifindex, routes)| Reply::NetworkReady(byte, ifindex, routes)),
+            gens::constant_from([State::Prepared, State::Stopped]).map(Reply::Status),
+            gens::constant_from([ErrorCode::Busy, ErrorCode::Timeout]).map(Reply::Error),
+        ]);
+        property(inputs(replies), |cx, input| {
+            let read = |bytes: &[u8]| decode_response(bytes).map(|reply| control(&reply));
+            check_reader(cx, &input, encode, read, false);
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_tunneld_request_round_trips() {
+        property(specs(), |cx, spec| {
+            cx.collect(spec.label());
+            let line = spec.encode();
+            let request = decode_request(&line);
+            prop_assert!(request.is_ok(), "round-trip-accepted: {request:?}");
+            let request = request.unwrap();
+            spec.check(&request);
+            prop_assert_eq!(control(&request), line, "round-trip-bytes");
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_tunneld_request_form_is_closed() {
+        property((specs(), unknown_values()), |cx, (spec, value)| {
+            cx.collect(spec.label());
+            let line = spec.encode();
+            prop_assert!(decode_request(&line).is_ok(), "closed-form-control");
+            let text = std::str::from_utf8(&line).unwrap().trim_end();
+            let result = decode_request(text.as_bytes()).err();
+            prop_assert_eq!(result, Some(ErrorCode::BadRequest), "missing-lf: {text}");
+            // A blank for JSON, so only the framing rule can refuse it.
+            let result = decode_request(format!("{{\n{}\n", &text[1..]).as_bytes()).err();
+            prop_assert_eq!(result, Some(ErrorCode::BadRequest), "inner-lf: {text}");
+            for (rule, text) in opened_forms(text, value) {
+                let result = decode_request(format!("{text}\n").as_bytes()).err();
+                prop_assert_eq!(result, Some(ErrorCode::BadRequest), "{rule}: {text}");
+            }
+        })
+        .check();
+    }
+
+    /// A frame, then the bytes that follow it on the same stream.
+    #[tear_pbt::test]
+    fn tear_tunneld_control_frame_survives_chunks() {
+        let frame = gens::frequency([
+            (1, specs().map(|from| Input::Padded { from, over: 0 })),
+            (3, inputs(specs())),
+        ]);
+        let tail = gens::vec(gens::u8_range(0..=255), 0..=8);
+        property((frame, tail, sizes()), |cx, (input, tail, sizes)| {
+            let mut stream = input.bytes(MAX_LINE, Spec::encode);
+            stream.extend(&tail);
+            let read = |reader: &mut dyn Read| {
+                read_control(&mut { reader }, decode_request).map(|request| control(&request))
+            };
+            let mut left = &stream[..];
+            let whole = read(&mut left);
+            let mut chunks = Chunks::new(&stream, sizes);
+            let chunked = read(&mut chunks);
+            prop_assert_eq!(chunked, whole, "chunks-same-result");
+            prop_assert_eq!(chunks.left, left, "chunks-same-position");
+
+            let end = stream.iter().position(|&byte| byte == b'\n');
+            let (label, expected) = match end {
+                Some(end) if end < MAX_LINE => {
+                    prop_assert_eq!(left, &stream[end + 1..], "bytes-after-lf-stay");
+                    let line = &stream[..=end];
+                    let direct = decode_request(line).map(|request| control(&request));
+                    let label = if direct.is_ok() {
+                        "accepted"
+                    } else {
+                        "refused"
+                    };
+                    (label, direct.map_err(FrameError::from))
+                }
+                None if stream.len() < MAX_LINE => {
+                    ("no LF", Err(FrameError::Io(io::ErrorKind::UnexpectedEof)))
+                }
+                _ => ("too long", Err(ErrorCode::BadRequest.into())),
+            };
+            cx.collect(label);
+            prop_assert_eq!(whole, expected, "frame-result");
+        })
+        // Caught `read_control` taking one byte past the LF.
+        .example((
+            Input::Padded {
+                from: Spec::Hello(1),
+                over: 0,
+            },
+            vec![0],
+            vec![1],
+        ))
+        .check();
     }
 }
