@@ -1,8 +1,8 @@
 //! Opens a checked disk image on a private folder, and always detaches it.
-use super::{MOUNT, Reason, package_name, plist::Dictionary, process};
+use super::{MOUNT, Reason, package_name, plist::Dictionary, process, process::halt};
 use std::{
     fs::{self, DirBuilder},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::AtomicBool,
@@ -23,10 +23,16 @@ pub(super) struct Image<'a> {
 
 impl<'a> Image<'a> {
     /// Opens `file`, which is in `folder`, the real path of the downloads.
-    pub fn open(hdiutil: &'a Path, folder: &'a Path, file: &Path) -> Result<Self, Reason> {
+    pub fn open(
+        hdiutil: &'a Path,
+        folder: &'a Path,
+        file: &Path,
+        stop: &AtomicBool,
+    ) -> Result<Self, Reason> {
         // A former run may have left an image of any version, even one that
         // appeared after the cleaning: hdiutil outlives an app that ends.
-        if !close(hdiutil, folder) {
+        if !close(hdiutil, folder, stop) {
+            halt(stop)?;
             return Err(Reason::Install);
         }
         let mount = folder.join(MOUNT);
@@ -60,31 +66,42 @@ impl<'a> Image<'a> {
 
 impl Drop for Image<'_> {
     fn drop(&mut self) {
-        close(self.hdiutil, self.folder);
+        close(self.hdiutil, self.folder, &AtomicBool::new(false));
         let _ = fs::remove_dir(&self.mount);
     }
 }
 
 /// Detaches every image of ours, and says whether none is attached any more.
 /// `folder` is the real path of the downloads: hdiutil lists images that way.
-pub(super) fn close(hdiutil: &Path, folder: &Path) -> bool {
-    let never = AtomicBool::new(false);
-    let pause = || std::thread::sleep(Duration::from_millis(300));
-    let mut waited = Vec::new();
-    for attempt in 0..=CLOSE_ATTEMPTS {
+pub(super) fn close(hdiutil: &Path, folder: &Path, stop: &AtomicBool) -> bool {
+    let mut seen = Vec::new();
+    let mut attempts = 0;
+    let mut clear = false;
+    while halt(stop).is_ok() {
+        // The devices of the answer right before this one.
+        let waited = std::mem::take(&mut seen);
+        let images = attached(hdiutil, folder, stop);
+        // While it works for another program, hdiutil can leave an attached
+        // image out of one answer: only two in a row are believed.
+        if images.as_ref().is_some_and(Vec::is_empty) {
+            if clear {
+                return true;
+            }
+            clear = true;
+            pause();
+            continue;
+        }
+        clear = false;
+        if attempts == CLOSE_ATTEMPTS {
+            break;
+        }
+        attempts += 1;
         // Without an answer one may still be attached, so it asks again.
-        let Some(images) = attached(hdiutil, folder) else {
+        let Some(images) = images else {
             pause();
             continue;
         };
-        if images.is_empty() {
-            return true;
-        }
-        if attempt == CLOSE_ATTEMPTS {
-            break;
-        }
         let mut detached = true;
-        let mut seen = Vec::new();
         for place in images {
             let place = match place {
                 Place::Mount(folder) => folder,
@@ -105,14 +122,20 @@ pub(super) fn close(hdiutil: &Path, folder: &Path) -> bool {
             let mut detach = Command::new(hdiutil);
             // Forced: the volume is read only, so nothing can be lost.
             detach.args(["detach", "-force"]).arg(place);
-            detached &= process::run(&mut detach, CLOSE_LIMIT, &never, Reason::Install).is_ok();
+            detached &= process::run(&mut detach, CLOSE_LIMIT, stop, Reason::Install).is_ok();
         }
-        waited = seen;
         if !detached {
             pause();
         }
     }
     false
+}
+
+/// Between two questions about the same thing.
+fn pause() {
+    #[cfg(test)]
+    super::tests::PAUSES.set(super::tests::PAUSES.get() + 1);
+    std::thread::sleep(Duration::from_millis(300));
 }
 
 /// Where an image is attached.
@@ -123,13 +146,13 @@ enum Place {
 }
 
 /// The images of ours that hdiutil lists: one with a name of this module in
-/// `folder`, also after the file was removed, or anything on our mount folder.
-fn attached(hdiutil: &Path, folder: &Path) -> Option<Vec<Place>> {
+/// `folder`, also after the file was removed, or anything on our mount folder,
+/// which is asked to the system too.
+fn attached(hdiutil: &Path, folder: &Path, stop: &AtomicBool) -> Option<Vec<Place>> {
     let mut output = Vec::new();
     let mut info = Command::new(hdiutil);
     info.args(["info", "-plist"]);
-    let never = AtomicBool::new(false);
-    let read = process::read(&mut info, CLOSE_LIMIT, &never, Reason::Install, |bytes| {
+    let read = process::read(&mut info, CLOSE_LIMIT, stop, Reason::Install, |bytes| {
         output.extend_from_slice(bytes);
         if output.len() > INFO_LIMIT {
             return Err(Reason::Install);
@@ -138,7 +161,8 @@ fn attached(hdiutil: &Path, folder: &Path) -> Option<Vec<Place>> {
     });
     read.ok()?;
     let mount = folder.join(MOUNT);
-    let images = Dictionary::parse(&output)?
+    let mut listed = false;
+    let mut images: Vec<_> = Dictionary::parse(&output)?
         .list("images")
         .iter()
         .filter_map(|image| {
@@ -151,6 +175,7 @@ fn attached(hdiutil: &Path, folder: &Path) -> Option<Vec<Place>> {
                 let place = entity.text("mount-point");
                 place.is_some_and(|place| Path::new(&place) == mount)
             });
+            listed |= mounted;
             let first = |key| entities.iter().find_map(|entity| entity.text(key));
             (named || mounted).then(|| {
                 first("mount-point")
@@ -160,5 +185,17 @@ fn attached(hdiutil: &Path, folder: &Path) -> Option<Vec<Place>> {
             })
         })
         .collect();
+    if !listed && is_volume(&mount, folder) {
+        images.push(Place::Mount(mount.to_str()?.to_owned()));
+    }
     Some(images)
+}
+
+/// Whether `mount`, inside `folder`, is where another volume begins.
+fn is_volume(mount: &Path, folder: &Path) -> bool {
+    let device = |path| fs::symlink_metadata(path).map(|metadata| metadata.dev());
+    match (device(mount), device(folder)) {
+        (Ok(mount), Ok(folder)) => mount != folder,
+        _ => false,
+    }
 }

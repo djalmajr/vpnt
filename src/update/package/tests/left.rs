@@ -1,7 +1,12 @@
 //! Images that a former run left attached, whatever happened to their files.
-use super::{super::Reason, fixture::*};
+use super::{super::Reason, PAUSES, fixture::*};
 use crate::{test_support::write_script, update::Version};
-use std::{fs, path::PathBuf, sync::atomic::AtomicBool};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 use tiny_http::Response;
 
 const WHOLE: &str = "VPN-Tray-v9.8.7.dmg";
@@ -155,28 +160,42 @@ fn an_image_of_someone_else_stays_attached() {
     }
 }
 
-/// The attach of an app that ended completes right after the cleaning asked
-/// what is attached. Then `version` is prepared.
+/// The attach of an app that ended completes after the cleaning, which removed
+/// the file unless it was the one to keep. Then `version` is prepared.
 fn late_attach(keep: Option<&str>, version: &str) {
+    let site = site();
+    let (desk, image) = desk_with(&site, WHOLE);
+    let mount = desk.cache().join("mount");
+    desk.installer.clean(keep.and_then(Version::parse));
+    assert_eq!(image.exists(), keep.is_some());
+    fs::write(&image, new_image()).unwrap();
+    attach(&image, &mount);
+    if keep.is_none() {
+        fs::remove_file(&image).unwrap();
+    }
+    assert_eq!(desk.folder.attached(), [text(&image)]);
+    assert_eq!(prepare(&desk, version), None);
+    desk.assert_untouched();
+    assert!(!mount.exists());
+}
+
+#[test]
+fn an_attach_that_completes_during_the_last_question_is_seen() {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
     let mount = desk.cache().join("mount");
     fs::create_dir(&mount).unwrap();
-    let late = desk.folder.path("hdiutil");
+    // It answers first, so its list does not have the image.
     let script = format!(
-        "#!/bin/sh\n/usr/bin/hdiutil \"$@\" || exit 1\n[ \"$1\" = info ] && /bin/mkdir \"$0.once\" || exit 0\n/usr/bin/hdiutil attach -readonly -nobrowse -mountpoint '{}' '{}' > /dev/null\n",
+        "[ \"$1\" = info ] && ! /bin/mkdir \"$0.1\" 2> /dev/null && /bin/mkdir \"$0.2\" 2> /dev/null && {{ /usr/bin/hdiutil info -plist; exec /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint '{}' '{}' > /dev/null; }}",
         text(&mount),
         text(&image)
     );
-    write_script(&late, &script);
-    let real = std::mem::replace(&mut desk.installer.hdiutil, late);
-    desk.installer.clean(keep.and_then(Version::parse));
-    assert_eq!(desk.folder.attached(), [text(&image)]);
-    assert_eq!(image.exists(), keep.is_some());
-    desk.installer.hdiutil = real;
-    assert_eq!(prepare(&desk, version), None);
+    altered(&mut desk, &script);
+    desk.installer.clean(None);
+    assert_eq!(calls(&desk), ["info", "info", "detach", "info", "info"]);
     desk.assert_untouched();
-    assert!(!mount.exists());
+    assert_eq!(desk.cached(), [""; 0]);
 }
 
 #[test]
@@ -238,7 +257,8 @@ fn without_an_answer_no_file_is_removed_and_no_image_is_opened() {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
     altered(&mut desk, "[ \"$1\" = info ] && exit 1");
-    desk.installer.clean(None);
+    assert_eq!(pauses(|| desk.installer.clean(None)), 3);
+    assert_eq!(calls(&desk), ["info"; 4]);
     assert!(image.exists());
     assert_eq!(prepare(&desk, NEXT), Some(Reason::Install));
     assert!(calls(&desk).iter().all(|call| call == "info"));
@@ -249,45 +269,156 @@ fn a_failed_detach_is_tried_again() {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
     attach(&image, &desk.cache().join("mount"));
-    let once = "[ \"$1\" = detach ] && /bin/mkdir \"$0.once\" 2> /dev/null && exit 1";
-    altered(&mut desk, once);
+    let twice = "[ \"$1\" = detach ] && { /bin/mkdir \"$0.1\" || /bin/mkdir \"$0.2\"; } 2> /dev/null && exit 1";
+    altered(&mut desk, twice);
     desk.installer.clean(None);
-    assert_eq!(calls(&desk), ["info", "detach", "info", "detach", "info"]);
+    assert_eq!(
+        calls(&desk),
+        [
+            "info", "detach", "info", "detach", "info", "detach", "info", "info"
+        ]
+    );
     desk.assert_untouched();
     assert_eq!(desk.cached(), [""; 0]);
 }
 
-/// The first answer lists our image with these entities, and the next is real.
-fn is_waited_for(entities: &str) {
+/// How often the work paused between two questions.
+fn pauses(work: impl FnOnce()) -> usize {
+    let before = PAUSES.get();
+    let start = Instant::now();
+    work();
+    let count = PAUSES.get() - before;
+    assert!(start.elapsed() >= Duration::from_millis(300) * count as u32);
+    count
+}
+
+/// hdiutil first gives these answers, each with images and their entities, and
+/// then the real ones.
+fn answers(desk: &mut Desk, given: &[&[(&Path, &str)]]) {
+    let mut first = String::new();
+    for (index, images) in given.iter().enumerate() {
+        let list = desk.folder.path(&format!("list{index}"));
+        let images: String = images
+            .iter()
+            .map(|(path, entities)| {
+                let path = text(path);
+                format!("<dict><key>image-path</key><string>{path}</string>{entities}</dict>")
+            })
+            .collect();
+        let answer = format!(
+            "<plist version=\"1.0\"><dict><key>images</key><array>{images}</array></dict></plist>"
+        );
+        fs::write(&list, answer).unwrap();
+        first += &format!(
+            "[ \"$1\" = info ] && /bin/mkdir \"$0.{index}\" 2> /dev/null && exec /bin/cat '{}'\n",
+            text(&list)
+        );
+    }
+    altered(desk, &first);
+}
+
+fn entity(key: &str, value: &str) -> String {
+    format!(
+        "<key>system-entities</key><array><dict><key>{key}</key><string>{value}</string></dict></array>"
+    )
+}
+
+/// Our image is listed like this in some answers and then goes by itself: the
+/// cleaning asks this often, with a pause after each answer but the last.
+fn is_waited_for(given: &[Option<&str>], asked: usize) {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
-    let list = desk.folder.path("list");
-    let path = text(&image);
-    let answer = format!(
-        "<plist version=\"1.0\"><dict><key>images</key><array><dict><key>image-path</key><string>{path}</string>{entities}</dict></array></dict></plist>"
-    );
-    fs::write(&list, answer).unwrap();
-    let once = format!(
-        "[ \"$1\" = info ] && /bin/mkdir \"$0.once\" 2> /dev/null && exec /bin/cat '{}'",
-        text(&list)
-    );
-    altered(&mut desk, &once);
-    desk.installer.clean(None);
-    assert_eq!(calls(&desk), ["info", "info"]);
+    let listed: Vec<Vec<_>> = given
+        .iter()
+        .map(|entities| entities.iter().map(|text| (&*image, *text)).collect())
+        .collect();
+    let listed: Vec<_> = listed.iter().map(Vec::as_slice).collect();
+    answers(&mut desk, &listed);
+    assert_eq!(pauses(|| desk.installer.clean(None)), asked - 1);
+    assert_eq!(calls(&desk), vec!["info"; asked]);
     assert_eq!(desk.cached(), [""; 0]);
 }
 
 #[test]
 fn an_image_that_is_still_being_attached_is_waited_for() {
-    is_waited_for("");
+    is_waited_for(&[Some("")], 3);
 }
 
 #[test]
 fn a_device_that_goes_by_itself_is_not_detached() {
     // Its number may already be the one of an image of someone else.
-    is_waited_for(
-        "<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9999</string></dict></array>",
-    );
+    let device = entity("dev-entry", "/dev/disk9999");
+    is_waited_for(&[Some(&device)], 3);
+    is_waited_for(&[Some(&device), Some(""), Some(&device)], 5);
+    is_waited_for(&[Some(&device), None, Some(&device)], 5);
+}
+
+#[test]
+fn one_answer_without_our_image_is_not_believed() {
+    let site = site();
+    let (mut desk, image) = desk_with(&site, WHOLE);
+    let mount = desk.folder.path("elsewhere");
+    attach(&image, &mount);
+    let mounted = entity("mount-point", text(&mount));
+    answers(&mut desk, &[&[], &[(&image, &mounted)]]);
+    assert_eq!(pauses(|| desk.installer.clean(None)), 2);
+    assert_eq!(calls(&desk), ["info", "info", "detach", "info", "info"]);
+    desk.assert_untouched();
+    assert_eq!(desk.cached(), [""; 0]);
+}
+
+#[test]
+fn an_image_on_our_mount_is_detached_even_when_no_answer_has_it() {
+    let site = site();
+    let (mut desk, image) = desk_with(&site, WHOLE);
+    attach(&image, &desk.cache().join("mount"));
+    answers(&mut desk, &[&[] as &[_]; 20]);
+    desk.installer.clean(None);
+    assert_eq!(calls(&desk), ["info", "detach", "info", "info"]);
+    desk.assert_untouched();
+    // The image that a preparation opens too.
+    assert_eq!(prepare(&desk, NEXT), None);
+    desk.assert_untouched();
+}
+
+#[test]
+fn every_image_of_ours_is_detached_at_once() {
+    let site = site();
+    let (mut desk, image) = desk_with(&site, WHOLE);
+    let (one, other) = (desk.folder.path("one"), desk.folder.path("other"));
+    attach(&image, &one);
+    let partial = desk.cache().join(PARTIAL);
+    fs::write(&partial, next_image()).unwrap();
+    attach(&partial, &other);
+    let [one, other] = [&one, &other].map(|mount| entity("mount-point", text(mount)));
+    answers(&mut desk, &[&[(&image, &one), (&partial, &other)]]);
+    desk.installer.clean(None);
+    assert_eq!(calls(&desk), ["info", "detach", "detach", "info", "info"]);
+    desk.assert_untouched();
+}
+
+#[test]
+fn a_stop_does_not_wait_for_an_answer_of_hdiutil() {
+    let site = site();
+    let (mut desk, _) = desk_with(&site, WHOLE);
+    altered(&mut desk, "[ \"$1\" = info ] && exec /bin/sleep 60");
+    let package = package_of(NEW, new_image());
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    let found = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let asked = desk.folder.path("hdiutil.log");
+            while !asked.exists() && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            stop.store(true, Ordering::Release);
+        });
+        let prepared = desk.installer.prepare(&package, &mut |_| {}, &stop);
+        prepared.map(|_| ()).err()
+    });
+    assert_eq!(found, Some(Reason::Stopped));
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(calls(&desk), ["info"]);
 }
 
 #[test]

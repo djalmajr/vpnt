@@ -156,6 +156,12 @@ fn check_validity(
     unsafe { sys::SecStaticCodeCheckValidity(code, flags, requirement.0) }
 }
 
+/// The rule that the last check of this thread gave to the system.
+#[cfg(test)]
+pub(crate) fn last_rule() -> Option<String> {
+    tests::PASSED.take()?.1
+}
+
 /// Binds the validated policy to the process that is running: the guest code
 /// of this very process must expose the admitted executable as its main
 /// executable (SecCodeCopyPath on a hosted app reports the .app root, so the
