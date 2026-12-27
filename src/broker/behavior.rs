@@ -363,13 +363,19 @@ impl Redial {
         self.phase = Phase::Idle;
         self.announce = Some(DropNotice::GaveUp);
     }
+    /// The waiting profile now needs the person to approve its return.
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
+    pub fn needs_approval(&mut self) {
+        self.phase = Phase::Idle;
+        self.announce = Some(DropNotice::NeedsApproval);
+    }
     /// A user action on the profile: only a new `Connected` allows redialing.
     pub fn forget(&mut self) {
         self.phase = Phase::Idle;
         self.announce = None;
     }
-    /// The preference went off, or the profile or its password was saved: a
-    /// tunnel that is still up keeps its right.
+    /// The preference went off, the profile or its password was saved, or a
+    /// connect was asked: a tunnel that is still up keeps its right.
     pub fn cancel_wait(&mut self) {
         if !matches!(self.phase, Phase::Up { .. }) {
             self.forget();

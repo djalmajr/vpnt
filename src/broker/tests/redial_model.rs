@@ -664,8 +664,7 @@ fn reconnect_saving_with_the_vpn_up_keeps_the_right() {
 #[test]
 fn reconnect_other_actions_with_the_vpn_up_end_the_right() {
     type Build = fn() -> Command;
-    let actions: [(&str, bool, Build); 7] = [
-        ("connect", false, || Command::Connect { id: "alpha".into() }),
+    let actions: [(&str, bool, Build); 6] = [
         ("disconnect", false, || Command::Disconnect {
             id: "alpha".into(),
         }),
@@ -691,6 +690,178 @@ fn reconnect_other_actions_with_the_vpn_up_end_the_right() {
         assert_eq!(fx.cycles(), expected, "{name}");
         fx.expect_silence(name);
     }
+}
+
+/// `Connect` numa VPN já ligada não faz nada, então mantém o direito. Na
+/// espera ele toma o lugar dela: sai um Connect só, o da pessoa.
+#[test]
+fn reconnect_connect_keeps_the_right_of_a_vpn_that_is_up() {
+    let connect = |fx: &mut Fx| {
+        fx.command(|| Command::Connect { id: "alpha".into() })
+            .expect("connect aceito")
+    };
+    let mut fx = Fx::new(&VPNS);
+    fx.up(0);
+    connect(&mut fx);
+    assert_eq!(fx.generation(0), 1, "nada é enviado com a VPN ligada");
+    fx.drop_vpn(0);
+    fx.expect_attempt_after(0, secs(15));
+
+    let mut fx = Fx::new(&VPNS);
+    fx.up(0);
+    fx.drop_vpn(0);
+    connect(&mut fx);
+    assert_eq!(fx.generation(0), 2, "o Connect da pessoa saiu");
+    fx.expect_silence("o Connect da pessoa está em andamento");
+    fx.drop_vpn(0);
+    fx.expect_silence("a tentativa da pessoa falhou");
+    assert_eq!(fx.generation(0), 2, "um Connect só");
+
+    // Pedido recusado na espera: a interrupção do actor já acabou com ela.
+    let mut fx = Fx::new(&VPNS);
+    fx.up(0);
+    fx.drop_vpn(0);
+    actor_observe_request(&mut fx.base, || Command::Connect { id: "alpha".into() });
+    fx.expect_silence("a pessoa pediu para conectar");
+}
+
+/// Snapshot do helper depois de salvar: todos caídos na geração 1.
+fn saved_snapshot(id: String, vpns: &[(&str, &str)]) -> Message {
+    Message::Snapshot {
+        id,
+        protocol_version: protocol::VERSION,
+        version: env!("CARGO_PKG_VERSION").into(),
+        build: None,
+        profiles: vpns
+            .iter()
+            .map(|(id, kind)| fixture_profile(id, kind))
+            .collect(),
+        connections: vpns
+            .iter()
+            .map(|(id, _)| protocol::TunnelStatus {
+                id: (*id).into(),
+                generation: 1,
+                state: State::Dropped,
+                failures: 0,
+                cleaning: false,
+                failure: None,
+            })
+            .collect(),
+    }
+}
+
+/// A queda que chega depois da interrupção do `SaveProfile` e antes do
+/// `poll` de quem salva: a espera nasce com a edição já pedida.
+fn drop_while_saving(fx: &mut Fx, kind: &'static str) {
+    fx.base
+        ._messages
+        .send(Message::Changed {
+            profile_id: "alpha".into(),
+            generation: 1,
+            state: State::Dropped,
+            failures: 0,
+            cleaning: false,
+            failure: None,
+        })
+        .unwrap();
+    actor_observe_request(&mut fx.base, || Command::SaveProfile {
+        profile: fixture_profile("alpha", kind),
+        ovpn_config: None,
+    });
+}
+
+/// O perfil que vira `Ovpn` com a espera aberta nunca é religado: sairia um
+/// pedido no celular que ninguém fez. A espera termina com um aviso só.
+#[test]
+fn reconnect_wait_of_a_profile_that_became_a_token_vpn_only_notifies() {
+    for overdue in [false, true] {
+        let mut fx = Fx::new(&[("alpha", "ssl")]);
+        fx.up(0);
+        drop_while_saving(&mut fx, "ovpn");
+        fx.base.broker.poll();
+        assert_eq!(fx.state(0), State::Dropped);
+        if overdue {
+            fx.advance(secs(15));
+        }
+        fx.base.broker.cleanup_probe = Some([("alpha".to_string(), 1)].into());
+        fx.base
+            .broker
+            .receive(saved_snapshot(
+                protocol::CLEANUP_ACK_SNAPSHOT_ID.into(),
+                &[("alpha", "ovpn")],
+            ))
+            .unwrap();
+        fx.base.drain();
+        assert_eq!(
+            fx.base.broker.connections["alpha"].view.profile.kind,
+            VpnKind::Ovpn
+        );
+        fx.expect_silence("a VPN agora usa token");
+        fx.drop_vpn(0);
+        fx.expect_silence("queda repetida");
+        assert_eq!(
+            fx.base.broker.connections["alpha"].policy.redial.due(),
+            None,
+            "a espera terminou"
+        );
+        let ids: Vec<_> = fx.base.notifier.sent().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, ["alpha-1-drop-approval"], "vencida={overdue}");
+    }
+}
+
+/// Perfil em edição com a espera vencida: não envia, não gasta a tentativa e
+/// não segura a vez da outra VPN, que venceu depois. A edição passa pelo
+/// `begin_admin` real. O prazo acima de 120 s é recusado pelo cliente da
+/// administração antes de criar processo, e a edição fica aberta até o
+/// snapshot de confirmação. No macOS o cliente exige o componente instalado.
+#[cfg(target_os = "linux")]
+#[test]
+fn reconnect_profile_being_edited_holds_only_its_own_wait() {
+    let vpns = [("alpha", "ssl"), ("bravo", "ssl")];
+    let mut fx = Fx::new(&vpns);
+    fx.up(0);
+    fx.up(1);
+    drop_while_saving(&mut fx, "ssl");
+    fx.base
+        .broker
+        .begin_admin(
+            Command::SaveProfile {
+                profile: fixture_profile("alpha", "ssl"),
+                ovpn_config: None,
+            },
+            crate::localization::Locale::PtBr,
+            Instant::now() + secs(600),
+        )
+        .expect("a VPN já caiu: a edição começa");
+    let until = Instant::now() + secs(20);
+    let refresh = loop {
+        fx.base.broker.poll();
+        if let Some(request) = fx.base.drain().pop() {
+            assert!(matches!(request.command, protocol::Command::Snapshot {}));
+            break request.id;
+        }
+        assert!(Instant::now() < until, "a edição não pediu o snapshot");
+        std::thread::sleep(TICK);
+    };
+    assert!(fx.base.broker.editing("alpha"));
+
+    fx.advance(secs(1));
+    fx.drop_vpn(1);
+    fx.advance(secs(15));
+    assert_eq!(fx.cycles(), ["bravo"], "bravo não espera a edição de alpha");
+    fx.expect_silence("alpha em edição");
+    assert_eq!(fx.state(0), State::Dropped);
+
+    fx.base
+        .broker
+        .receive(saved_snapshot(refresh, &vpns))
+        .unwrap();
+    fx.base.broker.poll();
+    fx.base.drain();
+    assert!(!fx.base.broker.editing("alpha"));
+    assert_eq!(fx.cycles(), ["alpha"], "a espera vencida sai agora");
+    fx.drop_vpn(0);
+    fx.expect_attempt_after(0, secs(30));
 }
 
 /// [E1] Saída decidida que depois vence ou falha: o app fica aberto e a VPN
@@ -1135,6 +1306,10 @@ enum Step157 {
     Save(usize),
     /// Várias rodadas: vence a espera, tenta e termina de novo assim.
     Rounds(usize, usize, End),
+    /// Conecta office, cai e repete falhas ambíguas.
+    Refusals(usize),
+    /// Conecta, cai e termina a tentativa de um jeito que não se repete.
+    Fatal(usize, End),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1337,6 +1512,13 @@ fn apply(fx: &mut Fx, book: &mut Ledger, cx: &mut PropCx, step: &Step157) {
                 if matches!(book.books[target], Book::Down { .. }) {
                     cx.collect("acao-manual-na-espera");
                 }
+                if matches!(
+                    (command, book.books[target]),
+                    (ManualCommand::Connect, Book::Working)
+                ) {
+                    cx.collect("connect-ja-ligada");
+                    continue;
+                }
                 book.books[target] = Book::Closed;
             }
             let id = fx.ids[*vpn];
@@ -1391,7 +1573,21 @@ fn apply(fx: &mut Fx, book: &mut Ledger, cx: &mut PropCx, step: &Step157) {
                 password: "fixture-secret".into(),
                 psk: if *vpn == OFFICE { "fixture-psk" } else { "" }.into(),
             });
-            prop_assert!(saved.is_ok(), "senha-salva");
+            // O perfil com token não tem senha para salvar: é recusado.
+            prop_assert_eq!(saved.is_ok(), *vpn != TOKEN, "senha-salva");
+        }
+        Step157::Refusals(rounds) => {
+            for step in [
+                Step157::Fall(OFFICE),
+                Step157::Rounds(OFFICE, *rounds, End::Ambiguous),
+            ] {
+                apply(fx, book, cx, &step);
+            }
+        }
+        Step157::Fatal(vpn, kind) => {
+            for step in [Step157::Attempt(*vpn), Step157::Ends(*vpn, *kind)] {
+                apply(fx, book, cx, &step);
+            }
         }
         Step157::Rounds(vpn, rounds, kind) => {
             for _ in 0..*rounds {
@@ -1447,7 +1643,7 @@ fn step_gen() -> Gen<Step157> {
                 .map(Step157::Idle),
         ),
         (
-            5,
+            8,
             gens::tuple((vpn(), manual)).map(|(vpn, command)| Step157::Manual(vpn, command)),
         ),
         (
@@ -1464,7 +1660,16 @@ fn step_gen() -> Gen<Step157> {
             ))
             .map(|(vpn, rounds, end)| Step157::Rounds(vpn, rounds, end)),
         ),
-        (4, vpn().map(Step157::Save)),
+        (6, vpn().map(Step157::Save)),
+        (4, gens::usize_range(1..=4).map(Step157::Refusals)),
+        (
+            3,
+            gens::tuple((
+                vpn(),
+                gens::one_of([End::Rejected, End::Untrusted].map(gens::constant)),
+            ))
+            .map(|(vpn, end)| Step157::Fatal(vpn, end)),
+        ),
     ])
 }
 

@@ -169,16 +169,15 @@ Invariantes, conferidas depois de cada passo:
 - **token só avisa** (`um-aviso-por-queda-com-token`): um aviso por queda e
   nenhum Connect;
 - a ação manual fecha a conta do perfil endereçado e não mexe nas outras;
-- salvar a senha com a VPN ligada mantém o direito; na espera ou na tentativa,
-  acaba com ele;
+- salvar a senha ou pedir `Connect` com a VPN ligada mantém o direito; na
+  espera ou na tentativa, acaba com ele;
 - a nota de geração velha não muda a conta.
 
 O que a propriedade não gera, coberto por teste fixo no mesmo arquivo: limpeza
 em andamento, helper perdido, preferência `notify` desligada, resposta
 `Failed`, `Unresponsive`, senha ausente, salvar o perfil e a saída do app
-(decidida que falha ou vence, e só pedida). A edição do perfil em
-andamento (`editing`) não tem teste: segura o envio pela mesma guarda de
-`connect_guarded`.
+(decidida que falha ou vence, e só pedida), perfil em edição e perfil que
+vira token durante a espera.
 
 ```sh
 cargo test --locked --all-features --lib reconnect
@@ -191,23 +190,26 @@ Fazer a ação em um perfil cancelar a espera de todos (chamar
 `connection.policy.redial.forget()` antes do filtro de alvo em
 `interrupt_automatic`, `src/broker/automatic.rs`) derruba a propriedade em
 `envia-so-o-que-venceu`. O encolhimento chega em
-`[Up(0), Up(0), Ends(0, Passing), Attempt(1), Up(0), Up(0)]`: o Connect manual
-de `bravo` apaga a espera de `alpha`. Replay, com o defeito plantado:
+`[Up(0), Up(0), Up(0), Up(0), Up(1), Attempt(0)]`: outra ação
+apaga a espera de `alpha`. Replay, com o defeito plantado:
 
 ```sh
-PBT_REPLAY=tpbt2_VFBCVAIAyOaX57vTSfUBAwE6YnJva2VyOjpyZWNvbm5lY3RfbW9kZWw6OnJlZGlhbDo6dGVhcl9yZWNvbm5lY3RfYWZ0ZXJfZHJvcAIgc3JjL2Jyb2tlci90ZXN0cy9yZWRpYWxfbW9kZWwucnMDEIi_26eDyu1CoaYSen6qoUgUAAEAAAsAAAMAAAEAAAsAAAMAAAEABAsAAAMAAAUAAAEAAgsAAQMAAAEAAAsAAAMAAAEAAAsAAAMAAAIAEAAAFAEAFAIAAwMBAgIDAwMEAgIGBAMHAwQIAgMJAQIKAwMLAgINAwMOAgIQAwMRAh5R6Rk cargo test --all-features -p vpnt broker::reconnect_model::redial::tear_reconnect_after_drop -- --exact
+PBT_REPLAY=tpbt2_VFBCVAIAr8rqocGAN0UBAwE6YnJva2VyOjpyZWNvbm5lY3RfbW9kZWw6OnJlZGlhbDo6dGVhcl9yZWNvbm5lY3RfYWZ0ZXJfZHJvcAIgc3JjL2Jyb2tlci90ZXN0cy9yZWRpYWxfbW9kZWwucnMDEIi_26eDyu1CoaYSen6qoUgTAAEAAA4AAAQAAAEAAA4AAAQAAAEAAA4AAAQAAAEAAA4AAAQAAAEAAA4AAQQAAAEAAg4AAAQAAAIADgAAEwEAEwIAAwMBAgIDAwMEAgIGAwMHAgIJAwMKAgIMAwMNAgIPAwMQAsuY-MI cargo test --all-features -p vpnt broker::reconnect_model::redial::tear_reconnect_after_drop -- --exact
 ```
 
 ## Alcance dos rótulos da queda (perfil `pr`, 100 casos)
 
-Medida de 27/12/2026 (`PBT_STATS=1`), nenhum rótulo abaixo de 5%:
+Medida de 27/12/2026 (`PBT_STATS=1`):
 
 ```text
-queda-passageira 92% · connect-automatico 61% · queda-com-token 61% ·
-nota-velha 21% · acao-manual-na-espera 17% · quinta-tentativa-ou-mais 14% ·
-tentativa-conectou 10% · desistiu 9% · perfil-ocupado 8% · falha-definitiva 7%
+queda-passageira 95% · connect-automatico 79% · desistiu 54% ·
+queda-com-token 48% · falha-ambigua 46% · falha-definitiva 35% ·
+terceira-ambigua 27% · acao-manual-na-espera 14% · salvou-na-espera 14% ·
+nota-velha 12% · quinta-tentativa-ou-mais 9% · salvou-ligada 9% ·
+tentativa-conectou 7% · perfil-ocupado 5% · connect-ja-ligada 2%
 ```
 
-A contagem que não zera em `Connected` só é morta pelo teste fixo
-`reconnect_drop_connected_restarts_the_waits`: a propriedade raramente cai de
-novo e espera o intervalo certo depois de uma tentativa que conectou.
+`connect-ja-ligada` fica abaixo de 5% numa rodada curta; o teste fixo
+`reconnect_connect_keeps_the_right_of_a_vpn_that_is_up` cobre o caso.
+A falha passageira que zera a conta das ambíguas só é morta pelo teste fixo
+`reconnect_ipsec_passing_failure_keeps_the_refusal_count`.

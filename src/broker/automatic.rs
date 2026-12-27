@@ -129,11 +129,12 @@ impl<S: SecretStore> Broker<S> {
                 connection.policy.tried(connection.generation);
             }
             // The wait after a drop ends with the action too, in any state.
-            // Saving does not ask for the tunnel to stop, so one that is up
-            // keeps its right to come back.
+            // Saving does not ask for the tunnel to stop and connecting asks
+            // for it to be up, so one that is up keeps its right to come back.
             if matches!(
                 command,
                 Command::SetPreferences { .. }
+                    | Command::Connect { .. }
                     | Command::SaveProfile { .. }
                     | Command::SaveSecrets { .. }
             ) {
@@ -443,6 +444,18 @@ impl<S: SecretStore> Broker<S> {
     /// cleaned or the profile is being edited.
     #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     fn redial(&mut self, current: &dyn Fn() -> bool) {
+        // A profile saved in the middle of its wait may now ask for approval
+        // on the phone: that wait ends here with the notice, never a connect.
+        let mut ended = false;
+        for c in self.connections.values_mut() {
+            if c.view.profile.kind == VpnKind::Ovpn && c.policy.redial.due().is_some() {
+                c.policy.redial.needs_approval();
+                ended = true;
+            }
+        }
+        if ended {
+            self.refresh_actions();
+        }
         let now = self.now();
         let due = self
             .connections
