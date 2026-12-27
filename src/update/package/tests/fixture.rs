@@ -1,10 +1,13 @@
 use super::super::{Installer, Signature};
-use crate::update::{Package, release::parse_release};
+use crate::{
+    test_support::write_script,
+    update::{Package, Version, release::parse_release},
+};
 use std::{
     collections::BTreeMap,
     fs,
     io::Read,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -16,6 +19,7 @@ use tiny_http::{Response, ResponseBox, Server};
 
 pub const OLD: &str = "1.0.0";
 pub const NEW: &str = "9.8.7";
+pub const NEXT: &str = "9.8.8";
 
 /// Runs a tool of the system and gives what it printed.
 pub fn tool(program: &str, arguments: &[&str]) -> String {
@@ -53,20 +57,37 @@ impl Folder {
 
     /// The images attached from this folder, as hdiutil lists them.
     pub fn attached(&self) -> Vec<String> {
+        let images = self.images().into_iter();
+        images.map(|(path, _)| path).collect()
+    }
+
+    /// The same, each with its device.
+    fn images(&self) -> Vec<(String, String)> {
         let inside = format!("{}/", text(&self.0));
-        tool("/usr/bin/hdiutil", &["info"])
-            .lines()
-            .filter(|line| line.starts_with("image-path") && line.contains(&inside))
-            .map(|line| line.split_once(':').unwrap().1.trim().to_owned())
-            .collect()
+        let list = tool("/usr/bin/hdiutil", &["info"]);
+        let mut images = Vec::new();
+        let mut path = None;
+        for line in list.lines() {
+            if line.starts_with("image-path") {
+                let found = line.split_once(':').unwrap().1.trim();
+                path = found.starts_with(&inside).then(|| found.to_owned());
+            } else if line.starts_with("/dev/") {
+                // The first device is the whole image.
+                let device = line.split_whitespace().next().unwrap();
+                images.extend(path.take().map(|path| (path, device.to_owned())));
+            }
+        }
+        images
     }
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        let left = self.attached();
-        for image in &left {
-            super::super::image::close(Path::new("/usr/bin/hdiutil"), Path::new(image));
+        let left = self.images();
+        for (_, device) in &left {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args(["detach", "-force", device])
+                .output();
         }
         let _ = Command::new("/bin/chmod")
             .args(["-R", "u+w"])
@@ -132,9 +153,9 @@ pub fn tree(folder: &Path) -> Tree {
 
 /// The version of a whole app: every file is the one [`make_app`] writes.
 pub fn whole(app: &Path) -> &'static str {
-    static TREES: OnceLock<[(&str, Tree); 2]> = OnceLock::new();
+    static TREES: OnceLock<[(&str, Tree); 3]> = OnceLock::new();
     let trees = TREES.get_or_init(|| {
-        [OLD, NEW].map(|version| {
+        [OLD, NEW, NEXT].map(|version| {
             let folder = Folder::new();
             make_app(&folder.path("whole.app"), version);
             (version, tree(&folder.path("whole.app")))
@@ -179,6 +200,47 @@ pub fn make_image(fill: impl Fn(&Path)) -> Vec<u8> {
 pub fn new_image() -> &'static [u8] {
     static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
     IMAGE.get_or_init(|| make_image(|content| make_app(&content.join("VPN Tray.app"), NEW)))
+}
+
+pub fn next_image() -> &'static [u8] {
+    static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    IMAGE.get_or_init(|| make_image(|content| make_app(&content.join("VPN Tray.app"), NEXT)))
+}
+
+/// Attaches `image` on `mount`, which is created.
+pub fn attach(image: &Path, mount: &Path) {
+    fs::create_dir(mount).unwrap();
+    let place = ["-readonly", "-nobrowse", "-mountpoint", text(mount)];
+    let attach = [&["attach"], &place[..], &[text(image)]].concat();
+    tool("/usr/bin/hdiutil", &attach);
+}
+
+/// A stand-in for hdiutil that opens any file as an image with the new app: it
+/// copies a ready folder. It remembers one image, in the file `state`.
+pub fn quick_hdiutil(folder: &Folder) -> PathBuf {
+    make_app(&folder.path("volume/VPN Tray.app"), NEW);
+    let program = folder.path("hdiutil");
+    let script = r#"#!/bin/sh
+D=${0%/*}
+case $1 in
+attach)
+  [ ! -f "$D/state" ] && /usr/bin/ditto "$D/volume" "$6" &&
+    printf '%s\n%s\n' "$6" "$7" > "$D/state";;
+info)
+  printf '<plist version="1.0"><dict><key>images</key><array>'
+  if [ -f "$D/state" ]; then
+    { read -r M; read -r F; } < "$D/state"
+    printf '<dict><key>image-path</key><string>%s</string>' "$F"
+    printf '<key>system-entities</key><array><dict>'
+    printf '<key>mount-point</key><string>%s</string></dict></array></dict>' "$M"
+  fi
+  printf '</array></dict></plist>';;
+detach) /bin/rm -r "$3"/* && /bin/rm "$D/state";;
+*) exit 1;;
+esac
+"#;
+    write_script(&program, script);
+    program
 }
 
 /// The package as the release announces it.
@@ -358,7 +420,11 @@ impl Desk {
 
 pub fn installer(folder: &Folder, site: &Site, signature: Arc<dyn Signature>) -> Installer {
     let app = folder.path("Apps/My VPN.app");
-    let mut installer = Installer::at(&app, &folder.path("Caches"), signature).unwrap();
+    // Asked in another way than the product does.
+    let user = fs::metadata(&folder.0).unwrap().uid();
+    let running = Version::parse(OLD).unwrap();
+    let caches = folder.path("Caches");
+    let mut installer = Installer::at(&app, &caches, user, running, signature).unwrap();
     installer.source.address = super::super::download::downloads(Some(&site.feed()));
     installer
 }

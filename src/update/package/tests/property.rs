@@ -10,6 +10,9 @@ use std::{
 };
 use tear_pbt::{gens, prop_assert_eq, property};
 
+/// The stand-in for hdiutil opens anything.
+const IMAGE: &[u8] = b"an image";
+
 #[derive(Clone, Copy, Debug)]
 enum Trouble {
     None,
@@ -53,9 +56,10 @@ fn end() -> gens::Gen<End> {
 fn tear_the_target_always_holds_a_whole_app() {
     let runs = gens::vec(gens::tuple((trouble(), end())), 1..=4);
     property(runs, |_, runs| {
-        let site = Site::bytes(new_image());
+        let site = Site::bytes(IMAGE);
         let desk = Desk::new(&site, Fake::new(|_, _| true));
-        let package = package_of(NEW, new_image());
+        let package = package_of(NEW, IMAGE);
+        let hdiutil = quick_hdiutil(&desk.folder);
         let halfway = desk.folder.path("ditto");
         write_script(
             &halfway,
@@ -79,6 +83,7 @@ fn tear_the_target_always_holds_a_whole_app() {
                 !matches!(trouble, Trouble::Refuse(at) if at == now)
             });
             let mut installer = installer(&desk.folder, &site, signature);
+            installer.hdiutil = hdiutil.clone();
             installer.clean(Version::parse(NEW));
             if matches!(trouble, Trouble::Copy) {
                 installer.ditto = halfway.clone();
@@ -116,9 +121,9 @@ fn tear_the_target_always_holds_a_whole_app() {
             }
             prop_assert_eq!(whole(&app), expected);
         }
-        prop_assert_eq!(desk.folder.attached(), Vec::<String>::new());
+        // The stand-in remembers an image until it is detached.
+        prop_assert_eq!(desk.folder.path("state").exists(), false);
     })
-    // Each step opens a real image, which takes about a second.
     .slow_case_ms(None)
     .total_generation_timeout_ms(None)
     .runs(8)

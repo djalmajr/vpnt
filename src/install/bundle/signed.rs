@@ -75,15 +75,21 @@ fn requirement_text(team: &str) -> String {
     )
 }
 
-/// The rule for an app that arrived from the network: ours and notarized.
-fn update_app_text(team: &str) -> String {
-    format!("{} and notarized", requirement_text(team))
+/// What an update brings from the network.
+#[derive(Clone, Copy)]
+pub(crate) enum Update {
+    App,
+    /// The disk image around the app. Its identifier changes with every release.
+    Image,
 }
 
-/// The rule for the disk image around it, whose identifier changes with every
-/// release.
-fn update_image_text(team: &str) -> String {
-    format!("{} and notarized", team_text(team))
+/// The one rule of each kind: ours and notarized.
+fn update_requirement(kind: Update, team: &str) -> Result<Requirement, Error> {
+    let ours = match kind {
+        Update::App => requirement_text(team),
+        Update::Image => team_text(team),
+    };
+    Requirement::compile(&format!("{ours} and notarized"))
 }
 
 pub(super) struct Requirement(sys::SecRequirementRef);
@@ -118,18 +124,10 @@ pub(super) fn verify_bundle(bundle: &Path, team: &str) -> Result<(), Error> {
     verify_static(bundle, true, &Requirement::parse(team)?)
 }
 
-/// [`verify_bundle`] and notarized, for the app of an update.
-pub(crate) fn verify_update_app(bundle: &Path, team: &str) -> Result<(), Error> {
-    verify_static(bundle, true, &Requirement::compile(&update_app_text(team))?)
-}
-
-/// The same for the disk image that carries it.
-pub(crate) fn verify_update_image(image: &Path, team: &str) -> Result<(), Error> {
-    verify_static(
-        image,
-        false,
-        &Requirement::compile(&update_image_text(team))?,
-    )
+/// The strict validation of [`verify_bundle`] with the rule of an update.
+pub(crate) fn verify_update(kind: Update, path: &Path, team: &str) -> Result<(), Error> {
+    let directory = matches!(kind, Update::App);
+    verify_static(path, directory, &update_requirement(kind, team)?)
 }
 
 fn verify_static(path: &Path, directory: bool, requirement: &Requirement) -> Result<(), Error> {
@@ -140,12 +138,22 @@ fn verify_static(path: &Path, directory: bool, requirement: &Requirement) -> Res
     {
         return Err(Error::Integrity);
     }
-    let status = unsafe { sys::SecStaticCodeCheckValidity(code, STRICT, requirement.0) };
+    let status = check_validity(code, STRICT, requirement);
     unsafe { CFRelease(code as *const c_void) };
     if status != 0 {
         return Err(Error::Integrity);
     }
     Ok(())
+}
+
+fn check_validity(
+    code: sys::SecStaticCodeRef,
+    flags: sys::SecCSFlags,
+    requirement: &Requirement,
+) -> OSStatus {
+    #[cfg(test)]
+    tests::PASSED.set(Some((flags, read_back(requirement))));
+    unsafe { sys::SecStaticCodeCheckValidity(code, flags, requirement.0) }
 }
 
 /// Binds the validated policy to the process that is running: the guest code
@@ -237,8 +245,8 @@ pub(super) fn compiled_requirement(team: &str) -> Option<String> {
 /// The same for the two rules of an update: the app, then the image.
 #[cfg(test)]
 pub(crate) fn compiled_update_requirements(team: &str) -> Option<[String; 2]> {
-    let read = |text: String| read_back(&Requirement::compile(&text).ok()?);
-    Some([read(update_app_text(team))?, read(update_image_text(team))?])
+    let read = |kind| read_back(&update_requirement(kind, team).ok()?);
+    Some([read(Update::App)?, read(Update::Image)?])
 }
 
 #[cfg(test)]
@@ -248,4 +256,57 @@ fn read_back(requirement: &Requirement) -> Option<String> {
         return None;
     }
     Some(unsafe { CFString::wrap_under_create_rule(text) }.to_string())
+}
+
+/// What each verification really hands to the system.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Passed = Option<(sys::SecCSFlags, Option<String>)>;
+
+    thread_local! {
+        /// The flags and the rule of the last check in this thread.
+        pub(super) static PASSED: RefCell<Passed> = const { RefCell::new(None) };
+    }
+
+    /// Every architecture, nested code, strict and revocation, by the numbers
+    /// of `SecStaticCode.h` and `CSCommon.h`.
+    const ALL_CHECKS: u32 = 1 | 1 << 3 | 1 << 4 | 1 << 30;
+    const TEAM: &str = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = TESTTEAM01";
+
+    /// Refuses this very program, which has no Developer ID.
+    fn passed(verify: impl Fn(&Path, &str) -> Result<(), Error>) -> (u32, String) {
+        let program = std::env::current_exe().unwrap();
+        assert!(verify(&program, "TESTTEAM01").is_err());
+        let (flags, rule) = PASSED.take().expect("the system was asked");
+        (flags, rule.unwrap())
+    }
+
+    #[test]
+    fn the_app_of_an_update_gets_every_check_and_its_whole_rule() {
+        let (flags, rule) = passed(|path, team| verify_update(Update::App, path, team));
+        assert_eq!(flags, ALL_CHECKS);
+        let identifier = identifiers::APP;
+        assert_eq!(
+            rule,
+            format!("identifier \"{identifier}\" and {TEAM} and notarized")
+        );
+    }
+
+    #[test]
+    fn the_image_of_an_update_gets_every_check_and_its_whole_rule() {
+        let (flags, rule) = passed(|path, team| verify_update(Update::Image, path, team));
+        assert_eq!(flags, ALL_CHECKS);
+        assert_eq!(rule, format!("{TEAM} and notarized"));
+    }
+
+    #[test]
+    fn the_rule_of_the_component_keeps_every_check_and_needs_no_notarization() {
+        let (flags, rule) = passed(verify_bundle);
+        assert_eq!(flags, ALL_CHECKS);
+        let identifier = identifiers::APP;
+        assert_eq!(rule, format!("identifier \"{identifier}\" and {TEAM}"));
+    }
 }

@@ -2,16 +2,16 @@
 use super::{
     super::{
         Installer, Native, Reason, Signature, app_of, bundle::Rule, bundle::running_system,
-        bundle::system_version, download::downloads, is_mine,
+        bundle::system_version, download::downloads, is_owned_by,
     },
     fixture::*,
 };
 use crate::{identifiers::APP, install::bundle::signed, update::Version};
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 #[test]
@@ -139,13 +139,20 @@ fn only_a_bundle_of_ours_that_can_be_replaced_has_a_location() {
     let folder = Folder::new();
     let caches = folder.path("Caches");
     fs::create_dir(&caches).unwrap();
-    let at = |app: &Path| {
+    let user = fs::metadata(&caches).unwrap().uid();
+    let owned = |app: &Path, user: u32| {
         let signature = Fake::new(|_, _| true);
-        Installer::at(app, &caches, signature).map(|_| ()).err()
+        let running = Version::parse(OLD).unwrap();
+        let found = Installer::at(app, &caches, user, running, signature);
+        found.map(|_| ()).err()
     };
+    let at = |app: &Path| owned(app, user);
     let app = folder.path("Apps/My VPN.app");
     make_app(&app, OLD);
     assert_eq!(at(&app), None);
+
+    // The app of another user.
+    assert_eq!(owned(&app, user + 1), Some(Reason::Location));
 
     assert_eq!(at(&folder.path("Apps/None.app")), Some(Reason::Location));
     let link = folder.path("Apps/Link.app");
@@ -185,10 +192,130 @@ fn only_a_bundle_of_ours_that_can_be_replaced_has_a_location() {
 fn only_what_this_user_owns_is_mine() {
     let folder = Folder::new();
     fs::write(folder.path("file"), "").unwrap();
-    assert!(is_mine(&folder.path("file")));
+    let user = fs::metadata(&folder.0).unwrap().uid();
+    assert!(is_owned_by(&folder.path("file"), user));
     for other in ["/usr", "/private/var/none"] {
-        assert!(!is_mine(Path::new(other)), "{other}");
+        assert!(!is_owned_by(Path::new(other), user), "{other}");
     }
+}
+
+/// The folder around the downloads is a volume that belongs to `OTHER`, and
+/// anyone can write in it. What is created there is of this user.
+fn prepare_in_the_folder_of_another(expected: Option<u32>) -> (Option<Reason>, usize) {
+    let volume = Folder::new();
+    let disk = volume.path("disk.dmg");
+    let kind = ["-size", "20m", "-fs", "HFS+", "-volname", "Other"];
+    let owner = ["-uid", OTHER, "-mode", "777", text(&disk)];
+    let create = [&["create", "-quiet"], &kind[..], &owner].concat();
+    tool("/usr/bin/hdiutil", &create);
+    let site = Site::bytes(new_image());
+    let mut desk = Desk::new(&site, Fake::new(|_, _| true));
+    let parent = desk.folder.path("Caches").join(APP);
+    fs::create_dir(&parent).unwrap();
+    let place = ["-nobrowse", "-owners", "on", "-mountpoint", text(&parent)];
+    let attach = [&["attach"], &place[..], &[text(&disk)]].concat();
+    tool("/usr/bin/hdiutil", &attach);
+    if let Some(user) = expected {
+        desk.installer.user = user;
+    }
+    let package = package_of(NEW, new_image());
+    let stop = AtomicBool::new(false);
+    let found = desk.installer.prepare(&package, &mut |_| {}, &stop);
+    let found = found.map(|_| ()).err();
+    let owner = fs::metadata(&parent).unwrap().uid().to_string();
+    tool("/usr/bin/hdiutil", &["detach", "-force", text(&parent)]);
+    assert_eq!(owner, OTHER);
+    desk.assert_untouched();
+    (found, site.asked().len())
+}
+
+const OTHER: &str = "12345";
+
+#[test]
+fn the_folder_around_the_downloads_must_be_of_this_user() {
+    let found = prepare_in_the_folder_of_another(None);
+    assert_eq!(found, (Some(Reason::Download), 0));
+}
+
+#[test]
+fn the_folder_of_the_downloads_must_be_of_the_same_user() {
+    // The parent is the one of the expected user, and the folder is not.
+    let found = prepare_in_the_folder_of_another(Some(OTHER.parse().unwrap()));
+    assert_eq!(found, (Some(Reason::Download), 0));
+}
+
+#[test]
+fn the_running_app_is_replaced_by_its_user_and_only_by_a_newer_version() {
+    let folder = Folder::new();
+    let app = folder.path("Apps/My VPN.app");
+    make_app(&app, OLD);
+    fs::create_dir_all(folder.path("Library/Caches")).unwrap();
+    let executable = app.join("Contents/MacOS/vpnt");
+    let installer = Installer::running(&executable, &folder.0, Fake::new(|_, _| true)).unwrap();
+    assert_eq!(installer.app, app);
+    assert_eq!(installer.caches, folder.path("Library/Caches"));
+    assert_eq!(
+        installer.user.to_string(),
+        tool("/usr/bin/id", &["-u"]).trim()
+    );
+    assert_eq!(installer.running.to_string(), env!("CARGO_PKG_VERSION"));
+}
+
+/// An installation of 9.8.7 that is asked for `version`.
+fn refuse_what_is_not_newer(version: &str) {
+    let site = Site::bytes(new_image());
+    let mut desk = Desk::new(&site, Fake::new(|_, _| true));
+    desk.installer.running = Version::parse(NEW).unwrap();
+    let package = package_of(version, new_image());
+    let stop = AtomicBool::new(false);
+    let found = desk.installer.prepare(&package, &mut |_| {}, &stop);
+    assert_eq!(found.map(|_| ()).err(), Some(Reason::Untrusted));
+    assert_eq!(site.asked(), [""; 0]);
+    assert_eq!(desk.signature.asked(), [""; 0]);
+    assert_eq!(fs::read_dir(desk.folder.path("Caches")).unwrap().count(), 0);
+    desk.assert_untouched();
+}
+
+#[test]
+fn an_older_version_is_refused_before_any_request() {
+    refuse_what_is_not_newer("9.8.6");
+}
+
+#[test]
+fn the_same_version_is_refused_before_any_request() {
+    refuse_what_is_not_newer(NEW);
+}
+
+#[test]
+fn a_version_one_patch_newer_is_prepared() {
+    let site = Site::bytes(new_image());
+    let mut desk = Desk::new(&site, Fake::new(|_, _| true));
+    desk.installer.running = Version::parse("9.8.6").unwrap();
+    let package = package_of(NEW, new_image());
+    let stop = AtomicBool::new(false);
+    let prepared = desk.installer.prepare(&package, &mut |_| {}, &stop);
+    assert_eq!(prepared.unwrap().version().to_string(), NEW);
+}
+
+#[test]
+fn a_kept_image_of_an_older_version_is_not_used() {
+    let site = Site::bytes(new_image());
+    let mut desk = Desk::new(&site, Fake::new(|_, _| true));
+    let package = package_of(NEW, new_image());
+    let stop = AtomicBool::new(false);
+    drop(
+        desk.installer
+            .prepare(&package, &mut |_| {}, &stop)
+            .unwrap(),
+    );
+    let (kept, asked) = (desk.cached(), desk.signature.asked());
+    // The user installed a newer one by hand.
+    desk.installer.running = Version::parse(NEXT).unwrap();
+    let found = desk.installer.prepare(&package, &mut |_| {}, &stop);
+    assert_eq!(found.map(|_| ()).err(), Some(Reason::Untrusted));
+    assert_eq!(desk.signature.asked(), asked);
+    assert_eq!(desk.cached(), kept);
+    desk.assert_untouched();
 }
 
 #[test]

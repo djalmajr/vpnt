@@ -1,4 +1,5 @@
 use super::{super::Native, fixture::*};
+use crate::update::Version;
 use std::{collections::BTreeSet, fs, sync::Arc, time::Instant};
 
 #[test]
@@ -15,13 +16,16 @@ fn a_published_package_replaces_another_app_when_supplied() {
     let app = desk.app();
 
     // The same package under the rule of another team.
-    let foreign = installer(&desk.folder, &site, Arc::new(Native(Some("TESTTEAM01"))));
+    let mut foreign = installer(&desk.folder, &site, Arc::new(Native(Some("TESTTEAM01"))));
+    // The published version may be older than the one of the other tests.
+    foreign.running = Version::parse("0.0.1").unwrap();
     let found = foreign.prepare(&package, &mut |_| {}, &stop).map(|_| ());
     println!("another team: {found:?}");
     assert_eq!(found, Err(super::super::Reason::Untrusted));
     desk.assert_untouched();
 
-    let installer = installer(&desk.folder, &site, Arc::new(Native(Some(team))));
+    let mut installer = installer(&desk.folder, &site, Arc::new(Native(Some(team))));
+    installer.running = foreign.running;
     let mut arrived = 0;
     let start = Instant::now();
     let prepared = installer
