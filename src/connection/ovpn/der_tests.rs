@@ -109,6 +109,16 @@ fn constructed_depth_is_bounded_even_in_ignored_tbs_fields() {
 }
 
 #[test]
+fn bytes_left_after_an_attribute_value_hide_the_name() {
+    // The value is one element short of its attribute: what is left is a valid
+    // NULL, so only the leftover itself says that "Visible" is not the name.
+    let attribute = sequence(&[tlv(6, &[0x55, 4, 3]), tlv(0x0c, b"Visible"), tlv(5, &[])]);
+    let parsed = read_certificate(&certificate(sequence(&[tlv(0x31, &attribute)]), vec![]));
+    assert_eq!(parsed.subject, None);
+    assert_eq!(parsed.issuer.as_deref(), Some("Issuer"));
+}
+
+#[test]
 fn control_names_are_rejected_and_long_names_are_capped_by_characters() {
     for bytes in [b"before\x00after".as_slice(), b"before\nafter".as_slice()] {
         let parsed = read_certificate(&certificate(name(3, 0x0c, bytes), vec![]));

@@ -381,8 +381,8 @@ use tear_pbt::prelude::*;
 const PROFILE_LIMIT: usize = 32 * 1024;
 const LINE_LIMIT: usize = 254;
 
-/// Directives that run a program, read or write a file, or open the
-/// management channel. Written from the OpenVPN manual as the obligation.
+/// Directives that run a program, load a library, read or write a file, or
+/// open the management channel. Written from the OpenVPN manual as the obligation.
 const DANGEROUS: &[&str] = &[
     "up",
     "down",
@@ -428,6 +428,16 @@ const DANGEROUS: &[&str] = &[
     "tls-export-cert",
     "replay-persist",
     "tmp-dir",
+    "dns-updown",
+    "dev-node",
+    "engine",
+    "providers",
+    "auth-gen-token-secret",
+    "client-config-dir",
+    "ifconfig-pool-persist",
+    "http-proxy",
+    "socks-proxy",
+    "port-share",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
