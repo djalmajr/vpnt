@@ -314,3 +314,13 @@ fn an_invalid_update_record_loads_as_none_and_only_a_plain_file_is_replaced() {
     assert!(Store::save(&mut backend, &Record::default()).is_err());
     assert_eq!(fs::read(&other).unwrap(), valid);
 }
+
+#[test]
+fn a_binary_outside_usr_bin_has_no_update_service() {
+    // The test binary runs from the build folder. A build with a test feed is
+    // the one exception, and it never calls GitHub.
+    assert!(current_backend().is_ok());
+    if !crate::update::has_test_feed() {
+        assert!(updates().is_none());
+    }
+}

@@ -481,6 +481,30 @@ mod services {
     }
 
     #[test]
+    fn closing_the_service_ends_its_sleeping_thread() {
+        let (fetch, requests, answer) = scripted();
+        let mut store = Memory::default();
+        let off = Record {
+            mode: Mode::Off,
+            snoozed: None,
+        };
+        store.save(&off).unwrap();
+        let mut updates = Updates::start(Box::new(store), fetch, |_| {}).unwrap();
+        // The answer is seen only after the thread went back to sleep: it holds
+        // the lock from one to the other. With `off`, nothing else wakes it.
+        updates.dispatch(&CHECK);
+        requests.recv_timeout(5 * SECOND).unwrap();
+        answer.send(Ok(next())).unwrap();
+        wait_for(&updates.publisher(), Status::Available);
+        drop(updates);
+        // The thread owns the other end, so it ended.
+        assert_eq!(
+            requests.recv_timeout(5 * SECOND),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
     fn two_checks_at_once_are_one_request_and_its_answer_is_published() {
         let (fetch, requests, answer) = scripted();
         let mut updates = Updates::start(Box::new(Memory::default()), fetch, |_| {}).unwrap();
