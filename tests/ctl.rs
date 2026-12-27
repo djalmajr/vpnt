@@ -1912,3 +1912,226 @@ fn probe_json_prints_the_report_of_the_request() {
     );
     drop(listener);
 }
+
+const MATRIZ_PROFILE: &str = r#"{"id":"matriz-id","name":"Matriz","kind":"ipsec","gateway":"vpn.example.com","username":"fixture","networks":["10.20.0.0/24"],"port":500,"certificate":"","probeHost":"192.0.2.5","probePort":8443,"probeMethod":"ping_tcp"}"#;
+const ESCRITORIO_PROFILE: &str = r#"{"id":"escritorio-id","name":"Escritório","kind":"ssl","gateway":"vpn.example.com","username":"fixture","networks":[],"port":443,"certificate":"","probeHost":"192.0.2.6","probePort":8443,"probeMethod":"tcp"}"#;
+
+/// Two connected VPNs whose secrets are stored. `disconnect` changes only the
+/// VPN it names; `alter` rewrites each reply before it is sent.
+fn spawn_office_fixture(
+    path: &Path,
+    recorded: Arc<Mutex<Vec<String>>>,
+    alter: fn(&str, serde_json::Value) -> serde_json::Value,
+) -> Listener {
+    Listener::spawn(path, move |pending: Pending| {
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
+        let kind = body["command"]["type"].as_str().unwrap().to_owned();
+        let vpns: Vec<_> = [MATRIZ_PROFILE, ESCRITORIO_PROFILE]
+            .iter()
+            .map(|profile| {
+                let profile: serde_json::Value = serde_json::from_str(profile).unwrap();
+                let stopped = kind == "disconnect" && body["command"]["id"] == profile["id"];
+                serde_json::json!({
+                    "profile": profile,
+                    "state": if stopped { "disconnecting" } else { "connected" },
+                    "hasPassword": true,
+                    "hasPsk": true,
+                    "log": [],
+                })
+            })
+            .collect();
+        let reply = serde_json::json!({
+            "id": pending.id,
+            "snapshot": {"demo": false, "vpns": vpns},
+        });
+        let _ = pending.reply.send(alter(&kind, reply).to_string());
+    })
+    .unwrap()
+}
+
+/// One run against [`spawn_office_fixture`]: the exit code, stdout, stderr
+/// and the commands the app received.
+fn run_office(
+    args: &[&str],
+    alter: fn(&str, serde_json::Value) -> serde_json::Value,
+) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
+    let fixture = Fixture::new("office");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_office_fixture(&fixture.socket(), Arc::clone(&recorded), alter);
+    let output = fixture.run(args);
+    drop(listener);
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        stderr(&output),
+        recorded_commands(&recorded),
+    )
+}
+
+#[test]
+fn disconnect_sends_the_id_of_the_named_profile_and_prints_its_state() {
+    // By name and by id, and never the first of the list by accident.
+    for (selector, id) in [
+        ("Matriz", "matriz-id"),
+        ("Escritório", "escritorio-id"),
+        ("escritorio-id", "escritorio-id"),
+    ] {
+        let (code, stdout, stderr, commands) =
+            run_office(&["disconnect", selector], |_, reply| reply);
+        assert_eq!(code, Some(0), "{selector}: {stderr}");
+        assert_eq!(stdout, format!("{id}\tdisconnecting\n"));
+        assert_eq!(stderr, "");
+        assert_eq!(
+            commands,
+            [
+                serde_json::json!({"type": "get_snapshot"}),
+                serde_json::json!({"type": "disconnect", "id": id}),
+            ]
+        );
+    }
+}
+
+#[test]
+fn disconnect_json_prints_the_report_of_the_request() {
+    let (code, stdout, stderr, _) =
+        run_office(&["disconnect", "Escritório", "--json"], |_, reply| reply);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "{\"id\":\"escritorio-id\",\"name\":\"Escritório\",\"state\":\"disconnecting\",\"outcome\":\"requested\",\"failure\":null,\"session\":{\"connectedSince\":null,\"connectedSeconds\":null,\"lastDrop\":null,\"needsPerson\":null}}\n"
+    );
+}
+
+#[test]
+fn profile_get_prints_the_profile_and_no_secret() {
+    // The app stores both secrets. It never sends them, so this one puts them
+    // beside the profile: whatever `profile get` adds to its output shows.
+    let (code, stdout, stderr, commands) =
+        run_office(&["profile", "get", "Matriz"], |_, mut reply| {
+            for vpn in reply["snapshot"]["vpns"].as_array_mut().unwrap() {
+                vpn["password"] = "fixture-password".into();
+                vpn["psk"] = "fixture-key".into();
+            }
+            reply
+        });
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        r#"{
+  "certificate": "",
+  "gateway": "vpn.example.com",
+  "id": "matriz-id",
+  "kind": "ipsec",
+  "name": "Matriz",
+  "networks": [
+    "10.20.0.0/24"
+  ],
+  "port": 500,
+  "probeHost": "192.0.2.5",
+  "probeMethod": "ping_tcp",
+  "probePort": 8443,
+  "username": "fixture"
+}
+"#
+    );
+    assert_eq!(stderr, "");
+    assert_eq!(commands, [serde_json::json!({"type": "get_snapshot"})]);
+
+    let (code, stdout, stderr, _) =
+        run_office(&["profile", "get", "escritorio-id"], |_, reply| reply);
+    assert_eq!(code, Some(0), "{stderr}");
+    let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::from_str::<serde_json::Value>(ESCRITORIO_PROFILE).unwrap()
+    );
+}
+
+/// What the scripted app does to a reply, and how the program ends.
+type Refusal = (
+    fn(&str, serde_json::Value) -> serde_json::Value,
+    i32,
+    &'static str,
+);
+
+#[test]
+fn disconnect_and_profile_get_fail_with_the_code_of_the_cause() {
+    let read_only = [serde_json::json!({"type": "get_snapshot"})];
+    for verb in [&["disconnect"][..], &["profile", "get"][..]] {
+        // An unknown profile: nothing but the read reaches the app.
+        let (code, stdout, stderr, commands) =
+            run_office(&[verb, &["Filial"]].concat(), |_, reply| reply);
+        assert_eq!(code, Some(1), "{verb:?}");
+        assert_eq!(stdout, "", "{verb:?}");
+        assert_eq!(stderr, "error: not_found\n", "{verb:?}");
+        assert_eq!(commands, read_only, "{verb:?}");
+
+        // No profile, or two: the app is never asked.
+        for extra in [&[][..], &["Matriz", "Escritório"][..]] {
+            let (code, stdout, stderr, commands) =
+                run_office(&[verb, extra].concat(), |_, reply| reply);
+            assert_eq!(code, Some(2), "{verb:?} {extra:?}");
+            assert_eq!(stdout, "", "{verb:?} {extra:?}");
+            assert!(
+                stderr.contains("Provide exactly one profile selector."),
+                "{verb:?} {extra:?}: {stderr}"
+            );
+            assert!(commands.is_empty(), "{verb:?} {extra:?}: {commands:?}");
+        }
+
+        // The app is closed.
+        let output = Fixture::new("closed").run(&[verb, &["Matriz"]].concat());
+        assert_eq!(output.status.code(), Some(3), "{verb:?}");
+        assert!(output.stdout.is_empty(), "{verb:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: VPN Tray is not running\n",
+            "{verb:?}"
+        );
+
+        let refusals: [Refusal; 2] = [
+            // An answer without the state of the VPNs.
+            (
+                |_, reply| serde_json::json!({"id": reply["id"]}),
+                4,
+                "error: invalid_response\n",
+            ),
+            // The app refuses the read.
+            (
+                |_, reply| serde_json::json!({"id": reply["id"], "error": "unavailable"}),
+                1,
+                "error: unavailable\n",
+            ),
+        ];
+        for (alter, expected, message) in refusals {
+            let (code, stdout, stderr, commands) = run_office(&[verb, &["Matriz"]].concat(), alter);
+            assert_eq!(code, Some(expected), "{verb:?}: {stderr}");
+            assert_eq!(stdout, "", "{verb:?}");
+            assert_eq!(stderr, message, "{verb:?}");
+            assert_eq!(commands, read_only, "{verb:?}");
+        }
+    }
+}
+
+#[test]
+fn disconnect_reports_a_refused_request_and_never_acts_on_the_demo() {
+    let (code, stdout, stderr, commands) =
+        run_office(&["disconnect", "Matriz"], |kind, reply| match kind {
+            "disconnect" => serde_json::json!({"id": reply["id"], "error": "profile_busy"}),
+            _ => reply,
+        });
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: profile_busy\n");
+    assert_eq!(commands.len(), 2, "{commands:?}");
+
+    let (code, stdout, stderr, commands) = run_office(&["disconnect", "Matriz"], |_, mut reply| {
+        reply["snapshot"]["demo"] = true.into();
+        reply
+    });
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: demo_mode\n");
+    assert_eq!(commands, [serde_json::json!({"type": "get_snapshot"})]);
+}

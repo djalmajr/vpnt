@@ -78,6 +78,13 @@ const KNOWN: Record<string, Record<string, number>> = {
     "color-contrast #787878 on #f0f0f0": 1,
     "color-contrast #808080 on #ffffff": 2,
   },
+  "password dialog | light": {
+    "color-contrast #808080 on #ffffff": 1,
+  },
+  "about | light": {
+    "color-contrast #797979 on #f2f2f2": 1,
+    "color-contrast #808080 on #ffffff": 1,
+  },
   "help balloon | light": {
     "color-contrast #797979 on #f2f2f2": 5,
     "color-contrast #808080 on #ffffff": 5,
@@ -156,6 +163,24 @@ const SCREENS: { name: string; reach: (screen: Screen) => Promise<void> }[] = [
       await expect(
         screen.getByRole("dialog", "Remove Escritório?"),
       ).toBeVisible();
+    },
+  },
+  {
+    name: "password dialog",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Details for Cluster").tap();
+      await screen.getByRole("button", "Change").tap();
+      await expect(
+        screen.getByRole("dialog", "Secrets for Cluster"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "about",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Options").tap();
+      await screen.getByRole("menuitem", "About").tap();
+      await expect(screen.getByRole("heading", "About")).toBeVisible();
     },
   },
   {
@@ -340,6 +365,10 @@ describe("demo accessibility", () => {
       "options menu | dark",
       "dialog | light",
       "dialog | dark",
+      "password dialog | light",
+      "password dialog | dark",
+      "about | light",
+      "about | dark",
       "preferences | light",
       "preferences | dark",
       "form, IPsec | light",
