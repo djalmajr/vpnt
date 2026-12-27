@@ -14,7 +14,7 @@ use std::{
     path::{Component as Part, Path, PathBuf},
 };
 
-mod signed;
+pub(crate) mod signed;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -177,7 +177,7 @@ impl Component {
 /// The Team ID compiled into this binary by `build.rs` (empty when unset or on
 /// non-prd builds). Runtime environment, manifest fields and CLI flags cannot
 /// select the signed policy.
-fn signed_policy() -> Option<&'static str> {
+pub(crate) fn signed_policy() -> Option<&'static str> {
     let team = env!("VPNT_MACOS_DEVELOPER_ID_TEAM");
     (team.len() == 10
         && team

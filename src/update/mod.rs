@@ -1,11 +1,16 @@
-//! Tells the user that a new version exists. It downloads and installs nothing.
+//! Tells the user that a new version exists. On macOS, `package` can also bring
+//! the signed app of that version and swap it with the installed one; nothing
+//! calls it yet.
 //!
 //! The decisions (this file), the state and its schedule ([`State`]) touch
 //! neither the network nor the disk: both come in through [`Fetch`] and
 //! [`Store`], and [`Updates`] joins them on a thread of its own.
 
 mod curl;
+#[cfg(target_os = "macos")]
+mod package;
 mod record;
+mod release;
 mod service;
 mod state;
 #[cfg(test)]
@@ -14,11 +19,16 @@ mod tests;
 pub use curl::Curl;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub(crate) use curl::has_test_feed;
+#[cfg(target_os = "macos")]
+pub use package::{Installed, Installer, Prepared, Reason};
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
 pub(crate) use record::RECORD_LIMIT;
 pub use record::{Record, Store};
+pub use release::{Package, Release};
 pub use service::{Fetch, Publisher, Updates, open_page};
 pub use state::State;
+
+use release::parse_release;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -122,32 +132,6 @@ fn number(text: &str) -> Option<u32> {
     let digits = text.bytes().all(|byte| byte.is_ascii_digit());
     let leading_zero = text.len() > 1 && text.starts_with('0');
     (digits && !leading_zero).then(|| text.parse().ok())?
-}
-
-/// The only three fields read from the answer of the network.
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-}
-
-/// The version of a published release. A draft, a pre-release and any tag other
-/// than `vX.Y.Z` are failures.
-fn parse_release(body: &[u8]) -> Result<Version, Failed> {
-    // serde also reads a struct from an array.
-    if body.trim_ascii_start().first() != Some(&b'{') {
-        return Err(Failed);
-    }
-    let release: Release = serde_json::from_slice(body).map_err(|_| Failed)?;
-    if release.draft || release.prerelease {
-        return Err(Failed);
-    }
-    release
-        .tag_name
-        .strip_prefix('v')
-        .and_then(Version::parse)
-        .ok_or(Failed)
 }
 
 /// Unix seconds, the unit of the log timestamps.

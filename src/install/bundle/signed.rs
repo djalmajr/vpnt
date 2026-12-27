@@ -60,18 +60,41 @@ unsafe extern "C" {
 /// SecCode.h kSecCSSigningInformation.
 const SIGNING_INFORMATION: sys::SecCSFlags = 1 << 1;
 
+/// Any code of the team, whatever its identifier.
+fn team_text(team: &str) -> String {
+    format!(
+        "anchor apple generic and certificate 1[field.{DEVELOPER_ID_CA_OID}] /* exists */ and certificate leaf[field.{DEVELOPER_ID_LEAF_OID}] /* exists */ and certificate leaf[subject.OU] = \"{team}\""
+    )
+}
+
 fn requirement_text(team: &str) -> String {
     format!(
-        "identifier \"{}\" and anchor apple generic and certificate 1[field.{DEVELOPER_ID_CA_OID}] /* exists */ and certificate leaf[field.{DEVELOPER_ID_LEAF_OID}] /* exists */ and certificate leaf[subject.OU] = \"{team}\"",
-        identifiers::APP
+        "identifier \"{}\" and {}",
+        identifiers::APP,
+        team_text(team)
     )
+}
+
+/// The rule for an app that arrived from the network: ours and notarized.
+fn update_app_text(team: &str) -> String {
+    format!("{} and notarized", requirement_text(team))
+}
+
+/// The rule for the disk image around it, whose identifier changes with every
+/// release.
+fn update_image_text(team: &str) -> String {
+    format!("{} and notarized", team_text(team))
 }
 
 pub(super) struct Requirement(sys::SecRequirementRef);
 
 impl Requirement {
     fn parse(team: &str) -> Result<Self, Error> {
-        let text = CFString::new(&requirement_text(team));
+        Self::compile(&requirement_text(team))
+    }
+
+    fn compile(text: &str) -> Result<Self, Error> {
+        let text = CFString::new(text);
         let mut requirement: sys::SecRequirementRef = std::ptr::null_mut();
         let status = unsafe {
             sys::SecRequirementCreateWithString(text.as_concrete_TypeRef(), 0, &mut requirement)
@@ -92,8 +115,25 @@ impl Drop for Requirement {
 /// Strict static validation of the whole .app (resources, architectures,
 /// nested code, revocation) against the compiled Developer ID rule.
 pub(super) fn verify_bundle(bundle: &Path, team: &str) -> Result<(), Error> {
-    let requirement = Requirement::parse(team)?;
-    let url = CFURL::from_path(bundle, true).ok_or(Error::Integrity)?;
+    verify_static(bundle, true, &Requirement::parse(team)?)
+}
+
+/// [`verify_bundle`] and notarized, for the app of an update.
+pub(crate) fn verify_update_app(bundle: &Path, team: &str) -> Result<(), Error> {
+    verify_static(bundle, true, &Requirement::compile(&update_app_text(team))?)
+}
+
+/// The same for the disk image that carries it.
+pub(crate) fn verify_update_image(image: &Path, team: &str) -> Result<(), Error> {
+    verify_static(
+        image,
+        false,
+        &Requirement::compile(&update_image_text(team))?,
+    )
+}
+
+fn verify_static(path: &Path, directory: bool, requirement: &Requirement) -> Result<(), Error> {
+    let url = CFURL::from_path(path, directory).ok_or(Error::Integrity)?;
     let mut code: sys::SecStaticCodeRef = std::ptr::null_mut();
     if unsafe { sys::SecStaticCodeCreateWithPath(url.as_concrete_TypeRef(), 0, &mut code) } != 0
         || code.is_null()
@@ -191,7 +231,18 @@ unsafe extern "C" {
 /// prove which Team ID the policy actually enforces.
 #[cfg(test)]
 pub(super) fn compiled_requirement(team: &str) -> Option<String> {
-    let requirement = Requirement::parse(team).ok()?;
+    read_back(&Requirement::parse(team).ok()?)
+}
+
+/// The same for the two rules of an update: the app, then the image.
+#[cfg(test)]
+pub(crate) fn compiled_update_requirements(team: &str) -> Option<[String; 2]> {
+    let read = |text: String| read_back(&Requirement::compile(&text).ok()?);
+    Some([read(update_app_text(team))?, read(update_image_text(team))?])
+}
+
+#[cfg(test)]
+fn read_back(requirement: &Requirement) -> Option<String> {
     let mut text: CFStringRef = std::ptr::null();
     if unsafe { SecRequirementCopyString(requirement.0, 0, &mut text) } != 0 || text.is_null() {
         return None;
