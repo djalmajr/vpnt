@@ -218,7 +218,7 @@ impl Installer {
         if !bundle::is_folder(&parent) || !bundle::is_folder(&folder) {
             return;
         }
-        if !image::close(&self.hdiutil, &folder) {
+        if !image::close(&self.hdiutil, &folder, &AtomicBool::new(false)) {
             return;
         }
         for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
@@ -315,7 +315,7 @@ impl Installer {
         version: Version,
         stop: &AtomicBool,
     ) -> Result<Hidden, Reason> {
-        let image = Image::open(&self.hdiutil, folder, file)?;
+        let image = Image::open(&self.hdiutil, folder, file, stop)?;
         let app = image.mount().join(APP);
         self.rule.check(&app, version)?;
         halt(stop)?;

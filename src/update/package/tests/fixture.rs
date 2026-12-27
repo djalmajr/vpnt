@@ -14,6 +14,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tiny_http::{Response, ResponseBox, Server};
 
@@ -55,10 +56,19 @@ impl Folder {
         self.0.join(name)
     }
 
-    /// The images attached from this folder, as hdiutil lists them.
+    /// The images attached from this folder, as hdiutil lists them. One answer
+    /// can lack an image while hdiutil works for another program, so it takes
+    /// two equal ones.
     pub fn attached(&self) -> Vec<String> {
-        let images = self.images().into_iter();
-        images.map(|(path, _)| path).collect()
+        let mut images = self.images();
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let again = self.images();
+            if again == images {
+                return images.into_iter().map(|(path, _)| path).collect();
+            }
+            images = again;
+        }
     }
 
     /// The same, each with its device.
@@ -306,7 +316,7 @@ impl Drop for Site {
 }
 
 /// Bytes without end, one block per `pause`.
-pub struct Endless(pub std::time::Duration);
+pub struct Endless(pub Duration);
 
 impl Read for Endless {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {

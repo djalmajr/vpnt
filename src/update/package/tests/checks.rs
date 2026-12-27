@@ -126,7 +126,11 @@ fn the_system_refuses_an_unsigned_and_an_ad_hoc_app_and_image() {
     let image = folder.path("image.dmg");
     fs::write(&image, new_image()).unwrap();
     let native = Native(Some("TESTTEAM01"));
-    assert!(!native.app(&app) && !native.image(&image));
+    let [of_apps, of_images] = signed::compiled_update_requirements("TESTTEAM01").unwrap();
+    assert!(!native.app(&app));
+    assert_eq!(signed::last_rule(), Some(of_apps));
+    assert!(!native.image(&image));
+    assert_eq!(signed::last_rule(), Some(of_images));
     for path in [&app, &image] {
         let arguments = ["--force", "--sign", "-", "--timestamp=none", text(path)];
         tool("/usr/bin/codesign", &arguments);
