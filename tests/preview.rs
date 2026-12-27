@@ -202,6 +202,7 @@ fn demo_http_boundary_rejects_foreign_requests_and_survives_invalid_input() {
     assert_eq!(value["id"], "test-1");
     assert_eq!(value["snapshot"]["demo"], true);
     assert_eq!(value["snapshot"]["vpns"][0]["state"], "off");
+    assert_eq!(value["snapshot"]["vpns"][0]["attempt"], 0);
 }
 
 // An explicit port occupied by the fixture itself must fail cleanly: the child

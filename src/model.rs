@@ -285,6 +285,11 @@ pub struct VpnView {
     pub cleaning: bool,
     pub cleanup_verifying: bool,
     pub profile: Profile,
+    /// The number of this profile's current attempt (VPT-138): a new attempt
+    /// or a disconnect raises it, and a request the helper refuses puts the
+    /// previous one back. Per profile, always sent; the host stamps it when
+    /// it builds the snapshot.
+    pub attempt: u64,
     pub state: ConnectionState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureView>,
@@ -584,6 +589,7 @@ mod failure_tests {
             cleaning: false,
             cleanup_verifying: false,
             profile: profile(),
+            attempt: 3,
             state: ConnectionState::Dropped,
             failure: failure.clone(),
             notice_dismissed: false,
@@ -653,6 +659,7 @@ mod failure_tests {
             plain["log"][0],
             serde_json::json!({"timestamp":7,"state":"dropped"})
         );
+        assert_eq!(plain["attempt"], serde_json::json!(3));
         // Every key the UI reads stays camelCase next to the new field.
         for key in ["cleanupVerifying", "hasPassword", "hasPsk"] {
             assert!(plain.get(key).is_some(), "{key}");

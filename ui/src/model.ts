@@ -71,6 +71,9 @@ export type VpnView = {
   cleaning: boolean;
   cleanupVerifying: boolean;
   profile: Profile;
+  /** Number of the profile's current connection attempt. The app always
+   * sends it; no screen reads it. */
+  attempt?: number;
   state: ConnectionState;
   failure?: FailureView;
   noticeDismissed?: boolean;

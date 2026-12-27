@@ -49,6 +49,7 @@ fn view_with_log(
         cleaning: false,
         cleanup_verifying: false,
         profile: profile(id, kind),
+        attempt: 0,
         state,
         failure: None,
         notice_dismissed: false,

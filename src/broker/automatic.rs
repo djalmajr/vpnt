@@ -432,6 +432,7 @@ mod tests {
                         cleaning: false,
                         cleanup_verifying: false,
                         profile: profile(id),
+                        attempt: 0,
                         state: State::Unresponsive,
                         failure: None,
                         notice_dismissed: false,

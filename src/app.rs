@@ -130,6 +130,7 @@ impl App {
                     cleaning: false,
                     cleanup_verifying: false,
                     profile: connection.profile.clone(),
+                    attempt: connection.session.generation(),
                     state: connection.session.state(),
                     // The demo schedule simulates states; it carries no helper note.
                     failure: None,
