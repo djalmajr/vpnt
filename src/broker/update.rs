@@ -1,6 +1,8 @@
 //! The VPNs around an update of the app: off before the swap, with the proof of
 //! the quit, and on again when the app stays.
-use super::*;
+use super::{automatic::Action, behavior::DropNotice, *};
+use protocol::{ErrorCode, Step};
+use std::sync::{Arc, atomic::AtomicBool};
 
 /// How long a connect made for the person may take to start, as one they ask.
 const CONNECT_LIMIT: Duration = Duration::from_secs(119);
@@ -92,6 +94,8 @@ impl<S: SecretStore> Broker<S> {
 
     /// The app stays: these VPNs come back as soon as each of them is off.
     pub(crate) fn come_back(&mut self, ids: Vec<String>) {
+        #[cfg(all(test, target_os = "macos"))]
+        self.let_go_of_a_lost_fixture();
         self.returning.extend(ids);
     }
 
@@ -113,10 +117,80 @@ impl<S: SecretStore> Broker<S> {
             .iter()
             .find(|id| !self.editing(id) && teardowns.iter().all(|(other, _)| other != *id))
             .cloned();
-        if let Some(id) = next {
-            self.returning.remove(&id);
-            // A refusal shows on the card, as after a click.
-            let _ = self.dispatch(Command::Connect { id }, Instant::now() + CONNECT_LIMIT);
+        let Some(id) = next else {
+            return;
+        };
+        self.returning.remove(&id);
+        let connect = Command::Connect { id: id.clone() };
+        match self.dispatch(connect, Instant::now() + CONNECT_LIMIT) {
+            Err(error) => {
+                self.poll();
+                if self.ready {
+                    self.did_not_return(&id, error);
+                } else {
+                    // The helper was lost and nothing was sent: it still has
+                    // to come back.
+                    self.returning.insert(id);
+                }
+            }
+            Ok(_) => {
+                let connection = self.connections.get(&id);
+                if connection.is_some_and(|c| c.view.state == State::MissingSecret) {
+                    self.did_not_return(&id, "missing_secret");
+                }
+            }
+        }
+    }
+
+    /// Nobody waits for the answer of this connect, so a refusal goes to the
+    /// card, to the log and to the notice of a redial that gave up. The app
+    /// does not try again.
+    fn did_not_return(&mut self, id: &str, error: &'static str) {
+        self.diagnostic_output.record(format!(
+            "vpnt: broker: command=connect event=not_returned id={id} error={error}"
+        ));
+        let Some(connection) = self.connections.get_mut(id) else {
+            return;
+        };
+        // A missing secret has a state of its own, already on the card.
+        if error != "missing_secret" {
+            let code = match error {
+                "secret_denied" => ErrorCode::PermissionDenied,
+                "invalid_secret" => ErrorCode::InvalidSecret,
+                _ => ErrorCode::Unavailable,
+            };
+            let failure = FailureView {
+                code,
+                step: Step::Profile,
+                conflict: None,
+            };
+            // One that had dropped gets a new entry in its log too.
+            set_state(connection, State::Off);
+            transition(connection, State::Dropped, Some(failure));
+        }
+        if self.preferences.notify {
+            self.automatic.push_back(Action::Dropped {
+                id: id.to_owned(),
+                kind: DropNotice::GaveUp,
+                generation: connection.generation,
+                current: Arc::new(AtomicBool::new(true)),
+            });
+        }
+        // The helper answers these questions with what it knew before: `off`.
+        let asked = [&mut self.cleanup_probe, &mut self.failure_probe];
+        for observed in asked.into_iter().flatten() {
+            observed.remove(id);
+        }
+        self.refresh_actions();
+    }
+
+    /// A closed client is replaced once its program ended. A fixture made of
+    /// channels has no program that could end.
+    #[cfg(all(test, target_os = "macos"))]
+    fn let_go_of_a_lost_fixture(&mut self) {
+        let is_fixture = |client: &Client| client.fixture_build().is_none();
+        if self.dead && self.retry.is_some() && self.client.as_ref().is_some_and(is_fixture) {
+            self.client = None;
         }
     }
 }

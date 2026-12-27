@@ -21,6 +21,8 @@ mod pending_model;
 #[cfg(any(feature = "desktop", target_os = "macos"))]
 mod reconnect_model;
 mod recovery;
+#[cfg(feature = "desktop")]
+mod update_return;
 #[derive(Clone)]
 struct Secrets {
     loads: Arc<AtomicUsize>,

@@ -300,8 +300,8 @@ fn a_confirmation_waits_for_the_administrator() {
         command
     }
     let mut stage = Stage::with(Setup {
-        broker: |client| {
-            Broker::administrative_fixture(client, Secrets, |request, locale, expires| {
+        broker: |client, secrets, _| {
+            Broker::administrative_fixture(client, secrets, |request, locale, expires| {
                 Admin::fixture(sleeping(), request, locale, expires)
             })
         },
@@ -315,14 +315,14 @@ fn a_confirmation_waits_for_the_administrator() {
     assert_eq!(stage.phase(), Some(Phase::Ready));
 
     let mut stage = Stage::with(Setup {
-        broker: |client| {
+        broker: |client, secrets, helpers| {
             Broker::component_fixture(
                 client,
-                Secrets,
+                secrets,
                 |kind, id, locale, expires| {
                     Operation::fixture(kind, sleeping(), id, locale, expires)
                 },
-                || Err(crate::helper::client::Error::Missing),
+                move || next_helper(&helpers),
             )
         },
         ..Setup::default()
@@ -609,6 +609,132 @@ fn after_a_failed_swap_each_vpn_of_the_list_is_connected_once() {
 }
 
 #[test]
+fn after_the_loss_of_the_helper_each_vpn_of_the_list_is_connected_once() {
+    // The helper is back at once, or only after the failure was shown.
+    for shown in [false, true] {
+        let mut stage = Stage::new();
+        for id in ["office", "site", "token"] {
+            stage.up(id);
+        }
+        stage.ready();
+        assert_eq!(stage.confirm(&["office", "site", "token"]), "ok");
+        stage.lose_helper();
+        if shown {
+            stage.wait(Some(Phase::Failed));
+            stage.idle();
+            assert_eq!(stage.card("site").state, State::HelperMissing);
+            assert_eq!(stage.connects(), []);
+        }
+        stage.new_helper();
+        stage.wait(Some(Phase::Failed));
+        assert_eq!(stage.installation().unwrap().reason, Some(Failure::Vpn));
+        stage.settle();
+        stage.idle();
+        assert_eq!(stage.connects(), [("office", 1), ("site", 1)]);
+        assert_eq!(stage.count(&Event::Swap), 0);
+    }
+}
+
+#[test]
+fn a_helper_lost_before_or_after_the_disconnects_owes_only_the_vpns_of_the_list() {
+    // Before the confirmation: there is no proof, so nothing begins.
+    let mut stage = Stage::new();
+    stage.up("site");
+    stage.ready();
+    stage.lose_helper();
+    assert_eq!(stage.confirm(&["site"]), "backend_unavailable");
+    assert_eq!(stage.confirm(&[]), "backend_unavailable");
+    assert_eq!(stage.phase(), Some(Phase::Ready));
+    stage.new_helper();
+    assert_eq!(stage.confirm(&[]), "ok");
+    stage.wait_for(&Event::Swap);
+    stage.order(Order::NotSwapped(Some(Failure::Install)));
+    stage.wait(Some(Phase::Failed));
+    stage.settle();
+    assert_eq!(stage.connects(), []);
+
+    // During the swap, and back only after it failed.
+    let mut stage = Stage::new();
+    stage.up("site");
+    stage.ready();
+    stage.swap();
+    stage.lose_helper();
+    stage.order(Order::NotSwapped(Some(Failure::Install)));
+    stage.wait(Some(Phase::Failed));
+    stage.settle();
+    assert_eq!(stage.connects(), []);
+    stage.new_helper();
+    stage.settle();
+    assert_eq!(stage.connects(), [("site", 1)]);
+
+    // After one of the two came back: only the other one is still owed.
+    let mut stage = Stage::new();
+    stage.up("office");
+    stage.up("site");
+    stage.ready();
+    assert_eq!(stage.confirm(&["office", "site"]), "ok");
+    stage.change("office", State::Off);
+    stage.proof_expired.store(true, Ordering::Release);
+    stage.wait(Some(Phase::Failed));
+    stage.settle();
+    assert_eq!(stage.connects(), [("office", 1)]);
+    stage.lose_helper();
+    stage.new_helper();
+    stage.settle();
+    assert_eq!(stage.connects(), [("office", 1), ("site", 1)]);
+}
+
+#[test]
+fn a_vpn_that_the_keychain_keeps_off_says_why_on_its_card() {
+    use crate::{
+        helper::protocol::{ErrorCode, Step},
+        secrets::SecretError,
+    };
+    let denied = (State::Dropped, Some(ErrorCode::PermissionDenied));
+    let unavailable = (State::Dropped, Some(ErrorCode::Unavailable));
+    for (refusal, (state, code)) in [
+        (SecretError::Denied, denied),
+        (SecretError::Unavailable, unavailable),
+        (SecretError::Missing, (State::MissingSecret, None)),
+    ] {
+        for lost in [false, true] {
+            let mut stage = Stage::new();
+            stage.up("site");
+            stage.ready();
+            if lost {
+                assert_eq!(stage.confirm(&["site"]), "ok");
+                stage.lose_helper();
+            } else {
+                stage.swap();
+                stage.order(Order::NotSwapped(Some(Failure::Install)));
+            }
+            *stage.secrets.refusal.lock().unwrap() = Some(refusal);
+            if lost {
+                stage.new_helper();
+            }
+            stage.wait(Some(Phase::Failed));
+            stage.settle();
+            // It stays there, also when the keychain answers again.
+            *stage.secrets.refusal.lock().unwrap() = None;
+            stage.settle();
+            stage.idle();
+            let card = stage.card("site");
+            assert_eq!(card.state, state, "{refusal:?} {lost}");
+            let failure = card.failure.map(|failure| (failure.code, failure.step));
+            assert_eq!(failure, code.map(|code| (code, Step::Profile)));
+            let last = card.log.last().unwrap();
+            assert_eq!(last.state, state);
+            assert_eq!(last.failure.as_ref().map(|failure| failure.code), code);
+            assert_eq!(stage.connects(), []);
+            // The person can still turn it on.
+            stage.ok(Command::Connect { id: "site".into() });
+            assert_eq!(stage.connects(), [("site", 1)]);
+            assert_eq!(stage.card("site").failure, None);
+        }
+    }
+}
+
+#[test]
 fn a_vpn_that_was_decided_or_removed_meanwhile_does_not_return() {
     let start = || {
         let mut stage = Stage::new();
@@ -729,8 +855,8 @@ fn left_by_the_former(again: &[&str]) -> Swap {
 
 #[test]
 fn the_new_app_turns_on_the_vpns_of_the_record_through_the_actor() {
-    let broker = |client| {
-        Broker::fixture(client, Secrets)
+    let broker = |client, secrets, _| {
+        Broker::fixture(client, secrets)
             .expecting_build("fixture")
             .arriving(Some(left_by_the_former(&["office", "site", "token"])))
     };
@@ -753,8 +879,8 @@ fn the_new_app_turns_on_the_vpns_of_the_record_through_the_actor() {
 #[test]
 fn a_vpn_that_the_former_app_left_is_in_the_next_record() {
     let mut stage = Stage::with(Setup {
-        broker: |client| {
-            Broker::fixture(client, Secrets)
+        broker: |client, secrets, _| {
+            Broker::fixture(client, secrets)
                 .expecting_build("fixture")
                 .arriving(Some(left_by_the_former(&["office", "token"])))
         },
