@@ -453,17 +453,19 @@ fn concludes_connect(state: State) -> bool {
 fn apply_action(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
     // Contrato de `transitions`/log para a ação inteira, lido só do antes e
     // do depois observados (vale para os ramos que retornam cedo também).
-    let now = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    };
     let before = observe(fx);
-    let start = now();
+    let start = unix_now();
     apply_action_inner(fx, cx, action);
-    let end = now();
+    let end = unix_now();
     check_transition_contract(&before, &observe(fx), start..=end);
+}
+
+/// O relógio de parede que carimba as entradas do log.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action) {
@@ -737,10 +739,12 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
             } else {
                 protocol::ErrorCode::BackendFailure
             };
+            let start = unix_now();
             let res = fx.broker.receive(Message::Failed {
                 id: pending.id.clone(),
                 error,
             });
+            let end = unix_now();
             prop_assert_eq!(res, Ok(()), "fail-receive-ok");
             cx.collect(if *busy { "fail-busy" } else { "fail-comum" });
             let mut expected = core_all(&before);
@@ -775,6 +779,9 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                 };
             }
             prop_assert_eq!(core_all(&observe(fx)), expected, "failed-transicao-exata");
+            // Antes da leitura abaixo, que atualiza a política e esconderia
+            // uma restauração que a deixou para trás.
+            check_transition_contract(&before, &observe(fx), start..=end);
             // No app, todo comando aceito termina em `refresh_actions`, que
             // reabre o aviso do perfil restaurado para Unresponsive. A leitura
             // de estado faz isso aqui, para que a próxima ação, talvez em outro
