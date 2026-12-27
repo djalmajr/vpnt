@@ -136,3 +136,6 @@ impl Kit for Native {
         let _ = installed.finish();
     }
 }
+
+#[cfg(test)]
+mod tests;

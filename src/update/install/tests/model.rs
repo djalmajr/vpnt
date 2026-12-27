@@ -6,11 +6,7 @@ use crate::{
     session::ConnectionState as State,
     update::{InstallFailure as Failure, InstallPhase as Phase, Version},
 };
-use std::{
-    collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
 use tear_pbt::{gens, prop_assert, prop_assert_eq, property};
 
 /// The VPNs that take part; `spare` only helps to remove another one.
@@ -27,11 +23,17 @@ const FAILURES: [Failure; 7] = [
     Failure::Install,
 ];
 
-/// How often a run reached what the model is about.
-static COVERED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-const SWAP: usize = 0;
-const RETURNED: usize = 1;
-const UP: usize = 2;
+/// What a run reached.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Reached {
+    swaps: usize,
+    returned: Vec<&'static str>,
+    /// The new app is up, and this one left.
+    is_up: bool,
+    phase: Option<Phase>,
+    reason: Option<Failure>,
+    received: u64,
+}
 
 struct Model {
     phase: Option<Phase>,
@@ -49,6 +51,12 @@ struct Model {
     opening: bool,
     swaps: usize,
     quit: Option<String>,
+    /// The helper is gone.
+    is_lost: bool,
+    /// It went while a VPN was not off: only another one proves the contrary.
+    is_unproved: bool,
+    returned: Vec<&'static str>,
+    is_up: bool,
 }
 
 /// On, or still going down.
@@ -61,6 +69,26 @@ fn text(ids: &BTreeSet<&'static str>) -> Vec<String> {
 }
 
 impl Model {
+    fn new() -> Self {
+        Self {
+            phase: None,
+            version: String::new(),
+            latest: next(),
+            received: 0,
+            reason: None,
+            waiting: BTreeSet::new(),
+            again: BTreeSet::new(),
+            listed: BTreeSet::new(),
+            opening: false,
+            swaps: 0,
+            quit: None,
+            is_lost: false,
+            is_unproved: false,
+            returned: Vec::new(),
+            is_up: false,
+        }
+    }
+
     fn busy(&self) -> bool {
         matches!(self.phase, Some(Phase::Disconnecting | Phase::Installing))
     }
@@ -85,6 +113,19 @@ impl Model {
         self.reason = Some(reason);
     }
 
+    /// A quit that nothing refuses. The app leaves when every VPN is off.
+    fn leave(&mut self, stage: &mut Stage, id: String) {
+        if self.is_unproved {
+            let reply = stage.answer(&id, Duration::from_secs(5)).unwrap();
+            prop_assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+            return;
+        }
+        // From here on no VPN comes back, also when the quit fails.
+        self.waiting.clear();
+        self.again.clear();
+        self.quit = Some(id);
+    }
+
     /// Follows what the app does by itself, and checks that it had to.
     fn follow(&mut self, stage: &mut Stage) {
         if self.phase == Some(Phase::Disconnecting) && !stage.vpns.iter().any(is_on) {
@@ -92,7 +133,6 @@ impl Model {
             stage.wait(Some(Phase::Installing));
             self.phase = Some(Phase::Installing);
             self.swaps += 1;
-            COVERED[SWAP].fetch_add(1, Ordering::Relaxed);
             let until = std::time::Instant::now() + Duration::from_secs(5);
             while stage.count(&Event::Swap) < self.swaps {
                 prop_assert!(std::time::Instant::now() < until, "the swap never began");
@@ -164,6 +204,8 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
             let exact = ids.iter().collect::<BTreeSet<_>>() == active.iter().collect();
             let expected = if model.quit.is_some() || model.phase != Some(Phase::Ready) {
                 "unavailable"
+            } else if model.is_unproved {
+                "backend_unavailable"
             } else if !exact {
                 "update_changed"
             } else {
@@ -209,7 +251,7 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
         15..=22 if model.phase == Some(Phase::Installing) => {
             if model.opening && value.is_multiple_of(3) {
                 stage.order(Order::Up);
-                COVERED[UP].fetch_add(1, Ordering::Relaxed);
+                model.is_up = true;
                 model.quit = Some("update-exit".into());
             } else if model.opening {
                 stage.order(Order::DidNotOpen);
@@ -242,10 +284,17 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
             } else {
                 (Command::Connect { id: id.into() }, "ok")
             };
-            let expected = if refused { "unavailable" } else { expected };
+            let expected = match (refused, model.is_lost) {
+                (true, _) => "unavailable",
+                (false, true) => "backend_unavailable",
+                (false, false) => expected,
+            };
             prop_assert_eq!(stage.code(command), expected);
             if !refused {
                 model.decided(id);
+                if model.is_lost {
+                    return None;
+                }
                 // `bare` has no secret: its connect ends inside the app.
                 let connected = !value.is_multiple_of(3) && !state.active() && id != "bare";
                 return (connected && state != State::Disconnecting).then_some(id);
@@ -305,9 +354,10 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
         44 if !refused => {
             // The VPNs go down and the app leaves.
             let ids = stage.active();
-            model.quit = Some(stage.send(Command::RequestQuit {
+            let id = stage.send(Command::RequestQuit {
                 confirmed_ids: Some(ids),
-            }));
+            });
+            model.leave(stage, id);
         }
         45 => {
             let id = stage.external_quit();
@@ -315,11 +365,30 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
                 let reply = stage.answer(&id, Duration::from_secs(5)).unwrap();
                 prop_assert_eq!(reply.error.as_deref(), Some("unavailable"));
             } else {
-                model.quit = Some(id);
                 if model.phase == Some(Phase::Disconnecting) {
                     model.phase = None;
                 }
+                model.leave(stage, id);
             }
+        }
+        46 if !model.is_lost => {
+            model.is_lost = true;
+            model.is_unproved = stage.vpns.iter().any(is_on);
+            stage.lose_helper();
+            // Nobody waits for the redial any more, but what the installation
+            // turned off is still owed.
+            model.waiting.clear();
+            if let Some(quit) = model.quit.take() {
+                let reply = stage.answer(&quit, Duration::from_secs(5)).unwrap();
+                prop_assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
+            }
+            if model.phase == Some(Phase::Disconnecting) {
+                model.fail(Failure::Vpn);
+            }
+        }
+        47 if model.is_lost => {
+            stage.new_helper();
+            (model.is_lost, model.is_unproved) = (false, false);
         }
         _ => {}
     }
@@ -356,7 +425,7 @@ fn check(
     model.follow(stage);
 
     // Only the person connects a VPN, or the app one that it owes.
-    let open = !model.busy() && model.quit.is_none();
+    let open = !model.busy() && model.quit.is_none() && !model.is_lost;
     for (id, connects) in connects(stage) {
         let before = before.iter().find(|(other, _)| *other == id).unwrap().1;
         let by_the_app = connects - before - usize::from(connected == Some(id));
@@ -364,7 +433,7 @@ fn check(
         if !(open && model.again.contains(id)) {
             prop_assert_eq!(by_the_app, 0, "{} {:?}", id, model.phase);
         } else if by_the_app == 1 {
-            COVERED[RETURNED].fetch_add(1, Ordering::Relaxed);
+            model.returned.push(id);
             model.again.remove(id);
         } else {
             prop_assert_eq!(by_the_app, 0, "{} came back twice", id);
@@ -399,74 +468,115 @@ fn check(
     true
 }
 
+/// Random actions alone rarely get past the confirmation, so most cases begin
+/// with some of these: VPNs that are on, one that dropped, the package checked,
+/// the confirmation, and everything off.
+const BEGINNING: [(u16, u16); 12] = [
+    (24, 1),
+    (30, 1),
+    (24, 2),
+    (30, 2),
+    (24, 7),
+    (30, 7),
+    (30, 9),
+    (0, 1),
+    (15, 1),
+    (7, 4),
+    (30, 2),
+    (30, 7),
+];
+/// How many of them, and what comes next: the swap fails, the hand-over begins,
+/// it opens, it does not, the proof does not come in time, the bytes seem to go
+/// back, or the helper is lost during the disconnects or during the swap and
+/// another one answers.
+const ENDS: [(usize, &[(u16, u16)]); 8] = [
+    (12, &[(15, 2)]),
+    (12, &[(15, 1)]),
+    (12, &[(15, 1), (15, 0)]),
+    (12, &[(15, 1), (15, 1)]),
+    (10, &[(23, 0), (30, 2)]),
+    (8, &[(13, 500), (13, 200)]),
+    (10, &[(46, 0), (43, 0), (47, 0)]),
+    (12, &[(46, 0), (15, 2), (47, 0)]),
+];
+
+/// Plays the first `begun` actions of the beginning and then `actions`, and
+/// checks the contract after each one.
+fn play(begun: usize, actions: impl IntoIterator<Item = (u16, u16)>) -> Reached {
+    let mut stage = Stage::new();
+    stage.announce(release(&next(), true));
+    let mut model = Model::new();
+    let begun = BEGINNING.iter().take(begun).copied();
+    for (kind, value) in begun.chain(actions) {
+        let before = connects(&stage);
+        let connected = step(&mut stage, &mut model, kind, value);
+        if !check(&mut stage, &mut model, &before, connected) {
+            break;
+        }
+    }
+    Reached {
+        swaps: model.swaps,
+        returned: model.returned,
+        is_up: model.is_up,
+        phase: model.phase,
+        reason: model.reason,
+        received: model.received,
+    }
+}
+
+#[test]
+fn each_end_of_the_model_reaches_what_it_is_for() {
+    let both = || vec!["office", "site"];
+    let failed = |swaps, reason| Reached {
+        swaps,
+        returned: both(),
+        phase: Some(Phase::Failed),
+        reason: Some(reason),
+        received: SIZE,
+        ..Reached::default()
+    };
+    let swapping = |is_up| Reached {
+        swaps: 1,
+        is_up,
+        phase: Some(Phase::Installing),
+        received: SIZE,
+        ..Reached::default()
+    };
+    let downloading = Reached {
+        phase: Some(Phase::Downloading),
+        received: 500,
+        ..Reached::default()
+    };
+    let expected = [
+        failed(1, Failure::Install),
+        swapping(false),
+        swapping(true),
+        failed(1, Failure::Restart),
+        failed(0, Failure::Vpn),
+        downloading,
+        failed(0, Failure::Vpn),
+        failed(1, Failure::Install),
+    ];
+    for ((begun, end), expected) in ENDS.into_iter().zip(expected) {
+        assert_eq!(play(begun, end.iter().copied()), expected, "{end:?}");
+    }
+}
+
 #[test]
 fn tear_an_installation_swaps_only_with_every_vpn_off_and_brings_them_back() {
-    // Random actions alone rarely get past the confirmation, so most cases
-    // begin with some of these: VPNs that are on, one that dropped, the package
-    // checked, the confirmation, and everything off.
-    const BEGINNING: [(u16, u16); 12] = [
-        (24, 1),
-        (30, 1),
-        (24, 2),
-        (30, 2),
-        (24, 7),
-        (30, 7),
-        (30, 9),
-        (0, 1),
-        (15, 1),
-        (7, 4),
-        (30, 2),
-        (30, 7),
-    ];
-    // How many of them, and what comes next: the swap fails, the hand-over
-    // begins, it opens, it does not, the proof does not come in time, or the
-    // bytes seem to go back.
-    const ENDS: [(usize, &[(u16, u16)]); 6] = [
-        (12, &[(15, 2)]),
-        (12, &[(15, 1)]),
-        (12, &[(15, 1), (15, 0)]),
-        (12, &[(15, 1), (15, 1)]),
-        (10, &[(23, 0), (30, 2)]),
-        (8, &[(13, 500), (13, 200)]),
-    ];
-    let action = gens::u32_range(0..=46 * 1200 - 1);
-    let action = action.map(|n| ((n % 46) as u16, (n / 46) as u16));
-    let cases = (gens::usize_range(0..=18), gens::vec(action, 0..=40));
-    let report = property(cases, |_cx, (begun, actions)| {
-        let mut stage = Stage::new();
-        stage.announce(release(&next(), true));
-        let mut model = Model {
-            phase: None,
-            version: String::new(),
-            latest: next(),
-            received: 0,
-            reason: None,
-            waiting: BTreeSet::new(),
-            again: BTreeSet::new(),
-            listed: BTreeSet::new(),
-            opening: false,
-            swaps: 0,
-            quit: None,
-        };
+    let action = gens::u32_range(0..=48 * 1200 - 1);
+    let action = action.map(|n| ((n % 48) as u16, (n / 48) as u16));
+    let begun = gens::usize_range(0..=BEGINNING.len() + ENDS.len());
+    let cases = (begun, gens::vec(action, 0..=40));
+    // What each end reaches is proved above, once and always: here nothing
+    // depends on how many cases reach it.
+    property(cases, |_cx, (begun, actions)| {
         let (begun, end) = match begun.checked_sub(BEGINNING.len() + 1) {
             Some(end) => ENDS[end],
             None => (begun, &[][..]),
         };
-        let begun = BEGINNING.iter().take(begun).chain(end).copied();
-        for (kind, value) in begun.chain(actions) {
-            let before = connects(&stage);
-            let connected = step(&mut stage, &mut model, kind, value);
-            if !check(&mut stage, &mut model, &before, connected) {
-                break;
-            }
-        }
+        play(begun, end.iter().copied().chain(actions));
     })
     .runs(256)
     .check();
-    let covered = COVERED
-        .each_ref()
-        .map(|count| count.load(Ordering::Relaxed));
-    // A shorter run, or the replay of one case, says less.
-    let enough = report.runs < 256 || covered.iter().all(|count| *count >= 10);
-    assert!(enough, "{covered:?}");
 }

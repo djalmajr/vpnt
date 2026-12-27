@@ -5,10 +5,11 @@ use crate::{
     broker::Broker,
     desktop_actor::Actor,
     helper::{
-        client::Client,
+        client::{Client, Error as HelperError},
         protocol::{self, ErrorCode, Message},
     },
-    model::{Profile, VpnKind},
+    install::client::Error as ComponentError,
+    model::{Profile, VpnKind, VpnView},
     secrets::{Credentials, SecretError, SecretStore},
     session::ConnectionState as State,
     update::{
@@ -265,8 +266,11 @@ impl Store for NoStore {
     }
 }
 
-/// `bare` has no saved secret.
-pub struct Secrets;
+/// `bare` has no saved secret, and the others only while `refusal` is `None`.
+#[derive(Clone, Default)]
+pub struct Secrets {
+    pub refusal: Arc<Mutex<Option<SecretError>>>,
+}
 
 impl SecretStore for Secrets {
     fn contains(&self, id: &str, _: VpnKind) -> Result<bool, SecretError> {
@@ -275,6 +279,9 @@ impl SecretStore for Secrets {
     fn load(&self, id: &str, _: VpnKind) -> Result<Credentials, SecretError> {
         if id == "bare" {
             return Err(SecretError::Missing);
+        }
+        if let Some(refusal) = *self.refusal.lock().unwrap() {
+            return Err(refusal);
         }
         Ok(Credentials {
             password: "fictional-client-secret".into(),
@@ -307,7 +314,7 @@ pub const VPNS: [(&str, &str); 5] = [
     ("token", "ovpn"),
 ];
 
-fn profile(id: &str, kind: &str) -> Profile {
+pub fn profile(id: &str, kind: &str) -> Profile {
     serde_json::from_value(serde_json::json!({
         "id": id, "name": format!("Name of {id}"), "kind": kind,
         "gateway": "vpn.example.test", "username": "fixture", "networks": [],
@@ -317,16 +324,31 @@ fn profile(id: &str, kind: &str) -> Profile {
     .unwrap()
 }
 
+/// The helpers that answer after the first one was lost.
+pub type Helpers = Receiver<Client>;
+
+pub fn next_helper(helpers: &Helpers) -> Result<Client, HelperError> {
+    helpers.try_recv().map_err(|_| HelperError::Missing)
+}
+
 pub struct Setup {
     pub clean_after: Duration,
-    pub broker: fn(Client) -> Broker<Secrets>,
+    pub broker: fn(Client, Secrets, Helpers) -> Broker<Secrets>,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Self {
             clean_after: Duration::from_secs(3600),
-            broker: |client| Broker::fixture(client, Secrets),
+            // The component operations never leave the test.
+            broker: |client, secrets, helpers| {
+                Broker::component_fixture(
+                    client,
+                    secrets,
+                    |_, _, _, _| Err(ComponentError::Rejected(crate::install::Error::Busy)),
+                    move || next_helper(&helpers),
+                )
+            },
         }
     }
 }
@@ -336,6 +358,9 @@ pub struct Stage {
     replies: Receiver<Reply>,
     requests: Receiver<protocol::Request>,
     helper: Option<SyncSender<Message>>,
+    helpers: Sender<Client>,
+    /// What the keychain answers.
+    pub secrets: Secrets,
     jam: SyncSender<protocol::Request>,
     pub vpns: Vec<Vpn>,
     /// The next connect of this VPN is refused as busy.
@@ -372,6 +397,9 @@ impl Stage {
         let jam = request.clone();
         let (helper, messages) = mpsc::sync_channel(256);
         let (feed, answers) = mpsc::channel();
+        let (helpers, next_ones) = mpsc::channel();
+        let secrets = Secrets::default();
+        let keychain = secrets.clone();
         let desk = Arc::new(Desk::default());
         let log = Arc::new(Mutex::new(Vec::new()));
         let proof_expired = Arc::new(AtomicBool::new(false));
@@ -380,7 +408,7 @@ impl Stage {
         let actor = Actor::spawn_with_updates(
             move || {
                 let client = Client::fixture_channels(request, messages);
-                (None, Some((setup.broker)(client)))
+                (None, Some((setup.broker)(client, keychain, next_ones)))
             },
             move || {
                 let log = move |line| lines.lock().unwrap().push(line);
@@ -408,6 +436,8 @@ impl Stage {
             replies,
             requests,
             helper: Some(helper),
+            helpers,
+            secrets,
             jam,
             vpns: vpns.into(),
             refused: None,
@@ -607,10 +637,29 @@ impl Stage {
             error: ErrorCode::Unavailable,
         });
         self.helper = None;
+        self.probe = None;
         for vpn in &mut self.vpns {
             vpn.state = State::HelperMissing;
         }
         self.view();
+    }
+
+    /// Another helper answers after the loss. It knows no VPN that is on.
+    pub fn new_helper(&mut self) {
+        let (request, requests) = mpsc::sync_channel(64);
+        let (helper, messages) = mpsc::sync_channel(256);
+        self.jam = request.clone();
+        self.requests = requests;
+        self.helper = Some(helper);
+        for vpn in &mut self.vpns {
+            (vpn.state, vpn.generation) = (State::Off, 0);
+        }
+        let client = Client::fixture_channels(request, messages);
+        self.helpers.send(client).unwrap();
+        let until = Instant::now() + PATIENCE;
+        while self.card("spare").state == State::HelperMissing {
+            assert!(Instant::now() < until, "the app never took the helper");
+        }
     }
 
     // The person.
@@ -670,6 +719,12 @@ impl Stage {
 
     pub fn ok(&mut self, command: Command) {
         assert_eq!(self.code(command), "ok");
+    }
+
+    /// What the window shows about one VPN.
+    pub fn card(&mut self, id: &str) -> VpnView {
+        let vpns = self.ask(Command::GetSnapshot {}).snapshot.unwrap().vpns;
+        vpns.into_iter().find(|vpn| vpn.profile.id == id).unwrap()
     }
 
     pub fn view(&mut self) -> UpdateView {

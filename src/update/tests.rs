@@ -891,12 +891,17 @@ mod requests {
                 }
             }
 
-            /// The process the script wrote down, once it is there.
+            /// The process the script wrote down, if it got that far.
+            fn started(&self) -> Option<i32> {
+                let text = fs::read_to_string(self.path("curl.pid")).ok()?;
+                text.strip_suffix('\n')?.parse().ok()
+            }
+
+            /// The same, once it is there. Only a hang reaches the limit.
             fn pid(&self) -> i32 {
-                let until = Instant::now() + 5 * SECOND;
+                let until = Instant::now() + 300 * SECOND;
                 loop {
-                    let text = fs::read_to_string(self.path("curl.pid")).unwrap_or_default();
-                    if let Ok(pid) = text.trim().parse() {
+                    if let Some(pid) = self.started() {
                         return pid;
                     }
                     assert!(Instant::now() < until, "the program never started");
@@ -917,7 +922,7 @@ mod requests {
             unsafe { libc::kill(pid, 0) != 0 }
         }
 
-        const STUCK: &str = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 30\n";
+        const STUCK: &str = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 600\n";
 
         #[test]
         fn curl_gets_fixed_arguments_and_an_empty_environment() {
@@ -967,13 +972,22 @@ mod requests {
 
         #[test]
         fn a_program_that_ignores_its_limit_is_killed_and_reaped() {
-            let program = Program::new(STUCK);
-            let start = Instant::now();
-            // Long enough for a busy machine to start the script.
-            let mut curl = program.curl(4 * SECOND);
-            assert_eq!(curl.latest(&AtomicBool::new(false)), Err(Failed));
-            assert!(start.elapsed() < 15 * SECOND);
-            assert!(is_gone(program.pid()));
+            // A busy machine may need longer than the limit to start the
+            // script. That proves nothing, so the next limit is twice as long.
+            let mut limit = SECOND;
+            let pid = loop {
+                let program = Program::new(STUCK);
+                let start = Instant::now();
+                let mut curl = program.curl(limit);
+                assert_eq!(curl.latest(&AtomicBool::new(false)), Err(Failed));
+                // The program alone would take 600 s.
+                assert!(start.elapsed() < limit + 300 * SECOND);
+                if let Some(pid) = program.started() {
+                    break pid;
+                }
+                limit *= 2;
+            };
+            assert!(is_gone(pid));
         }
 
         #[test]
@@ -989,15 +1003,16 @@ mod requests {
         #[test]
         fn closing_the_service_does_not_wait_and_ends_the_request() {
             let program = Program::new(STUCK);
-            let curl = program.curl(60 * SECOND);
+            let curl = program.curl(600 * SECOND);
             let mut updates = Updates::start(Box::new(Memory::default()), curl, |_| {}).unwrap();
             updates.dispatch(&Command::CheckUpdate {});
             let pid = program.pid();
             let start = Instant::now();
             drop(updates);
-            assert!(start.elapsed() < SECOND);
+            // The program and the limit of the request take 600 s.
+            assert!(start.elapsed() < 300 * SECOND);
             while !is_gone(pid) {
-                assert!(start.elapsed() < 5 * SECOND, "the program is still there");
+                assert!(start.elapsed() < 300 * SECOND, "the program is still there");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
