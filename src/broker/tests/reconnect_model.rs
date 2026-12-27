@@ -174,6 +174,7 @@ fn queued_notices(fx: &ReconnectFixture) -> Vec<(String, &'static str)> {
                     crate::broker::approval_notice::ApprovalKind::Terminal => "approval-terminal",
                 },
             )),
+            QueuedAction::Dropped { id, kind, .. } => Some((id.clone(), kind.suffix())),
             QueuedAction::Reconnect { .. } => None,
         })
         .collect()
@@ -529,11 +530,11 @@ impl Notifier for RecordingNotifier {
     }
 }
 
-fn fixture_profile(id: &str) -> Profile {
+fn fixture_profile(id: &str, kind: &str) -> Profile {
     serde_json::from_value(serde_json::json!({
         "id": id,
         "name": format!("Fixture {id}"),
-        "kind": "ssl",
+        "kind": kind,
         "gateway": "vpn.example.test",
         "username": "fixture",
         "networks": [],
@@ -564,6 +565,10 @@ struct ReconnectFixture {
 
 impl ReconnectFixture {
     fn new() -> Self {
+        Self::with_profiles(&PROFILES.map(|id| (id, "ssl")))
+    }
+
+    fn with_profiles(profiles: &[(&str, &str)]) -> Self {
         let (requests, rx) = mpsc::sync_channel(32);
         let (messages, out) = mpsc::sync_channel(64);
         let notifier = RecordingNotifier::default();
@@ -579,7 +584,7 @@ impl ReconnectFixture {
             auto_connects: BTreeMap::new(),
             checked_deliveries: 0,
         };
-        fixture.bootstrap();
+        fixture.bootstrap(profiles);
         fixture
     }
 
@@ -588,17 +593,20 @@ impl ReconnectFixture {
     /// `pending_model.rs`). As conexões nascem com `has_password`
     /// (`SecretStore::contains` verdadeiro), sem o qual o Reconnect não
     /// passaria.
-    fn bootstrap(&mut self) {
+    fn bootstrap(&mut self, profiles: &[(&str, &str)]) {
         let snapshot = Message::Snapshot {
             id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
             protocol_version: protocol::VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
             build: None,
-            profiles: PROFILES.into_iter().map(fixture_profile).collect(),
-            connections: PROFILES
-                .into_iter()
-                .map(|id| protocol::TunnelStatus {
-                    id: id.into(),
+            profiles: profiles
+                .iter()
+                .map(|(id, kind)| fixture_profile(id, kind))
+                .collect(),
+            connections: profiles
+                .iter()
+                .map(|(id, _)| protocol::TunnelStatus {
+                    id: (*id).into(),
                     generation: 0,
                     state: State::Off,
                     failures: 0,
@@ -1869,3 +1877,6 @@ fn reconnect_queued_helper_note_does_not_swallow_the_manual_interrupt() {
         );
     }
 }
+
+#[path = "redial_model.rs"]
+mod redial;

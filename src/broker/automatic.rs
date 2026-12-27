@@ -32,6 +32,14 @@ pub(super) enum Action {
         #[cfg(any(test, feature = "desktop"))]
         current: Arc<AtomicBool>,
     },
+    Dropped {
+        id: String,
+        kind: super::behavior::DropNotice,
+        #[cfg(any(test, feature = "desktop"))]
+        generation: u64,
+        #[cfg(any(test, feature = "desktop"))]
+        current: Arc<AtomicBool>,
+    },
     Reconnect {
         id: String,
         #[cfg(any(test, feature = "desktop"))]
@@ -53,6 +61,16 @@ impl Action {
                 ..
             } => (id, 2),
             Self::Reconnect { id, .. } => (id, 3),
+            Self::Dropped {
+                id,
+                kind: super::behavior::DropNotice::NeedsApproval,
+                ..
+            } => (id, 4),
+            Self::Dropped {
+                id,
+                kind: super::behavior::DropNotice::GaveUp,
+                ..
+            } => (id, 5),
         }
     }
 }
@@ -104,15 +122,30 @@ impl<S: SecretStore> Broker<S> {
             _ => return,
         };
         for (id, connection) in &mut self.connections {
-            if target.is_none_or(|target| target == id)
-                && connection.view.state == State::Unresponsive
-            {
+            if target.is_some_and(|target| target != id) {
+                continue;
+            }
+            if connection.view.state == State::Unresponsive {
                 connection.policy.tried(connection.generation);
+            }
+            // The wait after a drop ends with the action too, in any state.
+            // Saving does not ask for the tunnel to stop and connecting asks
+            // for it to be up, so one that is up keeps its right to come back.
+            if matches!(
+                command,
+                Command::SetPreferences { .. }
+                    | Command::Connect { .. }
+                    | Command::SaveProfile { .. }
+                    | Command::SaveSecrets { .. }
+            ) {
+                connection.policy.redial.cancel_wait();
+            } else {
+                connection.policy.redial.forget();
             }
         }
         self.automatic.retain(|action| match action {
             Action::Reconnect { id, .. } => target.is_some_and(|target| target != id),
-            Action::Notify { .. } | Action::Approval { .. } => true,
+            Action::Notify { .. } | Action::Approval { .. } | Action::Dropped { .. } => true,
         });
     }
     pub(super) fn refresh_actions(&mut self) {
@@ -128,6 +161,7 @@ impl<S: SecretStore> Broker<S> {
             self.approval_notices.remove(&id);
         }
         let mut pending = Vec::new();
+        let now = self.now();
         for (id, c) in &mut self.connections {
             let effects =
                 c.policy
@@ -157,6 +191,22 @@ impl<S: SecretStore> Broker<S> {
                 )
             {
                 pending.push(Action::Approval {
+                    id: id.clone(),
+                    kind,
+                    #[cfg(any(test, feature = "desktop"))]
+                    generation: c.generation,
+                    #[cfg(any(test, feature = "desktop"))]
+                    current,
+                });
+                #[cfg(not(any(test, feature = "desktop")))]
+                drop(current);
+            }
+            if let Some((kind, current)) =
+                c.policy
+                    .redial
+                    .observe(c.generation, &c.view, self.preferences, now)
+            {
+                pending.push(Action::Dropped {
                     id: id.clone(),
                     kind,
                     #[cfg(any(test, feature = "desktop"))]
@@ -218,7 +268,11 @@ impl<S: SecretStore> Broker<S> {
     #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub(crate) fn perform_automatic(&mut self, current: impl Fn() -> bool) {
         self.poll();
-        if !current() || !self.ready || self.component.busy() {
+        if !current() || self.component.busy() {
+            return;
+        }
+        // A lost helper ends the wait after a drop; that notice needs no helper.
+        if !self.ready && !matches!(self.automatic.front(), Some(Action::Dropped { .. })) {
             return;
         }
         while let Some(action) = self.automatic.pop_front() {
@@ -297,6 +351,37 @@ impl<S: SecretStore> Broker<S> {
                     });
                     return;
                 }
+                Action::Dropped {
+                    id,
+                    kind,
+                    generation,
+                    current: token,
+                } => {
+                    let Some(c) = self.connections.get(&id) else {
+                        continue;
+                    };
+                    // `observe` revokes the token when the VPN comes back, the
+                    // generation moves on or the preference goes off.
+                    if c.generation != generation || !token.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let messages = self.locale.native();
+                    let (title, body) = match kind {
+                        super::behavior::DropNotice::NeedsApproval => {
+                            (messages.drop_approval_title, messages.drop_approval_body)
+                        }
+                        super::behavior::DropNotice::GaveUp => {
+                            (messages.drop_gave_up_title, messages.drop_gave_up_body)
+                        }
+                    };
+                    self.notifier.send(Notice {
+                        id: format!("{id}-{generation}-{}", kind.suffix()),
+                        title,
+                        body: body.replace("{profile}", &c.view.profile.name),
+                        current: token,
+                    });
+                    return;
+                }
                 Action::Reconnect { id, generation } => {
                     let Some(c) = self.connections.get_mut(&id) else {
                         continue;
@@ -329,6 +414,7 @@ impl<S: SecretStore> Broker<S> {
                         Instant::now() + Duration::from_secs(9),
                         &current,
                     );
+                    self.mark_sent(&id, generation);
                     if result == Err("operation_canceled") {
                         if let Some(c) = self.connections.get_mut(&id)
                             && c.generation == generation
@@ -342,6 +428,55 @@ impl<S: SecretStore> Broker<S> {
                 }
             }
         }
+        self.redial(&current);
+    }
+    /// The connect moved the profile past `before`: the attempt is in flight.
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
+    fn mark_sent(&mut self, id: &str, before: u64) {
+        if let Some(c) = self.connections.get_mut(id)
+            && c.generation != before
+        {
+            c.policy.redial.sent(c.generation);
+        }
+    }
+    /// Send the connect whose wait after a drop ended first, at most one per
+    /// pass. A wait that is over holds while the network is still being
+    /// cleaned or the profile is being edited.
+    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
+    fn redial(&mut self, current: &dyn Fn() -> bool) {
+        // A profile saved in the middle of its wait may now ask for approval
+        // on the phone: that wait ends here with the notice, never a connect.
+        let mut ended = false;
+        for c in self.connections.values_mut() {
+            if c.view.profile.kind == VpnKind::Ovpn && c.policy.redial.due().is_some() {
+                c.policy.redial.needs_approval();
+                ended = true;
+            }
+        }
+        if ended {
+            self.refresh_actions();
+        }
+        let now = self.now();
+        let due = self
+            .connections
+            .iter()
+            .filter(|(id, c)| !c.view.cleaning && !self.editing(id))
+            .filter_map(|(id, c)| Some((c.policy.redial.due()?, id, c.generation)))
+            .filter(|(due, ..)| *due <= now)
+            .min_by_key(|(due, ..)| *due)
+            .map(|(_, id, generation)| (id.clone(), generation));
+        let Some((id, generation)) = due else {
+            return;
+        };
+        let expires = Instant::now() + Duration::from_secs(9);
+        let result = self.connect_guarded(&id, true, expires, current);
+        self.mark_sent(&id, generation);
+        if let Err(error) = result
+            && let Some(c) = self.connections.get_mut(&id)
+        {
+            c.policy.redial.unsent(error, now);
+        }
+        self.refresh_actions();
     }
 }
 

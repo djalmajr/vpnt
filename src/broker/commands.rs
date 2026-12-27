@@ -10,6 +10,8 @@ impl<S: SecretStore> Broker<S> {
     /// path calls it once `poll_quit` reports the conclusion, with no new
     /// `poll()` between the proof and the finalization.
     pub(crate) fn finalize_quit(&mut self) -> Snapshot {
+        // The typed quit never passed through `interrupt_automatic`.
+        self.interrupt_automatic(&Command::Quit {});
         self.component.close();
         self.retry = None;
         self.lost(false);
@@ -211,6 +213,11 @@ impl<S: SecretStore> Broker<S> {
         Ok(self.snapshot())
     }
     fn connect(&mut self, id: &str, reconnect: bool, expires: Instant) -> Result<(), &'static str> {
+        // Every caller is a user command: it may arrive after a note that the
+        // interruption before the dispatch did not see.
+        if let Some(c) = self.connections.get_mut(id) {
+            c.policy.redial.forget();
+        }
         self.connect_guarded(id, reconnect, expires, &|| true)
     }
     fn verify_cleanup(&mut self, id: &str) -> Result<(), &'static str> {
@@ -324,7 +331,8 @@ impl<S: SecretStore> Broker<S> {
         )
     }
     pub(super) fn disconnect(&mut self, id: &str) -> Result<(), &'static str> {
-        let c = self.connections.get(id).ok_or("not_found")?;
+        let c = self.connections.get_mut(id).ok_or("not_found")?;
+        c.policy.redial.forget();
         let generation = c.generation.checked_add(1).ok_or("unavailable")?;
         self.submit(
             id,

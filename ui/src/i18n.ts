@@ -70,7 +70,7 @@ const en = {
   notifyStaleHelp:
     "Shows a notification when a connected tunnel stops carrying traffic.",
   autoReconnectHelp:
-    "After 3 failed checks in a row, VPN Tray disconnects the tunnel and connects it again.",
+    "Reconnects after 3 failed checks in a row or when the VPN goes down. A VPN that asks for approval on your phone only notifies you.",
   componentHelp:
     "A small privileged component starts and stops tunnels only for the registered VPN profiles. Installing or removing it asks for an administrator password.",
   tunnelTest: "Tunnel test",
@@ -95,7 +95,7 @@ const en = {
   checkNow: "Check now",
   notifyStale: "Notify when unresponsive",
   autoReconnect: "Reconnect automatically",
-  afterThree: "After 3 failed checks",
+  afterThree: "After 3 failed checks or a drop",
   administrator: "Administrator access",
   helperInstalled: "Component installed",
   helperMissing: "Component not installed",
@@ -413,7 +413,7 @@ const pt: Record<MessageKey, string> = {
   notifyStaleHelp:
     "Mostra uma notificação quando um túnel conectado para de passar tráfego.",
   autoReconnectHelp:
-    "Depois de 3 testes seguidos com falha, o VPN Tray desliga o túnel e conecta de novo.",
+    "Reconecta depois de 3 testes seguidos com falha ou quando a VPN cai. A VPN que pede aprovação no celular só avisa.",
   componentHelp:
     "Um pequeno componente privilegiado inicia e encerra túneis somente dos perfis de VPN cadastrados. Instalar ou remover pede a senha de administrador.",
   tunnelTest: "Teste do túnel",
@@ -438,7 +438,7 @@ const pt: Record<MessageKey, string> = {
   checkNow: "Verificar agora",
   notifyStale: "Avisar se ficar sem resposta",
   autoReconnect: "Reconectar sozinho",
-  afterThree: "Depois de 3 testes sem resposta",
+  afterThree: "Depois de 3 testes sem resposta ou de uma queda",
   administrator: "Acesso de administrador",
   helperInstalled: "Componente instalado",
   helperMissing: "Componente não instalado",

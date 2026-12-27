@@ -132,7 +132,8 @@ impl<S: SecretStore> Broker<S> {
 
     /// A pending teardown with no active selection, awaited as-is: the
     /// recorded generations, never re-sent and never confirmed.
-    fn await_teardown(&self, teardown: Vec<(String, u64)>) -> QuitProgress {
+    fn await_teardown(&mut self, teardown: Vec<(String, u64)>) -> QuitProgress {
+        self.interrupt_automatic(&Command::Quit {});
         let stops = teardown
             .into_iter()
             .map(|(id, generation)| Stop { id, generation })
@@ -153,6 +154,9 @@ impl<S: SecretStore> Broker<S> {
         teardown: Vec<(String, u64)>,
         expires: Instant,
     ) -> Result<QuitProgress, &'static str> {
+        // The quit is decided: no VPN may come back by itself, even if the
+        // quit fails or expires and the app stays open.
+        self.interrupt_automatic(&Command::Quit {});
         let mut stops: Vec<Stop> = Vec::with_capacity(targets.len() + teardown.len());
         for target in &targets {
             if Instant::now() >= expires {
