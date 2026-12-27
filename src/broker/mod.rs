@@ -740,6 +740,7 @@ impl<S: SecretStore> Broker<S> {
                 .collect(),
             ovpn_route_diagnostics_available,
             ovpn_route_diagnostic,
+            update: None,
         }
     }
 }

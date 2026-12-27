@@ -1,6 +1,7 @@
 use crate::helper::protocol::{ErrorCode, FailureNote, Step};
 use crate::preferences::Preferences;
 use crate::session::ConnectionState;
+use crate::update::UpdateView;
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -333,6 +334,10 @@ pub struct Snapshot {
     /// event carries; serde serializes the inner value unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ovpn_route_diagnostic: Option<Box<OvpnRouteDiagnostic>>,
+    /// What is known about a new version. The actor fills it from the update
+    /// service; absent when the app runs without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateView>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

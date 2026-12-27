@@ -214,6 +214,7 @@ fn snapshot() -> Snapshot {
     Snapshot {
         demo: false,
         helper: "installed",
+        update: None,
         ..App::demo().snapshot()
     }
 }
@@ -231,6 +232,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_updates(|| None)
+    }
+
+    fn with_updates(updates: impl FnOnce() -> Option<Updates> + Send + 'static) -> Self {
         let (started, begins) = mpsc::channel();
         let (complete, completions) = mpsc::channel();
         let (stop, stopped) = mpsc::channel();
@@ -256,11 +261,14 @@ impl Fixture {
             stopped: stop,
             quit: quit.clone(),
         };
-        let actor = Actor::spawn_with(
+        let actor = Actor::spawn_service(
             move || (None, Some(runtime)),
+            updates,
             move |response| {
                 let _ = reply.send(response);
             },
+            list_certificates,
+            LISTING_TIMEOUT,
         )
         .unwrap();
         Self {
@@ -1502,5 +1510,185 @@ fn a_selection_query_without_confirmation_does_not_suspend_the_automatic() {
             "the automatic must keep running after the query"
         );
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+mod updates {
+    use super::*;
+    use crate::update::{Failed, Fetch, Mode, Record, Store, Version};
+    use std::sync::atomic::AtomicBool;
+
+    struct NoStore;
+    impl Store for NoStore {
+        fn load(&mut self) -> Option<Record> {
+            None
+        }
+        fn save(&mut self, _: &Record) -> Result<(), Failed> {
+            Ok(())
+        }
+    }
+
+    /// A network that never answers until the test does.
+    struct Dead {
+        asked: Sender<()>,
+        answers: Receiver<Version>,
+    }
+    impl Fetch for Dead {
+        fn latest(&mut self, _: &AtomicBool) -> Result<Version, Failed> {
+            self.asked.send(()).map_err(|_| Failed)?;
+            self.answers.recv().map_err(|_| Failed)
+        }
+    }
+
+    fn fixture() -> (Fixture, Receiver<()>, Sender<Version>) {
+        let (asked, requests) = mpsc::channel();
+        let (answer, answers) = mpsc::channel();
+        let fixture = Fixture::with_updates(move || {
+            Updates::start(Box::new(NoStore), Dead { asked, answers }, |_| {}).ok()
+        });
+        (fixture, requests, answer)
+    }
+
+    fn ask(fixture: &Fixture, id: &str, command: Command) -> Reply {
+        let actor = fixture.actor.as_ref().unwrap();
+        let request = Request {
+            id: id.into(),
+            command,
+            locale: None,
+        };
+        actor.send(request, Instant::now()).unwrap();
+        let reply = fixture.replies.recv_timeout(Duration::from_secs(2));
+        let reply = reply.expect("the network must not delay an answer");
+        assert_eq!(reply.id, id);
+        reply
+    }
+
+    fn update(reply: &Reply) -> serde_json::Value {
+        assert_eq!(reply.error, None);
+        serde_json::to_value(reply).unwrap()["snapshot"]["update"].clone()
+    }
+
+    #[test]
+    fn a_dead_network_delays_no_answer_and_the_window_and_the_socket_share_one_check() {
+        let (fixture, requests, answer) = fixture();
+        let checking = serde_json::json!({"mode": "notify", "status": "checking", "notice": false});
+        let first = ask(&fixture, "ui-1", Command::CheckUpdate {});
+        assert_eq!(update(&first), checking);
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = ask(&fixture, "ctl-1", Command::CheckUpdate {});
+        assert_eq!(update(&second), checking);
+        let id = "one".to_owned();
+        for (name, command) in [
+            ("ui-2", Command::GetSnapshot {}),
+            ("ui-3", Command::Disconnect { id }),
+            ("ui-4", Command::QuitDialogClosed {}),
+        ] {
+            assert_eq!(update(&ask(&fixture, name, command)), checking, "{name}");
+        }
+        answer.send(Version::parse("999.0.1").unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let found = loop {
+            let found = update(&ask(&fixture, "ui-5", Command::GetSnapshot {}));
+            if found["status"] != "checking" {
+                break found;
+            }
+            assert!(Instant::now() < until);
+        };
+        assert_eq!(found["status"], "available");
+        assert_eq!(found["latest"], "999.0.1");
+        assert_eq!(found["notice"], true);
+        assert!(requests.recv_timeout(Duration::from_millis(100)).is_err());
+        let snoozed = ask(
+            &fixture,
+            "ui-6",
+            Command::SnoozeUpdate {
+                version: "999.0.1".into(),
+            },
+        );
+        assert_eq!(update(&snoozed)["notice"], false);
+    }
+
+    #[test]
+    fn a_dead_network_does_not_delay_the_quit() {
+        let (fixture, requests, _answer) = fixture();
+        ask(&fixture, "ui-1", Command::CheckUpdate {});
+        requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let quit = Command::RequestQuit {
+            confirmed_ids: None,
+        };
+        let reply = ask(&fixture, "ui-2", quit);
+        assert_eq!(reply.quit, Some(crate::bridge::QuitResult::Exit {}));
+    }
+
+    #[test]
+    fn a_pending_quit_refuses_a_change_of_the_saved_choices() {
+        let (fixture, _requests, answer) = fixture();
+        // Without a pending quit, both commands below would be accepted.
+        answer.send(Version::parse("999.0.1").unwrap()).unwrap();
+        ask(&fixture, "ui-1", Command::CheckUpdate {});
+        let until = Instant::now() + Duration::from_secs(5);
+        while update(&ask(&fixture, "ui-1", Command::GetSnapshot {}))["latest"] != "999.0.1" {
+            assert!(Instant::now() < until);
+        }
+        fixture.set_quit_targets(vec![("one".into(), "One".into())]);
+        let quit = Request {
+            id: "quit".into(),
+            command: Command::RequestQuit {
+                confirmed_ids: Some(vec!["one".into()]),
+            },
+            locale: None,
+        };
+        let actor = fixture.actor.as_ref().unwrap();
+        actor.send(quit, Instant::now()).unwrap();
+        let version = "999.0.1".to_owned();
+        for command in [
+            Command::SetUpdateMode { mode: Mode::Off },
+            Command::SnoozeUpdate { version },
+        ] {
+            let reply = ask(&fixture, "ui-1", command);
+            assert_eq!(reply.error.as_deref(), Some("unavailable"));
+        }
+    }
+
+    #[test]
+    fn without_the_service_the_field_is_absent_and_the_commands_are_unsupported() {
+        let fixture = Fixture::with_updates(|| None);
+        let version = "999.0.1".to_owned();
+        for command in [
+            Command::CheckUpdate {},
+            Command::SetUpdateMode { mode: Mode::Off },
+            Command::SnoozeUpdate { version },
+            Command::OpenRelease {},
+        ] {
+            let reply = ask(&fixture, "ui-1", command);
+            assert_eq!(reply.error.as_deref(), Some("unsupported"));
+        }
+        let reply = ask(&fixture, "ui-2", Command::GetSnapshot {});
+        let json = serde_json::to_value(reply).unwrap();
+        assert_eq!(json["snapshot"]["helper"], "installed");
+        assert!(json["snapshot"].get("update").is_none());
+    }
+
+    #[test]
+    fn the_demo_never_starts_the_service() {
+        let (reply, replies) = mpsc::channel();
+        let actor = Actor::spawn_service::<FixtureRuntime>(
+            || (Some(App::demo()), None),
+            || panic!("the demo must not build a service that calls the network"),
+            move |response| {
+                let _ = reply.send(response);
+            },
+            list_certificates,
+            LISTING_TIMEOUT,
+        )
+        .unwrap();
+        let request = Request {
+            id: "ui-1".into(),
+            command: Command::CheckUpdate {},
+            locale: None,
+        };
+        actor.send(request, Instant::now()).unwrap();
+        let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(update(&reply)["status"], "available");
     }
 }

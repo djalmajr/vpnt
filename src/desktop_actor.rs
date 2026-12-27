@@ -5,6 +5,7 @@ use crate::{
     localization::Locale,
     model::Snapshot,
     secrets::SecretStore,
+    update::Updates,
 };
 use std::{
     sync::{
@@ -218,7 +219,28 @@ fn is_mutable_request(command: &Command) -> bool {
             | Command::RequestQuit { .. }
             | Command::SetPreferences { .. }
             | Command::SetDemoState { .. }
+            | Command::SetUpdateMode { .. }
+            | Command::SnoozeUpdate { .. }
     )
+}
+
+/// Answers a command about updates before the broker sees it; `None` for every
+/// other command.
+fn dispatch_update(
+    updates: &mut Option<Updates>,
+    command: &Command,
+) -> Option<Result<(), &'static str>> {
+    match updates {
+        Some(updates) => updates.dispatch(command),
+        None => matches!(
+            command,
+            Command::CheckUpdate {}
+                | Command::SnoozeUpdate { .. }
+                | Command::SetUpdateMode { .. }
+                | Command::OpenRelease {}
+        )
+        .then_some(Err("unsupported")),
+    }
 }
 
 trait Runtime {
@@ -391,6 +413,7 @@ pub(crate) fn observe_request_for_test<S: SecretStore>(broker: &mut Broker<S>, r
 }
 
 impl Actor {
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn spawn<S: SecretStore + 'static>(
         init: impl FnOnce() -> (Option<App>, Option<Broker<S>>) + Send + 'static,
         reply: impl Fn(Reply) + Send + 'static,
@@ -398,6 +421,18 @@ impl Actor {
         Self::spawn_with(init, reply)
     }
 
+    /// The actor of the running app. `updates` runs on the actor's
+    /// thread, and never when `init` returns the demo: the demo makes no
+    /// request.
+    pub(crate) fn spawn_with_updates<S: SecretStore + 'static>(
+        init: impl FnOnce() -> (Option<App>, Option<Broker<S>>) + Send + 'static,
+        updates: impl FnOnce() -> Option<Updates> + Send + 'static,
+        reply: impl Fn(Reply) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        Self::spawn_service(init, updates, reply, list_certificates, LISTING_TIMEOUT)
+    }
+
+    #[cfg(test)]
     fn spawn_with<B: Runtime + 'static>(
         init: impl FnOnce() -> (Option<App>, Option<B>) + Send + 'static,
         reply: impl Fn(Reply) + Send + 'static,
@@ -406,6 +441,7 @@ impl Actor {
         return Self::spawn_with_listing(init, reply, list_certificates);
     }
 
+    #[cfg(test)]
     fn spawn_with_listing<B: Runtime + 'static>(
         init: impl FnOnce() -> (Option<App>, Option<B>) + Send + 'static,
         reply: impl Fn(Reply) + Send + 'static,
@@ -416,8 +452,19 @@ impl Actor {
 
     /// `listing_timeout` is the production [`LISTING_TIMEOUT`]; a test names a
     /// short one so the deadline is observable.
+    #[cfg(test)]
     fn spawn_with_listing_timeout<B: Runtime + 'static>(
         init: impl FnOnce() -> (Option<App>, Option<B>) + Send + 'static,
+        reply: impl Fn(Reply) + Send + 'static,
+        list: impl Fn(String, String) -> Reply + Send + Sync + 'static,
+        listing_timeout: Duration,
+    ) -> std::io::Result<Self> {
+        Self::spawn_service(init, || None, reply, list, listing_timeout)
+    }
+
+    fn spawn_service<B: Runtime + 'static>(
+        init: impl FnOnce() -> (Option<App>, Option<B>) + Send + 'static,
+        updates: impl FnOnce() -> Option<Updates> + Send + 'static,
         reply: impl Fn(Reply) + Send + 'static,
         list: impl Fn(String, String) -> Reply + Send + Sync + 'static,
         listing_timeout: Duration,
@@ -437,6 +484,16 @@ impl Actor {
             .name("vpnt-application".into())
             .spawn(move || {
                 let (mut demo, mut normal) = init();
+                let mut updates = if demo.is_none() { updates() } else { None };
+                let publisher = updates.as_ref().map(Updates::publisher);
+                // Every snapshot leaves through here, for the window and for
+                // the control socket alike.
+                let reply = move |mut answer: Reply| {
+                    if let (Some(publisher), Some(snapshot)) = (&publisher, &mut answer.snapshot) {
+                        snapshot.update = Some(publisher.view());
+                    }
+                    reply(answer);
+                };
                 let mut administrative = std::collections::BTreeMap::new();
                 let mut quit: Option<QuitWait> = None;
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -797,6 +854,10 @@ impl Actor {
                                 #[cfg(target_os = "linux")]
                                 let result = demo.dispatch_at(work.request.command, work.received);
                                 result
+                            } else if let Some(outcome) =
+                                dispatch_update(&mut updates, &work.request.command)
+                            {
+                                outcome.map(|()| normal.as_mut().unwrap().snapshot())
                             } else {
                                 if matches!(
                                     work.request.command,

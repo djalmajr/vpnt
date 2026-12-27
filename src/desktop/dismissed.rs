@@ -159,6 +159,7 @@ mod tests {
             vpns,
             ovpn_route_diagnostics_available: None,
             ovpn_route_diagnostic: None,
+            update: None,
         }
     }
 

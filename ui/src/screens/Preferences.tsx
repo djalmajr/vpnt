@@ -10,8 +10,9 @@ import {
   type T,
   Toggle,
 } from "../components/common";
-import type { NativePreferences, Snapshot } from "../model";
-import type { Navigate } from "../navigation";
+import { UpdateGroup } from "../components/Updates";
+import type { NativePreferences, Snapshot, UpdateMode } from "../model";
+import type { Navigate, Run } from "../navigation";
 import type { Settings } from "../settings";
 
 export function Preferences({
@@ -19,6 +20,9 @@ export function Preferences({
   settings,
   nativePreferencesBusy,
   update,
+  updateModeBusy,
+  setUpdateMode,
+  run,
   navigate,
   removeComponent,
   install,
@@ -33,6 +37,9 @@ export function Preferences({
   settings: Settings & { preferencesPending: boolean };
   nativePreferencesBusy: boolean;
   update: (settings: Settings) => void;
+  updateModeBusy: boolean;
+  setUpdateMode: (mode: UpdateMode) => void;
+  run: Run;
   navigate: Navigate;
   removeComponent: () => void;
   install: () => void;
@@ -94,6 +101,16 @@ export function Preferences({
           </Select>
         </Row>
       </Group>
+      {snapshot.update && (
+        <UpdateGroup
+          update={snapshot.update}
+          version={snapshot.version}
+          busy={pending || updateModeBusy}
+          setMode={setUpdateMode}
+          run={run}
+          t={t}
+        />
+      )}
       <h2 className="section-title">{t("tunnelTest")}</h2>
       <Group>
         <Row label={t("testEvery")} help={t("testEveryHelp")}>

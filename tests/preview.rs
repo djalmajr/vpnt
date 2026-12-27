@@ -234,3 +234,55 @@ fn explicit_port_held_by_fixture_fails_without_ready_banner() {
     // The fixture's listener stays alive for the whole window; the child owned it.
     let _ = listener;
 }
+
+#[test]
+fn the_demo_simulates_updates_in_memory() {
+    let mut preview = DemoServer::spawn("0");
+    let port = preview.banner();
+    let host = format!("127.0.0.1:{port}");
+    let origin = format!("http://{host}");
+    let ask = |command: serde_json::Value| -> serde_json::Value {
+        let body = serde_json::json!({"id": "test-1", "command": command}).to_string();
+        let response = request(port, &host, &origin, body.as_bytes());
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let update = |command: serde_json::Value| ask(command)["snapshot"]["update"].clone();
+    let snapshot = serde_json::json!({"type": "get_snapshot"});
+    let open = serde_json::json!({"type": "open_release"});
+
+    let mut start = update(snapshot.clone());
+    let checked_at = start.as_object_mut().unwrap().remove("checkedAt");
+    assert!(checked_at.is_some_and(|at| at.as_u64() > Some(1_700_000_000)));
+    assert_eq!(
+        start,
+        serde_json::json!({"mode": "notify", "status": "current", "notice": false})
+    );
+    assert_eq!(ask(open.clone())["error"], "unavailable");
+
+    let mut numbers: Vec<u32> = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|number| number.parse().unwrap())
+        .collect();
+    numbers[2] += 1;
+    let next = format!("{}.{}.{}", numbers[0], numbers[1], numbers[2]);
+    let found = update(serde_json::json!({"type": "check_update"}));
+    assert_eq!(found["status"], "available");
+    assert_eq!(found["latest"], next);
+    assert_eq!(found["notice"], true);
+    assert_eq!(ask(open)["error"], serde_json::Value::Null);
+
+    let snooze = |version: &str| serde_json::json!({"type": "snooze_update", "version": version});
+    assert_eq!(ask(snooze("999.0.0"))["error"], "unavailable");
+    let off = update(serde_json::json!({"type": "set_update_mode", "mode": "off"}));
+    assert_eq!(
+        (&off["mode"], &off["notice"]),
+        (&"off".into(), &false.into())
+    );
+    let on = update(serde_json::json!({"type": "set_update_mode", "mode": "notify"}));
+    assert_eq!(
+        (&on["mode"], &on["notice"]),
+        (&"notify".into(), &true.into())
+    );
+    assert_eq!(update(snooze(&next))["notice"], false);
+    assert_eq!(update(snapshot)["notice"], false);
+}

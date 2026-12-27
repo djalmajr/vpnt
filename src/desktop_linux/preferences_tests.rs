@@ -248,3 +248,79 @@ fn generated_entry_uses_package_command_for_paths_outside_safe_system_paths() {
         assert!(entry.lines().any(|line| line == "Exec=vpnt"), "{path:?}");
     }
 }
+
+#[test]
+fn the_update_record_round_trips_in_a_private_file_beside_untouched_preferences() {
+    use crate::update::{Mode, Store, Version};
+
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend("/usr/bin/vpnt");
+    assert_eq!(Store::load(&mut backend), None);
+    assert!(!backend.base.exists());
+    Backend::save(&mut backend, Preferences::default()).unwrap();
+    let directory = backend.base.join("vpnt");
+    let preferences = fs::read(directory.join("preferences.json")).unwrap();
+    for mode in [Mode::Notify, Mode::Off] {
+        for snoozed in [None, Version::parse("0.10.2")] {
+            let record = Record { mode, snoozed };
+            Store::save(&mut backend, &record).unwrap();
+            let mut restarted = fixture.backend("/usr/bin/vpnt");
+            assert_eq!(Store::load(&mut restarted), Some(record));
+        }
+    }
+    let path = directory.join("update.json");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        r#"{"mode":"off","snoozed":"0.10.2"}"#
+    );
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read(directory.join("preferences.json")).unwrap(),
+        preferences
+    );
+    assert_eq!(
+        Backend::load(&mut backend),
+        Ok(Some(Preferences::default()))
+    );
+}
+
+#[test]
+fn an_invalid_update_record_loads_as_none_and_only_a_plain_file_is_replaced() {
+    use crate::update::Store;
+
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend("/usr/bin/vpnt");
+    Store::save(&mut backend, &Record::default()).unwrap();
+    let path = backend.base.join("vpnt/update.json");
+    let valid = br#"{"mode":"off"}"#;
+    let padded = |length: usize| {
+        let mut bytes = valid.to_vec();
+        bytes.resize(length, b' ');
+        bytes
+    };
+    fs::write(&path, padded(1024)).unwrap();
+    assert!(Store::load(&mut backend).is_some());
+    for invalid in [padded(1025), b"{}".to_vec(), vec![0xff]] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(Store::load(&mut backend), None);
+        Store::save(&mut backend, &Record::default()).unwrap();
+        assert_eq!(Store::load(&mut backend), Some(Record::default()));
+    }
+    let other = fixture.0.join("foreign.json");
+    fs::write(&other, valid).unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink(&other, &path).unwrap();
+    assert_eq!(Store::load(&mut backend), None);
+    assert!(Store::save(&mut backend, &Record::default()).is_err());
+    assert_eq!(fs::read(&other).unwrap(), valid);
+}
+
+#[test]
+fn a_binary_outside_usr_bin_has_no_update_service() {
+    // The test binary runs from the build folder. A build with a test feed is
+    // the one exception, and it never calls GitHub.
+    assert!(current_backend().is_ok());
+    if !crate::update::has_test_feed() {
+        assert!(updates().is_none());
+    }
+}
