@@ -8,6 +8,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[cfg(feature = "desktop")]
+mod arrival_model;
 mod automatic_interval;
 mod automatic_notifications;
 mod automatic_reconnect;

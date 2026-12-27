@@ -343,6 +343,10 @@ trait Runtime {
     ) -> Result<bool, &'static str>;
     fn come_back(&mut self, ids: Vec<String>);
     fn connect_returning(&mut self);
+    /// After an update: the component and the VPNs of the former app.
+    fn continue_arrival(&mut self) {}
+    /// The person asked to quit: nothing of the former app comes back.
+    fn drop_arrival(&mut self) {}
 }
 
 pub(crate) struct Work {
@@ -510,6 +514,16 @@ impl<S: SecretStore> Runtime for Broker<S> {
 
     fn connect_returning(&mut self) {
         Broker::connect_returning(self);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn continue_arrival(&mut self) {
+        Broker::continue_arrival(self);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drop_arrival(&mut self) {
+        Broker::drop_arrival(self);
     }
 }
 
@@ -733,6 +747,12 @@ impl Actor {
                             normal.connect_returning();
                         }
                     }
+                    if quit.is_none()
+                        && !updates.as_ref().is_some_and(Updates::is_busy)
+                        && let Some(normal) = &mut normal
+                    {
+                        normal.continue_arrival();
+                    }
                     let observed_intent = actor_intent.load(Ordering::Acquire);
                     match requests.recv_timeout(Duration::from_millis(20)) {
                         Ok(work) => {
@@ -751,6 +771,9 @@ impl Actor {
                             if work.external_quit {
                                 let id = work.request.id.clone();
                                 let expires = work.expires;
+                                if let Some(normal) = &mut normal {
+                                    normal.drop_arrival();
+                                }
                                 if quit.is_some() {
                                     reply(Reply::error(id, "unavailable"));
                                     continue;
@@ -764,13 +787,17 @@ impl Actor {
                                     continue;
                                 }
                                 // The disconnects of an update are the ones
-                                // this quit waits for; a swap must end.
+                                // this quit waits for. During the swap they
+                                // were already proved.
                                 if let Some(updates) = &updates {
-                                    if let Err(code) = updates.give_way() {
-                                        reply(Reply::error(id, code));
+                                    proof = None;
+                                    if updates.give_way()
+                                        && let Some(normal) = &mut normal
+                                    {
+                                        let snapshot = normal.finalize_quit();
+                                        reply(Reply::exit_quit(id, snapshot));
                                         continue;
                                     }
-                                    proof = None;
                                 }
                                 if let Some(demo) = &mut demo {
                                     #[cfg(target_os = "macos")]
@@ -894,12 +921,18 @@ impl Actor {
                                 if let Some(normal) = &mut normal {
                                     normal.observe_request(&work.request);
                                 }
-                                if Instant::now() >= work.expires {
-                                    reply(Reply::error(id, "backend_unavailable"));
-                                    continue;
-                                }
-                                if normal.as_ref().is_some_and(|n| n.admin_in_progress()) {
-                                    reply(Reply::error(id, "admin_busy"));
+                                let refused = if Instant::now() >= work.expires {
+                                    Some("backend_unavailable")
+                                } else if normal.as_ref().is_some_and(|n| n.admin_in_progress()) {
+                                    Some("admin_busy")
+                                } else {
+                                    None
+                                };
+                                if let Some(code) = refused {
+                                    if let Some(normal) = &mut normal {
+                                        normal.drop_arrival();
+                                    }
+                                    reply(Reply::error(id, code));
                                     continue;
                                 }
                                 if let Some(demo) = &mut demo {
@@ -951,6 +984,7 @@ impl Actor {
                                         });
                                     }
                                     Err(code) => {
+                                        normal.drop_arrival();
                                         reply(Reply::error(id, code));
                                     }
                                 }

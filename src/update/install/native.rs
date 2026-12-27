@@ -14,11 +14,13 @@ use std::{
 };
 
 /// The record of the last swap, in the private folder of the downloads.
-const RECORD: &str = "swap.json";
+pub(super) const RECORD: &str = "swap.json";
 const PARTIAL: &str = "swap.json.partial";
 
 /// Opens the new app, already in the place of this one.
 pub trait HandOver: Send {
+    /// Which version the new app must have, before [`Self::open`].
+    fn expect(&mut self, _version: Version) {}
     /// Blocks until one of the two answers is certain.
     fn open(&mut self, installed: &Installed) -> Opened;
 }
@@ -84,6 +86,11 @@ fn write(folder: &Path, swap: &Swap) -> io::Result<()> {
     File::open(folder)?.sync_all()
 }
 
+#[cfg(test)]
+pub(super) fn write_record_for_test(folder: &Path, swap: &Swap) {
+    write(folder, swap).unwrap();
+}
+
 impl Kit for Native {
     type Prepared = Prepared;
     type Installed = Installed;
@@ -109,7 +116,9 @@ impl Kit for Native {
 
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed> {
         let folder: PathBuf = self.installer.private_folder().map_err(|_| Failed)?;
-        write(&folder, swap).map_err(|_| Failed)
+        write(&folder, swap).map_err(|_| Failed)?;
+        self.hand_over.expect(swap.to);
+        Ok(())
     }
 
     fn remove_record(&mut self) {

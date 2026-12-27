@@ -237,9 +237,9 @@ impl Updates {
         self.shared.lock().install.is_busy()
     }
 
-    /// A quit of the system takes the place of an installation that is turning
-    /// VPNs off. It is refused during the swap.
-    pub fn give_way(&self) -> Result<(), &'static str> {
+    /// A quit of the system takes the place of an installation. True during the
+    /// swap: the VPNs were proved to be off, and the app leaves at once.
+    pub fn give_way(&self) -> bool {
         self.install(|_, install| install.give_way())
     }
 

@@ -3,11 +3,15 @@
 //! that every VPN is off, and swaps the app. What it does to the system goes
 //! through [`Kit`].
 #[cfg(target_os = "macos")]
+mod arrival;
+#[cfg(target_os = "macos")]
 mod native;
 mod state;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 
+#[cfg(target_os = "macos")]
+pub use arrival::{Former, take_swap};
 #[cfg(all(test, target_os = "macos"))]
 pub(super) use native::failure;
 #[cfg(target_os = "macos")]

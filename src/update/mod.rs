@@ -21,7 +21,7 @@ pub use curl::Curl;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub(crate) use curl::has_test_feed;
 #[cfg(target_os = "macos")]
-pub use install::{HandOver, Native};
+pub use install::{Former, HandOver, Native, take_swap};
 pub use install::{Kit, Opened, Swap, install_targets, returns};
 #[cfg(target_os = "macos")]
 pub use package::{Installed, Installer, Prepared, Reason};

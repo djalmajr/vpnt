@@ -63,11 +63,13 @@ objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, 
     "NSImage",
     "NSImageRep",
     "NSResponder",
+    "NSRunningApplication",
     "NSScreen",
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-quartz-core = { version = "0.3.2", optional = true, default-features = false, features = [
     "std",
@@ -82,6 +84,7 @@ objc2-foundation = { version = "0.3", optional = true, default-features = false,
     "NSDictionary",
     "NSError",
     "NSGeometry",
+    "NSURL",
 ] }
 objc2-service-management = { version = "0.3.2", optional = true, default-features = false, features = [
     "std",

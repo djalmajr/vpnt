@@ -426,6 +426,81 @@ fn a_quit_of_the_system_takes_over_the_disconnects() {
     assert_eq!(stage.connects(), []);
 }
 
+/// A quit of the system does not wait for the step under way, whatever it is,
+/// and nothing of the installation goes on in the app that leaves.
+#[test]
+fn a_quit_of_the_system_leaves_at_once_in_every_step_of_the_swap() {
+    for step in ["record", "swap", "open", "finish", "undo", "record removed"] {
+        let mut stage = Stage::new();
+        stage.up("site");
+        stage.ready();
+        {
+            let mut desk = stage.desk.lock();
+            match step {
+                "record" => desk.hold_record = true,
+                "finish" => desk.held = Some(Event::Finish),
+                "undo" => desk.held = Some(Event::Undo),
+                "record removed" => desk.held = Some(Event::RecordRemoved),
+                _ => {}
+            }
+        }
+        assert_eq!(stage.confirm(&["site"]), "ok");
+        stage.all_off();
+        stage.wait(Some(Phase::Installing));
+        match step {
+            "record" => {}
+            "swap" => stage.wait_for(&Event::Swap),
+            "open" => {
+                stage.order(Order::Swapped);
+                stage.wait_for(&Event::Open);
+            }
+            "finish" => {
+                stage.order(Order::Swapped);
+                stage.order(Order::Up);
+                stage.wait_for(&Event::Finish);
+            }
+            _ => {
+                stage.order(Order::Swapped);
+                stage.order(Order::DidNotOpen);
+                stage.wait_for(&Event::Undo);
+                if step == "record removed" {
+                    stage.wait_for(&Event::RecordRemoved);
+                }
+            }
+        }
+        // The person cannot quit meanwhile, only the system.
+        let confirmed_ids = None;
+        assert_eq!(
+            stage.code(Command::RequestQuit { confirmed_ids }),
+            "unavailable"
+        );
+        let asked = Instant::now();
+        let quit = stage.external_quit();
+        let reply = stage.answer(&quit, 5 * SECOND).expect(step);
+        assert_eq!((reply.error, reply.quit), (None, Some(QuitResult::Exit {})));
+        assert!(
+            asked.elapsed() < SECOND / 2,
+            "{step}: {:?}",
+            asked.elapsed()
+        );
+        assert_eq!(stage.phase(), None, "{step}");
+        // The step ends while the app is still leaving.
+        {
+            let mut desk = stage.desk.lock();
+            desk.held = None;
+            desk.hold_record = false;
+        }
+        if matches!(step, "record" | "swap") {
+            stage.order(Order::NotSwapped(Some(Failure::Install)));
+        } else if step == "open" {
+            stage.order(Order::DidNotOpen);
+        }
+        stage.settle();
+        assert_eq!(stage.connects(), [], "{step}");
+        assert!(stage.stray.is_empty(), "{step}: {:?}", stage.stray);
+    }
+}
+
 #[test]
 fn a_pending_quit_refuses_the_confirmation() {
     let mut stage = Stage::new();
@@ -637,6 +712,87 @@ fn a_vpn_that_still_has_to_return_is_in_the_next_installation() {
     };
     assert_eq!(swap.again, ["site"]);
     assert_eq!(stage.connects(), []);
+}
+
+// The new app, through the actor.
+
+fn left_by_the_former(again: &[&str]) -> Swap {
+    Swap {
+        from: Version::parse("0.0.1").unwrap(),
+        to: Version::current(),
+        process: 0,
+        at: unix_seconds(),
+        again: again.iter().map(|id| (*id).to_owned()).collect(),
+        component: false,
+    }
+}
+
+#[test]
+fn the_new_app_turns_on_the_vpns_of_the_record_through_the_actor() {
+    let broker = |client| {
+        Broker::fixture(client, Secrets)
+            .expecting_build("fixture")
+            .arriving(Some(left_by_the_former(&["office", "site", "token"])))
+    };
+    // With another component nothing is turned on; the control is below.
+    for (build, expected) in [
+        (Some("another"), &[][..]),
+        (Some("fixture"), &[("office", 1), ("site", 1)]),
+    ] {
+        let mut stage = Stage::with(Setup {
+            broker,
+            build,
+            ..Setup::default()
+        });
+        stage.settle();
+        stage.idle();
+        assert_eq!(stage.connects(), expected);
+    }
+}
+
+#[test]
+fn a_vpn_that_the_former_app_left_is_in_the_next_record() {
+    let mut stage = Stage::with(Setup {
+        broker: |client| {
+            Broker::fixture(client, Secrets)
+                .expecting_build("fixture")
+                .arriving(Some(left_by_the_former(&["office", "token"])))
+        },
+        // The component is still another one, so nothing is on yet.
+        build: Some("another"),
+        ..Setup::default()
+    });
+    stage.ready();
+    assert_eq!(stage.confirm(&[]), "ok");
+    stage.wait_for(&Event::Swap);
+    let events = stage.events();
+    let Some(Event::Wrote(swap)) = events.get(events.len() - 2) else {
+        panic!("{events:?}");
+    };
+    assert_eq!(swap.again, ["office"]);
+}
+
+#[test]
+fn the_targets_stay_in_the_same_order() {
+    let mut stage = Stage::new();
+    // Not the order of the identifiers.
+    for id in ["token", "site", "office", "spare"] {
+        stage.up(id);
+    }
+    stage.ready();
+    let expected = ["office", "site", "spare", "token"];
+    for turn in 0..40 {
+        // What happens to a VPN that stays on does not change its place.
+        if turn % 4 == 1 {
+            stage.change("office", State::Unresponsive);
+        }
+        if turn % 4 == 3 {
+            stage.change("office", State::Connected);
+        }
+        let targets = targets(&mut stage);
+        let ids: Vec<_> = targets.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, expected);
+    }
 }
 
 // Decision 13.

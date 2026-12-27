@@ -170,14 +170,23 @@ impl Installation {
     }
 
     /// A quit of the system. It takes the place of an installation that is
-    /// turning VPNs off, and cannot interrupt a swap.
-    pub fn give_way(&mut self) -> Result<(), &'static str> {
-        match self.phase() {
-            Some(InstallPhase::Installing) => return Err("unavailable"),
-            Some(InstallPhase::Disconnecting) => self.discard(),
-            _ => {}
+    /// turning VPNs off. During the swap it answers true: every VPN is already
+    /// off, and the app leaves without waiting for the step under way, because
+    /// each of them leaves a whole app in its place.
+    pub fn give_way(&mut self) -> bool {
+        let phase = self.phase();
+        if matches!(
+            phase,
+            Some(InstallPhase::Disconnecting | InstallPhase::Installing)
+        ) {
+            self.discard();
         }
-        Ok(())
+        let swapping = phase == Some(InstallPhase::Installing);
+        if swapping {
+            // The exit does not wait for the thread.
+            self.working = false;
+        }
+        swapping
     }
 
     /// Whether `version` waits for its confirmation.

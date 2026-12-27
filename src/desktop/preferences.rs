@@ -1,9 +1,12 @@
 //! App-scoped user defaults and login-item effects. Constructed only by the
 //! non-demo desktop actor; no effect is applied when saved values are loaded.
-use super::login_item;
+use super::{
+    hand_over::{Host as MainLoop, Passage},
+    login_item,
+};
 use crate::{
     preferences::{Preferences, host::*},
-    update::{self, Curl, HandOver, Record, Updates},
+    update::{self, Curl, HandOver, Record, Swap, Updates},
 };
 use objc2::rc::Retained;
 use objc2_foundation::{NSBundle, NSString, NSUserDefaults};
@@ -26,7 +29,7 @@ fn bundled() -> bool {
         .is_some_and(|value| value.to_string() == BUNDLE)
 }
 /// The update service of the installed app; an unbundled binary has none.
-pub(super) fn updates() -> Option<Updates> {
+pub(super) fn updates(host: impl MainLoop + 'static) -> Option<Updates> {
     if !bundled() {
         return None;
     }
@@ -35,15 +38,20 @@ pub(super) fn updates() -> Option<Updates> {
         domain: BUNDLE.into(),
     };
     let updates = Updates::start(Box::new(store), Curl::default(), update::open_page).ok()?;
-    Some(match update::Native::current(hand_over()) {
+    Some(match update::Native::current(hand_over(host)) {
         Some(kit) => updates.with_installer(kit),
         None => updates,
     })
 }
 /// What opens the new app after an update. Without it the app announces a new
 /// version and does not install it.
-fn hand_over() -> Option<Box<dyn HandOver>> {
-    None
+fn hand_over(host: impl MainLoop + 'static) -> Option<Box<dyn HandOver>> {
+    Some(Box::new(Passage::current(host)?))
+}
+/// What the former version left for this one, once. An unbundled binary never
+/// comes from an update.
+pub(super) fn swap() -> Option<Swap> {
+    if bundled() { update::take_swap() } else { None }
 }
 impl update::Store for UpdateStore {
     fn load(&mut self) -> Option<Record> {
@@ -236,7 +244,13 @@ mod tests {
     }
     #[test]
     fn an_unbundled_binary_has_no_update_service() {
-        assert!(super::updates().is_none());
+        assert!(super::updates(crate::desktop::hand_over::NoHost).is_none());
+    }
+    #[test]
+    fn this_app_has_a_way_to_open_the_new_one() {
+        // Only the place and the team are still missing here: see
+        // `update::Native::current`.
+        assert!(super::hand_over(crate::desktop::hand_over::NoHost).is_some());
     }
     #[test]
     fn saved_preferences_use_the_closed_object_schema_and_bounded_decoder() {

@@ -154,7 +154,7 @@ const TABLE: [(&str, [&str; 7]); 16] = [
             "exit > none",
             "exit > none",
             "exit > none",
-            "unavailable",
+            "exit > none",
             "exit > none",
         ],
     ),

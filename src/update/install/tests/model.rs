@@ -311,12 +311,12 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
         }
         45 => {
             let id = stage.external_quit();
-            if model.quit.is_some() || model.phase == Some(Phase::Installing) {
+            if model.quit.is_some() {
                 let reply = stage.answer(&id, Duration::from_secs(5)).unwrap();
                 prop_assert_eq!(reply.error.as_deref(), Some("unavailable"));
             } else {
                 model.quit = Some(id);
-                if model.phase == Some(Phase::Disconnecting) {
+                if model.busy() {
                     model.phase = None;
                 }
             }

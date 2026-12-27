@@ -13,6 +13,8 @@
 )]
 mod admin;
 mod approval_notice;
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+mod arrival;
 mod automatic;
 mod behavior;
 mod commands;
@@ -28,6 +30,7 @@ mod ovpn_route_evidence;
 use linux::component;
 mod quit;
 mod retry;
+pub use retry::Hold;
 mod signer;
 mod snapshot;
 #[cfg(feature = "desktop")]
@@ -152,10 +155,16 @@ pub struct Broker<S: SecretStore> {
     quit_needs_snapshot: bool,
     /// The VPNs an update turned off that have to come back, each once.
     returning: BTreeSet<String>,
+    /// What the former version of the app left to do.
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    arrival: Option<arrival::Arrival>,
     preferences_host: Box<dyn crate::preferences::host::Host>,
     /// Tests move the clock of the waits after a drop without sleeping.
     #[cfg(test)]
     test_now: Option<Instant>,
+    /// The same for the time since an update, which also counts the sleep.
+    #[cfg(all(test, target_os = "macos", feature = "desktop"))]
+    test_arrival_now: Option<Duration>,
 }
 impl<S: SecretStore> Broker<S> {
     /// The clock of the waits after a drop.
@@ -171,6 +180,10 @@ impl<S: SecretStore> Broker<S> {
         Self::new(Some(client), secrets)
     }
     pub fn runtime(secrets: S) -> Self {
+        Self::runtime_when(secrets, None)
+    }
+    /// [`Self::runtime`], but the helper is not called before `may_start`.
+    pub fn runtime_when(secrets: S, may_start: Option<Hold>) -> Self {
         #[cfg(test)]
         let startup = TEST_STARTUP.with(|startup| startup.borrow_mut().take());
         #[cfg(test)]
@@ -214,7 +227,7 @@ impl<S: SecretStore> Broker<S> {
             .unwrap_or_else(retry::Retry::runtime);
         #[cfg(not(test))]
         let retry = retry::Retry::runtime();
-        Self::reconnecting(retry, secrets)
+        Self::reconnecting(retry.held(may_start), secrets)
     }
     /// Linux: open `app.log` for the BROKER sink, eagerly and before
     /// `prepare`, so a refusal also settles before the retry path. A sink
@@ -308,9 +321,13 @@ impl<S: SecretStore> Broker<S> {
             route_evidence: None,
             quit_needs_snapshot: false,
             returning: BTreeSet::new(),
+            #[cfg(all(target_os = "macos", feature = "desktop"))]
+            arrival: None,
             preferences_host: Box::new(crate::preferences::host::Coordinator::memory()),
             #[cfg(test)]
             test_now: None,
+            #[cfg(all(test, target_os = "macos", feature = "desktop"))]
+            test_arrival_now: None,
         };
         result.begin();
         result
@@ -367,6 +384,8 @@ impl<S: SecretStore> Broker<S> {
         }
         #[cfg(target_os = "macos")]
         self.component.runtime_failed();
+        #[cfg(all(target_os = "macos", feature = "desktop"))]
+        self.observe_arrival_failure(error);
         self.lost(error == Error::Incompatible);
     }
     fn lost(&mut self, outdated: bool) {

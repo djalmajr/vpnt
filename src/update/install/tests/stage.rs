@@ -85,6 +85,10 @@ pub struct DeskState {
     pub cannot_write: bool,
     pub cannot_undo: bool,
     pub same_component: bool,
+    /// This step does not end while it is here.
+    pub held: Option<Event>,
+    /// The same for the record, whose contents are not known before.
+    pub hold_record: bool,
     preparing: usize,
     pub most_preparing: usize,
     waiting: bool,
@@ -110,6 +114,17 @@ impl Desk {
 
     fn log(&self, event: Event) {
         self.lock().events.push(event);
+    }
+
+    /// Writes the step down, and stays in it while it is held.
+    fn enter(&self, event: Event) -> MutexGuard<'_, DeskState> {
+        let mut state = self.lock();
+        state.events.push(event.clone());
+        while !state.closed && state.held.as_ref() == Some(&event) {
+            let waited = self.changed.wait_timeout(state, Duration::from_millis(1));
+            state = waited.unwrap().0;
+        }
+        state
     }
 
     /// The next order; `None` when it was asked to stop.
@@ -195,16 +210,20 @@ impl Kit for Stand {
     }
 
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed> {
-        let mut state = self.0.lock();
-        if state.cannot_write {
+        if self.0.lock().cannot_write {
             return Err(Failed);
         }
+        let mut state = self.0.lock();
         state.events.push(Event::Wrote(swap.clone()));
+        while state.hold_record && !state.closed {
+            let waited = self.0.changed.wait_timeout(state, Duration::from_millis(1));
+            state = waited.unwrap().0;
+        }
         Ok(())
     }
 
     fn remove_record(&mut self) {
-        self.0.log(Event::RecordRemoved);
+        drop(self.0.enter(Event::RecordRemoved));
     }
 
     fn install(&mut self, mut copy: Copy) -> Result<(), Option<InstallFailure>> {
@@ -230,8 +249,7 @@ impl Kit for Stand {
     }
 
     fn undo(&mut self, (): ()) -> Result<(), Failed> {
-        let mut state = self.0.lock();
-        state.events.push(Event::Undo);
+        let state = self.0.enter(Event::Undo);
         if state.cannot_undo {
             Err(Failed)
         } else {
@@ -240,7 +258,7 @@ impl Kit for Stand {
     }
 
     fn finish(&mut self, (): ()) {
-        self.0.log(Event::Finish);
+        drop(self.0.enter(Event::Finish));
     }
 }
 
@@ -320,6 +338,7 @@ fn profile(id: &str, kind: &str) -> Profile {
 pub struct Setup {
     pub clean_after: Duration,
     pub broker: fn(Client) -> Broker<Secrets>,
+    pub build: Option<&'static str>,
 }
 
 impl Default for Setup {
@@ -327,6 +346,7 @@ impl Default for Setup {
         Self {
             clean_after: Duration::from_secs(3600),
             broker: |client| Broker::fixture(client, Secrets),
+            build: None,
         }
     }
 }
@@ -350,6 +370,8 @@ pub struct Stage {
     pub log: Arc<Mutex<Vec<String>>>,
     pub proof_expired: Arc<AtomicBool>,
     asked: usize,
+    /// The build of the helper.
+    build: Option<String>,
     /// Answers that no request of the test waits for.
     pub stray: Vec<Reply>,
 }
@@ -419,6 +441,7 @@ impl Stage {
             log,
             proof_expired,
             asked: 0,
+            build: setup.build.map(str::to_owned),
             stray: Vec::new(),
         };
         stage.view();
@@ -454,7 +477,7 @@ impl Stage {
             id: id.into(),
             protocol_version: protocol::VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
-            build: None,
+            build: self.build.clone(),
             profiles: vpns.iter().map(|vpn| profile(vpn.id, vpn.kind)).collect(),
             connections: connections.collect(),
         });

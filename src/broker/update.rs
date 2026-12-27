@@ -48,6 +48,7 @@ impl<S: SecretStore> Broker<S> {
                 let view = &connection.view;
                 view.profile.kind != VpnKind::Ovpn
                     && (self.returning.contains(*id)
+                        || self.is_arriving(id)
                         || connection.policy.redial.due().is_some()
                         || (view.state.active() && crate::update::returns(view)))
             })
@@ -70,6 +71,11 @@ impl<S: SecretStore> Broker<S> {
             },
             _ => UpdateStop::Broken { again },
         })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn is_arriving(&self, _: &str) -> bool {
+        false
     }
 
     /// Whether every VPN is off now.

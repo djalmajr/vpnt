@@ -1,3 +1,4 @@
+mod arrival;
 #[cfg(feature = "desktop")]
 mod flow;
 #[cfg(feature = "desktop")]

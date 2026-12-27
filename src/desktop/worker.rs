@@ -4,10 +4,11 @@ pub(super) use crate::desktop_actor::Actor as Worker;
 use crate::{
     app::App,
     bridge::Reply,
-    broker::Broker,
+    broker::{Broker, Hold},
     keychain::MacKeychain,
     model::VpnKind,
     secrets::{Credentials, SecretError, SecretStore},
+    update::Former,
 };
 #[cfg(test)]
 use std::{
@@ -40,12 +41,24 @@ impl SecretStore for Keychain {
     }
 }
 impl Worker {
-    pub fn new(demo: bool, reply: impl Fn(Reply) + Send + 'static) -> Result<Self, std::io::Error> {
+    pub fn new(
+        demo: bool,
+        host: impl super::hand_over::Host + 'static,
+        reply: impl Fn(Reply) + Send + 'static,
+    ) -> Result<Self, std::io::Error> {
         Self::spawn_with_updates(
             move || {
                 let demo = demo.then(App::demo);
                 let normal = demo.is_none().then(|| {
-                    let broker = Broker::runtime(Keychain(MacKeychain::for_current_user()));
+                    // Read before the broker calls the component, which the
+                    // former app may still be using.
+                    let swap = super::preferences::swap();
+                    let may_start = swap.as_ref().map(|swap| {
+                        let mut former = Former::new(swap.process);
+                        Box::new(move || former.has_left()) as Hold
+                    });
+                    let keychain = Keychain(MacKeychain::for_current_user());
+                    let broker = Broker::runtime_when(keychain, may_start).arriving(swap);
                     let broker =
                         if let Some(notifier) = super::notifications::Adapter::current_bundle() {
                             broker.with_notifier(Box::new(notifier))
@@ -65,7 +78,7 @@ impl Worker {
                 });
                 (demo, normal)
             },
-            super::preferences::updates,
+            move || super::preferences::updates(host),
             reply,
         )
     }
@@ -80,6 +93,7 @@ mod tests {
     mod automatic_deadline;
     mod automatic_support;
     mod component;
+
     #[test]
     fn component_deadlines_are_extended_without_changing_other_commands() {
         let (send, receive) = mpsc::sync_channel(1);
@@ -230,7 +244,10 @@ except Exception as exc:
     #[test]
     fn expired_native_requests_cannot_start_a_demo_or_replay_after_a_ui_timeout() {
         let (send, receive) = mpsc::sync_channel(8);
-        let worker = Worker::new(true, move |reply| send.send(reply).unwrap()).unwrap();
+        let worker = Worker::new(true, crate::desktop::hand_over::NoHost, move |reply| {
+            send.send(reply).unwrap()
+        })
+        .unwrap();
         worker
             .send(
                 Request {

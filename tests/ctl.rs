@@ -2075,6 +2075,16 @@ fn run_install(
     args: &[&str],
     snapshots: Vec<String>,
 ) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
+    let new = r#"{"version":"0.6.1","demo":false,"vpns":[],"update":{"mode":"notify","status":"idle","notice":false}}"#;
+    run_install_until(args, snapshots, new.into())
+}
+
+/// The same, and who answers after the confirmation gives `then`.
+fn run_install_until(
+    args: &[&str],
+    snapshots: Vec<String>,
+    then: String,
+) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
     let fixture = Fixture::new("install");
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sent = Arc::clone(&recorded);
@@ -2102,8 +2112,7 @@ fn run_install(
         std::thread::sleep(std::time::Duration::from_millis(900));
         let listener = Listener::spawn(&socket, move |pending: Pending| {
             sent.lock().unwrap().push((*pending.body).clone());
-            let snapshot = r#"{"version":"0.6.1","demo":false,"vpns":[],"update":{"mode":"notify","status":"idle","notice":false}}"#;
-            let reply = format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+            let reply = format!(r#"{{"id":"{}","snapshot":{then}}}"#, pending.id);
             let _ = pending.reply.send(reply);
         });
         Some(listener.unwrap())
@@ -2171,6 +2180,24 @@ fn update_install_follows_the_app_until_the_new_one_answers() {
             serde_json::json!({"type": "confirm_update", "version": "0.6.1", "confirmed_ids": []})
         );
     }
+}
+
+/// The new app did not open: the former one gave way for a while, and is back.
+#[test]
+fn update_install_says_that_the_former_app_is_back() {
+    let at = |phase: &str, more: &str| {
+        update_snapshot("0.5.0", "off", &install_field(phase, true, more))
+    };
+    let idle = || update_snapshot("0.5.0", "off", "");
+    let snapshots = vec![idle(), idle(), at("ready", ""), at("disconnecting", "")];
+    let back = at("failed", r#","reason":"restart""#);
+    let (code, stdout, stderr, _) = run_install_until(&["--json"], snapshots, back);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        stdout,
+        "{\"status\":\"restart\",\"from\":\"0.5.0\",\"to\":\"0.6.1\",\"component\":true}\n"
+    );
+    assert!(stderr.starts_with("ready\ndisconnecting\n"), "{stderr}");
 }
 
 #[test]
