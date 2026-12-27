@@ -28,6 +28,11 @@ call `vpn_probe`, then `vpn_status`, before you blame the VPN.
 
 ## Bring back a VPN that failed
 
+The app may already be on it. When `preferences.reconnect` in `vpn_status` is true, it reconnects by
+itself a VPN that was up and `dropped`, 15 seconds to 5 minutes after each failure, except `ovpn`
+ones. If your task can wait, wait a minute and read `vpn_status` again. Your own `vpn_connect` takes
+the place of those attempts: if it fails, the app does not go on trying, so tell the person.
+
 1. Take the profile that your task needs, and only that one.
 2. If its `kind` is `ovpn`, stop: read the next section first.
 3. Call `vpn_connect`. It waits for the tunnel. If the app is already connecting, it waits for that

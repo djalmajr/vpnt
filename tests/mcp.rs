@@ -1031,12 +1031,13 @@ fn the_tools_have_closed_schemas_and_say_what_they_change() {
             );
             assert_eq!(&tool["annotations"], annotations, "{name}");
             let description = tool["description"].as_str().unwrap();
-            assert!(description.is_ascii() && description.len() < 300, "{name}");
+            assert!(description.is_ascii() && description.len() < 420, "{name}");
             if ["vpn_connect", "vpn_reconnect"].contains(name) {
                 assert!(
                     description.contains("a cancelled call does not stop the attempt"),
                     "{description}"
                 );
+                assert!(description.contains("Kind ovpn"), "{description}");
             }
         }
     }
@@ -1056,6 +1057,8 @@ fn both_openings_carry_the_same_short_instructions() {
     assert!(text.split_whitespace().count() <= 120, "{text}");
     for part in [
         "Do not connect or reconnect a profile that asks for approval on a phone",
+        // Without the kind, an agent finds out only after it sent the request.
+        "every profile of kind ovpn",
         "After credentials_rejected, stop",
         "can lock the account",
         "when another session may be using it",

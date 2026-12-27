@@ -59,8 +59,8 @@ const CACHE_MS: u64 = 3_600_000;
 
 const INSTRUCTIONS: &str = "Controls the VPN connections of the VPN Tray app running on this \
 computer. Call vpn_status first: it lists the profiles and what each one needs. \
-Do not connect or reconnect a profile that asks for approval on a phone unless the person is \
-there to approve it. After credentials_rejected, stop and tell the person: repeating the attempt \
+Do not connect or reconnect a profile that asks for approval on a phone, which is every profile \
+of kind ovpn, unless the person said that they are there to approve it. After credentials_rejected, stop and tell the person: repeating the attempt \
 can lock the account. Do not disconnect or reconnect a VPN, or quit the app, when another session \
 may be using it. Passwords, profiles and settings cannot be changed here. \
 If a tool is not enough, the vpnt ctl command is the alternative.";

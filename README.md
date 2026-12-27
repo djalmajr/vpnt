@@ -443,6 +443,11 @@ tráfego por geração, limitada a três. A política preparada pode notificar u
 vez por episódio e, se habilitada, tentar reconectar após três falhas, sem
 repetir uma tentativa recusada na mesma geração. Uma ação manual enfileirada
 interrompe a reconexão automática antes do envio após a leitura de segredos.
+Com a mesma preferência, uma VPN que funcionava e caiu volta sozinha: espera
+15 s, 30 s, 1 min, 2 min e depois 5 min entre as tentativas, até dez. Para antes
+quando repetir não resolve, como numa senha recusada, e avisa. No IPsec, em que
+a senha recusada chega sem código próprio, o limite é de três. A VPN que pede
+aprovação no celular nunca é religada sozinha: o app só avisa.
 Notificações usam o catálogo bilíngue e um token revogável. O modo demo mantém
 apenas simulação em memória e não constrói esses adaptadores nativos.
 

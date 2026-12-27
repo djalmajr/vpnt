@@ -53,12 +53,15 @@ impl Tool {
             }
             Self::Log => "Returns the state history of one VPN profile. Changes nothing.",
             Self::Connect => {
-                "Connects one VPN profile and waits for the tunnel. On a profile already \
-                 connecting, waits for that attempt. A timeout or a cancelled call does not stop \
-                 the attempt: it continues in the app until vpn_disconnect."
+                "Connects one VPN profile and waits for the tunnel. Kind ovpn sends an approval \
+                 request to a person's phone: ask first if the person is there, and never connect \
+                 it in an unattended task. On a profile already connecting, waits for that \
+                 attempt. A timeout or a cancelled call does not stop the attempt: it continues \
+                 in the app until vpn_disconnect."
             }
             Self::Reconnect => {
                 "Drops the tunnel of one VPN profile, connects it again and waits for the tunnel. \
+                 Kind ovpn asks a person for approval, as in vpn_connect. \
                  A timeout or a cancelled call does not stop the attempt: it continues in the app \
                  until vpn_disconnect."
             }
