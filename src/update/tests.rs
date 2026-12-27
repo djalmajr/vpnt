@@ -538,9 +538,10 @@ struct Scripted {
 }
 
 impl Fetch for Scripted {
-    fn latest(&mut self, _: &AtomicBool) -> Result<Version, Failed> {
+    fn latest(&mut self, _: &AtomicBool) -> Result<Release, Failed> {
         self.asked.send(()).map_err(|_| Failed)?;
-        self.answers.recv().map_err(|_| Failed)?
+        let version = self.answers.recv().map_err(|_| Failed)??;
+        Ok(announced(&version.to_string()))
     }
 }
 
@@ -760,6 +761,7 @@ mod requests {
                 ..Curl::default()
             };
             curl.latest(&AtomicBool::new(false))
+                .map(|release| release.version)
         }
     }
 
@@ -928,7 +930,7 @@ mod requests {
                 program: program.path("curl"),
                 ..Curl::default()
             };
-            assert_eq!(curl.latest(&AtomicBool::new(false)), Ok(version("9.8.7")));
+            assert_eq!(curl.latest(&AtomicBool::new(false)), Ok(announced("9.8.7")));
             let arguments = fs::read_to_string(program.path("curl.args")).unwrap();
             let agent = format!("vpnt/{}", env!("CARGO_PKG_VERSION"));
             assert_eq!(

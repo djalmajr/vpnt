@@ -1,12 +1,13 @@
-//! Tells the user that a new version exists. On macOS, `package` can also bring
-//! the signed app of that version and swap it with the installed one; nothing
-//! calls it yet.
+//! Tells the user that a new version exists. On macOS, `install` can also bring
+//! the signed app of that version and swap it with the installed one, when the
+//! app gives it a way to open the new one.
 //!
 //! The decisions (this file), the state and its schedule ([`State`]) touch
 //! neither the network nor the disk: both come in through [`Fetch`] and
 //! [`Store`], and [`Updates`] joins them on a thread of its own.
 
 mod curl;
+mod install;
 #[cfg(target_os = "macos")]
 mod package;
 mod record;
@@ -19,6 +20,9 @@ mod tests;
 pub use curl::Curl;
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub(crate) use curl::has_test_feed;
+#[cfg(target_os = "macos")]
+pub use install::{HandOver, Native};
+pub use install::{Kit, Opened, Swap, install_targets, returns};
 #[cfg(target_os = "macos")]
 pub use package::{Installed, Installer, Prepared, Reason};
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]

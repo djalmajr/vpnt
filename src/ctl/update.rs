@@ -1,28 +1,38 @@
-//! `vpnt ctl update`: asks the running app for a new version and reads or
-//! changes whether it looks for one by itself.
+//! `vpnt ctl update`: asks the running app for a new version, reads or changes
+//! whether it looks for one by itself, and makes it install the new version.
 use super::{
-    Exchange, Failure, LONG_TIMEOUT, SHORT_TIMEOUT, agent_view::Clock, call, client,
+    Exchange, Failure, LONG_TIMEOUT, QuitTarget, SHORT_TIMEOUT, agent_view::Clock, call, client,
     get_snapshot_line, parse_reply, request_line,
 };
-use crate::update::{Mode, Status, UpdateView, Version};
+use crate::{
+    session::ConnectionState,
+    update::{InstallPhase, InstallView, Mode, Status, UpdateView, Version},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{io, time::Duration};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 /// The app gives its own request 20 s, and this command may join one.
 const CHECK_LIMIT: Duration = Duration::from_secs(40);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Above the limits of the app: 15 minutes to download and 5 to copy.
+const PREPARE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// From the confirmation to the answer of the new app.
+const RESTART_LIMIT: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateAction {
     Check { json: bool },
     Mode { set: Option<Mode>, json: bool },
+    Install { json: bool },
 }
 
 impl UpdateAction {
     pub(super) fn parse(args: &[String]) -> Result<Self, &'static str> {
-        const USAGE: &str =
-            "Expected vpnt ctl update check [--json] | update mode [notify|off] [--json].";
+        const USAGE: &str = "Expected vpnt ctl update check [--json] | update mode [notify|off] [--json] | update install [--json].";
         let (args, json) = match args {
             [args @ .., flag] if flag == "--json" => (args, true),
             args => (args, false),
@@ -30,6 +40,7 @@ impl UpdateAction {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         Ok(match words[..] {
             ["check"] => Self::Check { json },
+            ["install"] => Self::Install { json },
             ["mode"] => Self::Mode { set: None, json },
             ["mode", "notify"] => Self::Mode {
                 set: Some(Mode::Notify),
@@ -52,6 +63,9 @@ struct View {
     demo: bool,
     #[serde(default)]
     update: Option<UpdateView>,
+    /// Read only by `install`.
+    #[serde(default)]
+    vpns: Value,
 }
 
 impl View {
@@ -75,7 +89,11 @@ pub(super) fn run(
     action: UpdateAction,
 ) -> Result<String, Failure> {
     match action {
-        UpdateAction::Check { json } => check(exchange, clock, json),
+        UpdateAction::Check { json } => report(&check(exchange, clock)?, json),
+        UpdateAction::Install { json } => install(exchange, clock, json, &mut |phase| {
+            // The outcome does not depend on somebody reading this.
+            let _ = writeln!(io::stderr(), "{phase}");
+        }),
         UpdateAction::Mode { set: None, json } => {
             let view =
                 View::from_reply(call(exchange, &get_snapshot_line(), SHORT_TIMEOUT)?.snapshot)?;
@@ -116,7 +134,8 @@ fn mode_text(view: &View, json: bool) -> Result<String, Failure> {
     Ok(format!("{}\n", mode.name()))
 }
 
-fn check(exchange: &Exchange<'_>, clock: &dyn Clock, json: bool) -> Result<String, Failure> {
+/// Makes one check, or joins the one running, and gives the app after it.
+fn check(exchange: &Exchange<'_>, clock: &dyn Clock) -> Result<View, Failure> {
     let deadline = clock.now() + CHECK_LIMIT;
     let left = || deadline.saturating_duration_since(clock.now());
     refuse_before_sending(exchange, SHORT_TIMEOUT)?;
@@ -130,15 +149,7 @@ fn check(exchange: &Exchange<'_>, clock: &dyn Clock, json: bool) -> Result<Strin
         let raw = match exchange(&get_snapshot_line(), SHORT_TIMEOUT.min(left())) {
             Ok(raw) => raw,
             // The deadline cut this read short: the last answer stands.
-            Err(client::ClientError::Io(error))
-                if left().is_zero()
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-            {
-                break;
-            }
+            Err(client::ClientError::Io(error)) if left().is_zero() && is_timeout(&error) => break,
             Err(error) => return Err(Failure::from_client(error)),
         };
         // A refused read says nothing about the check, so it must not end with
@@ -149,7 +160,208 @@ fn check(exchange: &Exchange<'_>, clock: &dyn Clock, json: bool) -> Result<Strin
         })?;
         view = View::from_reply(reply.snapshot)?;
     }
-    report(&view, json)
+    Ok(view)
+}
+
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+impl View {
+    /// The VPNs that an installation would turn off.
+    fn active(&self) -> Result<Vec<QuitTarget>, Failure> {
+        #[derive(Deserialize)]
+        struct Vpn {
+            profile: QuitTarget,
+            state: ConnectionState,
+        }
+        let vpns = Vec::<Vpn>::deserialize(&self.vpns).map_err(|_| Failure::invalid_response())?;
+        let active = vpns.into_iter().filter(|vpn| vpn.state.active());
+        Ok(active.map(|vpn| vpn.profile).collect())
+    }
+
+    /// The installation of `version`, if it is still the one of the app.
+    fn installation(&self, version: &str) -> Option<&InstallView> {
+        let install = self.update.as_ref()?.install.as_ref()?;
+        (install.version == version).then_some(install)
+    }
+}
+
+/// The `--json` document of `update install`; an absent value is `null`.
+#[derive(Clone, Serialize)]
+struct Installation {
+    /// `current`, `installed`, or why it is neither.
+    status: String,
+    from: String,
+    to: Option<String>,
+    /// macOS will ask for the password of the administrator component.
+    component: bool,
+}
+
+impl Installation {
+    fn ended(&self, exit: i32, code: &str, json: bool) -> Failure {
+        let document = Self {
+            status: code.to_owned(),
+            ..self.clone()
+        };
+        let output = if json {
+            line(&document)
+        } else {
+            Ok(String::new())
+        };
+        match output {
+            Ok(output) => Failure::Attempt {
+                exit,
+                code: code.to_owned(),
+                output,
+            },
+            Err(failure) => failure,
+        }
+    }
+}
+
+/// A VPN is on: this command turns none off.
+fn refuse_active(targets: Vec<QuitTarget>) -> Result<(), Failure> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    Err(Failure::QuitConfirmation {
+        code: "profile_busy",
+        targets,
+    })
+}
+
+/// Installs the latest version and waits for the new app. What the app does
+/// goes on when this command is interrupted.
+fn install(
+    exchange: &Exchange<'_>,
+    clock: &dyn Clock,
+    json: bool,
+    follow: &mut dyn FnMut(&str),
+) -> Result<String, Failure> {
+    let view = check(exchange, clock)?;
+    let update = view.update()?;
+    let from = Version::parse(&view.version).ok_or_else(Failure::invalid_response)?;
+    let mut document = Installation {
+        status: "current".into(),
+        from: from.to_string(),
+        to: None,
+        component: false,
+    };
+    // The outcomes of `update check`.
+    match update.status {
+        Status::Available | Status::Current => {}
+        Status::Checking => return Err(document.ended(5, "wait_timeout", json)),
+        Status::Failed => return Err(document.ended(1, "failed", json)),
+        Status::Idle => return Err(Failure::invalid_response()),
+    }
+    let Some(latest) = &update.latest else {
+        return if json {
+            line(&document)
+        } else {
+            Ok(format!("current\t{from}\n"))
+        };
+    };
+    let to = Version::parse(latest)
+        .ok_or_else(Failure::invalid_response)?
+        .to_string();
+    document.to = Some(to.clone());
+    if !update.installable {
+        return Err(Failure::code("unsupported"));
+    }
+    refuse_active(view.active()?)?;
+
+    let command = serde_json::json!({"type": "install_update", "version": to});
+    let mut view =
+        View::from_reply(call(exchange, &request_line(command), SHORT_TIMEOUT)?.snapshot)?;
+    let deadline = clock.now() + PREPARE_LIMIT;
+    let mut shown = None;
+    loop {
+        // Somebody canceled it in the window.
+        let install = view
+            .installation(&to)
+            .ok_or_else(|| document.ended(1, "operation_canceled", json))?;
+        document.component = install.component;
+        show(install, &mut shown, follow);
+        match install.phase {
+            InstallPhase::Failed => return Err(failed(&document, install, json)),
+            InstallPhase::Ready => break,
+            // Confirmed in the window.
+            InstallPhase::Disconnecting | InstallPhase::Installing => break,
+            InstallPhase::Downloading | InstallPhase::Checking => {}
+        }
+        if clock.now() >= deadline {
+            return Err(document.ended(5, "wait_timeout", json));
+        }
+        clock.sleep(POLL_INTERVAL);
+        view = View::from_reply(call(exchange, &get_snapshot_line(), SHORT_TIMEOUT)?.snapshot)?;
+    }
+
+    let deadline = clock.now() + RESTART_LIMIT;
+    if view.installation(&to).map(|install| install.phase) == Some(InstallPhase::Ready) {
+        refuse_active(view.active()?)?;
+        let command =
+            serde_json::json!({"type": "confirm_update", "version": to, "confirmed_ids": []});
+        view = View::from_reply(call(exchange, &request_line(command), SHORT_TIMEOUT)?.snapshot)?;
+    }
+    loop {
+        if view.version == to {
+            document.status = "installed".into();
+            return installed(&document, json);
+        }
+        let install = view
+            .installation(&to)
+            .ok_or_else(|| document.ended(1, "operation_canceled", json))?;
+        show(install, &mut shown, follow);
+        if install.phase == InstallPhase::Failed {
+            return Err(failed(&document, install, json));
+        }
+        view = loop {
+            let left = deadline.saturating_duration_since(clock.now());
+            if left.is_zero() {
+                return Err(document.ended(5, "wait_timeout", json));
+            }
+            clock.sleep(POLL_INTERVAL.min(left));
+            let left = deadline.saturating_duration_since(clock.now());
+            // One app leaves and the other comes: until then nobody answers, or
+            // the answer stops in the middle.
+            if !left.is_zero()
+                && let Ok(raw) = exchange(&get_snapshot_line(), SHORT_TIMEOUT.min(left))
+                && let Ok(reply) = parse_reply(&raw)
+            {
+                break View::from_reply(reply.snapshot)?;
+            }
+        };
+    }
+}
+
+fn show(install: &InstallView, shown: &mut Option<InstallPhase>, follow: &mut dyn FnMut(&str)) {
+    if shown.replace(install.phase) != Some(install.phase) && install.phase != InstallPhase::Failed
+    {
+        follow(install.phase.name());
+    }
+}
+
+fn failed(document: &Installation, install: &InstallView, json: bool) -> Failure {
+    match install.reason {
+        Some(reason) => document.ended(1, reason.name(), json),
+        None => Failure::invalid_response(),
+    }
+}
+
+fn installed(document: &Installation, json: bool) -> Result<String, Failure> {
+    if json {
+        return line(document);
+    }
+    let to = document.to.as_deref().unwrap_or_default();
+    let mut text = format!("installed\t{}\t{to}\n", document.from);
+    if document.component {
+        text.push_str("macOS will ask for the password to update the administrator component.\n");
+    }
+    Ok(text)
 }
 
 /// The `--json` document of `update check`; an absent value is `null`.
@@ -317,5 +529,105 @@ mod tests {
             })
         });
         assert!(matches!(outcome, Err(Failure::Io(code)) if code == "backend_unavailable"));
+    }
+
+    /// Runs `update install` against an app that answers by the time and by the
+    /// command. Gives the outcome, the time and the phases that were shown.
+    fn follow(
+        answer: impl Fn(Duration, &str) -> Option<Value>,
+    ) -> (Result<String, Failure>, Duration, Vec<String>) {
+        let clock = FakeClock {
+            base: Instant::now(),
+            elapsed: Cell::new(Duration::ZERO),
+        };
+        let mut shown = Vec::new();
+        let outcome = install(
+            &|line, timeout| {
+                assert!(!timeout.is_zero());
+                let request: Value = serde_json::from_str(line).unwrap();
+                let command = &request["request"]["command"]["type"];
+                match answer(clock.elapsed.get(), command.as_str().unwrap()) {
+                    Some(snapshot) => {
+                        let reply = json!({"id": "x", "snapshot": snapshot});
+                        Ok(json!({"protocol": 1, "reply": reply}).to_string())
+                    }
+                    None => Err(ClientError::NotRunning),
+                }
+            },
+            &clock,
+            false,
+            &mut |phase| shown.push(phase.to_owned()),
+        );
+        (outcome, clock.elapsed.get(), shown)
+    }
+
+    fn app(version: &str, phase: Option<&str>) -> Option<Value> {
+        let mut update = json!({"mode": "off", "status": "available", "latest": "0.6.1",
+            "notice": false, "installable": true});
+        if let Some(phase) = phase {
+            update["install"] = json!({"version": "0.6.1", "phase": phase, "received": 1,
+                "size": 1, "component": false});
+        }
+        Some(json!({"version": version, "demo": false, "vpns": [], "update": update}))
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn the_new_app_has_90_seconds_after_the_confirmation() {
+        // The package takes 20 minutes, and the new app `restart` seconds.
+        let run = |restart: u64| {
+            follow(move |elapsed, command| {
+                let back = 20 * MINUTE + Duration::from_secs(restart);
+                match command {
+                    "confirm_update" => app("0.5.0", Some("disconnecting")),
+                    "install_update" => app("0.5.0", Some("downloading")),
+                    _ if elapsed.is_zero() => app("0.5.0", None),
+                    _ if elapsed < 20 * MINUTE => app("0.5.0", Some("downloading")),
+                    _ if elapsed == 20 * MINUTE => app("0.5.0", Some("ready")),
+                    _ if elapsed < back => None,
+                    _ => app("0.6.1", None),
+                }
+            })
+        };
+        let (outcome, elapsed, shown) = run(89);
+        assert_eq!(outcome.unwrap(), "installed\t0.5.0\t0.6.1\n");
+        assert_eq!(elapsed, 20 * MINUTE + Duration::from_secs(89));
+        assert_eq!(shown, ["downloading", "ready", "disconnecting"]);
+        let (outcome, elapsed, _) = run(91);
+        assert!(
+            matches!(&outcome, Err(Failure::Attempt { exit: 5, code, .. }) if code == "wait_timeout"),
+            "{outcome:?}"
+        );
+        assert_eq!(elapsed, 20 * MINUTE + Duration::from_secs(90));
+    }
+
+    #[test]
+    fn a_preparation_that_never_ends_is_left_after_30_minutes() {
+        let (outcome, elapsed, _) =
+            follow(|_, command| app("0.5.0", (command != "check_update").then_some("checking")));
+        assert!(
+            matches!(&outcome, Err(Failure::Attempt { exit: 5, code, .. }) if code == "wait_timeout"),
+            "{outcome:?}"
+        );
+        assert_eq!(elapsed, 30 * MINUTE);
+    }
+
+    #[test]
+    fn a_failure_after_the_confirmation_is_the_outcome() {
+        let (outcome, _, _) = follow(|elapsed, command| match command {
+            "install_update" => app("0.5.0", Some("ready")),
+            "confirm_update" => app("0.5.0", Some("installing")),
+            _ if elapsed.is_zero() => app("0.5.0", None),
+            _ => {
+                let mut app = app("0.5.0", Some("failed")).unwrap();
+                app["update"]["install"]["reason"] = json!("vpn");
+                Some(app)
+            }
+        });
+        assert!(
+            matches!(&outcome, Err(Failure::Attempt { exit: 1, code, .. }) if code == "vpn"),
+            "{outcome:?}"
+        );
     }
 }

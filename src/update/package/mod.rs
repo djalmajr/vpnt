@@ -179,8 +179,9 @@ impl Installer {
 
     /// Brings the app of `package` beside the installed one and checks it. The
     /// installed app is not touched. `progress` gets the bytes that arrived; a
-    /// package kept from a former attempt reports none. A version that is not
-    /// newer than the running app is refused before anything else.
+    /// package kept from a former attempt reports all of them at once. A
+    /// version that is not newer than the running app is refused before
+    /// anything else.
     pub fn prepare(
         &self,
         package: &Package,
@@ -193,6 +194,7 @@ impl Installer {
         halt(stop)?;
         let folder = self.private_folder()?;
         let file = self.package(&folder, package, progress, stop)?;
+        progress(package.size());
         halt(stop)?;
         let version = package.version();
         let hidden = self.copy(&folder, &file, version, stop)?;
@@ -234,7 +236,7 @@ impl Installer {
     }
 
     /// The folder of the downloads, closed to other users.
-    fn private_folder(&self) -> Result<PathBuf, Reason> {
+    pub(in crate::update) fn private_folder(&self) -> Result<PathBuf, Reason> {
         let parent = self.caches.join(identifiers::APP);
         let folder = parent.join(FOLDER);
         for path in [&parent, &folder] {
@@ -348,6 +350,13 @@ pub struct Prepared {
 impl Prepared {
     pub fn version(&self) -> Version {
         self.version
+    }
+
+    /// Whether the copy brings another administrator component than the
+    /// installed app. True when one of the two cannot be read.
+    pub fn changes_component(&self) -> bool {
+        let new = bundle::component(&self.hidden.app());
+        new.is_none() || new != bundle::component(&self.app)
     }
 
     /// Checks the copy again and swaps it with the installed app. A failure

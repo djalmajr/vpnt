@@ -208,6 +208,26 @@ impl Runtime for FixtureRuntime {
         state.pending = false;
         snapshot()
     }
+
+    // The updates of these tests install nothing: the flow has its own tests in
+    // `src/update/install/tests`, with the real broker.
+    fn operation_in_progress(&self) -> bool {
+        unreachable!()
+    }
+    fn begin_update(
+        &mut self,
+        _: &[String],
+        _: Instant,
+    ) -> Result<UpdateStop<QuitHandle>, &'static str> {
+        unreachable!()
+    }
+    fn poll_update(&mut self, _: Option<&QuitHandle>, _: Instant) -> Result<bool, &'static str> {
+        unreachable!()
+    }
+    fn come_back(&mut self, ids: Vec<String>) {
+        assert!(ids.is_empty());
+    }
+    fn connect_returning(&mut self) {}
 }
 
 fn snapshot() -> Snapshot {
@@ -1110,6 +1130,11 @@ fn the_production_external_quit_deadline_is_twenty_five_seconds() {
 }
 
 #[test]
+fn the_proof_of_an_update_has_twenty_five_seconds() {
+    assert_eq!(UPDATE_PROOF_TIMEOUT, Duration::from_secs(25));
+}
+
+#[test]
 fn the_external_quit_stops_every_active_vpn_without_confirmation_and_exits() {
     // [E1] The live selection is the confirmation: no NeedsConfirmation
     // reply ever, the teardown runs to proof, then the exit reply.
@@ -1515,7 +1540,7 @@ fn a_selection_query_without_confirmation_does_not_suspend_the_automatic() {
 
 mod updates {
     use super::*;
-    use crate::update::{Failed, Fetch, Mode, Record, Store, Version};
+    use crate::update::{Failed, Fetch, Mode, Record, Release, Store, Version};
     use std::sync::atomic::AtomicBool;
 
     struct NoStore;
@@ -1534,9 +1559,13 @@ mod updates {
         answers: Receiver<Version>,
     }
     impl Fetch for Dead {
-        fn latest(&mut self, _: &AtomicBool) -> Result<Version, Failed> {
+        fn latest(&mut self, _: &AtomicBool) -> Result<Release, Failed> {
             self.asked.send(()).map_err(|_| Failed)?;
-            self.answers.recv().map_err(|_| Failed)
+            let version = self.answers.recv().map_err(|_| Failed)?;
+            Ok(Release {
+                version,
+                package: None,
+            })
         }
     }
 

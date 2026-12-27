@@ -30,6 +30,8 @@ mod quit;
 mod retry;
 mod signer;
 mod snapshot;
+#[cfg(feature = "desktop")]
+mod update;
 use crate::{
     bridge::Command,
     diagnostic_sink::{self, Sink},
@@ -58,9 +60,11 @@ thread_local! {
 
 pub use quit::{PendingQuit, QuitProgress, QuitTarget};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "desktop")]
+pub(crate) use update::UpdateStop;
 
 struct Pending {
     id: String,
@@ -146,6 +150,8 @@ pub struct Broker<S: SecretStore> {
     /// required before `begin_quit` may use the normal guards again. Never
     /// cleared on loss or reconnect; only the accepted initial snapshot clears it.
     quit_needs_snapshot: bool,
+    /// The VPNs an update turned off that have to come back, each once.
+    returning: BTreeSet<String>,
     preferences_host: Box<dyn crate::preferences::host::Host>,
     /// Tests move the clock of the waits after a drop without sleeping.
     #[cfg(test)]
@@ -301,6 +307,7 @@ impl<S: SecretStore> Broker<S> {
             #[cfg(target_os = "linux")]
             route_evidence: None,
             quit_needs_snapshot: false,
+            returning: BTreeSet::new(),
             preferences_host: Box::new(crate::preferences::host::Coordinator::memory()),
             #[cfg(test)]
             test_now: None,

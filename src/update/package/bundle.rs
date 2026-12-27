@@ -12,6 +12,8 @@ use std::{
 const INFO: &str = "Contents/Info.plist";
 const EXECUTABLE: &str = "Contents/MacOS/vpnt";
 const INFO_LIMIT: u64 = 1024 * 1024;
+const COMPONENT: &str = "Contents/Resources/Component/component.json";
+const COMPONENT_LIMIT: u64 = 8192;
 
 /// The rule for an app that will replace this one.
 #[derive(Clone)]
@@ -48,10 +50,25 @@ pub(super) fn is_ours(info: &Dictionary) -> bool {
 }
 
 pub(super) fn info(app: &Path) -> Option<Dictionary> {
-    let file = open(&app.join(INFO)).ok()?;
+    Dictionary::parse(&read(&app.join(INFO), INFO_LIMIT)?)
+}
+
+/// The build of the administrator component inside the app.
+pub(super) fn component(app: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Component {
+        build: String,
+    }
+    let bytes = read(&app.join(COMPONENT), COMPONENT_LIMIT)?;
+    let component: Component = serde_json::from_slice(&bytes).ok()?;
+    Some(component.build)
+}
+
+fn read(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(INFO_LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= INFO_LIMIT).then(|| Dictionary::parse(&bytes))?
+    let file = open(path).ok()?;
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// A regular file, never through a link in its last part.

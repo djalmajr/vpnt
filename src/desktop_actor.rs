@@ -1,11 +1,11 @@
 use crate::{
     app::{App, DemoPendingQuit, DemoQuitProgress},
-    bridge::{Command, QuitTargetView, Reply, Request},
-    broker::{Broker, PendingQuit},
+    bridge::{Command, QuitResult, QuitTargetView, Reply, Request},
+    broker::{Broker, PendingQuit, UpdateStop},
     localization::Locale,
     model::Snapshot,
     secrets::SecretStore,
-    update::Updates,
+    update::{InstallPhase, Updates, install_targets},
 };
 use std::{
     sync::{
@@ -27,6 +27,13 @@ const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 /// system's termination sequence inside the logout grace period, so it
 /// gets a shorter budget than the menu path's 119 s interactive one.
 const EXTERNAL_QUIT_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How long an update waits for the proof that every VPN is off.
+const UPDATE_PROOF_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The answer that makes the app leave after an update. Nobody asked for it, so
+/// no request has this identifier.
+const UPDATE_EXIT: &str = "update-exit";
 
 /// Refuses a listing request that needs no provider, before the caller takes
 /// the single listing slot: a malformed module path is not a busy token.
@@ -249,6 +256,52 @@ fn dispatch_update(
     }
 }
 
+/// Whether an update that turns VPNs off, or replaces the app, refuses
+/// `command`. The commands of the installation answer by its phase.
+fn is_refused_by_update(updates: &Option<Updates>, command: &Command) -> bool {
+    updates.as_ref().is_some_and(Updates::is_busy)
+        && is_mutable_request(command)
+        && !matches!(
+            command,
+            Command::InstallUpdate { .. }
+                | Command::ConfirmUpdate { .. }
+                | Command::CancelUpdate {}
+        )
+}
+
+/// The wait of an update for the proof that every VPN is off.
+struct Proof {
+    pending: Option<QuitHandle>,
+    expires: Instant,
+}
+
+/// Turns the VPNs off for the update to `version`, when the person confirmed
+/// exactly the present ones.
+fn confirm_update<B: Runtime>(
+    updates: &Updates,
+    normal: &mut B,
+    version: &str,
+    confirmed: &[String],
+) -> Result<Option<Proof>, &'static str> {
+    updates.confirmable(version)?;
+    if normal.operation_in_progress() {
+        return Err("admin_busy");
+    }
+    let expires = Instant::now() + UPDATE_PROOF_TIMEOUT;
+    match normal.begin_update(confirmed, expires)? {
+        UpdateStop::Changed => Err("update_changed"),
+        UpdateStop::Waiting { again, pending } => {
+            updates.disconnecting(again);
+            Ok(Some(Proof { pending, expires }))
+        }
+        UpdateStop::Broken { again } => {
+            updates.disconnecting(again);
+            updates.proved(false);
+            Ok(None)
+        }
+    }
+}
+
 trait Runtime {
     fn poll(&mut self);
     fn take_admin_result(&mut self) -> Option<(u64, ResultSnapshot)>;
@@ -276,6 +329,20 @@ trait Runtime {
     fn begin_external_quit(&mut self, expires: Instant) -> Result<QuitBeginOutcome, &'static str>;
     fn poll_quit(&mut self, pending: &QuitHandle, expires: Instant) -> Result<bool, &'static str>;
     fn finalize_quit(&mut self) -> Snapshot;
+    /// Whether an operation of the administrator is running.
+    fn operation_in_progress(&self) -> bool;
+    fn begin_update(
+        &mut self,
+        confirmed: &[String],
+        expires: Instant,
+    ) -> Result<UpdateStop<QuitHandle>, &'static str>;
+    fn poll_update(
+        &mut self,
+        pending: Option<&QuitHandle>,
+        expires: Instant,
+    ) -> Result<bool, &'static str>;
+    fn come_back(&mut self, ids: Vec<String>);
+    fn connect_returning(&mut self);
 }
 
 pub(crate) struct Work {
@@ -407,6 +474,43 @@ impl<S: SecretStore> Runtime for Broker<S> {
     fn finalize_quit(&mut self) -> Snapshot {
         Broker::finalize_quit(self)
     }
+
+    fn operation_in_progress(&self) -> bool {
+        Broker::operation_in_progress(self)
+    }
+
+    fn begin_update(
+        &mut self,
+        confirmed: &[String],
+        expires: Instant,
+    ) -> Result<UpdateStop<QuitHandle>, &'static str> {
+        Ok(match Broker::begin_update(self, confirmed, expires)? {
+            UpdateStop::Changed => UpdateStop::Changed,
+            UpdateStop::Broken { again } => UpdateStop::Broken { again },
+            UpdateStop::Waiting { again, pending } => UpdateStop::Waiting {
+                again,
+                pending: pending.map(|pending| QuitHandle {
+                    kind: QuitHandleKind::Broker(pending),
+                }),
+            },
+        })
+    }
+
+    fn poll_update(
+        &mut self,
+        pending: Option<&QuitHandle>,
+        expires: Instant,
+    ) -> Result<bool, &'static str> {
+        Broker::poll_update(self, pending.and_then(QuitHandle::broker), expires)
+    }
+
+    fn come_back(&mut self, ids: Vec<String>) {
+        Broker::come_back(self, ids);
+    }
+
+    fn connect_returning(&mut self) {
+        Broker::connect_returning(self);
+    }
 }
 
 /// Test-only seam: drives the production [`Runtime::observe_request`] —
@@ -496,12 +600,24 @@ impl Actor {
                 // the control socket alike.
                 let reply = move |mut answer: Reply| {
                     if let (Some(publisher), Some(snapshot)) = (&publisher, &mut answer.snapshot) {
-                        snapshot.update = Some(publisher.view());
+                        let mut update = publisher.view();
+                        if let Some(install) = &mut update.install
+                            && install.phase == InstallPhase::Ready
+                        {
+                            install.targets = install_targets(&snapshot.vpns);
+                        }
+                        snapshot.update = Some(update);
+                    }
+                    // The app leaves with this answer.
+                    if let (Some(publisher), Some(QuitResult::Exit {})) = (&publisher, &answer.quit)
+                    {
+                        publisher.end();
                     }
                     reply(answer);
                 };
                 let mut administrative = std::collections::BTreeMap::new();
                 let mut quit: Option<QuitWait> = None;
+                let mut proof: Option<Proof> = None;
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let mut listing: Option<(
                     String,
@@ -595,9 +711,36 @@ impl Actor {
                         }
                         None => {}
                     }
+                    // The same for an update: the proof and the start of the
+                    // swap are one block.
+                    if let (Some(updates), Some(normal)) = (&updates, &mut normal) {
+                        if let Some(Proof { pending, expires }) = &proof {
+                            let expires = updates.proof_deadline(*expires);
+                            match normal.poll_update(pending.as_ref(), expires) {
+                                Ok(false) => {}
+                                outcome => {
+                                    proof = None;
+                                    updates.proved(outcome.is_ok());
+                                }
+                            }
+                        }
+                        if updates.take_opened() {
+                            let snapshot = normal.finalize_quit();
+                            reply(Reply::exit_quit(UPDATE_EXIT.into(), snapshot));
+                        }
+                        normal.come_back(updates.take_returning());
+                        if quit.is_none() && !updates.is_busy() {
+                            normal.connect_returning();
+                        }
+                    }
                     let observed_intent = actor_intent.load(Ordering::Acquire);
                     match requests.recv_timeout(Duration::from_millis(20)) {
                         Ok(work) => {
+                            // A failure since the last look: the request may be
+                            // about one of these VPNs.
+                            if let (Some(updates), Some(normal)) = (&updates, &mut normal) {
+                                normal.come_back(updates.take_returning());
+                            }
                             // The host-only external quit entry: the live
                             // selection is the confirmation, under the
                             // external deadline. It is a mutation: like any
@@ -619,6 +762,15 @@ impl Actor {
                                 if normal.as_ref().is_some_and(|n| n.admin_in_progress()) {
                                     reply(Reply::error(id, "admin_busy"));
                                     continue;
+                                }
+                                // The disconnects of an update are the ones
+                                // this quit waits for; a swap must end.
+                                if let Some(updates) = &updates {
+                                    if let Err(code) = updates.give_way() {
+                                        reply(Reply::error(id, code));
+                                        continue;
+                                    }
+                                    proof = None;
                                 }
                                 if let Some(demo) = &mut demo {
                                     #[cfg(target_os = "macos")]
@@ -708,6 +860,10 @@ impl Actor {
                             // refuses new mutable requests with the same
                             // unavailability code the bridge uses.
                             if quit.is_some() && is_mutable_request(&work.request.command) {
+                                reply(Reply::error(work.request.id.clone(), "unavailable"));
+                                continue;
+                            }
+                            if is_refused_by_update(&updates, &work.request.command) {
                                 reply(Reply::error(work.request.id.clone(), "unavailable"));
                                 continue;
                             }
@@ -854,6 +1010,21 @@ impl Actor {
                             }
                             let result = if Instant::now() >= work.expires {
                                 Err("backend_unavailable")
+                            } else if let (
+                                Command::ConfirmUpdate {
+                                    version,
+                                    confirmed_ids,
+                                },
+                                Some(updates),
+                                Some(normal),
+                            ) = (&work.request.command, &updates, &mut normal)
+                            {
+                                confirm_update(updates, normal, version, confirmed_ids).map(
+                                    |started| {
+                                        proof = started;
+                                        normal.snapshot()
+                                    },
+                                )
                             } else if let Some(demo) = &mut demo {
                                 #[cfg(target_os = "macos")]
                                 let result = demo.dispatch(work.request.command);
@@ -897,6 +1068,7 @@ impl Actor {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if quit.is_none()
+                                && !updates.as_ref().is_some_and(Updates::is_busy)
                                 && let Some(normal) = &mut normal
                             {
                                 normal.perform_automatic(|| {
@@ -971,6 +1143,7 @@ impl Actor {
                 | crate::bridge::Command::EnrollHelper {}
                 | crate::bridge::Command::RemoveHelper {}
                 | crate::bridge::Command::Quit {}
+                | crate::bridge::Command::ConfirmUpdate { .. }
         ) || matches!(&request.command, crate::bridge::Command::SetPreferences { preferences } if !preferences.reconnect)
         {
             self.intent.fetch_add(1, Ordering::AcqRel);

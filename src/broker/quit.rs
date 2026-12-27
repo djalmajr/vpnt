@@ -45,9 +45,9 @@ struct Stop {
 
 /// The selection the proof gate recomputed: the active targets and the
 /// pending teardowns.
-struct QuitSelection {
-    targets: Vec<QuitTarget>,
-    teardown: Vec<(String, u64)>,
+pub(super) struct QuitSelection {
+    pub(super) targets: Vec<QuitTarget>,
+    pub(super) teardown: Vec<(String, u64)>,
 }
 
 impl<S: SecretStore> Broker<S> {
@@ -110,7 +110,10 @@ impl<S: SecretStore> Broker<S> {
     /// snapshot proof and the current selection. `None` is the direct no-VPN
     /// path: a valid deadline, no helper required, nothing to confirm or
     /// await.
-    fn quit_gate(&mut self, expires: Instant) -> Result<Option<QuitSelection>, &'static str> {
+    pub(super) fn quit_gate(
+        &mut self,
+        expires: Instant,
+    ) -> Result<Option<QuitSelection>, &'static str> {
         self.poll();
         if Instant::now() >= expires {
             return Err("backend_unavailable");
@@ -132,7 +135,7 @@ impl<S: SecretStore> Broker<S> {
 
     /// A pending teardown with no active selection, awaited as-is: the
     /// recorded generations, never re-sent and never confirmed.
-    fn await_teardown(&mut self, teardown: Vec<(String, u64)>) -> QuitProgress {
+    pub(super) fn await_teardown(&mut self, teardown: Vec<(String, u64)>) -> QuitProgress {
         self.interrupt_automatic(&Command::Quit {});
         let stops = teardown
             .into_iter()
@@ -148,7 +151,7 @@ impl<S: SecretStore> Broker<S> {
     /// it must reach, plus the pending teardowns awaited as-is. Shared by
     /// the exact confirmation of the typed path and the external entry's
     /// automatic confirmation.
-    fn disconnect_selection(
+    pub(super) fn disconnect_selection(
         &mut self,
         targets: Vec<QuitTarget>,
         teardown: Vec<(String, u64)>,

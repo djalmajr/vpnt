@@ -1,7 +1,7 @@
 //! The request, made by the system's curl: the app has no HTTPS client of its
 //! own. curl gets an empty environment and fixed arguments, and everything it
 //! prints is untrusted.
-use super::{Failed, Fetch, Release, Version, parse_release};
+use super::{Failed, Fetch, Release, parse_release};
 use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -124,8 +124,8 @@ impl Curl {
 }
 
 impl Fetch for Curl {
-    fn latest(&mut self, stop: &AtomicBool) -> Result<Version, Failed> {
-        self.release(stop).map(|release| release.version)
+    fn latest(&mut self, stop: &AtomicBool) -> Result<Release, Failed> {
+        self.release(stop)
     }
 }
 

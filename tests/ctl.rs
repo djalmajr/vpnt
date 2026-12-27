@@ -2046,10 +2046,202 @@ fn update_usage_errors_never_touch_the_socket() {
         &["check", "--json", "--json"],
         &["mode", "auto"],
         &["mode", "off", "notify"],
-        &["install"],
+        &["install", "0.6.1"],
+        &["install", "--force"],
     ] {
         let (code, stdout, _, sent) = run_update(args, false, &[IDLE]);
         assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}");
         assert!(sent.is_empty(), "{args:?}");
     }
+}
+
+/// One snapshot of the scripted app.
+fn update_snapshot(version: &str, state: &str, install: &str) -> String {
+    format!(
+        r#"{{"version":"{version}","demo":false,"vpns":[{}],"update":{{"mode":"notify","status":"available","latest":"0.6.1","notice":true,"installable":true{install}}}}}"#,
+        alpha_vpn(state)
+    )
+}
+
+fn install_field(phase: &str, component: bool, more: &str) -> String {
+    format!(
+        r#","install":{{"version":"0.6.1","phase":"{phase}","received":5,"size":5,"component":{component}{more}}}"#
+    )
+}
+
+/// Runs `update install` against an app that gives `snapshots` in turn. After
+/// it answers the confirmation the app leaves, and the new one takes its place.
+fn run_install(
+    args: &[&str],
+    snapshots: Vec<String>,
+) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
+    let fixture = Fixture::new("install");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&recorded);
+    let (confirmed, wait) = std::sync::mpsc::channel();
+    let listener = Listener::spawn(&fixture.socket(), move |pending: Pending| {
+        let mut sent = sent.lock().unwrap();
+        let snapshot = &snapshots[sent.len().min(snapshots.len() - 1)];
+        sent.push((*pending.body).clone());
+        let reply = format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        let _ = pending.reply.send(reply);
+        if pending.body.contains("confirm_update") {
+            confirmed.send(()).unwrap();
+        }
+    })
+    .unwrap();
+    let socket = fixture.socket();
+    let sent = Arc::clone(&recorded);
+    let restart = std::thread::spawn(move || {
+        if wait.recv().is_err() {
+            return None;
+        }
+        // The answer is on its way.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(listener);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let listener = Listener::spawn(&socket, move |pending: Pending| {
+            sent.lock().unwrap().push((*pending.body).clone());
+            let snapshot = r#"{"version":"0.6.1","demo":false,"vpns":[],"update":{"mode":"notify","status":"idle","notice":false}}"#;
+            let reply = format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+            let _ = pending.reply.send(reply);
+        });
+        Some(listener.unwrap())
+    });
+    let output = fixture.run(&[&["update", "install"], args].concat());
+    let commands = recorded_commands(&recorded);
+    // The second app, when there was one, may go now.
+    if commands.iter().any(|sent| sent["type"] == "confirm_update") {
+        drop(restart.join().unwrap());
+    }
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        stderr(&output),
+        commands,
+    )
+}
+
+#[test]
+fn update_install_follows_the_app_until_the_new_one_answers() {
+    for (args, component, expected) in [
+        (&[][..], false, "installed\t0.5.0\t0.6.1\n".to_owned()),
+        (
+            &[],
+            true,
+            "installed\t0.5.0\t0.6.1\nmacOS will ask for the password to update the administrator component.\n".into(),
+        ),
+        (
+            &["--json"],
+            true,
+            "{\"status\":\"installed\",\"from\":\"0.5.0\",\"to\":\"0.6.1\",\"component\":true}\n".into(),
+        ),
+    ] {
+        let at = |phase: &str| update_snapshot("0.5.0", "off", &install_field(phase, component, ""));
+        let idle = || update_snapshot("0.5.0", "off", "");
+        let snapshots = vec![
+            idle(),
+            idle(),
+            at("downloading"),
+            at("checking"),
+            at("ready"),
+            at("disconnecting"),
+        ];
+        let (code, stdout, stderr, sent) = run_install(args, snapshots);
+        assert_eq!((code, stdout), (Some(0), expected));
+        assert_eq!(stderr, "downloading\nchecking\nready\ndisconnecting\n");
+        let names: Vec<_> = sent[..6].iter().map(|command| &command["type"]).collect();
+        assert_eq!(
+            names,
+            [
+                "get_snapshot",
+                "check_update",
+                "install_update",
+                "get_snapshot",
+                "get_snapshot",
+                "confirm_update"
+            ]
+        );
+        assert_eq!(
+            sent[2],
+            serde_json::json!({"type": "install_update", "version": "0.6.1"})
+        );
+        assert_eq!(
+            sent[5],
+            serde_json::json!({"type": "confirm_update", "version": "0.6.1", "confirmed_ids": []})
+        );
+    }
+}
+
+#[test]
+fn update_install_refuses_a_vpn_that_is_on_before_and_after_the_download() {
+    let refusal = "error: profile_busy\nfixture-a\tAlpha\n";
+    let on = || update_snapshot("0.5.0", "connected", "");
+    let (code, stdout, stderr, sent) = run_install(&[], vec![on()]);
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(1), "", refusal)
+    );
+    let names: Vec<_> = sent.iter().map(|command| &command["type"]).collect();
+    assert_eq!(names, ["get_snapshot", "check_update"]);
+
+    let off = || update_snapshot("0.5.0", "off", "");
+    let ready = update_snapshot("0.5.0", "verifying", &install_field("ready", false, ""));
+    let (code, stdout, stderr, sent) = run_install(&[], vec![off(), off(), ready]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(stderr, format!("ready\n{refusal}"));
+    assert_eq!(sent.len(), 3);
+}
+
+#[test]
+fn update_install_ends_well_without_a_newer_version() {
+    const CURRENT: &str =
+        r#"{"mode":"off","status":"current","checkedAt":1700000000,"notice":false}"#;
+    for (args, expected) in [
+        (&["install"][..], "current\t0.5.0\n"),
+        (
+            &["install", "--json"],
+            "{\"status\":\"current\",\"from\":\"0.5.0\",\"to\":null,\"component\":false}\n",
+        ),
+    ] {
+        let (code, stdout, stderr, sent) = run_update(args, false, &[IDLE, CURRENT]);
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (Some(0), expected, "")
+        );
+        assert_eq!(sent.len(), 2);
+    }
+}
+
+#[test]
+fn update_install_refuses_the_demo_and_an_app_that_cannot_replace_itself() {
+    for (demo, updates, expected, count) in [
+        (true, &[IDLE][..], "error: demo_mode\n", 1),
+        (false, &["null"], "error: unsupported\n", 1),
+        // `AVAILABLE` says nothing about installing.
+        (false, &[IDLE, AVAILABLE], "error: unsupported\n", 2),
+    ] {
+        let (code, stdout, stderr, sent) = run_update(&["install"], demo, updates);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""));
+        assert_eq!(stderr, expected);
+        assert_eq!(sent.len(), count);
+    }
+}
+
+#[test]
+fn update_install_says_why_it_failed_and_when_somebody_canceled_it() {
+    let off = || update_snapshot("0.5.0", "off", "");
+    let failed = install_field("failed", false, r#","reason":"space""#);
+    let failed = update_snapshot("0.5.0", "off", &failed);
+    let (code, stdout, stderr, _) = run_install(&["--json"], vec![off(), off(), failed]);
+    assert_eq!((code, stderr.as_str()), (Some(1), "error: space\n"));
+    assert_eq!(
+        stdout,
+        "{\"status\":\"space\",\"from\":\"0.5.0\",\"to\":\"0.6.1\",\"component\":false}\n"
+    );
+    let checking = update_snapshot("0.5.0", "off", &install_field("checking", false, ""));
+    let snapshots = vec![off(), off(), checking, off()];
+    let (code, stdout, stderr, _) = run_install(&[], snapshots);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(stderr, "checking\nerror: operation_canceled\n");
 }

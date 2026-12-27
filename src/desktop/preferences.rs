@@ -3,7 +3,7 @@
 use super::login_item;
 use crate::{
     preferences::{Preferences, host::*},
-    update::{self, Curl, Record, Updates},
+    update::{self, Curl, HandOver, Record, Updates},
 };
 use objc2::rc::Retained;
 use objc2_foundation::{NSBundle, NSString, NSUserDefaults};
@@ -34,7 +34,16 @@ pub(super) fn updates() -> Option<Updates> {
         defaults: NSUserDefaults::standardUserDefaults(),
         domain: BUNDLE.into(),
     };
-    Updates::start(Box::new(store), Curl::default(), update::open_page).ok()
+    let updates = Updates::start(Box::new(store), Curl::default(), update::open_page).ok()?;
+    Some(match update::Native::current(hand_over()) {
+        Some(kit) => updates.with_installer(kit),
+        None => updates,
+    })
+}
+/// What opens the new app after an update. Without it the app announces a new
+/// version and does not install it.
+fn hand_over() -> Option<Box<dyn HandOver>> {
+    None
 }
 impl update::Store for UpdateStore {
     fn load(&mut self) -> Option<Record> {

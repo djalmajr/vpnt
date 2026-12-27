@@ -143,6 +143,17 @@ impl<S: SecretStore> Broker<S> {
                 connection.policy.redial.forget();
             }
         }
+        // The person decided about a VPN that an update would turn on again.
+        // Saving something is not such a decision.
+        if !matches!(
+            command,
+            Command::SetPreferences { .. }
+                | Command::SaveProfile { .. }
+                | Command::SaveSecrets { .. }
+        ) {
+            self.returning
+                .retain(|id| target.is_some_and(|target| target != id));
+        }
         self.automatic.retain(|action| match action {
             Action::Reconnect { id, .. } => target.is_some_and(|target| target != id),
             Action::Notify { .. } | Action::Approval { .. } | Action::Dropped { .. } => true,
