@@ -13,6 +13,7 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - dst: `cargo test --locked --lib tear_` (tear-pbt; a busca longa é `PBT_PROFILE=nightly cargo test --locked --lib tear_`)
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 - tear-ui: `cd ui && bun run test:tear`
+- coverage: manual: `node tools/coverage/coverage.mjs run` e depois `node tools/coverage/coverage.mjs report --missing`; só informa, por jornada, o que os testes unitários exercitaram: não bloqueia PR nem tem limite (antes, `cd ui && bun install --frozen-lockfile && bun run build`)
 
 ## PRs de release
 
