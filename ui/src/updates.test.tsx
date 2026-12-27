@@ -1340,6 +1340,18 @@ describe("the main action waits for a screen that stayed", () => {
     expect(commands).toEqual([confirmed(["b"])]);
   });
 
+  test("a Space that confirmed leaves nothing for the next click without a press", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    main().focus();
+    await spaceDown(main());
+    await click(main());
+    await publish(ready({ targets: [OFFICE] }));
+    await pass(5_000);
+    await click(main());
+    expect(commands).toEqual([confirmed(["a"]), confirmed(["b"])]);
+  });
+
   test.each([
     ["stops returning by itself", { ...CLUSTER, returns: false }],
     ["has another name", { ...CLUSTER, name: "Cluster 2" }],
