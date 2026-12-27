@@ -137,6 +137,30 @@ describe("aprovação não recebida no card", () => {
     actionsButton(tree, "Reconnect");
   });
 
+  test("senha salva negada pelo sistema tem texto próprio nos dois idiomas", () => {
+    const denied: VpnView = {
+      ...approvalTerminal,
+      state: "dropped",
+      failure: { code: "permission_denied", step: "profile" },
+    };
+    const english = textOf(card(denied, "en-US").tree);
+    expect(english).toContain(
+      "The system denied access to the saved password. Try again and allow access.",
+    );
+    expect(english).not.toContain("failed at");
+    expect(textOf(card(denied, "pt-BR").tree)).toContain(
+      "O sistema negou o acesso à senha salva. Tente de novo e permita o acesso.",
+    );
+    // The component refuses with the same code at a step of its own.
+    const refused: VpnView = {
+      ...denied,
+      failure: { code: "permission_denied", step: "runtime" },
+    };
+    expect(textOf(card(refused, "en-US").tree)).toContain(
+      "Could not connect: failed at VPN component. See the Log.",
+    );
+  });
+
   test("credentials_rejected com invalid_secret mantém o texto de credencial recusada", () => {
     const { tree } = card(
       {

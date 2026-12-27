@@ -165,6 +165,12 @@ export function VpnCardBody({
     state === "dropped" && vpn.failure && vpn.failure.step !== "health"
       ? vpn.failure.conflict
       : undefined;
+  // Only the app writes this pair, when the system denied the saved password
+  // of a VPN that had to come back after an update.
+  const secretDenied =
+    state === "dropped" &&
+    vpn.failure?.code === "permission_denied" &&
+    vpn.failure.step === "profile";
   // The approval terminal is the producer's credentials_rejected attempt
   // with its own native catalog title/body, not the generic credential
   // reason.
@@ -190,7 +196,9 @@ export function VpnCardBody({
                     ? vpn.failure && vpn.failure.step !== "health"
                       ? addressConflict
                         ? "addressInUseHint"
-                        : "failedAtHint"
+                        : secretDenied
+                          ? "secretDenied"
+                          : "failedAtHint"
                       : "droppedHint"
                     : state === "credentials_rejected"
                       ? isOvpn

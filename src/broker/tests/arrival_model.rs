@@ -632,6 +632,13 @@ fn a_refused_keychain_does_not_count_as_turned_on() {
     broker.continue_arrival();
     broker.continue_arrival();
     assert_eq!(secrets.loads.load(Ordering::Relaxed), 1, "tried once");
+    let card = &broker.connections["site"].view;
+    let note = card.failure.as_ref().map(|note| (note.code, note.step));
+    let denied = (
+        protocol::ErrorCode::PermissionDenied,
+        protocol::Step::Profile,
+    );
+    assert_eq!((card.state, note), (State::Dropped, Some(denied)));
     let lines = log.0.lock().unwrap();
     assert!(
         lines.contains(&"vpnt: update: step=vpns_on count=0".into()),

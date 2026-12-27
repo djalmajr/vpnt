@@ -22,6 +22,16 @@ pub enum UpdateStop<P> {
     Broken { again: Vec<String> },
 }
 
+/// What became of the connect of a VPN that an update turned off.
+#[derive(Eq, PartialEq)]
+pub(super) enum Return {
+    Sent,
+    /// It stays off, and the person was told why.
+    Refused,
+    /// The helper was lost and nothing was sent: it still has to come back.
+    Lost,
+}
+
 impl<S: SecretStore> Broker<S> {
     /// Whether macOS or the helper is changing a profile or the component.
     pub(crate) fn operation_in_progress(&self) -> bool {
@@ -121,52 +131,78 @@ impl<S: SecretStore> Broker<S> {
             return;
         };
         self.returning.remove(&id);
-        let connect = Command::Connect { id: id.clone() };
-        match self.dispatch(connect, Instant::now() + CONNECT_LIMIT) {
-            Err(error) => {
-                self.poll();
-                if self.ready {
-                    self.did_not_return(&id, error);
-                } else {
-                    // The helper was lost and nothing was sent: it still has
-                    // to come back.
-                    self.returning.insert(id);
-                }
-            }
-            Ok(_) => {
-                let connection = self.connections.get(&id);
-                if connection.is_some_and(|c| c.view.state == State::MissingSecret) {
-                    self.did_not_return(&id, "missing_secret");
-                }
-            }
+        if self.turn_on_again(&id) == Return::Lost {
+            self.returning.insert(id);
         }
     }
 
-    /// Nobody waits for the answer of this connect, so a refusal goes to the
-    /// card, to the log and to the notice of a redial that gave up. The app
-    /// does not try again.
-    fn did_not_return(&mut self, id: &str, error: &'static str) {
-        self.diagnostic_output.record(format!(
-            "vpnt: broker: command=connect event=not_returned id={id} error={error}"
-        ));
-        let Some(connection) = self.connections.get_mut(id) else {
-            return;
-        };
-        // A missing secret has a state of its own, already on the card.
-        if error != "missing_secret" {
+    /// Connects, by the command of the person, one VPN that an update turned
+    /// off. The app does this before the swap when it stays, and the new app
+    /// after it.
+    pub(super) fn turn_on_again(&mut self, id: &str) -> Return {
+        let connect = Command::Connect { id: id.into() };
+        if let Err(error) = self.dispatch(connect, Instant::now() + CONNECT_LIMIT) {
+            self.poll();
+            if !self.ready {
+                return Return::Lost;
+            }
             let code = match error {
                 "secret_denied" => ErrorCode::PermissionDenied,
                 "invalid_secret" => ErrorCode::InvalidSecret,
                 _ => ErrorCode::Unavailable,
             };
+            self.did_not_return(id, error, Some((code, Step::Profile)));
+            return Return::Refused;
+        }
+        let Some(connection) = self.connections.get_mut(id) else {
+            return Return::Refused;
+        };
+        if let Some(pending) = &mut connection.pending {
+            pending.is_return = true;
+        }
+        // It has a state of its own, already on the card.
+        if connection.view.state == State::MissingSecret {
+            self.did_not_return(id, "missing_secret", None);
+            return Return::Refused;
+        }
+        Return::Sent
+    }
+
+    /// Nobody waits for the answer of this connect, so a refusal goes to the
+    /// card, to the log and to the notice of a redial that gave up. The app
+    /// does not try again. The step tells who refused: `Profile` for the app,
+    /// `Runtime` for the helper.
+    pub(super) fn did_not_return(
+        &mut self,
+        id: &str,
+        error: &str,
+        reason: Option<(ErrorCode, Step)>,
+    ) {
+        self.diagnostic_output.record(format!(
+            "vpnt: broker: command=connect event=not_returned id={id} error={error}"
+        ));
+        // What the helper said meanwhile is newer than the refusal: the VPN is
+        // on, or a cleanup of it still has to end.
+        let is_settling = self
+            .pending_teardowns()
+            .iter()
+            .any(|(other, _)| other == id);
+        let Some(connection) = self.connections.get_mut(id) else {
+            return;
+        };
+        if is_settling || connection.view.state.active() {
+            return;
+        }
+        if let Some((code, step)) = reason {
             let failure = FailureView {
                 code,
-                step: Step::Profile,
+                step,
                 conflict: None,
             };
             // One that had dropped gets a new entry in its log too.
             set_state(connection, State::Off);
             transition(connection, State::Dropped, Some(failure));
+            connection.is_note_local = true;
         }
         if self.preferences.notify {
             self.automatic.push_back(Action::Dropped {

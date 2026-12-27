@@ -376,8 +376,13 @@ impl<S: SecretStore> Broker<S> {
                         continue;
                     };
                     // `observe` revokes the token when the VPN comes back, the
-                    // generation moves on or the preference goes off.
-                    if c.generation != generation || !token.load(Ordering::Acquire) {
+                    // generation moves on or the preference goes off. Nobody
+                    // holds the token of a VPN that an update turned off, so
+                    // the preference is read here too.
+                    if !self.preferences.notify
+                        || c.generation != generation
+                        || !token.load(Ordering::Acquire)
+                    {
                         continue;
                     }
                     let messages = self.locale.native();
@@ -595,6 +600,7 @@ mod tests {
                     failures: 3,
                     policy: behavior::Policy::default(),
                     transitions: 0,
+                    is_note_local: false,
                 },
             );
             broker.automatic.push_back(Action::Reconnect {

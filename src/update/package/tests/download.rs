@@ -205,22 +205,32 @@ fn a_stalled_download_ends_and_leaves_no_curl() {
 
 #[test]
 fn a_program_that_ignores_its_limits_is_killed() {
-    let folder = Folder::new();
-    let program = folder.path("curl");
-    let script = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 60\n";
-    write_script(&program, script);
-    let source = Source {
-        program,
-        // Long enough for a busy machine to start the script.
-        total: 4 * SECOND,
-        ..Source::default()
+    // A busy machine may need longer than the limit to start the script. That
+    // proves nothing, so the next limit is twice as long.
+    let mut total = SECOND;
+    let folder = loop {
+        let folder = Folder::new();
+        let program = folder.path("curl");
+        let script = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 600\n";
+        write_script(&program, script);
+        let source = Source {
+            program,
+            total,
+            ..Source::default()
+        };
+        let start = Instant::now();
+        assert_eq!(
+            fetch(&source, &folder.path("file")).0,
+            Err(Reason::Download)
+        );
+        // The program alone would take 600 s.
+        assert!(start.elapsed() < total + 300 * SECOND);
+        let written = fs::read_to_string(folder.path("curl.pid"));
+        if written.is_ok_and(|text| text.ends_with('\n')) {
+            break folder;
+        }
+        total *= 2;
     };
-    let start = Instant::now();
-    assert_eq!(
-        fetch(&source, &folder.path("file")).0,
-        Err(Reason::Download)
-    );
-    assert!(start.elapsed() < 20 * SECOND);
     assert!(is_gone(pid(&folder)));
 }
 

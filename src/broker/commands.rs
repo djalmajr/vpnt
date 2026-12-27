@@ -415,6 +415,8 @@ impl<S: SecretStore> Broker<S> {
             diagnostic_command,
             previous: (c.generation, c.view.state, c.view.failure.clone()),
             accepted: false,
+            #[cfg(feature = "desktop")]
+            is_return: false,
         });
         c.generation = generation;
         if let Some(state) = state {

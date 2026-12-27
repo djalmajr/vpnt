@@ -75,6 +75,10 @@ struct Pending {
     /// Generation, state and note restored if the helper rejects the request.
     previous: (u64, State, Option<FailureView>),
     accepted: bool,
+    /// The app sent it to bring a VPN back after an update: nobody waits for
+    /// the answer.
+    #[cfg(feature = "desktop")]
+    is_return: bool,
 }
 struct CleanupVerify {
     request: String,
@@ -91,6 +95,9 @@ struct Connection {
     /// answers record it so a later transition (a reconnect at the same
     /// generation included) invalidates them without reading the state name.
     transitions: u64,
+    /// The app itself wrote why this VPN stays off. The helper knows only that
+    /// it is off.
+    is_note_local: bool,
 }
 
 fn needs_credentials(kind: VpnKind) -> bool {
@@ -654,6 +661,8 @@ impl<S: SecretStore> Broker<S> {
                 }
                 let mut rejected = false;
                 let mut announcing = false;
+                #[cfg(feature = "desktop")]
+                let mut not_returned = None;
                 let now = self.now();
                 for (profile, c) in &mut self.connections {
                     if c.pending.as_ref().is_some_and(|p| p.id == id) {
@@ -687,6 +696,10 @@ impl<S: SecretStore> Broker<S> {
                                 now,
                             );
                             rejected = true;
+                            #[cfg(feature = "desktop")]
+                            if pending.is_return {
+                                not_returned = Some(profile.clone());
+                            }
                         } else if connect {
                             c.policy.redial.failed(generation, error);
                         }
@@ -703,6 +716,11 @@ impl<S: SecretStore> Broker<S> {
                 }
                 if rejected && error == protocol::ErrorCode::ProfileBusy && self.cleanup_capable {
                     self.request_cleanup_snapshot();
+                }
+                #[cfg(feature = "desktop")]
+                if let Some(id) = not_returned {
+                    let reason = (error, protocol::Step::Runtime);
+                    self.did_not_return(&id, &format!("{error:?}"), Some(reason));
                 }
             }
             #[cfg(unix)]
@@ -822,6 +840,7 @@ fn set_state(c: &mut Connection, state: State) {
 /// `failure` is the helper's note for `state`; it replaces the card's note and
 /// goes into the log entry when the state changes.
 fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
+    c.is_note_local = false;
     c.view.cleaning = false;
     c.view.failure = failure.clone();
     c.policy.state(c.generation, state);

@@ -1,7 +1,7 @@
 //! The first minutes of the app after an update: the administrator component,
 //! when the new version brings another one, and the VPNs that the former app
 //! turned off.
-use super::*;
+use super::{update::Return, *};
 use crate::{
     model::Profile,
     update::{Swap, returns},
@@ -13,7 +13,6 @@ const LIMIT: Duration = Duration::from_secs(15 * 60);
 const LANGUAGE_LIMIT: Duration = Duration::from_secs(10);
 /// As the ones that the person asks for.
 const COMPONENT_LIMIT: Duration = Duration::from_secs(599);
-const CONNECT_LIMIT: Duration = Duration::from_secs(119);
 
 pub(super) struct Arrival {
     /// The component still has to be asked for.
@@ -214,13 +213,16 @@ impl<S: SecretStore> Broker<S> {
         let Some(id) = next else {
             return;
         };
+        let known = self.arrival.as_mut().and_then(|a| a.again.remove(&id));
+        let result = self.turn_on_again(&id);
         if let Some(arrival) = &mut self.arrival {
-            arrival.again.remove(&id);
-        }
-        let expires = Instant::now() + CONNECT_LIMIT;
-        let turned_on = self.dispatch(Command::Connect { id }, expires).is_ok();
-        if let Some(arrival) = &mut self.arrival {
-            arrival.turned_on += usize::from(turned_on);
+            match result {
+                Return::Sent => arrival.turned_on += 1,
+                Return::Refused => {}
+                Return::Lost => {
+                    arrival.again.insert(id, known.flatten());
+                }
+            }
         }
     }
 }

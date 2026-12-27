@@ -197,7 +197,16 @@ impl<S: SecretStore> Broker<S> {
                 } else {
                     state
                 };
-                transition(&mut c, state, status.failure.map(FailureView::from));
+                // The same holds for the reason that the app wrote on a VPN
+                // that did not come back after an update.
+                let is_note_local = same_generation && state == State::Off && c.is_note_local;
+                let (state, failure) = if is_note_local {
+                    (c.view.state, c.view.failure.clone())
+                } else {
+                    (state, status.failure.map(FailureView::from))
+                };
+                transition(&mut c, state, failure);
+                c.is_note_local = is_note_local;
                 c.failures = status.failures;
                 c.view.cleaning = status.cleaning;
                 current.insert(c.view.profile.id.clone(), c);
@@ -233,6 +242,7 @@ impl<S: SecretStore> Broker<S> {
                         failures: status.failures,
                         policy: behavior::Policy::default(),
                         transitions: 0,
+                        is_note_local: false,
                     },
                 );
             }

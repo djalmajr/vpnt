@@ -45,6 +45,8 @@ fn profile(id: &str) -> Profile {
 
 /// A broker whose helper knows `site`, always off.
 struct Desk {
+    /// The generation that the helper knows.
+    generation: u64,
     broker: Broker<Secrets>,
     requests: Receiver<protocol::Request>,
     helper: SyncSender<Message>,
@@ -60,6 +62,7 @@ impl Desk {
         let (lines, notices) = (Lines::default(), Notices::default());
         broker.diagnostic_output = Box::new(lines.clone());
         let mut desk = Self {
+            generation: 0,
             broker: broker.with_notifier(Box::new(notices.clone())),
             requests,
             helper,
@@ -83,7 +86,7 @@ impl Desk {
     fn describe(&self, id: String) {
         let site = protocol::TunnelStatus {
             id: "site".into(),
-            generation: 0,
+            generation: self.generation,
             state: State::Off,
             failures: 0,
             cleaning: false,
@@ -118,6 +121,31 @@ impl Desk {
         }
         self.broker.poll();
         connects
+    }
+
+    /// The helper refuses the connect that waits for its answer.
+    fn refuse(&mut self, error: ErrorCode) {
+        let id = loop {
+            let request = self.requests.try_recv().expect("a connect");
+            if let protocol::Command::Connect { .. } = request.command {
+                break request.id;
+            }
+        };
+        self.helper.send(Message::Failed { id, error }).unwrap();
+        self.broker.poll();
+    }
+
+    /// The helper says again what it knows about every profile.
+    fn ask_again(&mut self) {
+        self.broker.cleanup_probe = None;
+        self.broker.request_cleanup_snapshot();
+        assert_eq!(self.pump(), 0);
+    }
+
+    fn note(&self) -> (State, Option<(ErrorCode, Step)>) {
+        let view = &self.broker.connections["site"].view;
+        let failure = view.failure.as_ref().map(|note| (note.code, note.step));
+        (view.state, failure)
     }
 
     /// One turn of the actor without a request.
@@ -191,6 +219,154 @@ fn a_vpn_that_the_app_cannot_turn_on_again_is_announced_once() {
     }
 }
 
+/// The helper answers `Failed` before it accepts the connect, so its own state
+/// stays as it was: off.
+#[test]
+fn a_vpn_that_the_helper_refuses_says_why() {
+    for error in [ErrorCode::ProfileBusy, ErrorCode::PermissionDenied] {
+        let mut desk = Desk::plain(Secrets::new());
+        desk.broker.preferences.notify = true;
+        desk.broker.come_back(site());
+        desk.turn();
+        desk.refuse(error);
+        for _ in 0..5 {
+            desk.turn();
+            assert_eq!(desk.pump(), 0, "it was tried again after {error:?}");
+        }
+        let expected = (State::Dropped, Some((error, Step::Runtime)));
+        assert_eq!(desk.note(), expected);
+        let line =
+            format!("vpnt: broker: command=connect event=not_returned id=site error={error:?}");
+        let lines = desk.lines.0.lock().unwrap();
+        assert_eq!(lines.iter().filter(|found| **found == line).count(), 1);
+        assert_eq!(desk.notices.0.lock().unwrap().len(), 1);
+    }
+}
+
+/// A stored password that the VPN client would cut has a code of its own.
+#[test]
+fn a_saved_secret_that_is_not_valid_says_so() {
+    let mut desk = Desk::plain(Secrets {
+        password: "x".repeat(300),
+        ..Secrets::new()
+    });
+    desk.broker.come_back(site());
+    desk.turn();
+    assert_eq!(desk.pump(), 0);
+    let expected = Some((ErrorCode::InvalidSecret, Step::Profile));
+    assert_eq!(desk.note(), (State::Dropped, expected));
+}
+
+/// What the helper says while the keychain asks is newer than the refusal.
+#[test]
+fn a_refusal_is_not_written_over_what_the_helper_just_said() {
+    for (state, cleaning) in [
+        (State::Connected, false),
+        (State::Disconnecting, false),
+        (State::CleanupUnconfirmed, false),
+        (State::Dropped, true),
+    ] {
+        let mut desk = Desk::plain(Secrets::failing(SecretError::Denied));
+        desk.broker.preferences.notify = true;
+        let helper = desk.helper.clone();
+        desk.broker.secrets.meanwhile = Some(Arc::new(move || {
+            let news = Message::Changed {
+                profile_id: "site".into(),
+                generation: 0,
+                state,
+                failures: 0,
+                cleaning,
+                failure: None,
+            };
+            helper.send(news).unwrap();
+        }));
+        desk.broker.come_back(site());
+        for _ in 0..5 {
+            desk.turn();
+        }
+        assert_eq!(desk.note(), (state, None), "{state:?}");
+        let view = &desk.broker.connections["site"].view;
+        assert_eq!(view.cleaning, cleaning, "{state:?}");
+        assert!(desk.notices.0.lock().unwrap().is_empty(), "{state:?}");
+    }
+}
+
+#[test]
+fn the_notice_is_not_sent_after_the_notices_were_turned_off() {
+    for notify in [true, false] {
+        let mut desk = Desk::plain(Secrets::failing(SecretError::Denied));
+        desk.broker.preferences.notify = true;
+        desk.broker.come_back(site());
+        desk.broker.connect_returning();
+        desk.broker.preferences.notify = notify;
+        desk.broker.perform_automatic(|| true);
+        let sent = desk.notices.0.lock().unwrap().len();
+        assert_eq!(sent, usize::from(notify));
+    }
+}
+
+/// Each refusal is an entry of its own in the log, also when the card already
+/// said that the VPN had dropped.
+#[test]
+fn a_vpn_that_had_dropped_gets_a_new_entry_in_its_log() {
+    let mut desk = Desk::plain(Secrets::failing(SecretError::Denied));
+    for _ in 0..2 {
+        desk.broker.come_back(site());
+        desk.turn();
+    }
+    let log = &desk.broker.connections["site"].view.log;
+    let states: Vec<_> = log.iter().map(|entry| entry.state).collect();
+    assert_eq!(states, [State::Dropped, State::Off, State::Dropped]);
+}
+
+/// The control: the person sees the answer of a connect of their own, and the
+/// card goes back to what it was.
+#[test]
+fn a_connect_of_the_person_that_the_helper_refuses_leaves_no_note() {
+    let mut desk = Desk::plain(Secrets::new());
+    desk.broker.preferences.notify = true;
+    let connect = Command::Connect { id: "site".into() };
+    let expires = Instant::now() + Duration::from_secs(119);
+    desk.broker.dispatch(connect, expires).unwrap();
+    desk.refuse(ErrorCode::PermissionDenied);
+    desk.turn();
+    assert_eq!(desk.note(), (State::Off, None));
+    assert!(desk.notices.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_reason_stays_until_the_helper_or_the_person_brings_news() {
+    let kept_off = |refusal| {
+        let mut desk = Desk::plain(Secrets::failing(refusal));
+        desk.broker.come_back(site());
+        desk.turn();
+        assert_eq!(desk.pump(), 0);
+        desk
+    };
+    let note = (
+        State::Dropped,
+        Some((ErrorCode::PermissionDenied, Step::Profile)),
+    );
+    // `off` for the same generation is no news, however often it is said.
+    let mut desk = kept_off(SecretError::Denied);
+    for _ in 0..3 {
+        desk.ask_again();
+        assert_eq!(desk.note(), note);
+    }
+    // A new generation is.
+    desk.generation = 1;
+    desk.ask_again();
+    assert_eq!(desk.note(), (State::Off, None));
+
+    // So is a connect of the person, which puts the card back when refused.
+    let mut desk = kept_off(SecretError::Denied);
+    desk.broker.secrets.fail = None;
+    let connect = Command::Connect { id: "site".into() };
+    let expires = Instant::now() + Duration::from_secs(119);
+    desk.broker.dispatch(connect, expires).unwrap();
+    assert_eq!(desk.note(), (State::Connecting, None));
+}
+
 #[test]
 fn a_vpn_that_comes_back_is_not_announced() {
     let mut desk = Desk::plain(Secrets::new());
@@ -218,6 +394,28 @@ fn a_loss_right_before_the_connect_keeps_the_vpn_in_the_list() {
     desk.broker.connect_returning();
     assert!(!desk.broker.ready);
     assert!(desk.owes_site());
+    let lines = desk.lines.0.lock().unwrap();
+    assert!(!lines.concat().contains("not_returned"), "{lines:?}");
+}
+
+/// The new app keeps it in its own list.
+#[test]
+fn a_loss_right_before_the_connect_keeps_the_vpn_in_the_list_of_the_new_app() {
+    let mut desk = Desk::plain(Secrets::new());
+    desk.broker = desk.broker.arriving(Some(crate::update::Swap {
+        from: crate::update::Version::parse("0.0.1").unwrap(),
+        to: crate::update::Version::current(),
+        process: 0,
+        at: 0,
+        again: site(),
+        component: false,
+    }));
+    desk.broker.helper = "installed";
+    let error = ErrorCode::Unavailable;
+    desk.helper.send(Message::Fatal { error }).unwrap();
+    desk.broker.continue_arrival();
+    assert!(!desk.broker.ready);
+    assert!(desk.broker.is_arriving("site"));
     let lines = desk.lines.0.lock().unwrap();
     assert!(!lines.concat().contains("not_returned"), "{lines:?}");
 }
