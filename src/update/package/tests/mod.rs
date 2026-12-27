@@ -8,3 +8,8 @@ mod flow;
 mod left;
 mod property;
 mod real;
+
+thread_local! {
+    /// How often `image::close` paused in this thread.
+    pub(super) static PAUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}

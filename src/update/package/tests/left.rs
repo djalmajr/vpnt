@@ -1,5 +1,5 @@
 //! Images that a former run left attached, whatever happened to their files.
-use super::{super::Reason, fixture::*};
+use super::{super::Reason, PAUSES, fixture::*};
 use crate::{test_support::write_script, update::Version};
 use std::{
     fs,
@@ -10,8 +10,6 @@ use std::{
 use tiny_http::Response;
 
 const WHOLE: &str = "VPN-Tray-v9.8.7.dmg";
-/// Between two questions about the same thing.
-const PAUSE: Duration = Duration::from_millis(300);
 const PARTIAL: &str = "VPN-Tray-v9.8.7.dmg.partial";
 
 /// Has both versions.
@@ -259,10 +257,8 @@ fn without_an_answer_no_file_is_removed_and_no_image_is_opened() {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
     altered(&mut desk, "[ \"$1\" = info ] && exit 1");
-    let start = Instant::now();
-    desk.installer.clean(None);
+    assert_eq!(pauses(|| desk.installer.clean(None)), 3);
     assert_eq!(calls(&desk), ["info"; 4]);
-    assert!(start.elapsed() >= PAUSE * 3);
     assert!(image.exists());
     assert_eq!(prepare(&desk, NEXT), Some(Reason::Install));
     assert!(calls(&desk).iter().all(|call| call == "info"));
@@ -286,16 +282,29 @@ fn a_failed_detach_is_tried_again() {
     assert_eq!(desk.cached(), [""; 0]);
 }
 
-/// hdiutil first gives these answers, each with our image and its entities or
-/// without any image, and then the real ones.
-fn answers(desk: &mut Desk, image: &Path, given: &[Option<&str>]) {
-    let path = text(image);
+/// How often the work paused between two questions.
+fn pauses(work: impl FnOnce()) -> usize {
+    let before = PAUSES.get();
+    let start = Instant::now();
+    work();
+    let count = PAUSES.get() - before;
+    assert!(start.elapsed() >= Duration::from_millis(300) * count as u32);
+    count
+}
+
+/// hdiutil first gives these answers, each with images and their entities, and
+/// then the real ones.
+fn answers(desk: &mut Desk, given: &[&[(&Path, &str)]]) {
     let mut first = String::new();
-    for (index, entities) in given.iter().enumerate() {
+    for (index, images) in given.iter().enumerate() {
         let list = desk.folder.path(&format!("list{index}"));
-        let images = entities.map_or(String::new(), |entities| {
-            format!("<dict><key>image-path</key><string>{path}</string>{entities}</dict>")
-        });
+        let images: String = images
+            .iter()
+            .map(|(path, entities)| {
+                let path = text(path);
+                format!("<dict><key>image-path</key><string>{path}</string>{entities}</dict>")
+            })
+            .collect();
         let answer = format!(
             "<plist version=\"1.0\"><dict><key>images</key><array>{images}</array></dict></plist>"
         );
@@ -308,18 +317,25 @@ fn answers(desk: &mut Desk, image: &Path, given: &[Option<&str>]) {
     altered(desk, &first);
 }
 
-const DEVICE: &str = "<key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9999</string></dict></array>";
+fn entity(key: &str, value: &str) -> String {
+    format!(
+        "<key>system-entities</key><array><dict><key>{key}</key><string>{value}</string></dict></array>"
+    )
+}
 
 /// Our image is listed like this in some answers and then goes by itself: the
 /// cleaning asks this often, with a pause after each answer but the last.
 fn is_waited_for(given: &[Option<&str>], asked: usize) {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
-    answers(&mut desk, &image, given);
-    let start = Instant::now();
-    desk.installer.clean(None);
+    let listed: Vec<Vec<_>> = given
+        .iter()
+        .map(|entities| entities.iter().map(|text| (&*image, *text)).collect())
+        .collect();
+    let listed: Vec<_> = listed.iter().map(Vec::as_slice).collect();
+    answers(&mut desk, &listed);
+    assert_eq!(pauses(|| desk.installer.clean(None)), asked - 1);
     assert_eq!(calls(&desk), vec!["info"; asked]);
-    assert!(start.elapsed() >= PAUSE * (asked as u32 - 1));
     assert_eq!(desk.cached(), [""; 0]);
 }
 
@@ -331,21 +347,22 @@ fn an_image_that_is_still_being_attached_is_waited_for() {
 #[test]
 fn a_device_that_goes_by_itself_is_not_detached() {
     // Its number may already be the one of an image of someone else.
-    is_waited_for(&[Some(DEVICE)], 3);
-    is_waited_for(&[Some(DEVICE), Some(""), Some(DEVICE)], 5);
-    is_waited_for(&[Some(DEVICE), None, Some(DEVICE)], 5);
+    let device = entity("dev-entry", "/dev/disk9999");
+    is_waited_for(&[Some(&device)], 3);
+    is_waited_for(&[Some(&device), Some(""), Some(&device)], 5);
+    is_waited_for(&[Some(&device), None, Some(&device)], 5);
 }
 
 #[test]
 fn one_answer_without_our_image_is_not_believed() {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
-    attach(&image, &desk.folder.path("elsewhere"));
-    answers(&mut desk, &image, &[None]);
-    let start = Instant::now();
-    desk.installer.clean(None);
+    let mount = desk.folder.path("elsewhere");
+    attach(&image, &mount);
+    let mounted = entity("mount-point", text(&mount));
+    answers(&mut desk, &[&[], &[(&image, &mounted)]]);
+    assert_eq!(pauses(|| desk.installer.clean(None)), 2);
     assert_eq!(calls(&desk), ["info", "info", "detach", "info", "info"]);
-    assert!(start.elapsed() >= PAUSE * 2);
     desk.assert_untouched();
     assert_eq!(desk.cached(), [""; 0]);
 }
@@ -355,7 +372,7 @@ fn an_image_on_our_mount_is_detached_even_when_no_answer_has_it() {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
     attach(&image, &desk.cache().join("mount"));
-    answers(&mut desk, &image, &[None; 20]);
+    answers(&mut desk, &[&[] as &[_]; 20]);
     desk.installer.clean(None);
     assert_eq!(calls(&desk), ["info", "detach", "info", "info"]);
     desk.assert_untouched();
@@ -368,11 +385,13 @@ fn an_image_on_our_mount_is_detached_even_when_no_answer_has_it() {
 fn every_image_of_ours_is_detached_at_once() {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
-    attach(&image, &desk.folder.path("one"));
+    let (one, other) = (desk.folder.path("one"), desk.folder.path("other"));
+    attach(&image, &one);
     let partial = desk.cache().join(PARTIAL);
     fs::write(&partial, next_image()).unwrap();
-    attach(&partial, &desk.folder.path("other"));
-    altered(&mut desk, "");
+    attach(&partial, &other);
+    let [one, other] = [&one, &other].map(|mount| entity("mount-point", text(mount)));
+    answers(&mut desk, &[&[(&image, &one), (&partial, &other)]]);
     desk.installer.clean(None);
     assert_eq!(calls(&desk), ["info", "detach", "detach", "info", "info"]);
     desk.assert_untouched();

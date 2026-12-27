@@ -74,7 +74,6 @@ impl Drop for Image<'_> {
 /// Detaches every image of ours, and says whether none is attached any more.
 /// `folder` is the real path of the downloads: hdiutil lists images that way.
 pub(super) fn close(hdiutil: &Path, folder: &Path, stop: &AtomicBool) -> bool {
-    let pause = || std::thread::sleep(Duration::from_millis(300));
     let mut seen = Vec::new();
     let mut attempts = 0;
     let mut clear = false;
@@ -130,6 +129,13 @@ pub(super) fn close(hdiutil: &Path, folder: &Path, stop: &AtomicBool) -> bool {
         }
     }
     false
+}
+
+/// Between two questions about the same thing.
+fn pause() {
+    #[cfg(test)]
+    super::tests::PAUSES.set(super::tests::PAUSES.get() + 1);
+    std::thread::sleep(Duration::from_millis(300));
 }
 
 /// Where an image is attached.
