@@ -19,6 +19,8 @@ pub enum Options {
     InspectComponent,
     #[cfg(unix)]
     Ctl(crate::ctl::Invocation),
+    #[cfg(unix)]
+    Mcp,
     App {
         demo: bool,
         show: bool,
@@ -30,6 +32,11 @@ pub enum Options {
 
 pub const USAGE: &str = "vpnt [--demo] [--show]\nvpnt --demo-server <port>\nvpnt --inspect-component\nvpnt --help\nvpnt --version";
 pub const CTL_USAGE: &str = "vpnt ctl status [--json] | connect <profile> [--wait <seconds>] [--json] | disconnect <profile> [--json] | disconnect-all [--json] | reconnect <profile> [--wait <seconds>] [--json] | probe <profile> [--json] | profile get <profile> | profile set-networks <profile> [<ipv4-cidr>...] | profile remove <profile> | profile save --file <path|-> [--ovpn-file <path>] | profile set-secrets <profile> | ovpn inspect --file <path|-> [--json] | ovpn inspect-route <profile> <ipv4> [--json] | helper status [--json] | helper install | helper remove --yes (refuses while a profile is active, disconnecting or cleaning) | dismiss <profile> (clears the tray alert and the card notice) | certificates list --module <path> [--json] | log <profile> [--json] | prefs get [--json] | prefs set <key> <value> [<key> <value>...] | quit [--disconnect]";
+#[cfg(unix)]
+pub const MCP_USAGE: &str = r#"vpnt mcp (MCP server over stdio, for AI agents; the VPN Tray app must be open)
+  Tools: vpn_status, vpn_log, vpn_connect, vpn_reconnect, vpn_disconnect, vpn_probe, app_quit
+  Not available: passwords, PSK, PIN, approvals, creating, changing or removing profiles, preferences, certificates, the privileged component, disconnecting all VPNs at once
+  Client configuration: {"command": "vpnt", "args": ["mcp"]}"#;
 #[cfg(target_os = "linux")]
 pub const TUNNEL_POLICY_USAGE: &str =
     "vpnt tunnel-policy <profile-id> [--dns-server <ipv4>]... [--fortinet-local-cidr <ipv4-cidr>]";
@@ -50,6 +57,16 @@ pub fn parse(args: &[String]) -> Result<Options, &'static str> {
         && command == "ctl"
     {
         return crate::ctl::Invocation::parse(rest).map(Options::Ctl);
+    }
+    #[cfg(unix)]
+    if let [command, rest @ ..] = args
+        && command == "mcp"
+    {
+        return if rest.is_empty() {
+            Ok(Options::Mcp)
+        } else {
+            Err("vpnt mcp takes no arguments.")
+        };
     }
     #[cfg(target_os = "linux")]
     if let [command, rest @ ..] = args

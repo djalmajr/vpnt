@@ -31,6 +31,40 @@ Windows e no Linux, com a mesma interface nos três.
 - **Segredos só no chaveiro do sistema**, nunca em arquivo nem em argumento de
   linha de comando.
 
+## Servidor MCP para agentes
+
+`vpnt mcp` é um servidor [MCP](https://modelcontextprotocol.io) por stdio, no
+Linux e no macOS. Com ele, um agente vê o estado das VPNs e liga, religa ou
+desliga uma delas. O VPN Tray precisa estar aberto: cada ferramenta executa o
+comando equivalente do `vpnt ctl` e devolve o mesmo JSON.
+
+Para registrar o servidor num cliente MCP, use:
+
+```json
+{"command": "vpnt", "args": ["mcp"]}
+```
+
+| Ferramenta | Argumentos | O que faz |
+|---|---|---|
+| `vpn_status` | nenhum | Mostra os perfis, o estado e a sessão de cada um |
+| `vpn_log` | `profile` | Mostra o histórico de estados de um perfil |
+| `vpn_connect` | `profile`, `wait_seconds` | Liga um perfil e espera o túnel |
+| `vpn_reconnect` | `profile`, `wait_seconds` | Derruba o túnel, liga de novo e espera |
+| `vpn_disconnect` | `profile` | Desliga um perfil |
+| `vpn_probe` | `profile` | Pede ao app um teste de tráfego agora |
+| `app_quit` | `disconnect` | Fecha o app; com VPN ligada, recusa e devolve os perfis ligados, a menos que `disconnect` seja `true` |
+
+`profile` aceita o id ou o nome exato do perfil. `wait_seconds` vai de 1 a 600;
+sem ele, a espera é de 45 segundos. Cancelar a chamada ou deixar o prazo acabar
+não interrompe a tentativa: ela continua no app até um `vpn_disconnect`. O
+servidor executa até 8 chamadas ao mesmo tempo. Quando um comando falha, o
+resultado traz `error` com o código do `vpnt ctl` e o código de saída dele em
+`exitCode`.
+
+Ficam de fora do servidor: senha, PSK, PIN e aprovação; criar, mudar ou remover
+perfil; preferências; certificados; o componente privilegiado; e desligar todas
+as VPNs de uma vez. Para isso, use o app ou o `vpnt ctl`.
+
 ## Desenvolvimento no macOS
 
 O canal é fixado no build por `VPNT_CHANNEL`: sem a variável, Cargo e todos

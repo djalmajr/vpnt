@@ -239,3 +239,64 @@ fn help_lists_the_ctl_usage_line() {
         "{stdout}"
     );
 }
+
+#[cfg(unix)]
+const MCP_TOOLS: [&str; 7] = [
+    "vpn_status",
+    "vpn_log",
+    "vpn_connect",
+    "vpn_reconnect",
+    "vpn_disconnect",
+    "vpn_probe",
+    "app_quit",
+];
+
+#[cfg(unix)]
+#[test]
+fn mcp_takes_no_arguments() {
+    for args in [
+        &["mcp", "extra"][..],
+        &["mcp", "--help"][..],
+        &["mcp", ""][..],
+        &["mcp", "--demo"][..],
+    ] {
+        // With stdin at its end, a server that started would exit with 0.
+        let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("vpnt mcp takes no arguments.\n"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn help_and_readme_describe_the_mcp_server() {
+    let output = Command::new(env!("CARGO_BIN_EXE_vpnt"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let readme = include_str!("../README.md");
+    for text in [help.as_str(), readme] {
+        assert!(text.contains("vpnt mcp"), "{text}");
+        assert!(
+            text.contains(r#"{"command": "vpnt", "args": ["mcp"]}"#),
+            "{text}"
+        );
+        for tool in MCP_TOOLS {
+            assert!(text.contains(tool), "{tool}");
+        }
+    }
+    assert!(help.contains(
+        "Not available: passwords, PSK, PIN, approvals, creating, changing or removing profiles, preferences, certificates, the privileged component, disconnecting all VPNs at once"
+    ));
+}

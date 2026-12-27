@@ -1301,3 +1301,23 @@ fn text_output_escapes_every_field_from_the_socket() {
         )
     );
 }
+
+/// Escaping is for control characters only: accents, spaces, quotes and
+/// backslashes reach the reader, and the profile selection, as they are.
+#[test]
+fn ordinary_text_is_printed_and_selected_as_it_is() {
+    let name = "São João  – \"Ação\" \\ é 日本 🙂 /:;'";
+    let vpn = json!({"profile": {"id": "a", "name": name, "kind": "ssl"}, "state": "off"});
+    let app = App::states(vec![vpn.clone()]);
+    assert_eq!(
+        app.run(&["status"]).unwrap(),
+        format!("a\t{name}\tssl\toff\n")
+    );
+    let app = App::states(vec![vpn.clone(), vpn]);
+    assert_eq!(app.run(&["connect", name]).unwrap(), "a\toff\n");
+    let error = json!({"protocol": 1, "error": name});
+    assert_eq!(
+        ended(App::new(vec![Step::Raw(error.to_string())]).run(&["status"])),
+        (1, name.to_owned(), String::new())
+    );
+}
