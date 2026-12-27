@@ -570,7 +570,9 @@ impl<S: SecretStore> Broker<S> {
                     && (id == protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID
                         || id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID
                         || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
-                        || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID)
+                        || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID)
                 {
                     self.failure_probe = None;
                     self.failure_capable = false;
@@ -615,7 +617,7 @@ impl<S: SecretStore> Broker<S> {
                         let generation = c.generation;
                         let mut restored = false;
                         if !pending.accepted {
-                            let (state, failure) = (pending.previous.1, pending.previous.2);
+                            let (state, failure) = (pending.previous.1, pending.previous.2.clone());
                             // Connect advances the generation and sets Connecting or
                             // Reconnecting. Probe keeps the generation, Disconnect
                             // sets Disconnecting, and the helper accepts before changing state.
@@ -629,7 +631,8 @@ impl<S: SecretStore> Broker<S> {
                             } else {
                                 (state, failure)
                             };
-                            restored = (state, failure) == (pending.previous.1, pending.previous.2);
+                            restored = (state, failure.clone())
+                                == (pending.previous.1, pending.previous.2.clone());
                             c.generation = pending.previous.0;
                             transition(c, state, failure);
                             rejected = true;
@@ -761,7 +764,7 @@ fn set_state(c: &mut Connection, state: State) {
 /// goes into the log entry when the state changes.
 fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
     c.view.cleaning = false;
-    c.view.failure = failure;
+    c.view.failure = failure.clone();
     c.policy.state(c.generation, state);
     if state != State::Unresponsive {
         c.failures = 0;
@@ -790,6 +793,22 @@ mod linux_log_tests;
 mod preferences_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+// VPT-121: a propriedade do ciclo da operação pendente é neutra quanto à
+// plataforma; como a suíte acima só compila no macOS, no Linux ela monta
+// aqui, a partir do mesmo arquivo.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/pending_model.rs"]
+mod pending_model;
+// VPT-123: a propriedade da reconexão automática leva o mesmo cfg de
+// `perform_automatic` (desktop ou teste no macOS); como a suíte acima só
+// compila no macOS, no Linux ela monta aqui, a partir do mesmo arquivo.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(feature = "desktop", target_os = "macos")
+))]
+#[path = "tests/reconnect_model.rs"]
+mod reconnect_model;
 // The rest of the broker suite builds only on macOS; the app signer also runs
 // on Linux, so its tests run there with a minimal secret store.
 #[cfg(all(test, target_os = "linux"))]

@@ -13,7 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
-from urllib.request import urlopen
+from source_download import download
 from runtime_sources import build_fortinet, FORTI_VERSION, FORTI_URL, FORTI_SHA
 from runtime_sources import build_openvpn, OVPN_VERSION, OVPN_URL, OVPN_SHA
 
@@ -89,8 +89,7 @@ def local_pkgconf(cache, jobs):
         return executable
     archive = cache / f"pkgconf-{PKGCONF_VERSION}.tar.xz"
     if not archive.exists():
-        with urlopen(f"https://distfiles.ariadne.space/pkgconf/pkgconf-{PKGCONF_VERSION}.tar.xz", timeout=30) as response:
-            data = response.read(20_000_001)
+        data = download(f"https://distfiles.ariadne.space/pkgconf/pkgconf-{PKGCONF_VERSION}.tar.xz", 20_000_001)
         if len(data) > 20_000_000 or hashlib.sha256(data).hexdigest() != PKGCONF_SHA:
             raise RuntimeError("pkgconf source digest mismatch")
         archive.write_bytes(data)
@@ -487,8 +486,7 @@ def main():
     archive = cache / f"strongswan-{SWAN_VERSION}.tar.bz2"
     if not archive.exists():
         print("Downloading verified strongSwan source", flush=True)
-        with urlopen(SWAN_URL, timeout=30) as response:
-            data = response.read(80_000_001)
+        data = download(SWAN_URL, 80_000_001)
         if len(data) > 80_000_000 or hashlib.sha256(data).hexdigest() != SWAN_SHA:
             raise RuntimeError("strongSwan source digest mismatch")
         archive.write_bytes(data)

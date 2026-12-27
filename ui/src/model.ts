@@ -60,7 +60,13 @@ export type FailureStep =
   | "dns"
   | "verify"
   | "health";
-export type FailureView = { code: string; step: FailureStep };
+export type FailureView = {
+  code: string;
+  step: FailureStep;
+  /** Set when the backend reports the assigned address is already in use on
+   * another interface; absent on every other failure. */
+  conflict?: { address: string; interface: string };
+};
 export type VpnView = {
   cleaning: boolean;
   cleanupVerifying: boolean;

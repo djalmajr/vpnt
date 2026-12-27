@@ -1,4 +1,4 @@
-struct NoStart;
+pub(super) struct NoStart;
 impl<N, T> super::Starter<N, T> for NoStart {
     type Key = ();
     fn connect(&mut self) -> Result<N, super::Failure> {
@@ -44,9 +44,9 @@ use std::{
 const SYNC_GUARD: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
-struct Observed {
-    configs: Vec<Config>,
-    applied: Option<Config>,
+pub(super) struct Observed {
+    pub(super) configs: Vec<Config>,
+    pub(super) applied: Option<Config>,
     opened: std::collections::BTreeSet<String>,
     events: Vec<&'static str>,
     open_error: Option<NetFailure>,
@@ -59,9 +59,9 @@ struct Observed {
     before_configure: Option<Box<dyn FnOnce() + Send>>,
     /// Restart-hold releases as `(epoch, configs applied so far)`, so a
     /// test can prove the withdrawal landed before the hold went.
-    holds: Vec<(u64, usize)>,
+    pub(super) holds: Vec<(u64, usize)>,
 }
-struct FakeNetwork(Arc<Mutex<Observed>>);
+pub(super) struct FakeNetwork(Arc<Mutex<Observed>>);
 impl Network for FakeNetwork {
     fn open_tun(&mut self) -> Result<String, NetFailure> {
         let mut s = self.0.lock().unwrap();
@@ -100,9 +100,9 @@ impl Network for FakeNetwork {
         Ok(())
     }
 }
-struct FakeTunnel {
+pub(super) struct FakeTunnel {
     state: Arc<Mutex<Observed>>,
-    events: VecDeque<Progress>,
+    pub(super) events: VecDeque<Progress>,
     exit: Option<Option<Reason>>,
     approval_pending: Option<bool>,
 }
@@ -128,12 +128,12 @@ impl Tunnel for FakeTunnel {
         true
     }
 }
-fn profile() -> Profile {
+pub(super) fn profile() -> Profile {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = format!("fixture-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     serde_json::from_value(serde_json::json!({"id":id, "name":"fixture", "kind":"ovpn", "gateway":"vpn.example.test", "username":"", "networks":[], "port":443, "certificate":"", "probeHost":"127.0.0.1", "probePort":1234, "probeMethod":"tcp", "ovpn":{"certificateId":"01", "module":"/fixture.so"}})).unwrap()
 }
-fn network() -> NetworkConfig {
+pub(super) fn network() -> NetworkConfig {
     NetworkConfig {
         address: "10.1.2.3".parse().unwrap(),
         prefix: 24,
@@ -145,7 +145,7 @@ fn network() -> NetworkConfig {
         device: None,
     }
 }
-fn attempt(
+pub(super) fn attempt(
     p: Profile,
     events: Vec<Progress>,
     exit: Option<Option<Reason>>,
@@ -258,7 +258,7 @@ fn connected_clears_approval_without_an_up_event() {
     assert_eq!(observed.closes, 0);
 }
 
-fn pushed_network() -> NetworkConfig {
+pub(super) fn pushed_network() -> NetworkConfig {
     NetworkConfig {
         mtu: Some(1420),
         routes: vec![crate::connection::ovpn::network::Route {
@@ -270,7 +270,7 @@ fn pushed_network() -> NetworkConfig {
     }
 }
 
-type FixtureAttempt = OvpnAttempt<FakeNetwork, FakeTunnel, NoStart>;
+pub(super) type FixtureAttempt = OvpnAttempt<FakeNetwork, FakeTunnel, NoStart>;
 
 fn configured_attempt() -> (FixtureAttempt, Arc<Mutex<Observed>>) {
     let (mut a, observed) = attempt(profile(), vec![Progress::Up(pushed_network())], None);
@@ -682,6 +682,106 @@ fn an_extra_that_covers_the_peer_refuses_before_configure() {
     }
 }
 
+/// A UP network carrying (or not carrying) the `dev` identity the server
+/// pushed; everything else stays as the plain `network()` fixture.
+fn device_network(device: Option<&str>) -> NetworkConfig {
+    NetworkConfig {
+        device: device.map(str::to_owned),
+        ..network()
+    }
+}
+
+/// VPT-31 E4: a `dev` equal to this attempt's tun is accepted and the
+/// helper receives the configuration.
+#[test]
+fn up_device_matching_the_attempt_tun_is_configured() {
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("vpnt0")))],
+        None,
+    );
+    assert!(a.ready().unwrap());
+    let s = observed.lock().unwrap();
+    assert_eq!(s.configs.len(), 1);
+    assert_eq!(s.configs[0].name.as_str(), "vpnt0");
+}
+
+/// VPT-31 E4: a `dev` naming another interface refuses at Step::Routes,
+/// records the local rejection and never reaches the helper.
+#[test]
+fn up_device_of_another_interface_refuses_before_configure() {
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("tun9")))],
+        None,
+    );
+    let failure = a.ready().unwrap_err();
+    assert_eq!(failure.step, Step::Routes);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::LocalRejected
+    );
+    let s = observed.lock().unwrap();
+    assert!(
+        s.configs.is_empty(),
+        "the helper never receives the configure"
+    );
+    assert!(s.applied.is_none());
+}
+
+/// VPT-31 E3: a missing `dev` stays accepted, exactly as before.
+#[test]
+fn up_without_device_stays_accepted() {
+    let (mut a, observed) = attempt(profile(), vec![Progress::Up(device_network(None))], None);
+    assert!(a.ready().unwrap());
+    let s = observed.lock().unwrap();
+    assert_eq!(s.configs.len(), 1);
+    assert_eq!(
+        observed_route_evidence(&a).configuration,
+        Configuration::Applied
+    );
+}
+
+/// VPT-31 E3 and the identity marker: the comparison is exact — a
+/// different case or a different, still-valid name refuses — and it is
+/// against this attempt's own tun name, never another tun's.
+#[test]
+fn up_device_comparison_is_exact_and_per_attempt() {
+    for device in ["VPNT0", "vpnt00", "tun9"] {
+        let (mut a, observed) = attempt(
+            profile(),
+            vec![Progress::Up(device_network(Some(device)))],
+            None,
+        );
+        let failure = a.ready().unwrap_err();
+        assert_eq!(failure.step, Step::Routes, "{device}");
+        assert_eq!(
+            observed_route_evidence(&a).configuration,
+            Configuration::LocalRejected,
+            "{device}"
+        );
+        assert!(observed.lock().unwrap().configs.is_empty(), "{device}");
+    }
+    // The attempt renamed to vpnt1 accepts its own name and refuses the
+    // fixture's default name: the comparison uses this attempt's `name`.
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("vpnt1")))],
+        None,
+    );
+    a.name = Some("vpnt1".into());
+    assert!(a.ready().unwrap());
+    assert_eq!(observed.lock().unwrap().configs.len(), 1);
+    let (mut a, observed) = attempt(
+        profile(),
+        vec![Progress::Up(device_network(Some("vpnt0")))],
+        None,
+    );
+    a.name = Some("vpnt1".into());
+    assert_eq!(a.ready().unwrap_err().step, Step::Routes);
+    assert!(observed.lock().unwrap().configs.is_empty());
+}
+
 #[test]
 fn routes_refusal_reasons_name_each_precheck() {
     assert_eq!(
@@ -695,6 +795,10 @@ fn routes_refusal_reasons_name_each_precheck() {
     assert_eq!(
         routes_precheck_reason(RoutesPrecheck::NetworkMissing),
         "network_missing"
+    );
+    assert_eq!(
+        routes_precheck_reason(RoutesPrecheck::DeviceMismatch),
+        "device_mismatch"
     );
 }
 
@@ -1128,7 +1232,7 @@ impl Attempt for RecoveryAttempt {
     }
     fn healthy(&mut self) -> Result<(), Failure> {
         if let Some(observe) = self.observe_next_health.take() {
-            let _ = observe.send(*self.status.lock().unwrap());
+            let _ = observe.send(self.status.lock().unwrap().clone());
         }
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -1310,7 +1414,7 @@ impl RecoveryWorker {
 
     fn expect(&self, state: ConnectionState, failures: u32) {
         self.wait(|| {
-            let status = *self.status.lock().unwrap();
+            let status = self.status.lock().unwrap().clone();
             status.filter(|p| p.state == state && p.failures == failures)
         });
     }
@@ -1489,7 +1593,7 @@ fn probe_deferral_keeps_manual_request_and_failure_streak() {
     entered.recv_timeout(SYNC_GUARD).unwrap();
     let before = worker.status.lock().unwrap().take();
     assert_eq!(
-        (before.unwrap().state, before.unwrap().failures),
+        before.as_ref().map(|p| (p.state, p.failures)).unwrap(),
         (ConnectionState::Connected, 0)
     );
     worker
@@ -1510,7 +1614,7 @@ fn probe_deferral_counts_a_failure_after_one_cadence() {
     worker.probe();
     entered.recv_timeout(SYNC_GUARD).unwrap();
     // Keep the slot busy at every poll while the clock is shortened.
-    let before = *worker.status.lock().unwrap();
+    let before = worker.status.lock().unwrap().clone();
     assert_eq!(worker.after_probe(release), before);
     // The status slot keeps only the latest value. A 250 ms cadence between
     // failure samples gives the reader more time before a later sample
@@ -1527,7 +1631,7 @@ fn probe_deferral_allows_cancellation_while_the_slot_is_busy() {
     let (entered, release) = worker.arm_busy_probe();
     worker.probe();
     entered.recv_timeout(SYNC_GUARD).unwrap();
-    let before = *worker.status.lock().unwrap();
+    let before = worker.status.lock().unwrap().clone();
     assert_eq!(worker.after_probe(release), before);
     worker.canceled.store(true, Ordering::Release);
     let finished = worker.worker.take().unwrap().join().unwrap();
@@ -2298,7 +2402,7 @@ fn sealed_profile_survives_rename_and_link_after_session_start() {
 
 #[test]
 fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
-    use crate::connection::ovpn::{session::Signer, signing::Padding};
+    use crate::connection::ovpn::{session::Signer, session::drain_timeout, signing::Padding};
     struct Blocking {
         entered: mpsc::Sender<()>,
         release: mpsc::Receiver<()>,
@@ -2337,6 +2441,7 @@ fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
         },
     )
     .unwrap();
+    let drain_record = session.drain_record();
     let state = Arc::new(Mutex::new(Observed::default()));
     let mut a = OvpnAttempt::fixture(
         profile(),
@@ -2368,9 +2473,22 @@ fn dead_session_is_not_healthy_while_the_signer_is_blocked() {
     assert!(a.cleanup());
     let cleanup_elapsed = cleanup_began.elapsed();
     let _ = release.send(());
+    // The proof is what `wait` recorded, not how long cleanup took: the drain
+    // ends by `first + drain_timeout()`, or at the decision itself when the
+    // budget was already spent (the drain ends at once and spends nothing);
+    // and `first` must precede cleanup, because `ready` saw the exit first.
+    let decision = drain_record
+        .lock()
+        .unwrap()
+        .expect("wait recorded its drain decision");
     assert!(
-        cleanup_elapsed < Duration::from_millis(500),
-        "{cleanup_elapsed:?}"
+        decision.drain_end <= decision.first + drain_timeout()
+            || decision.drain_end <= decision.decided_at,
+        "wait must not spend a second drain on the observed exit: {decision:?} (cleanup {cleanup_elapsed:?})"
+    );
+    assert!(
+        decision.first < cleanup_began,
+        "ready must observe the exit before cleanup starts: {decision:?}"
     );
     assert_eq!(result.unwrap_err().step, Step::Tunnel);
     assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
@@ -2472,7 +2590,7 @@ fn restart_hold_withdrawn_network_cannot_publish_loopback_success() {
     worker.interval.set(Duration::from_millis(40));
     worker.events.send(RecoveryEvent::Expire).unwrap();
     let published = worker.wait(|| {
-        let status = *worker.status.lock().unwrap();
+        let status = worker.status.lock().unwrap().clone();
         status.filter(|value| value.state != ConnectionState::Reconnecting)
     });
     assert_eq!(
@@ -3389,6 +3507,44 @@ fn routes_refused_line_reaches_helper_log() {
     assert_eq!(&bytes[5..6], b":", "{line:?}");
     assert_eq!(&bytes[8..9], b" ", "{line:?}");
     assert_eq!(&line[9..], expected);
+}
+
+/// VPT-31 E2: the device-mismatch refusal must log the exact
+/// `device_mismatch` line — without the received name — through the same
+/// helper-sink round trip as the other routes refusals.
+#[test]
+fn device_mismatch_line_reaches_helper_log() {
+    let fixture = HelperLogFixture::new();
+    let sink = crate::diagnostic_sink::StderrSink::new("fixture-ovpn");
+    let owner = unsafe { libc::geteuid() };
+    let writer =
+        crate::connection::ssl_output::open_helper_sink_writer(&fixture.app_dir, owner).unwrap();
+    sink.prepare(move || writer);
+    let (a, _state) = attempt(profile(), vec![], None);
+    let mut a = a.with_diagnostics(Diagnostics::Injected(Mutex::new(sink)));
+    a.tunnel
+        .as_mut()
+        .unwrap()
+        .events
+        .push_back(Progress::Up(device_network(Some("tun9"))));
+    assert!(a.ready().is_err(), "the refusal must fail the ready step");
+    let expected = "vpnt: ovpn routes refused: device_mismatch";
+    let text = poll_helper_log(&fixture.log(), expected);
+    let line = text
+        .lines()
+        .find(|line| line.ends_with(expected))
+        .unwrap_or_else(|| panic!("the exact line must reach helper.log: {text:?}"));
+    let bytes = line.as_bytes();
+    assert_eq!(bytes.len(), expected.len() + 9, "{line:?}");
+    assert_eq!(&bytes[2..3], b":", "{line:?}");
+    assert_eq!(&bytes[5..6], b":", "{line:?}");
+    assert_eq!(&bytes[8..9], b" ", "{line:?}");
+    assert_eq!(&line[9..], expected);
+    // The hostile marker: the received interface name never reaches the log.
+    assert!(
+        !text.contains("tun9"),
+        "the received name must not be logged: {text:?}"
+    );
 }
 
 /// VPT-114 E4, second point: a helper refusal on `configure` must land the

@@ -1,7 +1,7 @@
 //! Per-alias preflight, write and read-back. Enumerate-then-ioctl is not
 //! atomic: absence is only what the fresh snapshot observed.
 
-use super::{Api, Target, check};
+use super::{Api, Target, check, refusal};
 use crate::connection::ipsec::Error;
 use crate::connection::macos::interfaces::Interfaces;
 use std::{net::IpAddr, sync::atomic::AtomicBool, time::Instant};
@@ -63,17 +63,17 @@ fn preflight_next(
         if !owned.addresses.contains(vip) {
             return Err(Error::Changed);
         }
-        if foreign_violates(interfaces, target, *vip) {
-            return Err(Error::Busy);
+        if let Some(name) = foreign_violates(interfaces, target, *vip) {
+            return Err(refusal(*vip, name));
         }
     }
-    if interfaces.entries.values().any(|interface| {
-        pending.iter().any(|vip| {
+    for vip in pending {
+        if let Some(interface) = interfaces.entries.values().find(|interface| {
             interface.addresses.contains(vip)
                 && (interface.name == target.name || !interface.tolerated_foreign())
-        })
-    }) {
-        return Err(Error::Busy);
+        }) {
+            return Err(refusal(*vip, &interface.name));
+        }
     }
     Ok(())
 }
@@ -88,8 +88,8 @@ pub(super) fn verify(
         if !owned.addresses.contains(vip) {
             return Err(Error::Unavailable);
         }
-        if foreign_violates(interfaces, target, *vip) {
-            return Err(Error::Busy);
+        if let Some(name) = foreign_violates(interfaces, target, *vip) {
+            return Err(refusal(*vip, name));
         }
     }
     Ok(())
@@ -98,19 +98,36 @@ pub(super) fn verify(
 /// The VIP is refused when it appears on a foreign interface that is not an
 /// active point-to-point tunnel (UP + POINTOPOINT, not loopback). A foreign
 /// tunnel carrying the VIP is tolerated; the owned target is validated by
-/// identity and flags beforehand.
-fn foreign_violates(interfaces: &Interfaces, target: &Target, vip: IpAddr) -> bool {
-    interfaces.entries.values().any(|interface| {
-        interface.name != target.name
-            && !interface.tolerated_foreign()
-            && interface.addresses.contains(&vip)
-    })
+/// identity and flags beforehand. Returns the refusing interface's name, the
+/// pair the note carries.
+fn foreign_violates<'a>(
+    interfaces: &'a Interfaces,
+    target: &Target,
+    vip: IpAddr,
+) -> Option<&'a str> {
+    interfaces
+        .entries
+        .values()
+        .find(|interface| {
+            interface.name != target.name
+                && !interface.tolerated_foreign()
+                && interface.addresses.contains(&vip)
+        })
+        .map(|interface| interface.name.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{Fake, expires, fake, interfaces, interfaces_with_flags, ok, target};
     use super::*;
+    use crate::helper::protocol::AddressConflict;
+
+    fn conflict(address: &str, interface: &str) -> Error {
+        Error::AddressConflict(AddressConflict {
+            address: address.to_owned(),
+            interface: interface.to_owned(),
+        })
+    }
 
     fn run(fake: &mut Fake, vips: &[&str]) -> Result<(), Error> {
         let vips: Vec<IpAddr> = vips.iter().map(|text| text.parse().unwrap()).collect();
@@ -151,7 +168,7 @@ mod tests {
         ]);
         assert_eq!(
             run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
-            Err(Error::Busy)
+            Err(conflict("2001:db8::10", "en0"))
         );
         assert_eq!(fake.calls.len(), 1);
     }
@@ -213,7 +230,7 @@ mod tests {
         ]);
         assert_eq!(
             run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
-            Err(Error::Busy)
+            Err(conflict("2001:db8::10", "ppp0"))
         );
         assert_eq!(fake.calls.len(), 1);
     }
@@ -246,7 +263,7 @@ mod tests {
         ]);
         assert_eq!(
             run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
-            Err(Error::Busy)
+            Err(conflict("2001:db8::10", "lo0"))
         );
         assert_eq!(fake.calls.len(), 1);
     }
@@ -276,7 +293,7 @@ mod tests {
         ]);
         assert_eq!(
             run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
-            Err(Error::Busy)
+            Err(conflict("2001:db8::10", "en0"))
         );
         assert_eq!(fake.calls.len(), 1);
     }
@@ -291,7 +308,7 @@ mod tests {
         ]);
         assert_eq!(
             run(&mut fake, &["192.0.2.10", "2001:db8::10"]),
-            Err(Error::Busy)
+            Err(conflict("2001:db8::10", "utun6"))
         );
         assert_eq!(fake.calls.len(), 1);
     }
@@ -311,7 +328,10 @@ mod tests {
                 ("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"]),
             ]),
         ]);
-        assert_eq!(run(&mut fake, &["192.0.2.10"]), Err(Error::Busy));
+        assert_eq!(
+            run(&mut fake, &["192.0.2.10"]),
+            Err(conflict("192.0.2.10", "en0"))
+        );
         assert_eq!(fake.calls.len(), 1);
     }
 
@@ -344,7 +364,10 @@ mod tests {
                 ("ppp0", 9, libc::IFF_POINTOPOINT as u32, &["192.0.2.10"]),
             ]),
         ]);
-        assert_eq!(run(&mut fake, &["192.0.2.10"]), Err(Error::Busy));
+        assert_eq!(
+            run(&mut fake, &["192.0.2.10"]),
+            Err(conflict("192.0.2.10", "ppp0"))
+        );
         assert_eq!(fake.calls.len(), 1);
     }
 
@@ -368,7 +391,10 @@ mod tests {
                 ),
             ]),
         ]);
-        assert_eq!(run(&mut fake, &["192.0.2.10"]), Err(Error::Busy));
+        assert_eq!(
+            run(&mut fake, &["192.0.2.10"]),
+            Err(conflict("192.0.2.10", "lo0"))
+        );
         assert_eq!(fake.calls.len(), 1);
     }
 
@@ -413,7 +439,10 @@ mod tests {
             ),
             ("en0", 2, libc::IFF_UP as u32, &["192.0.2.10"]),
         ]);
-        assert_eq!(verify(&foreign, &target(), &[vip]), Err(Error::Busy));
+        assert_eq!(
+            verify(&foreign, &target(), &[vip]),
+            Err(conflict("192.0.2.10", "en0"))
+        );
         let down = interfaces_with_flags(&[
             (
                 "utun6",
@@ -423,7 +452,33 @@ mod tests {
             ),
             ("ppp0", 9, libc::IFF_POINTOPOINT as u32, &["192.0.2.10"]),
         ]);
-        assert_eq!(verify(&down, &target(), &[vip]), Err(Error::Busy));
+        assert_eq!(
+            verify(&down, &target(), &[vip]),
+            Err(conflict("192.0.2.10", "ppp0"))
+        );
+    }
+
+    // The refusal pair survives only for a kernel-shaped interface name: an
+    // odd name refuses as plain `Busy`, with no conflict on the wire.
+    #[test]
+    fn refusal_with_an_odd_interface_name_stays_plain_busy() {
+        let vip = "192.0.2.10".parse().unwrap();
+        for odd in ["utun 6", "utun/6", "utun6utun6utun66", "utuné"] {
+            let snapshot = interfaces_with_flags(&[
+                (
+                    "utun6",
+                    6,
+                    libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32,
+                    &["192.0.2.10"],
+                ),
+                (odd, 3, libc::IFF_UP as u32, &["192.0.2.10"]),
+            ]);
+            assert_eq!(
+                verify(&snapshot, &target(), &[vip]),
+                Err(Error::Busy),
+                "{odd:?} must not carry a conflict"
+            );
+        }
     }
 
     // Mutation: drop the target flags check in the per-alias preflight.

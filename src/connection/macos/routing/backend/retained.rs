@@ -369,6 +369,9 @@ fn map_ipsec(error: ipsec::Error) -> Error {
             Error::Invalid
         }
         ipsec::Error::Busy => Error::Busy,
+        // The address refusal was a `Busy` at the routes layer too; the pair
+        // never rides this mapping.
+        ipsec::Error::AddressConflict(_) => Error::Busy,
         ipsec::Error::Changed => Error::Changed,
         ipsec::Error::Unavailable | ipsec::Error::PermissionDenied | ipsec::Error::Exhausted => {
             Error::Unavailable

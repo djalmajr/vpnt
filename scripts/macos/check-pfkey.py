@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from urllib.request import urlopen
+from source_download import download
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORTS = ROOT / 'output/fixtures/pfkey-codec-oracles'
@@ -103,8 +103,7 @@ def original_header():
     archive = ROOT / f'target/runtime-sources/strongswan-{runtime.SWAN_VERSION}.tar.bz2'
     archive.parent.mkdir(parents=True, exist_ok=True)
     if not archive.exists():
-        with urlopen(runtime.SWAN_URL, timeout=30) as response:
-            data = response.read(80_000_001)
+        data = download(runtime.SWAN_URL, 80_000_001)
         if len(data) > 80_000_000 or hashlib.sha256(data).hexdigest() != runtime.SWAN_SHA:
             raise RuntimeError('StrongSwan archive digest mismatch')
         archive.write_bytes(data)

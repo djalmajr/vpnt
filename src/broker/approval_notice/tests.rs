@@ -27,6 +27,7 @@ fn failure(code: ErrorCode) -> FailureView {
     FailureView {
         code,
         step: Step::Tunnel,
+        conflict: None,
     }
 }
 

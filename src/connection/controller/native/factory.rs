@@ -154,6 +154,7 @@ impl Attempt for DeniedAttempt {
             state: ConnectionState::MissingProgram,
             error: ErrorCode::MissingProgram,
             step: Step::Runtime,
+            conflict: None,
         })
     }
     fn ready(&mut self) -> Result<bool, Failure> {

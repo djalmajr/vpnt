@@ -257,10 +257,12 @@ impl Wire {
         let probes = 2;
         for _ in 0..probes {
             let probe = self.request();
-            // Ack the failure-note v2 probe like a current helper: echoing
-            // it would queue the broker's v1 fallback as an extra request
+            // Ack the failure-note v3 probe like a current helper: echoing
+            // it would queue the broker's v2 fallback as an extra request
             // ahead of the first command these tests submit.
-            let id = if probe.id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID {
+            let id = if probe.id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID {
+                protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID.to_owned()
+            } else if probe.id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID {
                 protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID.to_owned()
             } else {
                 probe.id

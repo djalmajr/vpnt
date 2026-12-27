@@ -30,7 +30,7 @@ impl Fallback {
 impl Absence for Fallback {
     fn complete(&self) -> Result<bool, Error> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        self.answer
+        self.answer.clone()
     }
 }
 const UP: u32 = libc::IFF_UP as u32;
@@ -217,7 +217,7 @@ fn captured_retirement_refuses_residual_domain_and_fresh_read_errors() {
     }
     for error in [Error::Unavailable, Error::Changed] {
         assert_eq!(
-            pin.claim_absence_with(&fallback, |_| Err(error)),
+            pin.claim_absence_with(&fallback, |_| Err(error.clone())),
             Err(error)
         );
     }
@@ -263,7 +263,7 @@ fn captured_retirement_capture_failures_close_fd_and_preserve_fallback() {
                     }
                 },
             );
-            outcome = Some(capture.as_ref().err().copied());
+            outcome = Some(capture.as_ref().err().cloned());
             capture
         });
         assert!(result.changed);
@@ -275,7 +275,7 @@ fn captured_retirement_capture_failures_close_fd_and_preserve_fallback() {
         assert_eq!(validations.get(), if failure == "after" { 2 } else { 1 });
         assert_eq!(reads.get(), if failure == "before" { 0 } else { 1 });
         for answer in [Ok(false), Err(Error::Unavailable), Ok(true)] {
-            let fallback = Fallback::new(answer);
+            let fallback = Fallback::new(answer.clone());
             assert_eq!(
                 pin.claim_absence_with(&fallback, |_| panic!("invalid metadata used")),
                 answer.map(Some)

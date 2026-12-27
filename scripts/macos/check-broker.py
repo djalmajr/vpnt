@@ -145,13 +145,14 @@ def main():
     poll="a poll started before cancellation cannot restore the old snapshot or error"
     action="an earlier action cannot overwrite a newer action or authorize its navigation"
     ui_mutations=[
-        ("old-poll-restores-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision) return false;","if (!live()) return false;"),poll),
-        ("old-poll-restores-error",ui,lambda s:replace(s,'if (live() && started === revision) fail("backend_unavailable");','if (live()) fail("backend_unavailable");'),poll),
+        ("old-poll-restores-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision || appliedPollSeq > seq) {","if (!live() || appliedPollSeq > seq) {"),poll),
+        ("old-poll-restores-error",ui,lambda s:replace(s,"if (live() && started === revision && appliedPollSeq <= seq)","if (live() && appliedPollSeq <= seq)"),poll),
         ("old-action-overwrites-or-navigates",ui,lambda s:replace(s,"      const snapshot = await invoke(command);\n      if (!current()) return { ok: false, superseded: true };\n","      const snapshot = await invoke(command);\n"),action),
         ("old-action-restores-error",ui,lambda s:replace(s,"if (!superseded) fail(code);","fail(code);"),action),
         ("polling-overlaps-actions",ui,lambda s:replace(s,"      if (running) return false;\n",""),"polling pauses for all pending actions and resumes after both success and failure"),
-        ("disposed-poll-publishes-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision) return false;","if (started !== revision) return false;"),"disposed polling cannot affect the active page"),
-        ("disposed-poll-publishes-error",ui,lambda s:replace(s,'if (live() && started === revision) fail("backend_unavailable");','if (started === revision) fail("backend_unavailable");'),"disposed polling cannot affect the active page"),
+        ("disposed-poll-publishes-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision || appliedPollSeq > seq) {","if (started !== revision || appliedPollSeq > seq) {"),"disposed polling cannot affect the active page"),
+        ("disposed-poll-publishes-error",ui,lambda s:replace(s,"if (live() && started === revision && appliedPollSeq <= seq)","if (started === revision && appliedPollSeq <= seq)"),"disposed polling cannot affect the active page"),
+        ("stale-poll-overwrites-newer",ui,lambda s:replace(s,"if (!live() || started !== revision || appliedPollSeq > seq) {","if (!live() || started !== revision) {"),"VPT-127: a poll started earlier cannot overwrite a newer poll's snapshot"),
         ("component-result-superseded",ui,lambda s:replace(s,"? started === componentRevision","? started === revision"),"component results survive unrelated preference commands"),
     ]
     enrollment_ui_mutations=[

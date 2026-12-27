@@ -362,6 +362,7 @@ export function App() {
                 vpn={selected}
                 kind={route.kind}
                 origin={route.origin}
+                demo={snapshot.demo}
                 navigate={navigate}
                 registerNavigationGuard={registerNavigationGuard}
                 saved={() => commitNavigation(profileOriginRoute(route.origin))}
@@ -483,6 +484,7 @@ export function App() {
                 <RemoveDialog
                   vpn={modalVpn}
                   run={run}
+                  demo={snapshot.demo}
                   close={() => setModal(undefined)}
                   removed={() => {
                     setModal(undefined);

@@ -77,6 +77,18 @@ impl Policy {
     pub fn unqueue(&mut self) {
         self.queued = false;
     }
+    /// Test view of the episode: `(generation, notified, queued, attempted,
+    /// notice held)`.
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> (u64, bool, bool, Option<u64>, bool) {
+        (
+            self.generation,
+            self.notified,
+            self.queued,
+            self.attempted,
+            self.notice.is_some(),
+        )
+    }
     fn revoke(&mut self) {
         if let Some(token) = self.notice.take() {
             token.store(false, Ordering::Release);

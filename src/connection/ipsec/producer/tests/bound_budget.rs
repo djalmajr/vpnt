@@ -233,7 +233,10 @@ fn pre_attempt_binding_error_does_not_latch_and_fresh_retry_reaches_vici() {
         let reservation = registry.reserve(owner("preflight-budget", 15)).unwrap();
         let profile = profile("preflight-budget");
         let (_, mut peer) = prepared(&context, &registry, &reservation, &profile);
-        peer.producer.lock().unwrap().fail_next_binding(error);
+        peer.producer
+            .lock()
+            .unwrap()
+            .fail_next_binding(error.clone());
         assert_eq!(
             peer.open(reservation.owner(), until(), token()).err(),
             Some(error)

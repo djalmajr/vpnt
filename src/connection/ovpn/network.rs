@@ -108,15 +108,17 @@ fn index(s: &str) -> Result<Option<usize>, NetworkError> {
     }
     Ok(Some(n))
 }
-/// The fields of an UP environment that explain a refused network, for the
-/// log: the server and tunnel address first, then the pushed routes paired
-/// by index (`route_N=network/netmask`) in numeric order. It reads the block
-/// the way `from_env` does (the last duplicate wins, index 0 and non-digit
-/// indexes are skipped) and prints a value only when it is an IPv4 address,
-/// `invalid` otherwise, so peer text never reaches the journal. Every other
-/// key (identity, certificate, user fields) is left out; only the route list
-/// is capped, so the server never falls off a long line.
-pub fn refusal_summary(pairs: &[(String, String)]) -> String {
+/// The fields of an UP environment that explain its network, for the log:
+/// one line per UP block, on the refused and the accepted path alike
+/// (`session.rs` records both). The server and tunnel address come first,
+/// then the pushed routes paired by index (`route_N=network/netmask`) in
+/// numeric order. It reads the block the way `from_env` does (the last
+/// duplicate wins, index 0 and non-digit indexes are skipped) and prints a
+/// value only when it is an IPv4 address, `invalid` otherwise, so peer text
+/// never reaches the journal. Every other key (identity, certificate, user
+/// fields) is left out; only the route list is capped, so the server never
+/// falls off a long line.
+pub fn up_summary(pairs: &[(String, String)]) -> String {
     const KEYS: [&str; 3] = ["trusted_ip", "ifconfig_local", "ifconfig_netmask"];
     const ROUTES: usize = 64;
     let shown = |value: Option<&str>| match value {

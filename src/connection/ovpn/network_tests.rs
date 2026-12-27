@@ -175,7 +175,7 @@ fn oversized_numeric_indices_are_rejected_and_unknown_keys_ignored() {
 }
 
 #[test]
-fn refusal_summary_keeps_only_server_address_and_routes() {
+fn up_summary_keeps_only_server_address_and_routes() {
     let pairs: Vec<(String, String)> = [
         ("common_name", "someone"),
         ("username", "someone"),
@@ -190,22 +190,22 @@ fn refusal_summary_keeps_only_server_address_and_routes() {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     assert_eq!(
-        refusal_summary(&pairs),
+        up_summary(&pairs),
         "trusted_ip=161.148.93.9 ifconfig_local=172.24.63.131 \
          ifconfig_netmask=255.255.192.0 route_1=161.148.0.0/255.255.0.0"
     );
     let long = vec![("trusted_ip".to_string(), "9".repeat(500))];
-    assert_eq!(refusal_summary(&long), "trusted_ip=invalid");
+    assert_eq!(up_summary(&long), "trusted_ip=invalid");
 }
 
 #[test]
-fn refusal_summary_keeps_the_server_and_orders_and_caps_long_route_lists() {
+fn up_summary_keeps_the_server_and_orders_and_caps_long_route_lists() {
     let mut pairs = vec![("trusted_ip".to_string(), "161.148.93.9".to_string())];
     for n in (1..=70).rev() {
         pairs.push((format!("route_network_{n}"), format!("10.{n}.0.0")));
         pairs.push((format!("route_netmask_{n}"), "255.255.0.0".to_string()));
     }
-    let summary = refusal_summary(&pairs);
+    let summary = up_summary(&pairs);
     assert!(summary.starts_with("trusted_ip=161.148.93.9 route_1=10.1.0.0/255.255.0.0 route_2="));
     assert!(summary.contains("route_64=10.64.0.0/255.255.0.0"));
     assert!(!summary.contains("route_65="));
@@ -213,7 +213,7 @@ fn refusal_summary_keeps_the_server_and_orders_and_caps_long_route_lists() {
 }
 
 #[test]
-fn refusal_summary_reads_the_block_like_the_parser_and_never_prints_peer_text() {
+fn up_summary_reads_the_block_like_the_parser_and_never_prints_peer_text() {
     let pairs: Vec<(String, String)> = [
         ("trusted_ip", "1.1.1.1"),
         ("trusted_ip", "2.2.2.2"),
@@ -230,7 +230,7 @@ fn refusal_summary_reads_the_block_like_the_parser_and_never_prints_peer_text() 
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     assert_eq!(
-        refusal_summary(&pairs),
+        up_summary(&pairs),
         "trusted_ip=2.2.2.2 ifconfig_local=invalid route_1=invalid/255.0.0.0 \
          route_2=10.2.0.0/? route_3=?/255.255.0.0 route_index_out_of_range"
     );

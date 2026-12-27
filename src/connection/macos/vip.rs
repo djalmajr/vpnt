@@ -59,7 +59,7 @@ pub struct VipFailure {
 
 impl VipFailure {
     pub fn error(&self) -> Error {
-        self.error
+        self.error.clone()
     }
 
     pub fn intended(&self) -> &[IpAddr] {
@@ -84,31 +84,31 @@ impl<'a> ConfiguredUtun<'a> {
         controller: &'a ControllerLock,
         timeout: Duration,
         cancel: &AtomicBool,
-    ) -> Result<Self, VipFailure> {
+    ) -> Result<Self, Box<VipFailure>> {
         let intended = candidate.vips.clone();
         let vips = match validate_candidate(candidate) {
             Ok(vips) => vips,
             Err(error) => {
-                return Err(VipFailure {
+                return Err(Box::new(VipFailure {
                     retained,
                     intended,
                     error,
-                });
+                }));
             }
         };
         if timeout.is_zero() || timeout > MAX_TIMEOUT {
-            return Err(VipFailure {
+            return Err(Box::new(VipFailure {
                 retained,
                 intended,
                 error: Error::Invalid,
-            });
+            }));
         }
         let Some(expires) = Instant::now().checked_add(timeout) else {
-            return Err(VipFailure {
+            return Err(Box::new(VipFailure {
                 retained,
                 intended,
                 error: Error::Invalid,
-            });
+            }));
         };
         Self::assign_until(retained, intended, vips, controller, expires, cancel)
     }
@@ -122,16 +122,16 @@ impl<'a> ConfiguredUtun<'a> {
         controller: &'a ControllerLock,
         expires: Instant,
         cancel: &AtomicBool,
-    ) -> Result<Self, VipFailure> {
+    ) -> Result<Self, Box<VipFailure>> {
         let intended = candidate.vips.clone();
         let vips = match validate_candidate(candidate) {
             Ok(vips) => vips,
             Err(error) => {
-                return Err(VipFailure {
+                return Err(Box::new(VipFailure {
                     retained,
                     intended,
                     error,
-                });
+                }));
             }
         };
         let expires = cap_deadline(expires, Instant::now());
@@ -147,13 +147,13 @@ impl<'a> ConfiguredUtun<'a> {
         controller: &'a ControllerLock,
         expires: Instant,
         cancel: &AtomicBool,
-    ) -> Result<Self, VipFailure> {
+    ) -> Result<Self, Box<VipFailure>> {
         if let Err(error) = check(expires, cancel) {
-            return Err(VipFailure {
+            return Err(Box::new(VipFailure {
                 retained,
                 intended,
                 error,
-            });
+            }));
         }
         let target = Target {
             name: retained.name().to_owned(),
@@ -177,11 +177,11 @@ impl<'a> ConfiguredUtun<'a> {
                 target,
                 vips,
             }),
-            Err(error) => Err(VipFailure {
+            Err(error) => Err(Box::new(VipFailure {
                 retained,
                 intended,
                 error,
-            }),
+            })),
         }
     }
 
@@ -251,6 +251,14 @@ pub(super) fn check(expires: Instant, cancel: &AtomicBool) -> Result<(), Error> 
         return Err(Error::Timeout);
     }
     Ok(())
+}
+
+/// The refusal of an address already present on an interface: the pair
+/// crosses the wire only when the interface name is a kernel shape; anything
+/// else refuses as plain `Busy`, exactly as before.
+pub(super) fn refusal(address: IpAddr, interface: &str) -> Error {
+    crate::helper::protocol::AddressConflict::checked(address, interface)
+        .map_or(Error::Busy, Error::AddressConflict)
 }
 
 /// One absolute deadline cannot exceed a single operation's `MAX_TIMEOUT`, but

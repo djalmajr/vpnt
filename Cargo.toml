@@ -1,6 +1,6 @@
 [package]
 name = "vpnt"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -53,6 +53,7 @@ objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, 
     "std",
     "objc2-core-foundation",
     "objc2-quartz-core",
+    "NSApplication",
     "NSBitmapImageRep",
     "NSButton",
     "NSCell",
@@ -114,6 +115,10 @@ tray-icon = { version = "0.26.1", optional = true, default-features = false, fea
 [build-dependencies]
 # Locked transitive version; builds only the macOS SDK utun shim.
 cc = "=1.11.1"
+
+[dev-dependencies]
+# Property and model tests (Tear). Pinned to a release tag, never a local checkout.
+tear-pbt = { git = "https://github.com/anomalyco/tear", tag = "v0.4.0" }
 
 [profile.release]
 lto = "thin"

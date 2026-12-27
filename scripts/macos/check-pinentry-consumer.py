@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
-from urllib.request import urlopen
+from source_download import download
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE_SHA = "c40d33acd97b89c2e943bfd839c19b69e5a7a5997052e2fc9a595602745c0465"
@@ -25,8 +25,7 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     archive = cache / "openfortivpn-1.24.1.tar.gz"
     if not archive.exists():
-        with urlopen(ARCHIVE_URL, timeout=30) as response:
-            data = response.read(20_000_001)
+        data = download(ARCHIVE_URL, 20_000_001)
         if len(data) > 20_000_000 or hashlib.sha256(data).hexdigest() != ARCHIVE_SHA:
             raise RuntimeError("openfortivpn source hash mismatch")
         archive.write_bytes(data)

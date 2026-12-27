@@ -197,6 +197,7 @@ fn profile_failure() -> Failure {
         state: ConnectionState::Dropped,
         error: ErrorCode::UntrustedConfiguration,
         step: Step::Profile,
+        conflict: None,
     }
 }
 
@@ -252,7 +253,12 @@ fn wire_failure(error: FrameError, step: Step) -> Failure {
         ),
         _ => (ConnectionState::Dropped, ErrorCode::BackendFailure, step),
     };
-    Failure { state, error, step }
+    Failure {
+        state,
+        error,
+        step,
+        conflict: None,
+    }
 }
 
 fn prepare(profile: &Profile) -> Result<Prepare, Failure> {
@@ -304,6 +310,7 @@ impl Attempt for TunnelAttempt {
             state: ConnectionState::CredentialsRejected,
             error: ErrorCode::InvalidSecret,
             step: Step::Profile,
+            conflict: None,
         })?;
         drop(credentials);
         let mut client = Client::connect_v2(&self.socket_path, expires)

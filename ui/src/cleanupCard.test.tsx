@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { T } from "./components/common";
 import { VpnCard } from "./components/VpnCard";
 import { translate } from "./i18n";
-import type { VpnView } from "./model";
+import type { FailureView, VpnView } from "./model";
 
 for (const locale of ["pt-BR", "en-US"] as const) {
   for (const state of [
@@ -312,5 +312,97 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       /class="primary"[^>]*aria-disabled="true" aria-describedby="cleanup-fixture"/,
     );
     expect(html).not.toMatch(/class="primary" disabled=""/);
+  });
+}
+
+for (const locale of ["pt-BR", "en-US"] as const) {
+  const t: T = (key, values) => translate(locale, key, values);
+  const conflict = { address: "10.0.0.5", interface: "en0" };
+  const renderDropped = (failure?: FailureView): string =>
+    renderToStaticMarkup(
+      createElement(VpnCard, {
+        vpn: {
+          profile: { ...fixtures.profile },
+          state: "dropped",
+          cleaning: false,
+          cleanupVerifying: false,
+          hasPassword: true,
+          hasPsk: true,
+          log: [],
+          failure,
+        },
+        t,
+        run: async () => true,
+        navigate: () => {},
+        secrets: () => {},
+      }),
+    );
+
+  test(`${locale} dropped tunnel failure with conflict: names the address and the interface`, () => {
+    const html = renderDropped({
+      code: "backend_failure",
+      step: "tunnel",
+      conflict,
+    });
+    expect(html).toContain(
+      t("addressInUseHint", {
+        address: conflict.address,
+        interface: conflict.interface,
+      }),
+    );
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.tunnel") }));
+    expect(html).not.toContain(t("droppedHint"));
+    // The values render as text only: hostile markup never reaches the
+    // notice raw, only escaped.
+    const hostile = renderDropped({
+      code: "backend_failure",
+      step: "tunnel",
+      conflict: { address: "<img src=x onerror=alert(1)>", interface: "en0" },
+    });
+    expect(hostile).not.toContain("<img src=x");
+    expect(hostile).toContain("&lt;img src=x onerror=alert(1)&gt;");
+  });
+
+  test(`${locale} dropped tunnel failure without conflict: keeps the generic hint`, () => {
+    const html = renderDropped({ code: "backend_failure", step: "tunnel" });
+    expect(html).toContain(t("failedAtHint", { step: t("step.tunnel") }));
+    expect(html).not.toContain(
+      t("addressInUseHint", {
+        address: conflict.address,
+        interface: conflict.interface,
+      }),
+    );
+    expect(html).not.toContain(t("droppedHint"));
+  });
+
+  test(`${locale} dropped health failure with conflict: keeps the dropped hint`, () => {
+    const html = renderDropped({
+      code: "backend_failure",
+      step: "health",
+      conflict,
+    });
+    expect(html).toContain(t("droppedHint"));
+    expect(html).not.toContain(
+      t("addressInUseHint", {
+        address: conflict.address,
+        interface: conflict.interface,
+      }),
+    );
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.health") }));
+  });
+
+  test(`${locale} Linux conflict code wins over the address hint`, () => {
+    const html = renderDropped({
+      code: "fortinet_route_conflict",
+      step: "tunnel",
+      conflict,
+    });
+    expect(html).toContain(t("routeConflictHint"));
+    expect(html).not.toContain(
+      t("addressInUseHint", {
+        address: conflict.address,
+        interface: conflict.interface,
+      }),
+    );
   });
 }

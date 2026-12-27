@@ -8,9 +8,11 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - unit: `cargo test --locked --lib -- --test-threads=2 --skip keychain && (cd ui && bun test src)`
 - integration: `cargo test --locked --all-targets --all-features`
 - contract: `cargo test --locked --no-default-features && cargo test --locked --test runtime_policy --test profiles`
-- e2e: manual: o app instalado com o componente, ligando e desligando as VPNs reais e conferindo rotas, DNS e o acesso aos hosts internos de cada perfil; uma fixture não prova uma VPN
+- e2e: manual: o app instalado com o componente, ligando e desligando as VPNs reais e conferindo rotas, DNS e o acesso aos hosts internos de cada perfil; uma fixture não prova uma VPN; demo UI: `cd ui && bun run test:e2e` (fluxos da UI e contratos HTTP da demo server; na CI os passos `agent.act` rodam por replay estrito do cache commitado — `E2E_REPLAY_ONLY=1` + `--strict-cache`, sem segredo de modelo — e ao vivo onde há modelo de operador)
 - mutation: manual: `python3 scripts/macos/check-*.py`, um por campanha, como no job `macos-oracles`
+- dst: `cargo test --locked --lib tear_` (tear-pbt; a busca longa é `PBT_PROFILE=nightly cargo test --locked --lib tear_`)
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
+- tear-ui: `cd ui && bun run test:tear`
 
 ## PRs de release
 
@@ -3289,6 +3291,28 @@ janela criada, um processo ativo ou a UI em Chrome não provam esses comportamen
 em WKWebView. Se a captura ou automação nativa estiver bloqueada pelo macOS,
 registre o limite em vez de declarar a revisão visual nativa aprovada.
 
+### Suíte e2e determinística (dados de demonstração)
+
+`cd ui && bun run test:e2e` roda a suíte do CLI `e2e` (config e testes em
+`ui/e2e/`) sobre o servidor demo: o runner inicia `target/debug/vpnt
+--demo-server` em porta efêmera (ou `E2E_PORT`) e para pelo PID que iniciou
+ao final da execução. Os sete fluxos — listar os perfis demo, conectar e
+desligar pelo cartão, idioma pt-BR/en-US e tema claro/escuro — usam locators e
+assertions, sem modelo de IA. A suíte prova fluxos de UI sobre dados de
+demonstração apenas; nunca uma VPN. Requer `ui/dist` e o binário já construídos
+(`bun run build` em `ui/` e `cargo build --locked` na raiz) e Node 22.22.3+ ou
+24.8.0+ no `PATH` (o CLI roda em Node). O script desliga a telemetria e a
+checagem de atualização do CLI (`E2E_TELEMETRY_DISABLED=1`,
+`E2E_UPDATE_CHECK_DISABLED=1`), e o job `linux-desktop` da CI faz o mesmo. Na primeira vez,
+baixe o navegador headless com `ui/node_modules/.bin/e2e-web install chromium`
+(cache `.tmp/e2e-browsers/`, fora do controle de versão). O runner grava
+report e traces em `ui/e2e/.e2e/`.
+
+O alvo desktop macOS do `e2e` não se aplica (VPT-109). A documentação do
+`@e2e-dev/desktop`, lida em 26/12/2026, diz que webviews não são suportadas e
+que a barra de menus ainda não é lida; a janela do VPN Tray é uma webview. A
+janela real, a bandeja e a VPN real continuam manuais.
+
 ## VPN real
 
 Ainda pendente. Antes de declarar essa camada pronta, testar o consumidor real
@@ -3300,6 +3324,32 @@ segredos por arquivos, argumentos, logs ou snapshots de UI.
 
 Instalação privilegiada e conexão com configurações reais exigem a autorização
 específica aplicável. Fixtures e simulações devem ser identificadas como tais.
+
+### Atualização da 0.3.0 para a 0.5.0 e saída externa no macOS (26/12/2026)
+
+[real VPN, manual] App 0.5.0 assinado e notarizado, gerado em `f65f073` e
+instalado por cima da 0.3.0. O componente foi atualizado, a conta foi autorizada
+e os três perfis continuaram lá.
+
+Nesse build a OpenVPN com token falhou em menos de 1 s, sem enviar o pedido ao
+celular: o hardened runtime recusava o módulo PKCS#11, assinado por outro time
+(VPT-156). O segundo build traz a correção. Nele o pedido chegou, a VPN conectou
+23 s depois e o `vpnt ctl probe` passou, com IPsec e Fortinet também ligadas.
+
+Para o VPT-79, o app recebeu o Apple Event de saída (`osascript`, `quit`) com a
+VPN ligada e testada pelo `vpnt ctl probe`. Interfaces `utun` e `ppp`, rotas
+IPv4 e IPv6, DNS e processos foram comparados com a linha de base, tirada com o
+app fechado e sem VPN.
+
+| Rodada | App fechou em | Rede depois |
+|---|---|---|
+| IPsec | 0,5 s | igual à linha de base |
+| Fortinet | 1,0 s | igual à linha de base |
+| IPsec e Fortinet juntas | 1,1 s | igual à linha de base |
+| IPsec, Fortinet e OpenVPN juntas (segundo build) | 2,8 s | igual à linha de base |
+
+[não executado] O logout de verdade, que chega ao app pelo mesmo
+`applicationShouldTerminate:`, e o pedido de aprovação que vence sem resposta.
 
 ### OpenVPN com token PKCS#11 em nuvem no macOS (21/11/2026)
 

@@ -109,6 +109,26 @@ test("disposed polling cannot affect the active page", async () => {
   }
 });
 
+test("VPT-127: a poll started earlier cannot overwrite a newer poll's snapshot", async () => {
+  // The preferences-refresh poll (useAppState.ts `refresh` -> flow.poll) and
+  // the 500 ms effect-loop poll are independent callers and overlap: the
+  // refresh started first, but the effect poll's reply can commit a newer
+  // snapshot before the stale refresh reply lands. The stale reply is
+  // dropped — it commits nothing and raises no banner.
+  for (const reject of [false, true]) {
+    const s = scenario();
+    const refresh = s.flow.poll(() => true);
+    const effect = s.flow.poll(() => true);
+    s.pending[1].resolve(s.snapshot("effect-new"));
+    expect(await effect).toBe(true);
+    if (reject) s.pending[0].reject(new Error("offline"));
+    else s.pending[0].resolve(s.snapshot("refresh-old"));
+    expect(await refresh).toBe(false);
+    expect(s.current()?.version).toBe("effect-new");
+    expect(s.error()).toBeUndefined();
+  }
+});
+
 test("a rejected stale reply is superseded and cannot own the newer action's banner", async () => {
   const s = scenario();
   const stale = s.flow.dispatch({

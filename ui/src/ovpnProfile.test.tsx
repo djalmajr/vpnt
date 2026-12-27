@@ -397,21 +397,28 @@ test("OVPN import localizes a refusal and rejects oversized file and JSON before
   expect(document.querySelector('[role="alert"]')?.textContent).toContain(
     "forbidden directive: up",
   );
+  replyFor = () => ({ error: "invalid_ovpn", detail: "forbidden" });
+  await chooseFile(content);
+  const invalidLine = document.querySelector('[role="alert"]')?.textContent;
+  expect(invalidLine).toContain(
+    "The .ovpn has a line that is not a valid directive.",
+  );
+  expect(invalidLine).not.toContain("forbidden directive");
   const count = () =>
     commands.filter((command) => command.type === "inspect_ovpn").length;
-  expect(count()).toBe(1);
+  expect(count()).toBe(2);
   for (const oversized of ["a".repeat(65537), '"'.repeat(40000)]) {
     await chooseFile(oversized);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
       "64 KiB",
     );
-    expect(count()).toBe(1);
+    expect(count()).toBe(2);
   }
   await chooseFile(new Uint8Array([0xff]).buffer);
   expect(document.querySelector('[role="alert"]')?.textContent).toContain(
     "UTF-8",
   );
-  expect(count()).toBe(1);
+  expect(count()).toBe(2);
 });
 
 test("OVPN certificate listing reports empty and error states and allows retry", async () => {

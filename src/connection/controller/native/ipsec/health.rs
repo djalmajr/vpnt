@@ -6,6 +6,7 @@ use crate::connection::macos::{
     probe::{self, Outcome},
     routing::{TransportDefault, TunnelPlan},
 };
+use crate::helper::protocol::AddressConflict;
 use std::net::IpAddr;
 
 /// The plan and the transport decision are `Routes`, as they were inside
@@ -29,6 +30,21 @@ fn prepare_owned_utun<T>(
             Failure::at(Step::Routes)
         }
     })
+}
+
+/// The admission configure error: the VIP refusal keeps its `{address,
+/// interface}` pair for the note; every other error flattens to
+/// `Unavailable`, exactly as before. The diagnostics never see the pair.
+fn configure_error(
+    error: crate::connection::ipsec::Error,
+) -> (crate::connection::routes::Error, Option<AddressConflict>) {
+    match error {
+        crate::connection::ipsec::Error::AddressConflict(conflict) => (
+            crate::connection::routes::Error::Unavailable,
+            Some(conflict),
+        ),
+        _ => (crate::connection::routes::Error::Unavailable, None),
+    }
 }
 
 impl NativeIpsecAttempt<'_> {
@@ -63,16 +79,30 @@ impl NativeIpsecAttempt<'_> {
                 candidate.vips.iter().any(IpAddr::is_ipv4),
                 candidate.vips.iter().any(IpAddr::is_ipv6),
             );
-            let (route_plan, link) = prepare_owned_utun(
-                &networks,
-                families,
-                || egress.transport_default(),
-                || {
-                    admission
-                        .configure(&candidate, expires, self.canceled.clone())
-                        .map_err(|_| crate::connection::routes::Error::Unavailable)
-                },
-            )?;
+            let (route_plan, link) = {
+                let mut conflict = None;
+                let prepared = prepare_owned_utun(
+                    &networks,
+                    families,
+                    || egress.transport_default(),
+                    || {
+                        admission
+                            .configure(&candidate, expires, self.canceled.clone())
+                            .map_err(|error| {
+                                let (flattened, refusal) = configure_error(error);
+                                conflict = refusal;
+                                flattened
+                            })
+                    },
+                );
+                match prepared {
+                    Ok(prepared) => prepared,
+                    Err(mut failure) => {
+                        failure.conflict = conflict;
+                        return Err(failure);
+                    }
+                }
+            };
             self.selected_vips = candidate.vips.clone();
             self.selected_networks = networks.clone();
             self.configured = Some(link.clone());
@@ -210,6 +240,33 @@ mod tests {
     use super::*;
     use crate::connection::routes::{Address, Error, NextHop};
     use std::cell::Cell;
+
+    /// The VIP refusal keeps its pair for the note; every other configure
+    /// error flattens to `Unavailable` with no conflict, as before.
+    #[test]
+    fn configure_error_keeps_the_refusal_pair_and_flattens_the_rest() {
+        let conflict = AddressConflict {
+            address: "192.0.2.10".to_owned(),
+            interface: "en0".to_owned(),
+        };
+        let (flat, refusal) = configure_error(crate::connection::ipsec::Error::AddressConflict(
+            conflict.clone(),
+        ));
+        assert!(matches!(flat, Error::Unavailable));
+        assert_eq!(refusal, Some(conflict));
+        for error in [
+            crate::connection::ipsec::Error::Busy,
+            crate::connection::ipsec::Error::Changed,
+            crate::connection::ipsec::Error::Unavailable,
+            crate::connection::ipsec::Error::Canceled,
+            crate::connection::ipsec::Error::Timeout,
+        ] {
+            let name = format!("{error:?}");
+            let (flat, refusal) = configure_error(error);
+            assert!(matches!(flat, Error::Unavailable), "{name}");
+            assert_eq!(refusal, None, "{name} must not carry a conflict");
+        }
+    }
 
     fn transport_default() -> TransportDefault {
         TransportDefault::from_egress(

@@ -155,6 +155,7 @@ fn profile_failure(error: StoreError) -> Failure {
             _ => ErrorCode::UntrustedConfiguration,
         },
         step: Step::Profile,
+        conflict: None,
     }
 }
 
@@ -164,6 +165,7 @@ fn missing_program() -> Failure {
         state: ConnectionState::MissingProgram,
         error: ErrorCode::MissingProgram,
         step: Step::Profile,
+        conflict: None,
     }
 }
 

@@ -92,6 +92,7 @@ fn dispatch_diagnostics_record_slot_and_generation_rejections_and_disconnects() 
                 state: ConnectionState::Off,
                 error: None,
                 step: None,
+                conflict: None,
             }),
         });
         let mut slots = BTreeMap::from([("one".into(), live)]);

@@ -461,14 +461,18 @@ fn cleanup_verification_snapshot_tracks_correlation_failure_and_channel_loss() {
     broker.poll();
     let capability = requests.recv().unwrap();
     assert_eq!(capability.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
-    // The failure-note v2 probe follows; this helper predates it and echoes
-    // it, and echoes the broker's v1 fallback probe too.
+    // The failure-note v3 probe follows; this helper predates it and echoes
+    // it, and echoes the broker's v2 and v1 fallback probes too.
     let notes = requests.recv().unwrap();
-    assert_eq!(notes.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+    assert_eq!(notes.id, protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
     send_reply
         .send(response(protocol::CLEANUP_ACK_SNAPSHOT_ID.into(), true))
         .unwrap();
     send_reply.send(response(notes.id, true)).unwrap();
+    broker.poll();
+    let v2 = requests.recv().unwrap();
+    assert_eq!(v2.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+    send_reply.send(response(v2.id, true)).unwrap();
     broker.poll();
     let fallback = requests.recv().unwrap();
     assert_eq!(fallback.id, protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID);

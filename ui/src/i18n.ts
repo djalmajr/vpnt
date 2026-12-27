@@ -108,12 +108,14 @@ const en = {
   ovpnNoRemote: "The .ovpn has no remote server.",
   ovpnMissingCa: "The .ovpn must include an inline CA.",
   ovpnForbidden: "The .ovpn uses a forbidden directive: {directive}.",
+  ovpnInvalidLine: "The .ovpn has a line that is not a valid directive.",
   ovpnImportError: "Could not inspect the .ovpn.",
   ovpnCertificates: "Certificates",
   ovpnListCertificates: "List certificates",
   ovpnCertDetails: "Issuer: {issuer} · Validity: {start} to {end}",
   ovpnCertMissing: "Not provided",
   ovpnNoCertificates: "No certificates with a private key found.",
+  ovpnChooseCertificate: "Choose a certificate from the token.",
   ovpnTokenUnavailable: "Could not list certificates from the token.",
   ovpnInvalidModule:
     "Enter an absolute path to a PKCS#11 .so or .dylib module.",
@@ -177,6 +179,18 @@ const en = {
   port: "Port",
   certificate: "Certificate",
   certificateHint: "Accepted server certificate fingerprint.",
+  invalidPort: "Enter a port from 1 to 65535.",
+  invalidProbePort: "Enter a TCP port from 1 to 65535, except 22.",
+  networksTooMany: "At most 64 networks.",
+  invalidOvpnRoute: "Enter an IPv4 route from /8 to /32, without host bits.",
+  ovpnRouteReserved:
+    "This range is reserved: 0.0.0.0/8, 127.0.0.0/8 and multicast cannot be routes.",
+  invalidCertificate:
+    "Enter the 64-character certificate fingerprint, or leave it empty.",
+  invalidDomain: "Enter a domain like corp.example.com.",
+  domainsLimit: "At most 8 domains, without repeats.",
+  newProfileSecretsHint:
+    "The password and the key are provided on the VPN card after saving.",
   routes: "Routes",
   fullTunnel: "Full tunnel",
   gatewayRoutes: "Gateway routes",
@@ -209,7 +223,7 @@ const en = {
   quitError: "Could not confirm the disconnection. VPN Tray remains open.",
   quitErrorClose: "Close notice",
   emptyTitle: "No VPNs configured",
-  emptyHint: "Add an IPsec IKEv2 or Fortinet SSL VPN to connect here.",
+  emptyHint: "Add an IPsec IKEv2, Fortinet SSL VPN or OpenVPN to connect here.",
   helperBanner:
     "Install the component that starts tunnels. It requires your administrator password once.",
   welcomeTitle: "One step to go",
@@ -246,6 +260,8 @@ const en = {
   demoState: "Demonstration state",
   backendUnavailable:
     "Could not reach VPN Tray. Reopen the panel to try again.",
+  secretDenied:
+    "The system denied access to the saved password. Try again and allow access.",
   preferencesNotConfirmed:
     "The change was not confirmed. It may still be applied.",
   preferencesUnavailable: "Could not save the preferences.",
@@ -256,12 +272,17 @@ const en = {
   invalidGateway: "Enter a valid gateway.",
   invalidNetwork: "Invalid network. Example: 10.20.0.0/24",
   invalidProbe: "Enter a destination and a port from 1 to 65535, except 22.",
+  // The host's catch-all for the profile fields it will not name: the id, the
+  // username, the internal domains and the certificate (src/model.rs).
+  invalidProfile: "Check the profile fields and try again.",
   error: "Could not complete the action.",
   notImplemented: "This feature is not available in this development version.",
   staleHint:
     "The tunnel appears connected, but traffic is not getting through.",
   droppedHint: "The connection dropped.",
   failedAtHint: "Could not connect: failed at {step}. See the Log.",
+  addressInUseHint:
+    "Could not connect: {address} is already on {interface}. See the Log.",
   reaprovalHint:
     "This profile's policy needs an approved local IPv4 range. Run in a terminal",
   reaprovalCommand:
@@ -413,12 +434,14 @@ const pt: Record<MessageKey, string> = {
   ovpnNoRemote: "O .ovpn não indica um servidor remoto.",
   ovpnMissingCa: "O .ovpn precisa incluir um bloco de CA.",
   ovpnForbidden: "O .ovpn usa uma diretiva proibida: {directive}.",
+  ovpnInvalidLine: "O .ovpn tem uma linha que não é uma diretiva válida.",
   ovpnImportError: "Não foi possível inspecionar o .ovpn.",
   ovpnCertificates: "Certificados",
   ovpnListCertificates: "Listar certificados",
   ovpnCertDetails: "Emissor: {issuer} · Validade: {start} a {end}",
   ovpnCertMissing: "Não informado",
   ovpnNoCertificates: "Nenhum certificado com chave privada foi encontrado.",
+  ovpnChooseCertificate: "Escolha um certificado do token.",
   ovpnTokenUnavailable: "Não foi possível listar os certificados do token.",
   ovpnInvalidModule:
     "Informe o caminho absoluto de um módulo PKCS#11 .so ou .dylib.",
@@ -482,6 +505,18 @@ const pt: Record<MessageKey, string> = {
   port: "Porta",
   certificate: "Certificado",
   certificateHint: "Impressão digital aceita do servidor.",
+  invalidPort: "Informe uma porta de 1 a 65535.",
+  invalidProbePort: "Informe uma porta TCP de 1 a 65535, exceto 22.",
+  networksTooMany: "No máximo 64 redes.",
+  invalidOvpnRoute: "Informe uma rota IPv4 de /8 a /32, sem bits de host.",
+  ovpnRouteReserved:
+    "Esta faixa é reservada: 0.0.0.0/8, 127.0.0.0/8 e multicast não podem ser rotas.",
+  invalidCertificate:
+    "Informe a impressão digital de 64 caracteres do certificado, ou deixe vazio.",
+  invalidDomain: "Informe um domínio como corp.example.com.",
+  domainsLimit: "No máximo 8 domínios, sem repetição.",
+  newProfileSecretsHint:
+    "A senha e a chave são informadas no cartão da VPN depois de salvar.",
   routes: "Rotas",
   fullTunnel: "Túnel completo",
   gatewayRoutes: "Rotas do gateway",
@@ -516,7 +551,7 @@ const pt: Record<MessageKey, string> = {
   quitErrorClose: "Fechar aviso",
   emptyTitle: "Nenhuma VPN cadastrada",
   emptyHint:
-    "Cadastre uma VPN IPsec IKEv2 ou SSL VPN Fortinet para ligar por aqui.",
+    "Cadastre uma VPN IPsec IKEv2, SSL VPN Fortinet ou OpenVPN para ligar por aqui.",
   helperBanner:
     "Falta instalar o componente que liga os túneis. É uma vez só, com a senha de administrador.",
   welcomeTitle: "Falta um passo",
@@ -552,6 +587,8 @@ const pt: Record<MessageKey, string> = {
   demoState: "Estado da demonstração",
   backendUnavailable:
     "Não foi possível falar com o VPN Tray. Abra o painel de novo para tentar.",
+  secretDenied:
+    "O sistema negou o acesso à senha salva. Tente de novo e permita o acesso.",
   preferencesNotConfirmed:
     "A alteração não foi confirmada. Ela ainda pode ser aplicada.",
   preferencesUnavailable: "Não foi possível salvar as preferências.",
@@ -563,12 +600,17 @@ const pt: Record<MessageKey, string> = {
   invalidGateway: "Informe um gateway válido.",
   invalidNetwork: "Rede inválida. Exemplo: 10.20.0.0/24",
   invalidProbe: "Informe um destino e uma porta de 1 a 65535, exceto 22.",
+  // O residual do host para os campos de perfil que ele não nomeia: o id, o
+  // usuário, os domínios internos e o certificado (src/model.rs).
+  invalidProfile: "Confira os campos do perfil e tente de novo.",
   error: "Não foi possível concluir a ação.",
   notImplemented:
     "Esta função ainda não está disponível nesta versão de desenvolvimento.",
   staleHint: "O túnel parece ligado, mas nada passa por ele.",
   droppedHint: "A conexão caiu.",
   failedAtHint: "Não foi possível ligar: falhou em {step}. Veja o Log.",
+  addressInUseHint:
+    "Não foi possível ligar: {address} já está em {interface}. Veja o Log.",
   reaprovalHint:
     "A política deste perfil precisa de uma faixa IPv4 local aprovada. Rode no terminal",
   reaprovalCommand:

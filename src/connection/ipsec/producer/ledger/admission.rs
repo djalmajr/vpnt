@@ -169,7 +169,7 @@ impl<'a> Admission<'a> {
             Err(failure) => {
                 let error = failure.error();
                 let retired = failure.retirement().ok();
-                pin.store_failed(failure, retired);
+                pin.store_failed(*failure, retired);
                 self.handle.ledger.version.fetch_add(1, Ordering::Release);
                 Err(error)
             }

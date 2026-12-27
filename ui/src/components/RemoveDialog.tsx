@@ -12,17 +12,29 @@ export function RemoveDialogBody({
   confirm,
   close,
   t,
+  demo = false,
 }: {
   saving: boolean;
   confirm: () => void;
   close: () => void;
   t: T;
+  /** Snapshot demo flag: the demo removes without any authorization, so an
+   * in-flight removal shows the plain pending text instead of the macOS
+   * authorization text. Optional so callers without a snapshot keep the
+   * real-app behavior. */
+  demo?: boolean;
 }) {
   const linux = isLinuxPlatform();
   return (
     <>
       <p role="status">
-        {t(saving ? (linux ? "removePending" : "adminPending") : "removeHint")}
+        {t(
+          saving
+            ? linux || demo
+              ? "removePending"
+              : "adminPending"
+            : "removeHint",
+        )}
       </p>
       <div className="actions end">
         <button type="button" onClick={close} disabled={saving}>
@@ -49,12 +61,14 @@ export function RemoveDialog({
   close,
   removed,
   t,
+  demo = false,
 }: {
   vpn: VpnView;
   run: Run;
   close: () => void;
   removed: () => void;
   t: T;
+  demo?: boolean;
 }) {
   const [saving, setSaving] = useState(false);
   return (
@@ -68,6 +82,7 @@ export function RemoveDialog({
         saving={saving}
         close={close}
         t={t}
+        demo={demo}
         confirm={() => {
           setSaving(true);
           void run({ type: "remove_profile", id: vpn.profile.id })

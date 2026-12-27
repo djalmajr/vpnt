@@ -2189,6 +2189,7 @@ fn menu_model_shows_the_approval_terminal_title_for_an_approval_not_received_fai
         view.failure = Some(FailureView {
             code: ErrorCode::ApprovalNotReceived,
             step: Step::Tunnel,
+            conflict: None,
         });
         let model = menu_model_of(&tray_snapshot(vec![view]), locale, true);
         let expected_title = locale.native().approval_terminal_title;
@@ -2206,6 +2207,7 @@ fn menu_model_shows_the_approval_terminal_title_for_an_approval_not_received_fai
     view.failure = Some(FailureView {
         code: ErrorCode::InvalidSecret,
         step: Step::Tunnel,
+        conflict: None,
     });
     let model = menu_model_of(&tray_snapshot(vec![view]), Locale::PtBr, true);
     assert_eq!(menu_label(&model, "toggle:a"), "Casa — Não conectou");
@@ -2215,6 +2217,7 @@ fn menu_model_shows_the_approval_terminal_title_for_an_approval_not_received_fai
     view.failure = Some(FailureView {
         code: ErrorCode::ApprovalNotReceived,
         step: Step::Tunnel,
+        conflict: None,
     });
     let mut state = TrayMenuState::new(Locale::PtBr);
     state.note_snapshot(tray_snapshot(vec![view]));

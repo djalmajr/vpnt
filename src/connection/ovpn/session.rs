@@ -135,6 +135,38 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `wait` lets the management thread read openvpn's last lines.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The drain budget `wait` spends on openvpn's last lines, read by the Linux
+/// controller's cleanup test, which proves the cleanup does not spend it a
+/// second time on an exit already observed.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn drain_timeout() -> Duration {
+    DRAIN_TIMEOUT
+}
+
+/// What a drain decision is: the budget a call gives the drain of openvpn's
+/// last lines, recorded only under `cfg(test)` so the tests can prove a
+/// second drain is not spent on an exit already observed without a
+/// wall-clock threshold. `wait` records its decision in `drain_record`; each
+/// `exit_seen` call records its own in `exit_seen_drain_records`. The record
+/// is shared through an `Arc` handed out while the session is still held:
+/// these run on the controller's `vpnt-ovpn-wait` thread or on whichever
+/// thread asked for the observation, not on the thread that reads the
+/// record, so a thread-local would be written where the test cannot read
+/// it.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrainDecision {
+    /// The first moment the exit was seen: the `exit_observed` value the
+    /// call used as the start of the drain.
+    pub first: Instant,
+    /// When the call computed the budget.
+    pub decided_at: Instant,
+    /// When the drain wait ends at the latest: `first + DRAIN_TIMEOUT` while
+    /// the budget is open, `decided_at` once it was already spent (the drain
+    /// ends at once).
+    pub drain_end: Instant,
+}
+
 pub trait Signer: Send + 'static {
     /// DER certificate whose key answers `sign`.
     fn certificate(&mut self) -> Result<Vec<u8>, SignError>;
@@ -448,6 +480,16 @@ pub struct Session {
     restart_hold: RestartHoldOwner,
     _directory: PrivateDir,
     exit_observed: Mutex<Option<Instant>>,
+    /// Test seam: the drain decision `wait` makes (see `DrainDecision`),
+    /// shared with the holder of the session so the record outlives `wait`,
+    /// which consumes the session.
+    #[cfg(all(test, target_os = "linux"))]
+    drain_record: Arc<Mutex<Option<DrainDecision>>>,
+    /// Test seam: the drain decision each `exit_seen` call makes (see
+    /// `DrainDecision`), one entry per call, shared with the holder so the
+    /// records outlive the calls.
+    #[cfg(all(test, target_os = "linux"))]
+    exit_seen_drain_records: Arc<Mutex<Vec<DrainDecision>>>,
     #[cfg(target_os = "macos")]
     exit_watch: Mutex<Option<ExitWatch>>,
 }
@@ -725,6 +767,7 @@ impl Session {
                     &last_reason,
                     &approval,
                     Some(&management_hold),
+                    &Diagnostics::Engine,
                 );
             })?;
         Ok(Self {
@@ -740,6 +783,10 @@ impl Session {
             restart_hold,
             _directory: directory,
             exit_observed: Mutex::new(None),
+            #[cfg(all(test, target_os = "linux"))]
+            drain_record: Arc::new(Mutex::new(None)),
+            #[cfg(all(test, target_os = "linux"))]
+            exit_seen_drain_records: Arc::new(Mutex::new(Vec::new())),
             #[cfg(target_os = "macos")]
             exit_watch: Mutex::new(None),
         })
@@ -763,7 +810,16 @@ impl Session {
     fn exit_seen(&self) -> Option<Option<Reason>> {
         let first = *lock(&self.exit_observed).get_or_insert_with(Instant::now);
         self.restart_hold.0.stop();
-        let remaining = (first + DRAIN_TIMEOUT).saturating_duration_since(Instant::now());
+        let decided_at = Instant::now();
+        let remaining = (first + DRAIN_TIMEOUT).saturating_duration_since(decided_at);
+        // Record the budget actually handed to the recv_timeout below, not a
+        // copy of the formula, like `wait` does.
+        #[cfg(all(test, target_os = "linux"))]
+        lock(&self.exit_seen_drain_records).push(DrainDecision {
+            first,
+            decided_at,
+            drain_end: decided_at + remaining,
+        });
         let _ = self.finished.recv_timeout(remaining);
         Some(*lock(&self.reason))
     }
@@ -850,10 +906,24 @@ impl Session {
         // The drain budget counts from the first time the exit was seen, so an
         // exit already observed (and waited for) by `exited` is not waited
         // for again here.
-        let drain = {
+        let (first, decided_at, drain) = {
             let first = *lock(&self.exit_observed).get_or_insert_with(Instant::now);
-            (first + DRAIN_TIMEOUT).saturating_duration_since(Instant::now())
+            let decided_at = Instant::now();
+            let remaining = (first + DRAIN_TIMEOUT).saturating_duration_since(decided_at);
+            (first, decided_at, remaining)
         };
+        // Record the budget actually handed to the wait below, not a copy of
+        // the formula, so the cleanup proof checks what `wait` really waits.
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            *lock(&self.drain_record) = Some(DrainDecision {
+                first,
+                decided_at,
+                drain_end: decided_at + drain,
+            });
+        }
+        #[cfg(not(all(test, target_os = "linux")))]
+        let _ = (first, decided_at);
         self.restart_hold.0.stop();
         match self.finished.recv_timeout(drain) {
             Err(RecvTimeoutError::Timeout) => {
@@ -868,6 +938,20 @@ impl Session {
         }
         let reason = *lock(&self.reason);
         Ok(Outcome { reason, status })
+    }
+
+    /// Test seam: the shared record of the drain decision `wait` makes, for
+    /// the cleanup proof (see `DrainDecision`).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn drain_record(&self) -> Arc<Mutex<Option<DrainDecision>>> {
+        Arc::clone(&self.drain_record)
+    }
+
+    /// Test seam: the shared records of the drain decisions each `exit_seen`
+    /// call made, one entry per call (see `DrainDecision`).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn exit_seen_drain_records(&self) -> Arc<Mutex<Vec<DrainDecision>>> {
+        Arc::clone(&self.exit_seen_drain_records)
     }
 }
 
@@ -1026,6 +1110,40 @@ fn accept(listener: &UnixListener, openvpn: &mut Openvpn) -> io::Result<UnixStre
     }
 }
 
+/// Where the driver's diagnostic lines go. Production records through the
+/// engine's `ENGINE` sink — the same sink the engine prepares for
+/// `<app_dir>/logs/helper.log` (the fallback is stderr) — so the UP lines
+/// arrive in helper.log like the engine's own lines. Tests inject a sink
+/// they prepared, because the global is shared by parallel tests: the same
+/// seam the Linux controller's `Diagnostics` uses
+/// (`controller/linux/ovpn.rs`).
+enum Diagnostics {
+    /// The engine's shared `ENGINE` sink.
+    Engine,
+    /// A prepared sink injected by a test.
+    #[cfg(test)]
+    Injected(Mutex<crate::diagnostic_sink::StderrSink>),
+}
+
+impl Diagnostics {
+    /// Records one diagnostic line. Never blocks the driver: the sink drops
+    /// a line it cannot admit.
+    fn record(&self, line: String) {
+        match self {
+            Self::Engine => {
+                let mut sink = &crate::diagnostic_sink::ENGINE;
+                crate::diagnostic_sink::Sink::record(&mut sink, line);
+            }
+            #[cfg(test)]
+            Self::Injected(sink) => {
+                let sink = sink.lock().unwrap_or_else(|error| error.into_inner());
+                let mut reference: &crate::diagnostic_sink::StderrSink = &sink;
+                crate::diagnostic_sink::Sink::record(&mut reference, line);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 fn drive(
     stream: UnixStream,
@@ -1033,6 +1151,7 @@ fn drive(
     signer: impl Signer,
     progress: &mpsc::Sender<Progress>,
     reason: &Mutex<Option<Reason>>,
+    diagnostics: &Diagnostics,
 ) {
     drive_with_approval(
         stream,
@@ -1042,9 +1161,13 @@ fn drive(
         reason,
         &AtomicBool::new(false),
         None,
+        diagnostics,
     );
 }
 
+// The management loop carries the session's whole conversation state; the
+// diagnostics sink is one more piece of it, as in the engine's dispatch.
+#[allow(clippy::too_many_arguments)]
 fn drive_with_approval(
     stream: UnixStream,
     control: &Mutex<UnixStream>,
@@ -1053,6 +1176,7 @@ fn drive_with_approval(
     reason: &Mutex<Option<Reason>>,
     approval_pending: &AtomicBool,
     restart_hold: Option<&RestartHold>,
+    diagnostics: &Diagnostics,
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -1075,7 +1199,7 @@ fn drive_with_approval(
         if let Event::Env { key, value } = event {
             if let Some(Some(pairs)) = &mut block {
                 if pairs.len() == 1024 {
-                    eprintln!("vpnt: ovpn up refused: TooLarge fields=1024");
+                    diagnostics.record("vpnt: ovpn up refused: TooLarge fields=1024".to_owned());
                     let _ = progress.send(Progress::BadNetwork(NetworkError::TooLarge));
                     let _ = send(control, management::TERMINATE);
                     block = Some(None);
@@ -1090,7 +1214,7 @@ fn drive_with_approval(
         if matches!(event, Event::MalformedEnv | Event::Malformed) {
             if matches!(block, Some(Some(_))) {
                 // The line itself is never logged: it is unparsed peer input.
-                eprintln!("vpnt: ovpn up refused: Malformed malformed_line");
+                diagnostics.record("vpnt: ovpn up refused: Malformed malformed_line".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
                 let _ = send(control, management::TERMINATE);
                 block = Some(None);
@@ -1104,19 +1228,27 @@ fn drive_with_approval(
             if event == Event::EnvEnd {
                 match network::from_env(&pairs) {
                     Ok(config) => {
+                        // One line per accepted UP block, with the same
+                        // bounded summary the refused line carries, so a
+                        // successful attempt can be compared against the
+                        // failed ones.
+                        diagnostics.record(format!(
+                            "vpnt: ovpn up accepted {}",
+                            network::up_summary(&pairs)
+                        ));
                         let _ = progress.send(Progress::Up(config));
                     }
                     Err(error) => {
-                        eprintln!(
+                        diagnostics.record(format!(
                             "vpnt: ovpn up refused: {error:?} {}",
-                            network::refusal_summary(&pairs)
-                        );
+                            network::up_summary(&pairs)
+                        ));
                         let _ = progress.send(Progress::BadNetwork(error));
                         let _ = send(control, management::TERMINATE);
                     }
                 }
             } else {
-                eprintln!("vpnt: ovpn up refused: Malformed incomplete_block");
+                diagnostics.record("vpnt: ovpn up refused: Malformed incomplete_block".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
                 let _ = send(control, management::TERMINATE);
             }

@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import tarfile
 import tempfile
-from urllib.request import urlopen
+from source_download import download
 
 FORTI_VERSION = "1.24.1"
 FORTI_URL = "https://github.com/adrienverge/openfortivpn/archive/refs/tags/v1.24.1.tar.gz"
@@ -35,8 +35,7 @@ def supervisor_header(path):
 def verified_source(cache, name, version, suffix, url, expected, fresh=False):
     archive = cache / f"{name}-{version}.tar.{suffix}"
     if not archive.exists():
-        with urlopen(url, timeout=30) as response:
-            data = response.read(80_000_001)
+        data = download(url, 80_000_001)
         if len(data) > 80_000_000 or hashlib.sha256(data).hexdigest() != expected:
             raise RuntimeError(f"{name} source hash mismatch")
         archive.write_bytes(data)

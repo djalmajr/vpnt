@@ -270,6 +270,17 @@ impl<S: SecretStore> Broker<S> {
                     set_state(c, State::MissingSecret);
                     return Ok(());
                 }
+                Err(crate::secrets::SecretError::Denied) => {
+                    // The store refused the read (macOS keychain: interaction
+                    // not allowed, auth failed, user canceled). Log one line
+                    // with the profile id only, and surface the distinct code
+                    // so the UI can ask for access instead of blaming the
+                    // backend. Secret values never reach the log.
+                    self.diagnostic_output.record(format!(
+                        "vpnt: broker: command=connect event=secret_denied id={id}"
+                    ));
+                    return Err("secret_denied");
+                }
                 Err(_) => return Err("backend_unavailable"),
             }
         } else {
@@ -386,7 +397,7 @@ impl<S: SecretStore> Broker<S> {
         c.pending = Some(Pending {
             id: request,
             diagnostic_command,
-            previous: (c.generation, c.view.state, c.view.failure),
+            previous: (c.generation, c.view.state, c.view.failure.clone()),
             accepted: false,
         });
         c.generation = generation;

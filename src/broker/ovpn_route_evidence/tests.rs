@@ -121,18 +121,18 @@ impl Wire {
         let cleanup = requests.try_recv().unwrap();
         assert_eq!(cleanup.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
         let notes = requests.try_recv().unwrap();
-        assert_eq!(notes.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+        assert_eq!(notes.id, protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
         let route = requests.try_recv().unwrap();
         assert_eq!(route.id, protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID);
         assert!(matches!(route.command, protocol::Command::Snapshot {}));
         replies
             .send(reply(protocol::CLEANUP_ACK_SNAPSHOT_ID, &profiles, &idle))
             .unwrap();
-        // The failure-note v2 probe is acked like a current helper: echoing
-        // it would queue the broker's v1 fallback ahead of later requests.
+        // The failure-note v3 probe is acked like a current helper: echoing
+        // it would queue the broker's v2 fallback ahead of later requests.
         replies
             .send(reply(
-                protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+                protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID,
                 &profiles,
                 &idle,
             ))
@@ -354,7 +354,7 @@ fn a_full_pipe_refuses_the_optional_probe_without_ending_the_channel() {
     let cleanup = requests.try_recv().unwrap();
     assert_eq!(cleanup.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
     let notes = requests.try_recv().unwrap();
-    assert_eq!(notes.id, protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID);
+    assert_eq!(notes.id, protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
     // The pipe was full for the optional probe: no request, no error.
     assert!(requests.try_recv().is_err());
     assert!(broker.route_evidence_probe.is_none());
@@ -371,7 +371,7 @@ fn a_full_pipe_refuses_the_optional_probe_without_ending_the_channel() {
         .unwrap();
     replies
         .send(reply(
-            protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
+            protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID,
             &profiles,
             &[(0, State::Off)],
         ))

@@ -165,21 +165,14 @@ fn absolute_cap_preserves_a_shorter_caller_deadline() {
 // opaque retained pin or controller is used to prove it.
 #[test]
 fn absolute_entry_signature_is_the_documented_one() {
-    fn absolute<'a>(
-        f: fn(
-            RetainedInterface,
-            &Candidate,
-            &'a ControllerLock,
-            Instant,
-            &AtomicBool,
-        ) -> Result<ConfiguredUtun<'a>, VipFailure>,
-    ) -> fn(
+    type Absolute<'a> = fn(
         RetainedInterface,
         &Candidate,
         &'a ControllerLock,
         Instant,
         &AtomicBool,
-    ) -> Result<ConfiguredUtun<'a>, VipFailure> {
+    ) -> Result<ConfiguredUtun<'a>, Box<VipFailure>>;
+    fn absolute<'a>(f: Absolute<'a>) -> Absolute<'a> {
         f
     }
     let _ = absolute(ConfiguredUtun::configure_until);
