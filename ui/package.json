@@ -32,6 +32,7 @@
     "ai": "7.1.15",
     "axe-core": "4.14.1",
     "e2e": "0.26.1",
+    "istanbul-lib-instrument": "6.0.3",
     "typescript": "7.0.2",
     "vite": "8.3.4",
     "zod": "4.6.7"
