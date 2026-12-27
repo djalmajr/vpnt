@@ -232,10 +232,7 @@ fn an_image_left_attached_by_a_crash_does_not_block_the_next_run() {
     let image = desk.cache().join(IMAGE);
     let mount = desk.cache().join("mount");
     let attach = || {
-        fs::create_dir(&mount).unwrap();
-        let place = ["-readonly", "-nobrowse", "-mountpoint", text(&mount)];
-        let attach = [&["attach"], &place[..], &[text(&image)]].concat();
-        tool("/usr/bin/hdiutil", &attach);
+        attach(&image, &mount);
         assert_eq!(desk.folder.attached(), [text(&image)]);
     };
     attach();
@@ -310,6 +307,73 @@ fn a_failed_swap_changes_nothing_and_an_undo_needs_the_whole_old_app() {
 }
 
 #[test]
+fn an_app_changed_during_the_last_check_is_not_replaced() {
+    let site = Site::bytes(new_image());
+    let target = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+    let (place, mut count) = (target.clone(), 0);
+    let desk = Desk::new(
+        &site,
+        Fake::new(move |_, _| {
+            count += 1;
+            if count == QUESTIONS.len() {
+                let app = place.lock().unwrap().clone().unwrap();
+                fs::write(app.join("Contents/MacOS/vpnt"), "executable of 2.0.0").unwrap();
+            }
+            true
+        }),
+    );
+    *target.lock().unwrap() = Some(desk.app());
+    let found = prepare(&desk).unwrap().install().map(|_| ()).err();
+    assert_eq!(found, Some(Reason::Install));
+    assert_eq!(desk.signature.asked(), QUESTIONS);
+    let executable = desk.app().join("Contents/MacOS/vpnt");
+    assert_eq!(fs::read(executable).unwrap(), b"executable of 2.0.0");
+    assert!(!desk.hidden().exists());
+}
+
+/// Changes the place after the swap: the undo must leave all as it finds it.
+fn undo_after(change: impl Fn(&Path)) {
+    let site = Site::bytes(new_image());
+    let desk = Desk::new(&site, Fake::new(|_, _| true));
+    let installed = prepare(&desk).unwrap().install().unwrap();
+    change(&desk.app());
+    let before = tree(&desk.folder.path("Apps"));
+    assert_eq!(installed.undo(), Err(Reason::Install));
+    assert_eq!(tree(&desk.folder.path("Apps")), before);
+    assert_eq!(whole(&desk.hidden().join("VPN Tray.app")), OLD);
+}
+
+#[test]
+fn an_undo_leaves_an_app_put_there_by_hand() {
+    undo_after(|app| {
+        fs::remove_dir_all(app).unwrap();
+        // Even the same version is not the folder that was installed.
+        make_app(app, NEW);
+    });
+}
+
+#[test]
+fn an_undo_leaves_a_place_that_was_emptied() {
+    undo_after(|app| fs::remove_dir_all(app).unwrap());
+}
+
+#[test]
+fn an_undo_leaves_an_app_changed_in_place() {
+    undo_after(|app| fs::write(app.join("Contents/MacOS/vpnt"), "executable of 2.0.0").unwrap());
+}
+
+#[test]
+fn a_failed_removal_of_the_old_app_is_told_and_the_new_one_stays() {
+    let site = Site::bytes(new_image());
+    let desk = Desk::new(&site, Fake::new(|_, _| true));
+    let installed = prepare(&desk).unwrap().install().unwrap();
+    fs::set_permissions(desk.hidden(), fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(installed.finish(), Err(Reason::Install));
+    assert!(desk.hidden().exists());
+    assert_eq!(whole(&desk.app()), NEW);
+}
+
+#[test]
 fn a_stop_at_any_check_ends_the_work_there() {
     let site = Site::bytes(new_image());
     for stopped in 0..3 {
@@ -379,8 +443,10 @@ fn a_full_volume_is_a_reason_of_its_own() {
             make_app(&app, OLD);
         }
         let source = std::mem::take(&mut desk.installer.source);
+        let (user, running) = (desk.installer.user, desk.installer.running);
         desk.installer =
-            super::super::Installer::at(&app, &caches, desk.signature.clone()).unwrap();
+            super::super::Installer::at(&app, &caches, user, running, desk.signature.clone())
+                .unwrap();
         desk.installer.source = source;
         let prepared = desk.installer.prepare(&package, &mut |_| {}, &stop);
         found.push(prepared.map(|_| ()).err());

@@ -5,8 +5,7 @@
 //! Other processes of the same user can write wherever this module does, so
 //! every check may be stale a moment later. The one that counts is the last:
 //! [`Prepared::install`] checks the whole copy right before the swap. A change
-//! between that check and the swap is not seen here. macOS itself checks the
-//! signature again when the app opens.
+//! after that check is not detected here.
 
 mod bundle;
 mod download;
@@ -19,7 +18,10 @@ mod tests;
 use super::{Package, Version};
 use crate::{
     identifiers,
-    install::bundle::{signed, signed_policy},
+    install::bundle::{
+        signed::{self, Update},
+        signed_policy,
+    },
 };
 use bundle::{Identity, Rule};
 use download::Source;
@@ -28,7 +30,7 @@ use process::halt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::{self, DirBuilder, File},
     io::{self, Read},
     os::unix::{
@@ -85,12 +87,12 @@ impl Signature for Native {
 
     fn image(&self, file: &Path) -> bool {
         self.0
-            .is_some_and(|team| signed::verify_update_image(file, team).is_ok())
+            .is_some_and(|team| signed::verify_update(Update::Image, file, team).is_ok())
     }
 
     fn app(&self, app: &Path) -> bool {
         self.0
-            .is_some_and(|team| signed::verify_update_app(app, team).is_ok())
+            .is_some_and(|team| signed::verify_update(Update::App, app, team).is_ok())
     }
 }
 
@@ -99,6 +101,10 @@ impl Signature for Native {
 pub struct Installer {
     app: PathBuf,
     identity: Identity,
+    /// The version of the running app: only a newer one replaces it.
+    running: Version,
+    /// Who must own the app and the folder of the downloads.
+    user: u32,
     /// The hidden folder beside the app, on the same volume.
     hidden: PathBuf,
     /// The user's cache folder.
@@ -115,29 +121,49 @@ impl Installer {
         let executable = std::env::current_exe()
             .and_then(fs::canonicalize)
             .map_err(|_| Reason::Location)?;
-        let app = app_of(&executable).ok_or(Reason::Location)?;
         let home = std::env::home_dir().ok_or(Reason::Location)?;
+        Self::running(&executable, &home, Arc::new(Native(signed_policy())))
+    }
+
+    /// For the app of this build that runs from `executable`, a real path.
+    fn running(
+        executable: &Path,
+        home: &Path,
+        signature: Arc<dyn Signature>,
+    ) -> Result<Self, Reason> {
+        // SAFETY: it has no preconditions.
+        let user = unsafe { libc::geteuid() };
         Self::at(
-            app,
+            app_of(executable).ok_or(Reason::Location)?,
             &home.join("Library/Caches"),
-            Arc::new(Native(signed_policy())),
+            user,
+            Version::current(),
+            signature,
         )
     }
 
     /// `app` is a real path, without links.
-    fn at(app: &Path, caches: &Path, signature: Arc<dyn Signature>) -> Result<Self, Reason> {
+    fn at(
+        app: &Path,
+        caches: &Path,
+        user: u32,
+        running: Version,
+        signature: Arc<dyn Signature>,
+    ) -> Result<Self, Reason> {
         let folder = app.parent().ok_or(Reason::Location)?;
         if is_translocated(app)
             || !bundle::is_folder(app)
             || !bundle::info(app).is_some_and(|info| bundle::is_ours(&info))
             || !can_write(folder)
-            || !is_mine(app)
+            || !is_owned_by(app, user)
         {
             return Err(Reason::Location);
         }
         Ok(Self {
             app: app.to_owned(),
             identity: Identity::of(app).ok_or(Reason::Location)?,
+            running,
+            user,
             hidden: folder.join(format!(".{}.update", identifiers::APP)),
             // hdiutil names an image by its real path.
             caches: fs::canonicalize(caches).map_err(|_| Reason::Location)?,
@@ -153,14 +179,15 @@ impl Installer {
 
     /// Brings the app of `package` beside the installed one and checks it. The
     /// installed app is not touched. `progress` gets the bytes that arrived; a
-    /// package kept from a former attempt reports none.
+    /// package kept from a former attempt reports none. A version that is not
+    /// newer than the running app is refused before anything else.
     pub fn prepare(
         &self,
         package: &Package,
         progress: &mut dyn FnMut(u64),
         stop: &AtomicBool,
     ) -> Result<Prepared, Reason> {
-        if !self.rule.signature.has_team() {
+        if !self.rule.signature.has_team() || package.version() <= self.running {
             return Err(Reason::Untrusted);
         }
         halt(stop)?;
@@ -168,7 +195,7 @@ impl Installer {
         let file = self.package(&folder, package, progress, stop)?;
         halt(stop)?;
         let version = package.version();
-        let hidden = self.copy(&file, folder.join(MOUNT), version, stop)?;
+        let hidden = self.copy(&folder, &file, version, stop)?;
         self.rule.check(&hidden.app(), version)?;
         halt(stop)?;
         Ok(Prepared {
@@ -181,8 +208,9 @@ impl Installer {
     }
 
     /// Removes what former runs left: the hidden folder, partial downloads and
-    /// every package but the one of `keep`. For the start of the app, before
-    /// any [`Self::prepare`].
+    /// every package but the one of `keep`. While one of our images cannot be
+    /// detached, the packages stay for the next cleaning. For the start of the
+    /// app, before any [`Self::prepare`].
     pub fn clean(&self, keep: Option<Version>) {
         let _ = discard(&self.hidden);
         let parent = self.caches.join(identifiers::APP);
@@ -190,17 +218,15 @@ impl Installer {
         if !bundle::is_folder(&parent) || !bundle::is_folder(&folder) {
             return;
         }
+        if !image::close(&self.hdiutil, &folder) {
+            return;
+        }
         for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let whole = name.strip_suffix(PARTIAL);
-            let Some(version) = package_version(whole.unwrap_or(name)) else {
+            let Some((version, partial)) = package_name(&entry.file_name()) else {
                 continue;
             };
-            let path = entry.path();
-            image::close(&self.hdiutil, &path);
-            if whole.is_some() || Some(version) != keep {
-                let _ = discard(&path);
+            if partial || Some(version) != keep {
+                let _ = discard(&entry.path());
             }
         }
         // Only when empty: never into a volume that is still there.
@@ -219,7 +245,7 @@ impl Installer {
                 _ => {}
             }
             let metadata = fs::symlink_metadata(path).map_err(|_| Reason::Download)?;
-            if !metadata.is_dir() || !is_mine(path) {
+            if !metadata.is_dir() || !is_owned_by(path, self.user) {
                 return Err(Reason::Download);
             }
         }
@@ -284,13 +310,13 @@ impl Installer {
     /// detached on every way out.
     fn copy(
         &self,
+        folder: &Path,
         file: &Path,
-        mount: PathBuf,
         version: Version,
         stop: &AtomicBool,
     ) -> Result<Hidden, Reason> {
-        let image = Image::open(&self.hdiutil, file, mount)?;
-        let app = image.folder().join(APP);
+        let image = Image::open(&self.hdiutil, folder, file)?;
+        let app = image.mount().join(APP);
         self.rule.check(&app, version)?;
         halt(stop)?;
         let hidden = Hidden::new(&self.hidden)?;
@@ -327,15 +353,18 @@ impl Prepared {
     /// Checks the copy again and swaps it with the installed app. A failure
     /// changes nothing.
     pub fn install(self) -> Result<Installed, Reason> {
-        self.rule.check(&self.hidden.app(), self.version)?;
+        let copy = self.hidden.app();
+        self.rule.check(&copy, self.version)?;
+        let new = Identity::of(&copy).ok_or(Reason::Install)?;
         // The last one, because the check above takes a while.
         if Identity::of(&self.app).as_ref() != Some(&self.identity) {
             return Err(Reason::Install);
         }
-        swap(&self.hidden.app(), &self.app)?;
+        swap(&copy, &self.app)?;
         Ok(Installed {
             app: self.app,
-            identity: self.identity,
+            old: self.identity,
+            new,
             hidden: self.hidden.keep(),
         })
     }
@@ -346,16 +375,20 @@ impl Prepared {
 #[must_use = "undo it or finish it"]
 pub struct Installed {
     app: PathBuf,
-    /// Of the old app.
-    identity: Identity,
+    old: Identity,
+    new: Identity,
     hidden: PathBuf,
 }
 
 impl Installed {
-    /// Puts the old app back, if it is still whole, and removes the new one.
+    /// Puts the old app back and removes the new one. It changes nothing when
+    /// the old app is no longer whole, or when the user has put another app in
+    /// the place of the new one.
     pub fn undo(self) -> Result<(), Reason> {
         let old = self.hidden.join(APP);
-        if Identity::of(&old).as_ref() != Some(&self.identity) {
+        if Identity::of(&old).as_ref() != Some(&self.old)
+            || Identity::of(&self.app).as_ref() != Some(&self.new)
+        {
             return Err(Reason::Install);
         }
         swap(&old, &self.app)?;
@@ -418,9 +451,15 @@ fn is_translocated(app: &Path) -> bool {
         .any(|part| part.as_os_str() == "AppTranslocation")
 }
 
-fn package_version(name: &str) -> Option<Version> {
-    let version = name.strip_prefix("VPN-Tray-v")?.strip_suffix(".dmg")?;
-    Version::parse(version)
+/// The version of a file that this module names, and whether it is partial.
+fn package_name(name: &OsStr) -> Option<(Version, bool)> {
+    let name = name.to_str()?;
+    let whole = name.strip_suffix(PARTIAL);
+    let version = whole
+        .unwrap_or(name)
+        .strip_prefix("VPN-Tray-v")?
+        .strip_suffix(".dmg")?;
+    Some((Version::parse(version)?, whole.is_some()))
 }
 
 fn io_reason(error: &io::Error, other: Reason) -> Reason {
@@ -455,11 +494,8 @@ fn can_write(folder: &Path) -> bool {
     c_path(folder).is_some_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
 }
 
-/// Whether this user owns it. The app of another user could be swapped but not
-/// removed afterwards.
-fn is_mine(path: &Path) -> bool {
-    // SAFETY: it has no preconditions.
-    let user = unsafe { libc::geteuid() };
+/// The app of another user could be swapped but not removed afterwards.
+fn is_owned_by(path: &Path, user: u32) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.uid() == user)
 }
 

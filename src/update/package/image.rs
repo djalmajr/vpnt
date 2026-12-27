@@ -1,5 +1,5 @@
 //! Opens a checked disk image on a private folder, and always detaches it.
-use super::{Reason, plist::Dictionary, process};
+use super::{MOUNT, Reason, package_name, plist::Dictionary, process};
 use std::{
     fs::{self, DirBuilder},
     os::unix::fs::DirBuilderExt,
@@ -17,31 +17,35 @@ const CLOSE_ATTEMPTS: usize = 3;
 
 pub(super) struct Image<'a> {
     hdiutil: &'a Path,
-    file: &'a Path,
-    folder: PathBuf,
+    folder: &'a Path,
+    mount: PathBuf,
 }
 
 impl<'a> Image<'a> {
-    /// `file` must be the real path of the image: hdiutil lists it that way.
-    pub fn open(hdiutil: &'a Path, file: &'a Path, folder: PathBuf) -> Result<Self, Reason> {
-        // A former run that crashed may have left both.
-        close(hdiutil, file);
-        let _ = fs::remove_dir(&folder);
+    /// Opens `file`, which is in `folder`, the real path of the downloads.
+    pub fn open(hdiutil: &'a Path, folder: &'a Path, file: &Path) -> Result<Self, Reason> {
+        // A former run may have left an image of any version, even one that
+        // appeared after the cleaning: hdiutil outlives an app that ends.
+        if !close(hdiutil, folder) {
+            return Err(Reason::Install);
+        }
+        let mount = folder.join(MOUNT);
+        let _ = fs::remove_dir(&mount);
         DirBuilder::new()
             .mode(0o700)
-            .create(&folder)
+            .create(&mount)
             .map_err(|_| Reason::Install)?;
         // Before the attempt: one that fails or takes too long is detached too.
         let image = Self {
             hdiutil,
-            file,
             folder,
+            mount,
         };
         let mut attach = Command::new(hdiutil);
         attach
             .args(["attach", "-readonly", "-nobrowse", "-noautoopen"])
             .arg("-mountpoint")
-            .arg(&image.folder)
+            .arg(&image.mount)
             .arg(file);
         // It is not stopped halfway: it takes about a second.
         let never = AtomicBool::new(false);
@@ -49,45 +53,78 @@ impl<'a> Image<'a> {
         Ok(image)
     }
 
-    pub fn folder(&self) -> &Path {
-        &self.folder
+    pub fn mount(&self) -> &Path {
+        &self.mount
     }
 }
 
 impl Drop for Image<'_> {
     fn drop(&mut self) {
-        close(self.hdiutil, self.file);
-        let _ = fs::remove_dir(&self.folder);
+        close(self.hdiutil, self.folder);
+        let _ = fs::remove_dir(&self.mount);
     }
 }
 
-/// Detaches `file` wherever it is attached. What is still attached after the
-/// attempts is left for the cleaning of the next start.
-pub(super) fn close(hdiutil: &Path, file: &Path) {
+/// Detaches every image of ours, and says whether none is attached any more.
+/// `folder` is the real path of the downloads: hdiutil lists images that way.
+pub(super) fn close(hdiutil: &Path, folder: &Path) -> bool {
     let never = AtomicBool::new(false);
-    for attempt in 0..CLOSE_ATTEMPTS {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        // Without an answer it may still be attached, so it asks again.
-        let Some(places) = attached(hdiutil, file) else {
+    let pause = || std::thread::sleep(Duration::from_millis(300));
+    let mut waited = Vec::new();
+    for attempt in 0..=CLOSE_ATTEMPTS {
+        // Without an answer one may still be attached, so it asks again.
+        let Some(images) = attached(hdiutil, folder) else {
+            pause();
             continue;
         };
-        if places.is_empty() {
-            return;
+        if images.is_empty() {
+            return true;
         }
-        for place in places {
+        if attempt == CLOSE_ATTEMPTS {
+            break;
+        }
+        let mut detached = true;
+        let mut seen = Vec::new();
+        for place in images {
+            let place = match place {
+                Place::Mount(folder) => folder,
+                // Also listed like this halfway into an attach or a detach.
+                // The number of a device that goes is soon the one of another
+                // image, so it must still be there at the next answer.
+                Place::Device(device) if waited.contains(&device) => device,
+                Place::Device(device) => {
+                    seen.push(device);
+                    detached = false;
+                    continue;
+                }
+                Place::None => {
+                    detached = false;
+                    continue;
+                }
+            };
             let mut detach = Command::new(hdiutil);
             // Forced: the volume is read only, so nothing can be lost.
             detach.args(["detach", "-force"]).arg(place);
-            let _ = process::run(&mut detach, CLOSE_LIMIT, &never, Reason::Install);
+            detached &= process::run(&mut detach, CLOSE_LIMIT, &never, Reason::Install).is_ok();
+        }
+        waited = seen;
+        if !detached {
+            pause();
         }
     }
+    false
 }
 
-/// Where hdiutil says that `file` is attached: the mounted folder or, without
-/// one, the device.
-fn attached(hdiutil: &Path, file: &Path) -> Option<Vec<String>> {
+/// Where an image is attached.
+enum Place {
+    Mount(String),
+    Device(String),
+    None,
+}
+
+/// The images of ours that hdiutil lists: one with a name of this module in
+/// `folder`, also after the file was removed, or anything on our mount folder.
+fn attached(hdiutil: &Path, folder: &Path) -> Option<Vec<Place>> {
     let mut output = Vec::new();
     let mut info = Command::new(hdiutil);
     info.args(["info", "-plist"]);
@@ -100,18 +137,28 @@ fn attached(hdiutil: &Path, file: &Path) -> Option<Vec<String>> {
         Ok(())
     });
     read.ok()?;
-    let places = Dictionary::parse(&output)?
+    let mount = folder.join(MOUNT);
+    let images = Dictionary::parse(&output)?
         .list("images")
         .iter()
-        .filter(|image| {
-            let path = image.text("image-path");
-            path.is_some_and(|path| Path::new(&path) == file)
-        })
         .filter_map(|image| {
             let entities = image.list("system-entities");
+            let named = image.text("image-path").is_some_and(|path| {
+                let path = Path::new(&path);
+                path.parent() == Some(folder) && path.file_name().and_then(package_name).is_some()
+            });
+            let mounted = entities.iter().any(|entity| {
+                let place = entity.text("mount-point");
+                place.is_some_and(|place| Path::new(&place) == mount)
+            });
             let first = |key| entities.iter().find_map(|entity| entity.text(key));
-            first("mount-point").or_else(|| first("dev-entry"))
+            (named || mounted).then(|| {
+                first("mount-point")
+                    .map(Place::Mount)
+                    .or_else(|| first("dev-entry").map(Place::Device))
+                    .unwrap_or(Place::None)
+            })
         })
         .collect();
-    Some(places)
+    Some(images)
 }
