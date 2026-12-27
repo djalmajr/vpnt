@@ -23,7 +23,7 @@ const LAST_READ_BUDGET: Duration = Duration::from_millis(100);
 /// The app keeps this many log entries per profile and drops the oldest
 /// (`transition` in `src/broker/mod.rs`).
 const LOG_CAPACITY: usize = 60;
-const MAX_WAIT_SECONDS: u64 = 600;
+pub(crate) const MAX_WAIT_SECONDS: u64 = 600;
 
 /// The options after the profile in `connect` and `reconnect`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

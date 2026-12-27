@@ -13,6 +13,8 @@ fn main() {
         Err(error) => {
             eprintln!("{error}\n{USAGE}");
             eprintln!("{}", vpnt::cli::CTL_USAGE);
+            #[cfg(unix)]
+            eprintln!("{}", vpnt::cli::MCP_USAGE);
             #[cfg(target_os = "linux")]
             eprintln!("{}", vpnt::cli::TUNNEL_POLICY_USAGE);
             #[cfg(target_os = "linux")]
@@ -84,6 +86,8 @@ fn main() {
         Options::Help => {
             println!("{USAGE}");
             println!("{}", vpnt::cli::CTL_USAGE);
+            #[cfg(unix)]
+            println!("{}", vpnt::cli::MCP_USAGE);
             #[cfg(target_os = "linux")]
             println!("{}", vpnt::cli::TUNNEL_POLICY_USAGE);
             #[cfg(target_os = "linux")]
@@ -91,6 +95,8 @@ fn main() {
         }
         #[cfg(unix)]
         Options::Ctl(invocation) => std::process::exit(vpnt::ctl::run(invocation)),
+        #[cfg(unix)]
+        Options::Mcp => std::process::exit(vpnt::mcp::run()),
         Options::Version => println!("vpnt {}", env!("CARGO_PKG_VERSION")),
         Options::InspectComponent => {
             #[cfg(target_os = "macos")]
