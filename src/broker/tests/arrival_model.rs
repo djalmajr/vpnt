@@ -302,6 +302,16 @@ impl World {
         }
     }
 
+    /// Until the first snapshot, without a turn of the list.
+    fn get_ready(&mut self) {
+        let until = Instant::now() + PATIENCE;
+        while !self.broker.ready {
+            assert!(Instant::now() < until, "it does not get ready");
+            self.broker.poll();
+            self.serve();
+        }
+    }
+
     fn pass(&mut self, time: Duration) {
         self.now += time;
         self.broker.test_arrival_now = Some(self.now);
@@ -567,11 +577,7 @@ fn a_profile_that_changed_meanwhile_leaves_the_list() {
     for changed in [false, true] {
         let again = ["bare", "office", "site"];
         let mut world = World::new(Component::Ready, Some(record(&again, false)));
-        // Until the first snapshot, without a turn of the list.
-        while !world.broker.ready {
-            world.broker.poll();
-            world.serve();
-        }
+        world.get_ready();
         // `office` is cleaning up, so it waits.
         let connection = world.broker.connections.get_mut("office").unwrap();
         connection.view.cleaning = true;
@@ -652,10 +658,7 @@ fn the_component_is_not_called_missing_while_the_former_app_leaves() {
 fn a_profile_that_changed_during_a_loss_leaves_the_list() {
     for changed in [false, true] {
         let mut world = World::new(Component::Ready, Some(record(&["office"], false)));
-        while !world.broker.ready {
-            world.broker.poll();
-            world.serve();
-        }
+        world.get_ready();
         // The broker reads it only when it is about to connect.
         let error = protocol::ErrorCode::Unavailable;
         let shared = world.shared.clone();

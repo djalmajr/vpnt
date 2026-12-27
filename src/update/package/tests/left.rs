@@ -4,7 +4,10 @@ use crate::{test_support::write_script, update::Version};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tiny_http::Response;
@@ -402,25 +405,29 @@ fn is_stopped_during(call: &str) {
     let site = site();
     let (mut desk, image) = desk_with(&site, WHOLE);
     attach(&image, &desk.cache().join("mount"));
-    let hang = format!("[ \"$1\" = {call} ] && exec /bin/sleep 60");
+    let hang = format!("[ \"$1\" = {call} ] && exec /bin/sleep 600");
     let real = altered(&mut desk, &hang);
     let package = package_of(NEW, new_image());
     let stop = AtomicBool::new(false);
-    let start = Instant::now();
+    let stopped = OnceLock::new();
     let found = std::thread::scope(|scope| {
         scope.spawn(|| {
             let log = desk.folder.path("hdiutil.log");
             let hangs = || log.exists() && calls(&desk).last().is_some_and(|last| last == call);
-            while !hangs() && start.elapsed() < Duration::from_secs(20) {
+            // Only a failure reaches this limit, also on a busy machine.
+            let until = Instant::now() + Duration::from_secs(300);
+            while !hangs() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            stopped.set(Instant::now()).unwrap();
             stop.store(true, Ordering::Release);
         });
         let prepared = desk.installer.prepare(&package, &mut |_| {}, &stop);
         prepared.map(|_| ()).err()
     });
     assert_eq!(found, Some(Reason::Stopped));
-    assert!(start.elapsed() < Duration::from_secs(20));
+    // hdiutil alone would take 600 s.
+    assert!(stopped.get().unwrap().elapsed() < Duration::from_secs(120));
     assert_eq!(calls(&desk).last().map(String::as_str), Some(call));
     // What the stop left goes with the next cleaning.
     desk.installer.hdiutil = real;
