@@ -22,7 +22,7 @@
       "outcomes": ["0", "1", "2", "3", "4", "5", "6"],
       "list": { "command": ["node", "tools/coverage/surfaces.mjs", "command"] }
     },
-    "environment": { "title": "environments", "list": { "items": ["real-vpn", "installed-services", "native-window"] } }
+    "environment": { "title": "environments", "list": { "items": ["real-vpn", "installed-services", "native-window", "other-system-code", "not-in-test-builds", "keychain-tests"] } }
   },
   "sources": {
     "ui-unit": {
@@ -46,6 +46,9 @@
     { "surface": "environment", "ids": ["real-vpn"], "reason": "no test opens a tunnel: it needs a gateway and credentials, and is checked by hand (VALIDATION.md, e2e)" },
     { "surface": "environment", "ids": ["installed-services"], "reason": "the privileged services run as root and are installed with an administrator password" },
     { "surface": "environment", "ids": ["native-window"], "reason": "the tray, the panel window and the system dialogs need a desktop session; the unit tests open none" },
+    { "surface": "environment", "ids": ["other-system-code"], "reason": "measured files also have parts built only on Linux (about 1000 lines in 34 files, such as src/ctl/mod.rs, src/storage.rs and src/cli.rs); on macOS they are in no total and in no list of lines that never ran" },
+    { "surface": "environment", "ids": ["not-in-test-builds"], "reason": "product code under cfg(not(test)) is never compiled in a unit test, so it is in no total either" },
+    { "surface": "environment", "ids": ["keychain-tests"], "reason": "this source leaves out the 4 keychain tests, like the unit layer of VALIDATION.md, so src/keychain.rs shows zero here; the integration layer runs them" },
     {
       "platform": "rust",
       "files": [

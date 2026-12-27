@@ -14,6 +14,7 @@ files:
   - src/broker/component.rs
   - src/broker/admin.rs
   - src/helper/admin_client.rs
+  - "src/helper/admin_client/**/*.rs"
 surfaces:
   - screen:onboarding
   - screen:panel

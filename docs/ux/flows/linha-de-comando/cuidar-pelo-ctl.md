@@ -8,6 +8,7 @@ entry: "vpnt --help"
 files:
   - src/cli.rs
   - "src/ctl/**/*.rs"
+  - src/desktop/ctl.rs
 surfaces:
   - command:status
   - command:connect

@@ -10,6 +10,8 @@ files:
   - ui/src/profileDefaults.ts
   - ui/src/shellExpression.ts
   - ui/src/components/SecretsDialog.tsx
+  - src/broker/admin.rs
+  - src/broker/commands.rs
   - src/model.rs
   - src/storage.rs
   - src/secrets.rs

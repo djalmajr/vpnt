@@ -11,8 +11,7 @@ files:
   - ui/src/useAppState.ts
   - src/broker/mod.rs
   - src/broker/commands.rs
-  - "src/connection/controller/**/*.rs"
-  - "src/connection/routes/**/*.rs"
+  - "src/connection/**/*.rs"
   - src/session.rs
 surfaces:
   - screen:panel
