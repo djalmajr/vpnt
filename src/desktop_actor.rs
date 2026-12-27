@@ -413,7 +413,7 @@ pub(crate) fn observe_request_for_test<S: SecretStore>(broker: &mut Broker<S>, r
 }
 
 impl Actor {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn spawn<S: SecretStore + 'static>(
         init: impl FnOnce() -> (Option<App>, Option<Broker<S>>) + Send + 'static,
         reply: impl Fn(Reply) + Send + 'static,
