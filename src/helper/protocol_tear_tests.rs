@@ -6,6 +6,12 @@ use tear_pbt::prelude::*;
 
 const NAMES: [&str; 3] = ["one", "b-2", "Z9"];
 
+/// The properties below use the constants, so the numbers are fixed here.
+#[test]
+fn frame_limits_are_128_kib_and_1_mib() {
+    assert_eq!((MAX_REQUEST_BYTES, MAX_MESSAGE_BYTES), (131_072, 1_048_576));
+}
+
 /// A valid request in plain values: `Command` is neither `Clone` nor
 /// comparable, and the generated values are what the reader must return.
 /// The secrets are made up.
@@ -256,11 +262,39 @@ fn text(length: std::ops::RangeInclusive<usize>) -> Gen<String> {
     )
 }
 
+/// A `u64` from `minimum`, with the values where a narrower type (or a JSON
+/// number read as a double) would change it.
+fn numbers(minimum: u64) -> Gen<u64> {
+    let edges = [
+        minimum,
+        1 << 8,
+        1 << 16,
+        1 << 32,
+        (1 << 53) + 1,
+        1 << 63,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    gens::frequency([
+        (1, gens::u64_range(minimum..=3)),
+        (2, gens::constant_from(edges)),
+        (1, gens::u64_range(minimum..=u64::MAX)),
+    ])
+}
+
+/// The password and the PSK. Without a password, only both empty is valid.
+fn passwords() -> Gen<(String, String)> {
+    gens::frequency([
+        (3, gens::tuple((text(1..=8), text(0..=8)))),
+        (1, gens::constant((String::new(), String::new()))),
+    ])
+}
+
 fn requests() -> Gen<Sent> {
-    let generation = || gens::u64_range(1..=3);
+    let generation = || numbers(1);
     let seconds = || gens::constant_from([10, 30, 60]);
-    let connect = gens::tuple((names(), generation(), seconds(), text(1..=8), text(0..=8))).map(
-        |(id, generation, seconds, password, psk)| Spec::Connect {
+    let connect = gens::tuple((names(), generation(), seconds(), passwords())).map(
+        |(id, generation, seconds, (password, psk))| Spec::Connect {
             id,
             generation,
             seconds,
@@ -301,11 +335,15 @@ fn sign_replies() -> Gen<Spec> {
     let result = gens::one_of([
         bytes().map(Signed::Certificate),
         bytes().map(Signed::Signature),
-        gens::constant_from([SignReplyError::Canceled, SignReplyError::PinRequired])
-            .map(Signed::Error),
+        gens::constant_from([
+            SignReplyError::Canceled,
+            SignReplyError::Unsupported,
+            SignReplyError::PinRequired,
+            SignReplyError::Unavailable,
+        ])
+        .map(Signed::Error),
     ]);
-    let number = || gens::u64_range(0..=3);
-    gens::tuple((number(), names(), gens::u64_range(1..=3), number(), result)).map(
+    gens::tuple((numbers(0), names(), numbers(1), numbers(0), result)).map(
         |(id, profile, generation, epoch, result)| Spec::SignReply {
             id,
             profile,
@@ -316,36 +354,65 @@ fn sign_replies() -> Gen<Spec> {
     )
 }
 
+/// Names and addresses that `Profile::validate` takes for a host.
+fn hosts() -> Gen<&'static str> {
+    gens::constant_from(["vpn.example", "192.0.2.7", "2001:db8::1", "A-1"])
+}
+
+fn ovpn_settings() -> Gen<OvpnSettings> {
+    let bytes = gens::vec(gens::u8_range(0..=255), 1..=4);
+    let module = gens::constant_from(["/opt/fake/token.so", "/opt/f \"é\"/token.dylib"]);
+    let tls = gens::constant_from([OvpnTls::Pkcs1Only, OvpnTls::Any]);
+    gens::tuple((bytes, module, tls)).map(|(bytes, module, tls)| OvpnSettings {
+        certificate_id: bytes.iter().map(|byte| format!("{byte:02x}")).collect(),
+        module: module.to_owned(),
+        tls,
+    })
+}
+
 fn profiles() -> Gen<Profile> {
     let kind = gens::constant_from([VpnKind::Ssl, VpnKind::Ipsec, VpnKind::Ovpn]);
     let networks = gens::vec(gens::constant_from(["10.1.0.0/16", "192.0.2.0/24"]), 0..=2);
+    let domains = gens::unique_vec(gens::constant_from(["corp.example", "x-1.test"]), 0..=2);
     let port = || gens::u16_range(23..=u16::MAX);
-    gens::tuple((kind, names(), text(1..=6), networks, port(), port())).map(
-        |(kind, id, label, networks, port, probe_port)| {
+    let method = gens::constant_from(["tcp", "ping_tcp"]);
+    // 64 hexadecimal digits in both cases, or none.
+    let certificate = gens::option(gens::u8_range(0..=255)).map(|byte| {
+        byte.map_or_else(String::new, |byte| {
+            format!("{byte:02x}{byte:02X}").repeat(16)
+        })
+    });
+    let names = gens::tuple((kind, names(), text(1..=6), networks, domains));
+    let gateway = gens::tuple((hosts(), port(), certificate, ovpn_settings()));
+    let probe = gens::tuple((hosts(), port(), method));
+    gens::tuple((names, gateway, probe)).map(
+        |(
+            (kind, id, label, networks, domains),
+            (gateway, port, certificate, settings),
+            (probe_host, probe_port, probe_method),
+        )| {
+            // Each kind takes only some of the fields.
             let ovpn = kind == VpnKind::Ovpn;
+            let owned = |list: Vec<&str>| list.into_iter().map(str::to_owned).collect();
             Profile {
                 id: id.to_owned(),
                 // A name of blanks alone is invalid.
                 name: format!("n{label}"),
                 kind,
-                gateway: "vpn.example".to_owned(),
+                gateway: gateway.to_owned(),
                 username: if ovpn { String::new() } else { label },
-                networks: networks.into_iter().map(str::to_owned).collect(),
+                networks: owned(networks),
                 dns_domains: if kind == VpnKind::Ipsec {
                     vec![]
                 } else {
-                    vec!["corp.example".to_owned()]
+                    owned(domains)
                 },
                 port,
-                certificate: String::new(),
-                probe_host: "192.0.2.7".to_owned(),
+                certificate: if ovpn { String::new() } else { certificate },
+                probe_host: probe_host.to_owned(),
                 probe_port,
-                probe_method: "tcp".to_owned(),
-                ovpn: ovpn.then(|| OvpnSettings {
-                    certificate_id: "01ab".to_owned(),
-                    module: "/opt/fake/token.so".to_owned(),
-                    tls: OvpnTls::Any,
-                }),
+                probe_method: probe_method.to_owned(),
+                ovpn: ovpn.then_some(settings),
             }
         },
     )
@@ -415,13 +482,7 @@ fn inputs<S: Clone + std::fmt::Debug + 'static>(valid: Gen<S>) -> Gen<Input<S>> 
         gens::frequency([
             (3, gens::constant(b' ')),
             (2, gens::u8_range(b'0'..=b'9')),
-            (
-                2,
-                gens::constant_from(
-                    *b"a\"{}[],:\
-",
-                ),
-            ),
+            (2, gens::constant_from(*b"a\"{}[],:\\\n")),
             (1, gens::u8_range(0..=255)),
         ])
     };
@@ -435,7 +496,7 @@ fn inputs<S: Clone + std::fmt::Debug + 'static>(valid: Gen<S>) -> Gen<Input<S>> 
         (2, gens::vec(byte(), 0..=64).map(Input::Raw)),
         (
             6,
-            gens::tuple((valid.clone(), gens::usize_range(0..=400), edit))
+            gens::tuple((valid.clone(), gens::usize_range(0..=600), edit))
                 .map(|(from, at, edit)| Input::Edited { from, at, edit }),
         ),
         (
@@ -921,9 +982,17 @@ fn tear_helper_admin_form_is_closed() {
             Admin::Save(profile, _) => format!("save {:?}", profile.kind),
             Admin::Remove(_) => "remove".to_owned(),
         });
-        check_closed(&encode_admin(&sent), value, |mut bytes| {
+        let line = encode_admin(&sent);
+        check_closed(&line, value, |mut bytes| {
             read_admin_request(&mut bytes).err()
         });
+        let twice = line.repeat(2);
+        let result = read_admin_request(&mut &twice[..]).err();
+        prop_assert_eq!(
+            result,
+            Some(ProtocolError::InvalidRequest),
+            "second-document"
+        );
     })
     .check();
 }

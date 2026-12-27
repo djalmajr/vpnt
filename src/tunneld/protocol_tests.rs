@@ -42,6 +42,12 @@ fn networks(cidr: &[(&str, u8)]) -> serde_json::Value {
     )
 }
 
+/// The properties below use the constant, so the number itself is fixed here.
+#[test]
+fn line_limit_is_16_kib() {
+    assert_eq!(MAX_LINE, 16_384);
+}
+
 #[test]
 fn validates_host_port_and_user_limits() {
     let routes = networks(&[("10.8.0.0", 16)]);
@@ -853,13 +859,7 @@ mod tear {
             gens::frequency([
                 (3, gens::constant(b' ')),
                 (2, gens::u8_range(b'0'..=b'9')),
-                (
-                    2,
-                    gens::constant_from(
-                        *b"a\"{}[],:\
-",
-                    ),
-                ),
+                (2, gens::constant_from(*b"a\"{}[],:\\\n")),
                 (1, gens::u8_range(0..=255)),
             ])
         };
@@ -1139,6 +1139,9 @@ mod tear {
             let text = std::str::from_utf8(&line).unwrap().trim_end();
             let result = decode_request(text.as_bytes()).err();
             prop_assert_eq!(result, Some(ErrorCode::BadRequest), "missing-lf: {text}");
+            // A blank for JSON, so only the framing rule can refuse it.
+            let result = decode_request(format!("{{\n{}\n", &text[1..]).as_bytes()).err();
+            prop_assert_eq!(result, Some(ErrorCode::BadRequest), "inner-lf: {text}");
             for (rule, text) in opened_forms(text, value) {
                 let result = decode_request(format!("{text}\n").as_bytes()).err();
                 prop_assert_eq!(result, Some(ErrorCode::BadRequest), "{rule}: {text}");

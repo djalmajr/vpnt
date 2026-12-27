@@ -15,6 +15,11 @@ fn checked(value: &Value) -> Result<Config, ErrorCode> {
         _ => panic!("expected configure"),
     }
 }
+/// The properties below use the constant, so the number itself is fixed here.
+#[test]
+fn line_limit_is_64_kib() {
+    assert_eq!(MAX_LINE, 65_536);
+}
 #[test]
 fn requests_round_trip_and_default_mtu() {
     for value in [
@@ -558,13 +563,7 @@ mod tear {
             gens::frequency([
                 (3, gens::constant(b' ')),
                 (2, gens::u8_range(b'0'..=b'9')),
-                (
-                    2,
-                    gens::constant_from(
-                        *b"a\"{}[],:\
-",
-                    ),
-                ),
+                (2, gens::constant_from(*b"a\"{}[],:\\\n")),
                 (1, gens::u8_range(0..=255)),
             ])
         };
@@ -788,6 +787,19 @@ mod tear {
             let request = request.unwrap();
             spec.check(&request);
             prop_assert_eq!(encode_request(&request), line, "round-trip-bytes");
+            if let Spec::Configure(tunnel) = &spec {
+                // The encoder always writes the MTU, so it is cut from the text.
+                let text = String::from_utf8(line).unwrap();
+                let absent = text.replacen(&format!("\"mtu\":{},", tunnel.mtu), "", 1);
+                prop_assert!(!absent.contains("mtu"), "absent-mtu-control: {absent}");
+                let request = parse_request(absent.as_bytes());
+                prop_assert!(request.is_ok(), "absent-mtu-accepted: {request:?}");
+                let expected = Tunnel {
+                    mtu: 1500,
+                    ..tunnel.clone()
+                };
+                Spec::Configure(expected).check(&request.unwrap());
+            }
         })
         .check();
     }
@@ -801,6 +813,9 @@ mod tear {
             let text = std::str::from_utf8(&line).unwrap().trim_end();
             let result = parse_request(text.as_bytes()).err();
             prop_assert_eq!(result, Some(ErrorCode::BadRequest), "missing-lf: {text}");
+            // A blank for JSON, so only the framing rule can refuse it.
+            let result = parse_request(format!("{{\n{}\n", &text[1..]).as_bytes()).err();
+            prop_assert_eq!(result, Some(ErrorCode::BadRequest), "inner-lf: {text}");
             for (rule, text) in opened_forms(text, value) {
                 let result = parse_request(format!("{text}\n").as_bytes()).err();
                 prop_assert_eq!(result, Some(ErrorCode::BadRequest), "{rule}: {text}");

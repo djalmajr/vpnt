@@ -21,14 +21,22 @@ Os nomes e segredos gerados são fictícios.
   (`accepted-is-stable`).
 - **Ida e volta** (`…_round_trips`): o pedido escrito pelo codificador de
   produção volta com o mesmo tipo e os mesmos campos, e a segunda codificação
-  é igual à primeira (`round-trip-…`).
+  é igual à primeira (`round-trip-…`). Números de 64 bits vão até o máximo,
+  com os valores de borda. No `netd`, o MTU ausente no texto vira 1500
+  (`absent-mtu-…`).
 - **Forma fechada** (`…_form_is_closed`): em cada pedido gerado, um campo
   desconhecido em cada objeto, cada campo repetido e cada prefixo são
   recusados (`unknown-field`, `repeated-field`, `truncated`, `missing-lf`).
+  No `netd` e no `tunneld`, também um LF no meio da linha (`inner-lf`); na
+  administração do `helper`, um segundo documento (`second-document`).
 - **Quadro partido** (`…_survives_chunks`): em pedaços ou inteiro, o
   resultado é o mesmo (`chunks-same-result`). O `read_control` do `tunneld`
   não consome nada depois do LF (`bytes-after-lf-stay`); no `helper`, o
   quadro seguinte continua legível (`next-frame-intact`).
+
+As propriedades usam as constantes de limite da produção. O número de cada
+uma fica fixado num teste comum por módulo: `line_limit_is_64_kib`,
+`line_limit_is_16_kib` e `frame_limits_are_128_kib_and_1_mib`.
 
 A forma fechada e a ida e volta cobrem os pedidos. As respostas e mensagens
 entram só em "bytes quaisquer".
@@ -72,7 +80,7 @@ PBT_REPLAY=tpbt2_VFBCVAIA-UG81aUmx14BAwFKdHVubmVsZDo6cHJvdG9jb2w6OnRlc3RzOjp0ZWF
 `unknown-field`. Contraexemplo: um `Connect` com senha `a` e PSK vazia.
 
 ```sh
-PBT_REPLAY=tpbt2_VFBCVAIAYTvYqN8_vb0BAwFAaGVscGVyOjpwcm90b2NvbDo6dGVhcl90ZXN0czo6dGVhcl9oZWxwZXJfcmVxdWVzdF9mb3JtX2lzX2Nsb3NlZAIhc3JjL2hlbHBlci9wcm90b2NvbF90ZWFyX3Rlc3RzLnJzAxCfU81AnxSdXAnpCoZhmqzqCgAKAAMJAAADAAADAAADAAABAAAJAAACAAACAAAFAAwAAAkEAAkDAQgEAgcDAgEDBAEBBQMCBQIDBgEBCAEACQEDCQHs-TJf cargo test -p vpnt helper::protocol::tear_tests::tear_helper_request_form_is_closed -- --exact
+PBT_REPLAY=tpbt2_VFBCVAIAAxkeFdZKI4UBAwFAaGVscGVyOjpwcm90b2NvbDo6dGVhcl90ZXN0czo6dGVhcl9oZWxwZXJfcmVxdWVzdF9mb3JtX2lzX2Nsb3NlZAIhc3JjL2hlbHBlci9wcm90b2NvbF90ZWFyX3Rlc3RzLnJzAxCfU81AnxSdXAnpCoZhmqzqDAAKAAMJAAADAAADAAADAAADAAACAAABAAAJAAACAAACAAAFAA8AAAsEAAsDAQoEAgkDAgEDAwIDBQEDBgUEBwQBBwMCBwIDCAEBCgEACwEDCwHTFKTe cargo test -p vpnt helper::protocol::tear_tests::tear_helper_request_form_is_closed -- --exact
 ```
 
 `.tear-failures/` é local e ignorado pelo git. Em cópias de mutação, use
