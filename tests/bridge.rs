@@ -323,3 +323,39 @@ fn certificate_listing_validates_paths_and_reports_missing_module() {
     );
     assert!(start.elapsed() < Duration::from_secs(30));
 }
+
+#[test]
+fn update_commands_have_closed_fields_and_values() {
+    use vpnt::update::Mode;
+    let parse = |command: &str| parse_request(&format!(r#"{{"id":"a","command":{command}}}"#));
+    let command = |text: &str| parse(text).unwrap().command;
+    assert!(matches!(
+        command(r#"{"type":"check_update"}"#),
+        Command::CheckUpdate {}
+    ));
+    assert!(matches!(
+        command(r#"{"type":"open_release"}"#),
+        Command::OpenRelease {}
+    ));
+    assert!(matches!(
+        command(r#"{"type":"snooze_update","version":"0.6.1"}"#),
+        Command::SnoozeUpdate { version } if version == "0.6.1"
+    ));
+    for (mode, expected) in [("notify", Mode::Notify), ("off", Mode::Off)] {
+        let text = format!(r#"{{"type":"set_update_mode","mode":"{mode}"}}"#);
+        assert!(matches!(command(&text), Command::SetUpdateMode { mode } if mode == expected));
+    }
+    for refused in [
+        r#"{"type":"check_update","url":"https://example.com"}"#,
+        r#"{"type":"open_release","url":"https://example.com"}"#,
+        r#"{"type":"snooze_update"}"#,
+        r#"{"type":"snooze_update","version":6}"#,
+        r#"{"type":"snooze_update","version":"0.6.1","forever":true}"#,
+        r#"{"type":"set_update_mode"}"#,
+        r#"{"type":"set_update_mode","mode":"auto"}"#,
+        r#"{"type":"set_update_mode","mode":"Off"}"#,
+        r#"{"type":"set_update_mode","mode":"off","extra":1}"#,
+    ] {
+        assert!(parse(refused).is_err(), "{refused}");
+    }
+}

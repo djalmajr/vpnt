@@ -46,6 +46,9 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         const html = renderToStaticMarkup(
           createElement(Preferences, {
             nativePreferencesBusy: false,
+            updateModeBusy: false,
+            setUpdateMode: () => {},
+            run: async () => true,
             snapshot: { ...snapshot, helper },
             settings: {
               ...defaultPreferences,

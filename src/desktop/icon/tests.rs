@@ -77,6 +77,7 @@ fn snapshot(demo: bool, helper: &'static str, vpns: Vec<VpnView>) -> Snapshot {
         vpns,
         ovpn_route_diagnostics_available: None,
         ovpn_route_diagnostic: None,
+        update: None,
     }
 }
 

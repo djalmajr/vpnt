@@ -13,7 +13,7 @@ pub struct Backend(Actor);
 
 impl Backend {
     pub fn new(demo: bool, reply: impl Fn(Reply) + Send + 'static) -> std::io::Result<Self> {
-        Actor::spawn(
+        Actor::spawn_with_updates(
             move || {
                 if demo {
                     (Some(App::demo()), None)
@@ -21,6 +21,7 @@ impl Backend {
                     (None, Some(real_broker()))
                 }
             },
+            super::preferences::updates,
             reply,
         )
         .map(Self)

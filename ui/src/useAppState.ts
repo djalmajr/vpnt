@@ -3,7 +3,12 @@ import { invoke, invokeQuit } from "./bridge";
 import { commandFlow } from "./commandFlow";
 import type { T } from "./components/common";
 import { type MessageKey, resolveLocale, translate } from "./i18n";
-import { active, type QuitTarget, type Snapshot } from "./model";
+import {
+  active,
+  type QuitTarget,
+  type Snapshot,
+  type UpdateMode,
+} from "./model";
 import type { Route } from "./navigation";
 import { observePanelHeight } from "./panelSizing";
 import { createPreferencesFlow } from "./preferencesFlow";
@@ -268,6 +273,23 @@ export function useAppState() {
     [flow, canWritePreferences],
   );
   preferencesRef.current = preferences;
+  const [updateModeBusy, setUpdateModeBusy] = useState(false);
+  const setUpdateMode = useCallback(
+    async (mode: UpdateMode) => {
+      setUpdateModeBusy(true);
+      const result = await flow.dispatch({ type: "set_update_mode", mode });
+      if (!liveRef.current) return;
+      // Like the other preferences: the host may still apply a late write.
+      if (
+        !result.ok &&
+        !result.superseded &&
+        result.code === "backend_unavailable"
+      )
+        setError("preferencesNotConfirmed");
+      setUpdateModeBusy(false);
+    },
+    [flow],
+  );
   // Live only while the screen is mounted: the cleanup discards queued changes
   // and the setup revives the same instance (React StrictMode re-runs both).
   useEffect(() => {
@@ -438,6 +460,8 @@ export function useAppState() {
     settings,
     updateSettings,
     nativePreferencesBusy,
+    updateModeBusy,
+    setUpdateMode,
     locale,
     t,
     snapshot,

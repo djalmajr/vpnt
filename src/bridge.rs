@@ -103,6 +103,18 @@ pub enum Command {
         log_len: u32,
         last_timestamp: Option<u64>,
     },
+    /// Starts a check for a new version or joins the one running. The answer
+    /// is immediate; the outcome comes in a later snapshot.
+    CheckUpdate {},
+    /// Hides the notice of the snapshot's present `latest`.
+    SnoozeUpdate {
+        version: String,
+    },
+    SetUpdateMode {
+        mode: crate::update::Mode,
+    },
+    /// Opens the page of the present `latest`. The host builds the address.
+    OpenRelease {},
 }
 
 /// The typed quit outcome carried by a confirmation or finalization reply.

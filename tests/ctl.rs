@@ -1912,3 +1912,144 @@ fn probe_json_prints_the_report_of_the_request() {
     );
     drop(listener);
 }
+
+/// An app whose snapshots carry the given `update` values in turn; the last
+/// one stays. `null` is an app without the service.
+fn run_update(
+    args: &[&str],
+    demo: bool,
+    updates: &'static [&'static str],
+) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
+    let fixture = Fixture::new("update");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&recorded);
+    let _listener = Listener::spawn(&fixture.socket(), move |pending: Pending| {
+        let mut sent = sent.lock().unwrap();
+        let update = updates[sent.len().min(updates.len() - 1)];
+        sent.push((*pending.body).clone());
+        let reply = format!(
+            r#"{{"id":"{}","snapshot":{{"version":"0.5.0","demo":{demo},"vpns":[],"update":{update}}}}}"#,
+            pending.id
+        );
+        let _ = pending.reply.send(reply);
+    })
+    .unwrap();
+    let output = fixture.run(&[&["update"], args].concat());
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        stderr(&output),
+        recorded_commands(&recorded),
+    )
+}
+
+const IDLE: &str = r#"{"mode":"notify","status":"idle","notice":false}"#;
+const CHECKING: &str = r#"{"mode":"notify","status":"checking","notice":false}"#;
+const AVAILABLE: &str = r#"{"mode":"notify","status":"available","latest":"0.6.1","checkedAt":1700000000,"notice":true}"#;
+const FAILED: &str =
+    r#"{"mode":"off","status":"failed","latest":"0.6.1","checkedAt":1700000000,"notice":false}"#;
+const PAGE: &str = "https://github.com/djalmajr/vpnt/releases/tag/v0.6.1";
+
+#[test]
+fn update_check_follows_the_check_and_prints_the_version_with_its_page() {
+    let (code, stdout, stderr, sent) = run_update(&["check"], false, &[IDLE, CHECKING, AVAILABLE]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(stdout, format!("available\t0.6.1\t{PAGE}\n"));
+    let names: Vec<_> = sent.iter().map(|command| &command["type"]).collect();
+    assert_eq!(names, ["get_snapshot", "check_update", "get_snapshot"]);
+
+    let (code, stdout, _, _) = run_update(&["check", "--json"], false, &[IDLE, AVAILABLE]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        stdout,
+        format!(
+            "{{\"version\":\"0.5.0\",\"status\":\"available\",\"latest\":\"0.6.1\",\"url\":\"{PAGE}\",\"mode\":\"notify\"}}\n"
+        )
+    );
+    let current = r#"{"mode":"off","status":"current","checkedAt":1700000000,"notice":false}"#;
+    let (code, stdout, _, _) = run_update(&["check"], false, Vec::leak(vec![IDLE, current]));
+    assert_eq!((code, stdout.as_str()), (Some(0), "current\t0.5.0\n"));
+}
+
+#[test]
+fn a_failed_update_check_exits_one_and_still_prints_the_report() {
+    let (code, stdout, stderr, _) = run_update(&["check", "--json"], false, &[IDLE, FAILED]);
+    assert_eq!((code, stderr.as_str()), (Some(1), "error: failed\n"));
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({"version": "0.5.0", "status": "failed", "latest": "0.6.1",
+                           "url": PAGE, "mode": "off"})
+    );
+    let (code, stdout, _, _) = run_update(&["check"], false, &[IDLE, FAILED]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+}
+
+#[test]
+fn update_check_never_prints_a_version_that_is_not_three_numbers() {
+    const HOSTILE: &str =
+        r#"{"mode":"notify","status":"available","latest":"0.6.1/../evil","notice":true}"#;
+    for args in [&["check"][..], &["check", "--json"]] {
+        let (code, stdout, stderr, _) = run_update(args, false, &[IDLE, HOSTILE]);
+        assert_eq!((code, stdout.as_str()), (Some(4), ""));
+        assert_eq!(stderr, "error: invalid_response\n");
+    }
+}
+
+#[test]
+fn update_mode_reads_and_changes_the_mode() {
+    const OFF: &str = r#"{"mode":"off","status":"idle","notice":false}"#;
+    for (args, demo, expected) in [
+        (&["mode"][..], false, "notify\n"),
+        (&["mode"][..], true, "demo mode\nnotify\n"),
+        (&["mode", "--json"], false, "{\"mode\":\"notify\"}\n"),
+        (&["mode", "--json"], true, "{\"mode\":\"notify\"}\n"),
+    ] {
+        let (code, stdout, _, sent) = run_update(args, demo, &[IDLE]);
+        assert_eq!((code, stdout.as_str()), (Some(0), expected));
+        assert_eq!(sent, [serde_json::json!({"type": "get_snapshot"})]);
+    }
+    for (args, expected) in [
+        (&["mode", "off"][..], "off\n"),
+        (&["mode", "off", "--json"], "{\"mode\":\"off\"}\n"),
+    ] {
+        let (code, stdout, _, sent) = run_update(args, false, &[IDLE, OFF]);
+        assert_eq!((code, stdout.as_str()), (Some(0), expected));
+        assert_eq!(
+            sent[1],
+            serde_json::json!({"type": "set_update_mode", "mode": "off"})
+        );
+    }
+}
+
+#[test]
+fn update_refuses_the_demo_and_an_app_without_the_service_before_sending() {
+    for args in [&["check"][..], &["mode", "off"]] {
+        for (demo, update, expected) in [
+            (true, &[IDLE][..], "error: demo_mode\n"),
+            (false, &["null"][..], "error: unsupported\n"),
+        ] {
+            let (code, stdout, stderr, sent) = run_update(args, demo, update);
+            assert_eq!((code, stdout.as_str()), (Some(1), ""));
+            assert_eq!(stderr, expected);
+            assert_eq!(sent, [serde_json::json!({"type": "get_snapshot"})]);
+        }
+    }
+}
+
+#[test]
+fn update_usage_errors_never_touch_the_socket() {
+    for args in [
+        &[][..],
+        &["--json"],
+        &["check", "now"],
+        &["check", "--json", "--json"],
+        &["mode", "auto"],
+        &["mode", "off", "notify"],
+        &["install"],
+    ] {
+        let (code, stdout, _, sent) = run_update(args, false, &[IDLE]);
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}");
+        assert!(sent.is_empty(), "{args:?}");
+    }
+}

@@ -256,7 +256,7 @@ export function Row({
   children,
 }: {
   label: string;
-  hint?: string;
+  hint?: ReactNode;
   help?: string;
   children?: ReactNode;
 }) {

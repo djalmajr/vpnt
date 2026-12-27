@@ -191,6 +191,11 @@ impl<S: SecretStore> Broker<S> {
             // The host/actor answers the closed-dialog report before the
             // broker; reaching dispatch means the routing missed it.
             Command::QuitDialogClosed {} => return Err("invalid_request"),
+            // The actor answers the update commands before the broker.
+            Command::CheckUpdate {}
+            | Command::SnoozeUpdate { .. }
+            | Command::SetUpdateMode { .. }
+            | Command::OpenRelease {} => return Err("invalid_request"),
             #[cfg(target_os = "linux")]
             Command::InspectOvpnRoute { id, destination } => {
                 self.inspect_ovpn_route(&id, &destination, expires)?;

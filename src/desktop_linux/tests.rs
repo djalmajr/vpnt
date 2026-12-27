@@ -910,6 +910,7 @@ fn tray_snapshot(vpns: Vec<crate::model::VpnView>) -> crate::model::Snapshot {
         vpns,
         ovpn_route_diagnostics_available: None,
         ovpn_route_diagnostic: None,
+        update: None,
     }
 }
 

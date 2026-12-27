@@ -1,7 +1,10 @@
 //! User-scoped Linux preference storage and XDG autostart.
-use crate::preferences::{
-    Preferences,
-    host::{Backend, Coordinator, Error, Host, StartupFailure, StartupStatus},
+use crate::{
+    preferences::{
+        Preferences,
+        host::{Backend, Coordinator, Error, Host, StartupFailure, StartupStatus},
+    },
+    update::{self, Curl, Record, Updates},
 };
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -19,6 +22,7 @@ use std::{
 };
 
 const PREFERENCES: &CStr = c"preferences.json";
+const UPDATE: &CStr = c"update.json";
 const AUTOSTART: &CStr = c"vpnt.desktop";
 const DIRECTORY: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 const PREFERENCES_LIMIT: u64 = 1024;
@@ -30,14 +34,28 @@ struct LinuxBackend {
 }
 
 pub(super) fn current() -> Result<Box<dyn Host>, Error> {
+    Coordinator::restore(current_backend()?).map(|host| Box::new(host) as Box<dyn Host>)
+}
+
+fn current_backend() -> Result<LinuxBackend, Error> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
     let exec = std::env::current_exe().and_then(fs::canonicalize);
-    let backend = LinuxBackend {
+    Ok(LinuxBackend {
         base: config_base(xdg.as_deref(), home.as_deref())?,
         exec: exec.as_deref().map_or_else(|_| "vpnt".into(), executable),
-    };
-    Coordinator::restore(backend).map(|host| Box::new(host) as Box<dyn Host>)
+    })
+}
+
+/// The update service of the installed app. A binary outside `/usr/bin` has
+/// none, unless it was built with a test feed: a development run or a test
+/// must not call GitHub.
+pub(super) fn updates() -> Option<Updates> {
+    let store = current_backend().ok()?;
+    if !store.exec.starts_with("/usr/bin/") && !update::has_test_feed() {
+        return None;
+    }
+    Updates::start(Box::new(store), Curl::default(), update::open_page).ok()
 }
 
 fn config_base(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, Error> {
@@ -170,14 +188,28 @@ impl LinuxBackend {
         }
     }
 
-    fn read_preferences(&self) -> io::Result<Option<Preferences>> {
+    fn read_record(&self, name: &CStr, limit: u64) -> io::Result<Option<Vec<u8>>> {
         let Some(dir) = self.directory(c"vpnt", None)? else {
             return Ok(None);
         };
-        let Some(file) = regular_file(&dir, PREFERENCES)? else {
+        let Some(file) = regular_file(&dir, name)? else {
             return Ok(None);
         };
-        let bytes = read_bounded(&file, PREFERENCES_LIMIT)?;
+        read_bounded(&file, limit).map(Some)
+    }
+
+    fn write_record(&self, name: &CStr, data: &[u8]) -> io::Result<()> {
+        let dir = self
+            .directory(c"vpnt", Some(0o700))?
+            .ok_or(ErrorKind::NotFound)?;
+        let existing = regular_file(&dir, name)?;
+        atomic_write(&dir, name, 0o600, data, existing.as_ref())
+    }
+
+    fn read_preferences(&self) -> io::Result<Option<Preferences>> {
+        let Some(bytes) = self.read_record(PREFERENCES, PREFERENCES_LIMIT)? else {
+            return Ok(None);
+        };
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         if !value.is_object() {
             return Err(ErrorKind::InvalidData.into());
@@ -190,11 +222,19 @@ impl LinuxBackend {
         if data.len() as u64 > PREFERENCES_LIMIT {
             return Err(ErrorKind::InvalidData.into());
         }
-        let dir = self
-            .directory(c"vpnt", Some(0o700))?
-            .ok_or(ErrorKind::NotFound)?;
-        let existing = regular_file(&dir, PREFERENCES)?;
-        atomic_write(&dir, PREFERENCES, 0o600, &data, existing.as_ref())
+        self.write_record(PREFERENCES, &data)
+    }
+}
+
+impl update::Store for LinuxBackend {
+    fn load(&mut self) -> Option<Record> {
+        let bytes = self.read_record(UPDATE, update::RECORD_LIMIT as u64);
+        Record::decode(&bytes.ok()??)
+    }
+
+    fn save(&mut self, record: &Record) -> Result<(), update::Failed> {
+        self.write_record(UPDATE, record.encode()?.as_bytes())
+            .map_err(|_| update::Failed)
     }
 }
 

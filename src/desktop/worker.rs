@@ -41,7 +41,7 @@ impl SecretStore for Keychain {
 }
 impl Worker {
     pub fn new(demo: bool, reply: impl Fn(Reply) + Send + 'static) -> Result<Self, std::io::Error> {
-        Self::spawn(
+        Self::spawn_with_updates(
             move || {
                 let demo = demo.then(App::demo);
                 let normal = demo.is_none().then(|| {
@@ -65,6 +65,7 @@ impl Worker {
                 });
                 (demo, normal)
             },
+            super::preferences::updates,
             reply,
         )
     }
@@ -110,6 +111,8 @@ mod tests {
             (serde_json::json!({"type":"hide"}), 9),
             (serde_json::json!({"type":"open_project"}), 9),
             (serde_json::json!({"type":"quit"}), 9),
+            (serde_json::json!({"type":"check_update"}), 9),
+            (serde_json::json!({"type":"open_release"}), 9),
             (serde_json::json!({"type":"resize","height":320}), 9),
             (
                 serde_json::json!({"type":"dismiss","id":"one","state":"dropped","log_len":1,"last_timestamp":1}),

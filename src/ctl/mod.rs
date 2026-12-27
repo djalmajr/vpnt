@@ -9,12 +9,14 @@
 mod agent_view;
 pub mod client;
 pub mod listener;
+mod update;
 #[cfg(test)]
 mod wait_tests;
 
 pub use agent_view::AttemptOptions;
 pub(crate) use agent_view::MAX_WAIT_SECONDS;
 pub use listener::{Listener, Pending};
+pub use update::UpdateAction;
 
 use agent_view::{Verb, run_command};
 
@@ -132,6 +134,7 @@ pub enum Action {
     PrefsSet {
         patch: PrefsPatch,
     },
+    Update(UpdateAction),
     Quit {
         disconnect: bool,
     },
@@ -188,6 +191,7 @@ impl Invocation {
             "certificates" => parse_certificates(rest)?,
             "ovpn" => parse_ovpn(rest)?,
             "prefs" => parse_prefs(rest)?,
+            "update" => Action::Update(UpdateAction::parse(rest)?),
             "profile" => {
                 let Some((subcommand, rest)) = rest.split_first() else {
                     return Err(
@@ -1247,6 +1251,7 @@ fn execute_with(
             let preferences = view.preferences.ok_or_else(Failure::invalid_response)?;
             Ok(format_prefs(&preferences))
         }
+        Action::Update(action) => update::run(exchange, inputs.clock, action),
         Action::ProfileGet { profile } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
             let id = select(&view.vpns, &profile)?;

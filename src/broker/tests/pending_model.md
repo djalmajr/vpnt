@@ -81,3 +81,12 @@ a linha que ele imprime é
 reproduzindo (verificado após a correção da revisão).
 `.tear-failures/` é local e ignorado pelo git; nas cópias de mutação rode com
 `PBT_FAILURE_DIR=none`.
+
+## Contraexemplo do CI (27/12/2026)
+
+A semente 7297850092175459973 reprovou `connect-recusado-nada-mudou` no CI do
+macOS. O produto estava certo: todo comando aceito termina em `refresh_actions`,
+que reabre o aviso do perfil devolvido a `Unresponsive` por um Disconnect
+recusado. O modelo só via essa mudança no comando seguinte e a atribuía ao
+Connect sem efeito do outro perfil. Agora ele lê o estado logo depois da falha,
+e a sequência está fixada como `.example(...)`.

@@ -64,8 +64,8 @@ Quando um comando falha, o resultado traz `error`, com o código do `vpnt ctl` e
 `code` e o código de saída dele em `exitCode`.
 
 Ficam de fora do servidor: senha, PSK, PIN e aprovação; criar, mudar ou remover
-perfil; preferências; certificados; o componente privilegiado; e desligar todas
-as VPNs sem fechar o app. Essas ações ficam no app, e parte delas também no
+perfil; preferências; certificados; o componente privilegiado; atualizar o app; e
+desligar todas as VPNs sem fechar o app. Essas ações ficam no app, e parte delas também no
 `vpnt ctl`.
 
 ### Skill para agentes
@@ -704,6 +704,23 @@ usuário não depende dele. Nenhum teste atual prova túnel conectado, tráfego,
 cleanup real ou coexistência com uma VPN existente. Os checks reproduzíveis e
 os estados PASS/NOT RUN estão em `VALIDATION.md`.
 
+
+## `vpnt ctl update`
+
+O app pergunta ao GitHub, a cada hora, se há uma versão nova. Ele só avisa: não
+baixa nem instala nada. Com o app aberto:
+
+- `vpnt ctl update check [--json]` pergunta agora e espera a resposta por até
+  40 s. O texto é `available`, a versão e a página dela, ou `current` e a versão
+  do app. O JSON traz `version`, `status`, `latest`, `url` e `mode`; sem versão
+  nova, `latest` e `url` são `null`. A saída é 0 com resposta, 1 se a consulta
+  falhou e 5 se o prazo acabou.
+- `vpnt ctl update mode [notify|off] [--json]` mostra ou muda o modo. Com `off`
+  o app não pergunta sozinho; `update check` continua funcionando.
+
+O pedido é feito pelo `/usr/bin/curl` e não leva dado do usuário. No modo de
+demonstração nenhum pedido é feito, e `check` e a troca de modo são recusados
+com `demo_mode`.
 
 ## Proposta visual
 
