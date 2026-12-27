@@ -147,8 +147,19 @@ pub struct Broker<S: SecretStore> {
     /// cleared on loss or reconnect; only the accepted initial snapshot clears it.
     quit_needs_snapshot: bool,
     preferences_host: Box<dyn crate::preferences::host::Host>,
+    /// Tests move the clock of the waits after a drop without sleeping.
+    #[cfg(test)]
+    test_now: Option<Instant>,
 }
 impl<S: SecretStore> Broker<S> {
+    /// The clock of the waits after a drop.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn fixture(client: Client, secrets: S) -> Self {
         Self::new(Some(client), secrets)
@@ -291,6 +302,8 @@ impl<S: SecretStore> Broker<S> {
             route_evidence: None,
             quit_needs_snapshot: false,
             preferences_host: Box::new(crate::preferences::host::Coordinator::memory()),
+            #[cfg(test)]
+            test_now: None,
         };
         result.begin();
         result
@@ -401,6 +414,9 @@ impl<S: SecretStore> Broker<S> {
             connection.pending = None;
             set_state(connection, State::HelperMissing);
         }
+        // The loss ends the waits after a drop. Follow it now: the next
+        // initial snapshot replaces these connections.
+        self.refresh_actions();
     }
     pub fn starting(&self) -> bool {
         !self.component.busy()
@@ -611,11 +627,14 @@ impl<S: SecretStore> Broker<S> {
                     return Ok(());
                 }
                 let mut rejected = false;
+                let mut announcing = false;
+                let now = self.now();
                 for (profile, c) in &mut self.connections {
                     if c.pending.as_ref().is_some_and(|p| p.id == id) {
                         let pending = c.pending.take().unwrap();
                         let generation = c.generation;
                         let mut restored = false;
+                        let connect = pending.diagnostic_command == Some("connect");
                         if !pending.accepted {
                             let (state, failure) = (pending.previous.1, pending.previous.2.clone());
                             // Connect advances the generation and sets Connecting or
@@ -635,14 +654,26 @@ impl<S: SecretStore> Broker<S> {
                                 == (pending.previous.1, pending.previous.2.clone());
                             c.generation = pending.previous.0;
                             transition(c, state, failure);
+                            c.policy.redial.restored(
+                                c.generation,
+                                state,
+                                connect.then_some(error),
+                                now,
+                            );
                             rejected = true;
+                        } else if connect {
+                            c.policy.redial.failed(generation, error);
                         }
+                        announcing |= c.policy.redial.announcing();
                         if let Some(command) = pending.diagnostic_command {
                             self.diagnostic_output.record(format!(
                                 "vpnt: broker: command={command} event=failed id={profile} generation={generation} error={error:?} restored={restored}"
                             ));
                         }
                     }
+                }
+                if announcing {
+                    self.refresh_actions();
                 }
                 if rejected && error == protocol::ErrorCode::ProfileBusy && self.cleanup_capable {
                     self.request_cleanup_snapshot();

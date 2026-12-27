@@ -415,7 +415,7 @@ const preferences = (t, helper = "ok") =>
       t,
       row(t, "Testar a cada", picker(t, "10 s")),
       row(t, "Avisar se ficar sem resposta", toggle(t, true)),
-      row(t, "Reconectar sozinho", toggle(t, false), "Depois de 3 testes sem resposta"),
+      row(t, "Reconectar sozinho", toggle(t, false), "Depois de 3 testes sem resposta ou de uma queda"),
     ),
     sectionTitle(t, "VPNs"),
     group(

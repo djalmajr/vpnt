@@ -15,7 +15,7 @@ catalogs=ROOT/'ui/src/locales/native.json'
 data=catalogs.read_bytes()
 parsed=json.loads(data)
 auth={'authTitle','authPrompt','authConfirm','authCancel'}
-expected=auth|{'unresponsiveTitle','unresponsiveBody','approvalStartTitle','approvalStartBody','approvalTerminalTitle','approvalTerminalBody'}
+expected=auth|{'unresponsiveTitle','unresponsiveBody','approvalStartTitle','approvalStartBody','approvalTerminalTitle','approvalTerminalBody','dropApprovalTitle','dropApprovalBody','dropGaveUpTitle','dropGaveUpBody'}
 assert set(parsed)=={'pt-BR','en-US'}
 assert all(set(c)==expected and all(isinstance(v,str) and v for v in c.values()) for c in parsed.values())
 for locale,catalog in parsed.items():
