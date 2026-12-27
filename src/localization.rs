@@ -39,6 +39,10 @@ pub struct NativeMessages {
     pub approval_start_body: String,
     pub approval_terminal_title: String,
     pub approval_terminal_body: String,
+    pub drop_approval_title: String,
+    pub drop_approval_body: String,
+    pub drop_gave_up_title: String,
+    pub drop_gave_up_body: String,
 }
 
 #[cfg(test)]
@@ -98,6 +102,33 @@ mod tests {
             assert!(messages.approval_terminal_title.chars().count() <= 128);
             assert!(messages.approval_start_body.chars().count() <= 512);
             assert!(messages.approval_terminal_body.chars().count() <= 512);
+        }
+    }
+
+    #[test]
+    fn localization_loads_the_drop_messages_in_both_languages() {
+        let expected = [
+            (
+                Locale::EnUs,
+                "VPN disconnected",
+                "{profile} went down. Connect it in VPN Tray and approve the request on your phone.",
+                "VPN is still down",
+                "VPN Tray stopped trying to reconnect {profile}. Open the app to see why and connect again.",
+            ),
+            (
+                Locale::PtBr,
+                "VPN caiu",
+                "{profile} caiu. Conecte no VPN Tray e aprove o pedido no celular.",
+                "VPN continua desligada",
+                "O VPN Tray parou de tentar reconectar {profile}. Abra o app para ver o motivo e conectar de novo.",
+            ),
+        ];
+        for (locale, approval_title, approval_body, gave_up_title, gave_up_body) in expected {
+            let messages = locale.native();
+            assert_eq!(messages.drop_approval_title, approval_title);
+            assert_eq!(messages.drop_approval_body, approval_body);
+            assert_eq!(messages.drop_gave_up_title, gave_up_title);
+            assert_eq!(messages.drop_gave_up_body, gave_up_body);
         }
     }
 }
