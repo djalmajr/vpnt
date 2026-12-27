@@ -1209,6 +1209,32 @@ with socket.socket(socket.AF_UNIX) as management, socket.socket(socket.AF_UNIX) 
         );
     }
 
+    /// Waits until the session itself says it is parked before the
+    /// withdrawal. The limit only keeps a session that never parks from
+    /// hanging the test; it proves nothing.
+    fn await_parked(&self) {
+        let limit = Instant::now() + Duration::from_secs(30);
+        while !lock(&self.session.restart_hold.0.state).parked {
+            assert!(
+                Instant::now() < limit,
+                "the session never said it was waiting for the withdrawal"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Proves the session sent nothing that is still unread: a marker written
+    /// to the session's own socket must be the next line to arrive, because
+    /// anything sent before it would come first through the relay.
+    fn expect_nothing_sent(&mut self, message: &str) {
+        const MARKER: &str = "test-marker\n";
+        lock(&self.session.control)
+            .write_all(MARKER.as_bytes())
+            .unwrap();
+        let line = self.reply(Duration::from_secs(30)).unwrap();
+        assert_eq!(line, MARKER, "{message}");
+    }
+
     fn reply_block(&mut self, timeout: Duration) -> io::Result<String> {
         // macOS refuses SO_RCVTIMEO on an already-shutdown peer; the read
         // below still reports EOF.
@@ -1539,16 +1565,16 @@ fn signature_waits_for_withdrawal_after_validation() {
     let epoch = peer.reconnect();
 
     peer.say(&pss_request(32));
-    assert!(
-        peer.signing
-            .recv_timeout(Duration::from_millis(200))
-            .is_err(),
+    // The session runs validation, approval, signer and reply on one thread.
+    // Once it says that thread is parked, whatever it did before the
+    // withdrawal is already visible, so the checks below need no wait.
+    peer.await_parked();
+    assert_eq!(
+        peer.signing.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
         "the signer was called before the withdrawal"
     );
-    assert!(
-        peer.reply(Duration::from_millis(200)).is_err(),
-        "a signature was sent before the withdrawal"
-    );
+    peer.expect_nothing_sent("a signature was sent before the withdrawal");
     assert!(
         peer.session.progress().try_recv().is_err(),
         "approval was announced before the withdrawal"

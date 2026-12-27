@@ -319,6 +319,13 @@ struct RestartHoldState {
     stopped: bool,
     deadline: Option<Instant>,
     timed_out: bool,
+    /// Test seam: the management thread is parked in `await_withdrawal` under
+    /// `RestartPolicy::Caller`. Written under this lock, which the wait gives
+    /// up only by parking, so a test that reads `true` knows the thread has
+    /// done everything it does before the withdrawal. `CallerOrStop` does not
+    /// write it: `deadline` already tells when that wait started.
+    #[cfg(test)]
+    parked: bool,
 }
 
 impl RestartHold {
@@ -384,7 +391,12 @@ impl RestartHold {
         let (mut state, _) = self
             .changed
             .wait_timeout_while(lock(&self.state), RESTART_HOLD_TIMEOUT, |state| {
-                !state.stopped && state.pending.is_some()
+                let held = !state.stopped && state.pending.is_some();
+                #[cfg(test)]
+                {
+                    state.parked = held;
+                }
+                held
             })
             .unwrap_or_else(|error| error.into_inner());
         if state.stopped {
