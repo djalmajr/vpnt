@@ -76,6 +76,13 @@ nota: o teste fixo
 isso e mata o mutante que tira Connect/Disconnect da interrupção do
 `observe_request`.
 
+**Ordem do helper (VPT-180):** ele põe `Accepted` na fila antes de qualquer nota
+da geração nova, e só recusa sem aceitar um pedido que não começou. O modelo
+aceita o pedido pendente antes de entregar a nota. Sem isso, ele sorteava uma
+nota seguida de recusa, a geração voltava atrás, e a queda seguinte reusava um
+número que a política já tinha marcado como tentado: 1,5% das sementes
+reprovavam por uma sequência que o helper não produz.
+
 ## Como rodar
 
 ```sh
