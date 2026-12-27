@@ -234,7 +234,14 @@ impl<S: SecretStore> Broker<S> {
             .unwrap_or_else(retry::Retry::runtime);
         #[cfg(not(test))]
         let retry = retry::Retry::runtime();
-        Self::reconnecting(retry.held(may_start), secrets)
+        let mut broker = Self::reconnecting(retry.held(may_start), secrets);
+        // Nobody asked for the component yet, so it is not missing: the former
+        // app still ends its session there. "missing" would open the screen of
+        // the first use, with a button that asks for the password.
+        if broker.retry.as_ref().is_some_and(retry::Retry::is_held) {
+            broker.helper = "previous_session_finishing";
+        }
+        broker
     }
     /// Linux: open `app.log` for the BROKER sink, eagerly and before
     /// `prepare`, so a refusal also settles before the retry path. A sink

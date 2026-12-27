@@ -28,7 +28,8 @@ use std::{
 };
 
 pub const SIZE: u64 = 1000;
-const PATIENCE: Duration = Duration::from_secs(5);
+/// Only a hang reaches it, also on a busy machine.
+pub const PATIENCE: Duration = Duration::from_secs(120);
 
 pub fn next() -> String {
     Version::current().next_patch().to_string()

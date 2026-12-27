@@ -30,6 +30,10 @@ impl Retry {
     pub(super) fn held(self, hold: Option<Hold>) -> Self {
         Self { hold, ..self }
     }
+    /// The first attempt still waits for its moment.
+    pub(super) fn is_held(&self) -> bool {
+        self.hold.is_some()
+    }
     #[cfg(test)]
     pub(super) fn fixture(connect: impl FnMut() -> Result<Client, Error> + Send + 'static) -> Self {
         Self::new(connect, Duration::from_millis(20))

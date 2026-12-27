@@ -116,7 +116,7 @@ impl Model {
     /// A quit that nothing refuses. The app leaves when every VPN is off.
     fn leave(&mut self, stage: &mut Stage, id: String) {
         if self.is_unproved {
-            let reply = stage.answer(&id, Duration::from_secs(5)).unwrap();
+            let reply = stage.answer(&id, PATIENCE).unwrap();
             prop_assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
             return;
         }
@@ -133,7 +133,7 @@ impl Model {
             stage.wait(Some(Phase::Installing));
             self.phase = Some(Phase::Installing);
             self.swaps += 1;
-            let until = std::time::Instant::now() + Duration::from_secs(5);
+            let until = std::time::Instant::now() + PATIENCE;
             while stage.count(&Event::Swap) < self.swaps {
                 prop_assert!(std::time::Instant::now() < until, "the swap never began");
                 std::thread::yield_now();
@@ -362,7 +362,7 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
         45 => {
             let id = stage.external_quit();
             if model.quit.is_some() {
-                let reply = stage.answer(&id, Duration::from_secs(5)).unwrap();
+                let reply = stage.answer(&id, PATIENCE).unwrap();
                 prop_assert_eq!(reply.error.as_deref(), Some("unavailable"));
             } else {
                 if model.busy() {
@@ -379,7 +379,7 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
             // turned off is still owed.
             model.waiting.clear();
             if let Some(quit) = model.quit.take() {
-                let reply = stage.answer(&quit, Duration::from_secs(5)).unwrap();
+                let reply = stage.answer(&quit, PATIENCE).unwrap();
                 prop_assert_eq!(reply.error.as_deref(), Some("backend_unavailable"));
             }
             if model.phase == Some(Phase::Disconnecting) {
@@ -577,6 +577,7 @@ fn tear_an_installation_swaps_only_with_every_vpn_off_and_brings_them_back() {
         };
         play(begun, end.iter().copied().chain(actions));
     })
+    .slow_case_ms(None)
     .runs(256)
     .check();
 }

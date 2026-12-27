@@ -212,11 +212,6 @@ impl<S: SecretStore> Broker<S> {
                 current: Arc::new(AtomicBool::new(true)),
             });
         }
-        // The helper answers these questions with what it knew before: `off`.
-        let asked = [&mut self.cleanup_probe, &mut self.failure_probe];
-        for observed in asked.into_iter().flatten() {
-            observed.remove(id);
-        }
         self.refresh_actions();
     }
 

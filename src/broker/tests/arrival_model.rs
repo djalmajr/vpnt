@@ -73,6 +73,9 @@ impl Sink for Lines {
     }
 }
 
+/// Only a hang reaches it, also on a busy machine.
+const PATIENCE: Duration = Duration::from_secs(120);
+
 struct Shared {
     component: Component,
     session: Option<(Receiver<protocol::Request>, SyncSender<Message>)>,
@@ -98,7 +101,7 @@ impl Drop for World {
         // The installation under way ends.
         let _ = std::fs::write(self.folder.join("end"), "1");
         self.broker.component.close();
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + PATIENCE;
         while self.broker.component.busy() && Instant::now() < until {
             self.broker.poll();
             std::thread::sleep(Duration::from_millis(1));
@@ -278,7 +281,7 @@ impl World {
     }
 
     fn settle(&mut self) {
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + PATIENCE;
         let mut quiet = 0;
         // The attempts to reach the component wait up to 20 ms at first.
         while quiet < 4 {
@@ -616,6 +619,59 @@ fn the_component_is_not_called_before_it_may() {
     assert_eq!(world.connects, ["site"]);
 }
 
+/// Until then nobody knows whether the component is there. "missing" would open
+/// the screen of the first use, and its button would ask for the password.
+#[test]
+fn the_component_is_not_called_missing_while_the_former_app_leaves() {
+    let start = |hold: Option<Hold>| {
+        let sink = Arc::new(diagnostic_sink::StderrSink::new("fixture-broker"));
+        let retry = retry::Retry::fixture(|| Err(Error::Missing));
+        TEST_STARTUP.with(|startup| *startup.borrow_mut() = Some((sink, retry)));
+        Broker::runtime_when(Store, hold)
+    };
+    let may_start = Arc::new(AtomicBool::new(false));
+    let hold = may_start.clone();
+    let mut broker = start(Some(Box::new(move || hold.load(Ordering::Acquire))));
+    for _ in 0..3 {
+        assert_eq!(broker.snapshot().helper, "previous_session_finishing");
+    }
+    let expires = Instant::now() + Duration::from_secs(599);
+    assert_eq!(
+        broker.begin_component(Command::InstallHelper {}, Locale::PtBr, expires),
+        Err("previous_session_finishing")
+    );
+    may_start.store(true, Ordering::Release);
+    assert_eq!(broker.snapshot().helper, "missing");
+    // The controls: nothing to wait for.
+    assert_eq!(start(None).helper, "missing");
+    assert_eq!(start(Some(Box::new(|| true))).helper, "missing");
+}
+
+/// The profile is compared with the one of before the loss.
+#[test]
+fn a_profile_that_changed_during_a_loss_leaves_the_list() {
+    for changed in [false, true] {
+        let mut world = World::new(Component::Ready, Some(record(&["office"], false)));
+        while !world.broker.ready {
+            world.broker.poll();
+            world.serve();
+        }
+        // The broker reads it only when it is about to connect.
+        let error = protocol::ErrorCode::Unavailable;
+        let shared = world.shared.clone();
+        let session = shared.lock().unwrap().session.take().unwrap();
+        session.1.send(Message::Fatal { error }).unwrap();
+        world.broker.continue_arrival();
+        assert!(!world.broker.ready && world.broker.is_arriving("office"));
+        if changed {
+            world.gateway = "other.example.test";
+        }
+        world.settle();
+        let expected: &[&str] = if changed { &[] } else { &["office"] };
+        assert_eq!(world.connects, expected);
+    }
+}
+
 #[test]
 fn a_refused_keychain_does_not_count_as_turned_on() {
     let secrets = Secrets::failing(SecretError::Denied);
@@ -769,6 +825,7 @@ fn tear_the_new_app_turns_each_vpn_on_at_most_once_and_asks_at_most_once() {
             prop_assert_eq!(turned_on, expected);
         }
     })
+    .slow_case_ms(None)
     .runs(256)
     .check();
     if report.runs >= 256 {

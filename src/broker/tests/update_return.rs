@@ -45,8 +45,9 @@ fn profile(id: &str) -> Profile {
 
 /// A broker whose helper knows `site`, always off.
 struct Desk {
-    /// The generation that the helper knows.
+    /// What the helper knows about it.
     generation: u64,
+    state: State,
     broker: Broker<Secrets>,
     requests: Receiver<protocol::Request>,
     helper: SyncSender<Message>,
@@ -63,6 +64,7 @@ impl Desk {
         broker.diagnostic_output = Box::new(lines.clone());
         let mut desk = Self {
             generation: 0,
+            state: State::Off,
             broker: broker.with_notifier(Box::new(notices.clone())),
             requests,
             helper,
@@ -87,7 +89,7 @@ impl Desk {
         let site = protocol::TunnelStatus {
             id: "site".into(),
             generation: self.generation,
-            state: State::Off,
+            state: self.state,
             failures: 0,
             cleaning: false,
             failure: None,
@@ -243,6 +245,34 @@ fn a_vpn_that_the_helper_refuses_says_why() {
     }
 }
 
+/// The helper refuses with `profile_busy` while a cleanup of the VPN is not
+/// confirmed. The broker asks for the state then, and the answer has to be
+/// seen: without it the VPN would count as proved off.
+#[test]
+fn a_cleanup_that_the_helper_still_has_is_shown_after_its_refusal() {
+    let busy = (ErrorCode::ProfileBusy, Step::Runtime);
+    for (state, note) in [(State::CleanupUnconfirmed, None), (State::Off, Some(busy))] {
+        let mut desk = Desk::plain(Secrets::new());
+        // The questions of the start tell what this helper can answer.
+        desk.pump();
+        assert!(desk.broker.cleanup_capable);
+        desk.broker.come_back(site());
+        desk.turn();
+        desk.state = state;
+        desk.refuse(ErrorCode::ProfileBusy);
+        assert_eq!(desk.note(), (State::Dropped, Some(busy)));
+        assert_eq!(desk.pump(), 0);
+        let shown = if note.is_some() {
+            State::Dropped
+        } else {
+            state
+        };
+        assert_eq!(desk.note(), (shown, note));
+        let pending = desk.broker.pending_teardowns();
+        assert_eq!(pending.is_empty(), state == State::Off);
+    }
+}
+
 /// A stored password that the VPN client would cut has a code of its own.
 #[test]
 fn a_saved_secret_that_is_not_valid_says_so() {
@@ -358,7 +388,23 @@ fn the_reason_stays_until_the_helper_or_the_person_brings_news() {
     desk.ask_again();
     assert_eq!(desk.note(), (State::Off, None));
 
-    // So is a connect of the person, which puts the card back when refused.
+    // So is another state of the same generation, and the `off` after it.
+    let mut desk = kept_off(SecretError::Denied);
+    let news = Message::Changed {
+        profile_id: "site".into(),
+        generation: 0,
+        state: State::CleanupUnconfirmed,
+        failures: 0,
+        cleaning: false,
+        failure: None,
+    };
+    desk.helper.send(news).unwrap();
+    desk.broker.poll();
+    assert_eq!(desk.note(), (State::CleanupUnconfirmed, None));
+    desk.ask_again();
+    assert_eq!(desk.note(), (State::Off, None));
+
+    // So is a connect of the person, which turns the note off.
     let mut desk = kept_off(SecretError::Denied);
     desk.broker.secrets.fail = None;
     let connect = Command::Connect { id: "site".into() };
