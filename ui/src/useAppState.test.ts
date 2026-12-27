@@ -123,6 +123,16 @@ test("secret_denied mapeia para secretDenied nos dois idiomas", () => {
   }
 });
 
+test("a refused value says what may be wrong with it, in both languages", () => {
+  expect(actionErrorKeys.invalid_secret).toBe("invalidSecret");
+  expect(translate("pt-BR", "invalidSecret")).toBe(
+    "Esse valor é longo demais ou tem um caractere que não é aceito. Confira se foi copiado inteiro.",
+  );
+  expect(translate("en-US", "invalidSecret")).toBe(
+    "This value is too long or has a character that is not accepted. Check that it was copied whole.",
+  );
+});
+
 // The host refuses a profile it will not name — the id, the username, the
 // internal domains and the certificate (src/model.rs:82-107, 119-132,
 // 140-151) — with the single code `invalid_profile`. Without its own entry the

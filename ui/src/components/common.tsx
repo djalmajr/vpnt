@@ -308,7 +308,6 @@ export function Dialog({
   title,
   children,
   close,
-  busy = false,
   noWayOut = false,
   focusFallback,
   showsClose = false,
@@ -317,10 +316,8 @@ export function Dialog({
   title: string;
   children: ReactNode;
   close: () => void;
-  /** Nothing closes it, and a screen reader may wait for the end to speak. */
-  busy?: boolean;
-  /** Nothing closes it, but its status region goes on speaking: `aria-busy`
-   * around a live region may silence it. */
+  /** Nothing closes it. Not `aria-busy`, which may silence the status region
+   * inside it. */
   noWayOut?: boolean;
   /** Takes the focus when the control that had it left the page meanwhile. */
   focusFallback?: () => void;
@@ -331,7 +328,6 @@ export function Dialog({
   const ref = useRef<HTMLDialogElement>(null);
   const fallback = useRef(focusFallback);
   fallback.current = focusFallback;
-  const held = busy || noWayOut;
   useLayoutEffect(() => {
     const dialog = ref.current;
     const previous = document.activeElement;
@@ -344,8 +340,8 @@ export function Dialog({
     };
   }, []);
   useLayoutEffect(() => {
-    if (held) ref.current?.focus({ preventScroll: true });
-  }, [held]);
+    if (noWayOut) ref.current?.focus({ preventScroll: true });
+  }, [noWayOut]);
   return (
     <dialog
       ref={ref}
@@ -355,14 +351,13 @@ export function Dialog({
         // `cancel` again; the key itself can always be refused.
         if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
         event.preventDefault();
-        if (!held) close();
+        if (!noWayOut) close();
       }}
       onCancel={(event) => {
         event.preventDefault();
-        if (!held) close();
+        if (!noWayOut) close();
       }}
       aria-label={title}
-      aria-busy={busy}
     >
       <h2>{title}</h2>
       {children}
@@ -371,7 +366,7 @@ export function Dialog({
           type="button"
           className="sr-only"
           onClick={close}
-          disabled={held}
+          disabled={noWayOut}
         >
           {t("close")}
         </button>

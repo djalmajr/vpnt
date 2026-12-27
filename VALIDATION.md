@@ -2061,7 +2061,8 @@ sudo, prompt, PackageKit, componente instalado ou rede VPN.
 Playwright CLI run-code sobre o servidor demo local. Intercepta todo transporte
 de componente com respostas sintéticas; nunca constrói backend privilegiado.
 Dezesseis cenários cobrem instalar/remover nos dois idiomas, temas e larguras
-420/280. Conferem confirmação antes de envio, Escape/cancelar sem pedido, foco
+420/280. Conferem confirmação antes de remover, um pedido único e sem diálogo ao
+instalar, Escape/cancelar sem pedido, foco
 contido/restaurado, espera sem fechar/repetir, erro de prazo, retenção observada
 por polling e navegação somente após sucesso. Painel medido em 320/280 px,
 diálogo em 280/256 px, sem overflow horizontal. Capturas dos dois temas foram

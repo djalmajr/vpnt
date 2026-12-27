@@ -73,6 +73,7 @@ export const actionErrorKeys: Record<string, MessageKey> = {
   ovpnTooLarge: "ovpnTooLarge",
   backend_unavailable: "backendUnavailable",
   secret_denied: "secretDenied",
+  invalid_secret: "invalidSecret",
   admin_busy: "adminBusy",
   profile_busy: "profileBusy",
   preferences_unavailable: "preferencesUnavailable",

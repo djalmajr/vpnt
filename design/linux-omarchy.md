@@ -169,7 +169,7 @@ A cópia traz o comentário `<!-- vpnt:omarchy-launcher-icon -->` logo após a t
 | `--menu` | `var(--omarchy-popup-background, var(--omarchy-background, <original>))` | `#ffffff` / `#2b2b2b` |
 | `--separator` | `color-mix(in srgb, var(--omarchy-foreground, var(--omarchy-popup-text, <original>)) 25%, var(--omarchy-popup-background, var(--omarchy-background, <original>)))` | `rgba(0, 0, 0, 0.1)` / `rgba(255, 255, 255, 0.1)` |
 | `--text` | `var(--omarchy-popup-text, var(--omarchy-foreground, <original>))` | `rgba(0, 0, 0, 0.85)` / `rgba(255, 255, 255, 0.85)` |
-| `--secondary` | `var(--omarchy-foreground, var(--omarchy-popup-text, <original>))` | `rgba(0, 0, 0, 0.5)` / `rgba(255, 255, 255, 0.55)` |
+| `--secondary` | `var(--omarchy-foreground, var(--omarchy-popup-text, <original>))` | `rgba(0, 0, 0, 0.55)` / `rgba(255, 255, 255, 0.55)` |
 | `--control` | `color-mix(in srgb, var(--omarchy-foreground, var(--omarchy-popup-text, <original>)) 4%, var(--omarchy-popup-background, var(--omarchy-background, <original>)))` | `rgba(0, 0, 0, 0.06)` / `rgba(255, 255, 255, 0.08)` |
 | `--control-hover` | `color-mix(in srgb, var(--omarchy-foreground, var(--omarchy-popup-text, <original>)) 8%, var(--omarchy-popup-background, var(--omarchy-background, <original>)))` | `rgba(0, 0, 0, 0.1)` / `rgba(255, 255, 255, 0.14)` |
 | `--menu-hover` | `color-mix(in srgb, var(--omarchy-foreground, var(--omarchy-popup-text, <original>)) 8%, var(--omarchy-popup-background, var(--omarchy-background, <original>)))` | `rgba(0, 0, 0, 0.06)` / `rgba(255, 255, 255, 0.1)` |

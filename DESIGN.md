@@ -7,7 +7,7 @@ colors:
   menu: "#ffffff"
   separator: "rgba(0, 0, 0, 0.1)"
   text: "rgba(0, 0, 0, 0.85)"
-  secondary: "rgba(0, 0, 0, 0.5)"
+  secondary: "rgba(0, 0, 0, 0.55)"
   control: "rgba(0, 0, 0, 0.06)"
   control-hover: "rgba(0, 0, 0, 0.1)"
   menu-hover: "rgba(0, 0, 0, 0.06)"
@@ -234,7 +234,7 @@ suportados.
 ## Colors
 
 Superfície, cartão, menu, controle e estado vêm do tema clássico. Rótulos usam
-`text` (85% de opacidade) e `secondary` (50% no claro, 55% no escuro);
+`text` (85% de opacidade) e `secondary` (55% nos dois temas);
 separadores usam 10% da cor oposta. `control` é o fundo padrão de botões e
 seletores; `control-hover` é o realce de qualquer controle clicável; `menu-hover`
 é o realce de linha de menu e de linha clicável dentro de cartão. Não há filtro
@@ -243,7 +243,8 @@ linhas desabilitadas não realçam.
 
 Azul indica ação; verde só indica túnel verificado; laranja indica atenção ou
 tráfego sem resposta; vermelho indica falha. Ícones e texto acompanham o estado,
-sem depender apenas da cor. Botões com texto branco usam `action` ou `red-fill`.
+sem depender apenas da cor. A mensagem de erro de um campo usa `red-text`, que
+tem contraste de texto. Botões com texto branco usam `action` ou `red-fill`.
 As cores semânticas de VPN sem papel equivalente no tema clássico (`switch-off`,
 `field`, `link`, `orange-text`, `red-text`, avisos) permanecem para manter
 contraste de erro e ação.

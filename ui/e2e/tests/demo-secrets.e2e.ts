@@ -220,7 +220,9 @@ describe("demo secrets", () => {
       await password.fill("é".repeat(4096));
       await store.tap();
 
-      await expect(dialog.getByRole("alert")).toBeVisible();
+      await expect(dialog.getByRole("alert")).toHaveText(
+        "This value is too long or has a character that is not accepted. Check that it was copied whole.",
+      );
       await expect(screen.getByRole("alert")).toHaveCount(1);
       // What a person sees at the place of the message is the message.
       expect(

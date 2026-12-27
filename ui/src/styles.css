@@ -5,7 +5,7 @@
   --menu: #ffffff;
   --separator: rgba(0, 0, 0, 0.1);
   --text: rgba(0, 0, 0, 0.85);
-  --secondary: rgba(0, 0, 0, 0.5);
+  --secondary: rgba(0, 0, 0, 0.55);
   --control: rgba(0, 0, 0, 0.06);
   --control-hover: rgba(0, 0, 0, 0.1);
   --menu-hover: rgba(0, 0, 0, 0.06);
@@ -265,6 +265,7 @@ textarea::placeholder {
 }
 .field-error {
   flex-basis: 100%;
+  color: var(--red-text);
 }
 /* The header stays at the top of the scroll surface on every host. Sticky
    keeps it in flow (no layout shift and no Tab-order change); the opaque

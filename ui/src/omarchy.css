@@ -21,7 +21,7 @@
   );
   --secondary: var(
     --omarchy-foreground,
-    var(--omarchy-popup-text, rgba(0, 0, 0, 0.5))
+    var(--omarchy-popup-text, rgba(0, 0, 0, 0.55))
   );
   --control: color-mix(
     in srgb,

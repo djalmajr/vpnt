@@ -326,6 +326,8 @@ const en = {
   demoState: "Demonstration state",
   backendUnavailable:
     "Could not reach VPN Tray. Reopen the panel to try again.",
+  invalidSecret:
+    "This value is too long or has a character that is not accepted. Check that it was copied whole.",
   secretDenied:
     "The system denied access to the saved password. Try again and allow access.",
   preferencesNotConfirmed:
@@ -717,6 +719,8 @@ const pt: Record<MessageKey, string> = {
   demoState: "Estado da demonstração",
   backendUnavailable:
     "Não foi possível falar com o VPN Tray. Abra o painel de novo para tentar.",
+  invalidSecret:
+    "Esse valor é longo demais ou tem um caractere que não é aceito. Confira se foi copiado inteiro.",
   secretDenied:
     "O sistema negou o acesso à senha salva. Tente de novo e permita o acesso.",
   preferencesNotConfirmed:

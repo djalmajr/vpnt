@@ -65,7 +65,7 @@ certificado SSL que não é vazio nem 64 dígitos hexadecimais e domínios
 internos inválidos, em número maior que 8 ou repetidos. O aviso sai sob o
 campo só depois que ele é editado — um formulário novo, intocado, não é
 cobrado — com `aria-invalid="true"` e `aria-describedby` ligando o controle ao
-texto `field-error danger-text`, e Salvar fica indisponível enquanto qualquer
+texto `field-error`, e Salvar fica indisponível enquanto qualquer
 campo estiver inválido. Gateway e endereço do teste seguem aceitando nome de
 host e avisam no campo quando o host recusaria o valor. Cada tipo de VPN guarda
 a própria porta: um tipo ainda não aberto começa na porta padrão dele, e voltar
