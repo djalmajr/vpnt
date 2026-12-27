@@ -7,6 +7,7 @@ import type {
   Snapshot,
   UpdateMode,
   UpdateView,
+  VpnView,
 } from "../model";
 import type { Run } from "../navigation";
 import { Dialog, Group, Icon, Notice, Row, Select, type T } from "./common";
@@ -117,51 +118,68 @@ function Downloading({ install, t }: { install: InstallView; t: T }) {
     : t("updateDownloading");
 }
 
+type Failure = {
+  text: MessageKey;
+  retry: boolean;
+  /** It happens after the VPNs were asked to disconnect. */
+  vpnsReturn?: boolean;
+};
 /** Whether trying again helps, as the contract with the host says. */
-const FAILURES: Record<InstallFailure, { text: MessageKey; retry: boolean }> = {
+const FAILURES: Record<InstallFailure, Failure> = {
   download: { text: "updateFailure.download", retry: true },
   damaged: { text: "updateFailure.damaged", retry: true },
   untrusted: { text: "updateFailure.untrusted", retry: false },
   system: { text: "updateFailure.system", retry: false },
   location: { text: "updateFailure.location", retry: false },
   space: { text: "updateFailure.space", retry: true },
-  install: { text: "updateFailure.install", retry: true },
-  vpn: { text: "updateFailure.vpn", retry: true },
-  restart: { text: "updateFailure.restart", retry: false },
+  install: { text: "updateFailure.install", retry: true, vpnsReturn: true },
+  vpn: { text: "updateFailure.vpn", retry: true, vpnsReturn: true },
+  restart: { text: "updateFailure.restart", retry: false, vpnsReturn: true },
 };
-const UNKNOWN_FAILURE = {
-  text: "updateFailure.other",
-  retry: false,
-} as const satisfies { text: MessageKey; retry: boolean };
+const UNKNOWN_FAILURE: Failure = { text: "updateFailure.other", retry: false };
 
-function failure(reason: string | undefined) {
+function failure(reason: string | undefined): Failure {
   return reason !== undefined && Object.hasOwn(FAILURES, reason)
     ? FAILURES[reason as InstallFailure]
     : UNKNOWN_FAILURE;
 }
 
 /** What the confirmation says, a paragraph for each thing that applies. */
-function consequences(install: InstallView, locale: Locale, t: T): string[] {
+function consequences(
+  install: InstallView,
+  vpns: VpnView[],
+  locale: Locale,
+  t: T,
+): string[] {
   const list = new Intl.ListFormat(locale, { type: "conjunction" });
   const targets = install.targets ?? [];
   const back = targets.filter((target) => target.returns);
+  // Only OpenVPN asks for an approval on the phone. For the others the host
+  // gives no reason, and neither does the text.
+  const ovpn = new Set(
+    vpns
+      .filter(({ profile }) => profile.kind === "ovpn")
+      .map(({ profile }) => profile.id),
+  );
   const stay = targets.filter((target) => !target.returns);
+  const phone = stay.filter((target) => ovpn.has(target.id));
+  const other = stay.filter((target) => !ovpn.has(target.id));
   const say = (some: typeof targets, one: MessageKey, many: MessageKey) =>
     t(some.length === 1 ? one : many, {
       names: list.format(some.map((target) => target.name)),
     });
   const texts: string[] = [];
   if (back.length) texts.push(say(back, "updateReturnOne", "updateReturnMany"));
-  if (stay.length)
+  if (phone.length)
     texts.push(
       back.length
-        ? say(stay, "updateStayAlsoOne", "updateStayAlsoMany")
-        : say(stay, "updateStayOne", "updateStayMany"),
+        ? say(phone, "updateStayAlsoOne", "updateStayAlsoMany")
+        : say(phone, "updateStayOne", "updateStayMany"),
     );
-  if (install.component) {
-    texts.push(t("updateComponent"));
-    if (back.length) texts.push(t("updateComponentFirst"));
-  }
+  if (other.length)
+    texts.push(say(other, "updateStayOtherOne", "updateStayOtherMany"));
+  if (install.component)
+    texts.push(t("updateComponent"), t("updateComponentFirst"));
   return texts.length ? texts : [t("updateReopens")];
 }
 
@@ -172,10 +190,36 @@ const WAITING: Partial<Record<InstallView["phase"], MessageKey>> = {
   installing: "updateInstalling",
 };
 
+/** How long the main action waits on a screen that just changed: a click aimed
+ * at what was there before must not confirm what came in its place. */
+const HOLD = 600;
+
+/** True once the same screen was in sight for `HOLD`. The app keeps the page
+ * while the panel is closed, so a panel that opens again starts over. */
+function useSteady(screen: string): boolean {
+  const [steady, setSteady] = useState<string>();
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const begin = () => {
+      clearTimeout(timer);
+      setSteady(undefined);
+      if (!document.hidden) timer = setTimeout(() => setSteady(screen), HOLD);
+    };
+    begin();
+    document.addEventListener("visibilitychange", begin);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", begin);
+    };
+  }, [screen]);
+  return steady === screen;
+}
+
 /** The installation, from the download to the new app. The snapshot alone says
  * which step it is, so the panel may close and open at any moment. */
 export function UpdateDialog({
   install,
+  vpns,
   current,
   error,
   clearError,
@@ -187,6 +231,8 @@ export function UpdateDialog({
   t,
 }: {
   install: InstallView;
+  /** Says which targets are OpenVPN. */
+  vpns: VpnView[];
   /** The version that keeps working after a failure. */
   current: string;
   error?: MessageKey;
@@ -204,9 +250,22 @@ export function UpdateDialog({
 }) {
   const { version, phase } = install;
   const step = `${phase} ${version}`;
+  const targets = install.targets ?? [];
+  const list = JSON.stringify(
+    targets.map(({ id, name, returns }) => [id, name, returns]),
+  );
+  const screen = `${step} ${install.reason} ${list}`;
+  const steady = useSteady(screen);
+  /** The screen on which a press began; it may change before the release. */
+  const pressedOn = useRef<string | undefined>(undefined);
   const actions = useRef<HTMLDivElement>(null);
   const { pending, once } = useOneAtATime();
   const [changedIn, setChangedIn] = useState<string>();
+  const [seen, setSeen] = useState({ step, list });
+  if (seen.step !== step || seen.list !== list) {
+    setSeen({ step, list });
+    setChangedIn(seen.step === step ? step : undefined);
+  }
   const [spoken, setSpoken] = useState("");
   const final = phase === "disconnecting" || phase === "installing";
   const waiting = WAITING[phase];
@@ -215,10 +274,13 @@ export function UpdateDialog({
     ? t("updateInstallFailed")
     : t(waiting ? "updateRunningTitle" : "updateReadyTitle", { version });
   const texts = failed
-    ? [`${t(failed.text)} ${t("updateKeepsWorking", { version: current })}`]
+    ? [
+        `${t(failed.text)} ${t("updateKeepsWorking", { version: current })}`,
+        ...(failed.vpnsReturn ? [t("updateVpnsReturn")] : []),
+      ]
     : waiting
       ? []
-      : consequences(install, locale, t);
+      : consequences(install, vpns, locale, t);
   const announcement = waiting
     ? t(waiting)
     : [failed ? `${title}.` : title, ...texts].join(" ");
@@ -235,23 +297,37 @@ export function UpdateDialog({
       actions.current?.querySelector("button")?.focus();
   }, [step]);
   const cancel = () => void once(() => run({ type: "cancel_update" }));
-  const targets = install.targets ?? [];
-  const manual = (className: string) => (
+  const openPage = () => downloadManually(version);
+  const main = (label: MessageKey, action: () => Promise<unknown>) => (
     <button
-      key="manual"
+      // One button for the question: its label may change under the focus.
+      key={phase === "ready" ? phase : label}
       type="button"
-      className={className}
-      aria-disabled={pending || undefined}
-      onClick={() => void once(() => downloadManually(version))}
+      className="primary"
+      aria-disabled={pending || !steady || undefined}
+      onPointerDown={() => {
+        pressedOn.current = screen;
+      }}
+      onKeyDown={(event) => {
+        // A key held down since another screen is not a new press.
+        if (event.repeat) event.preventDefault();
+        else pressedOn.current = screen;
+      }}
+      onClick={() => {
+        // Assistive technology may click without a press.
+        const from = pressedOn.current ?? screen;
+        pressedOn.current = undefined;
+        if (steady && from === screen) void once(action);
+      }}
     >
-      {t("updateManual")}
+      {t(label)}
     </button>
   );
   return (
     <Dialog
       title={title}
       close={cancel}
-      busy={final}
+      noWayOut={final}
       focusFallback={focusPanel}
       showsClose={!!failed}
       t={t}
@@ -274,7 +350,16 @@ export function UpdateDialog({
       {texts.map((text) => (
         <p key={text}>{text}</p>
       ))}
-      {failed?.retry && manual("link")}
+      {failed?.retry && (
+        <button
+          type="button"
+          className="link"
+          aria-disabled={pending || undefined}
+          onClick={() => void once(openPage)}
+        >
+          {t("updateManual")}
+        </button>
+      )}
       {phase === "ready" && changedIn === step && (
         <p role="alert">{t("updateListChanged")}</p>
       )}
@@ -288,41 +373,20 @@ export function UpdateDialog({
           >
             {t(failed ? "close" : "cancel")}
           </button>
-          {failed && !failed.retry && manual("primary")}
-          {failed?.retry && (
-            <button
-              key="retry"
-              type="button"
-              className="primary"
-              aria-disabled={pending || undefined}
-              onClick={() =>
-                void once(() => run({ type: "install_update", version }))
-              }
-            >
-              {t("tryAgain")}
-            </button>
-          )}
-          {phase === "ready" && (
-            <button
-              key="confirm"
-              type="button"
-              className="primary"
-              aria-disabled={pending || undefined}
-              onClick={() =>
-                void once(async () => {
-                  setChangedIn(undefined);
-                  const changed = await confirm({
-                    type: "confirm_update",
-                    version,
-                    confirmed_ids: targets.map((target) => target.id),
-                  });
-                  if (changed) setChangedIn(step);
-                })
-              }
-            >
-              {t(targets.length ? "updateConfirm" : "update")}
-            </button>
-          )}
+          {failed &&
+            (failed.retry
+              ? main("tryAgain", () => run({ type: "install_update", version }))
+              : main("updateManual", openPage))}
+          {phase === "ready" &&
+            main(targets.length ? "updateConfirm" : "update", async () => {
+              setChangedIn(undefined);
+              const changed = await confirm({
+                type: "confirm_update",
+                version,
+                confirmed_ids: targets.map((target) => target.id),
+              });
+              if (changed) setChangedIn(step);
+            })}
         </div>
       )}
     </Dialog>

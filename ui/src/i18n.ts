@@ -111,6 +111,8 @@ const en = {
     "{names} will also disconnect and stay off, because it needs a new approval on the phone.",
   updateStayAlsoMany:
     "{names} will also disconnect and stay off, because they need a new approval on the phone.",
+  updateStayOtherOne: "{names} will disconnect and stay off.",
+  updateStayOtherMany: "{names} will disconnect and stay off.",
   updateComponent:
     "This version also updates the administrator component. macOS will ask for your password.",
   updateComponentFirst: "The VPNs connect only after that.",
@@ -122,6 +124,8 @@ const en = {
   updateInstallFailed: "The update failed",
   updateManual: "Download manually",
   updateKeepsWorking: "Version {version} keeps working.",
+  updateVpnsReturn:
+    "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
   "updateFailure.download": "The download did not finish.",
   "updateFailure.damaged":
     "The downloaded file is not the announced one and was discarded.",
@@ -499,6 +503,8 @@ const pt: Record<MessageKey, string> = {
     "{names} também desliga e fica desligada, porque precisa de nova aprovação no celular.",
   updateStayAlsoMany:
     "{names} também desligam e ficam desligadas, porque precisam de nova aprovação no celular.",
+  updateStayOtherOne: "{names} desliga e fica desligada.",
+  updateStayOtherMany: "{names} desligam e ficam desligadas.",
   updateComponent:
     "Esta versão também atualiza o componente de administrador. O macOS vai pedir a sua senha.",
   updateComponentFirst: "As VPNs só ligam depois disso.",
@@ -510,6 +516,8 @@ const pt: Record<MessageKey, string> = {
   updateInstallFailed: "A atualização falhou",
   updateManual: "Baixar à mão",
   updateKeepsWorking: "A versão {version} continua funcionando.",
+  updateVpnsReturn:
+    "Se alguma VPN desligou, ela volta sozinha, menos a que pede aprovação no celular.",
   "updateFailure.download": "O download não terminou.",
   "updateFailure.damaged":
     "O arquivo baixado não é o anunciado e foi descartado.",

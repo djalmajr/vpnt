@@ -88,6 +88,8 @@ struct DemoInstall {
     /// When `phase` began.
     since: Instant,
     reason: Option<InstallFailure>,
+    /// The VPNs it turned off that come back by themselves.
+    returning: Vec<String>,
 }
 
 /// The demo's updates: the real rules about what to announce, and an
@@ -513,6 +515,7 @@ impl App {
             },
             since: now,
             reason: None,
+            returning: Vec::new(),
         });
         Ok(())
     }
@@ -535,10 +538,18 @@ impl App {
         {
             return Err("update_changed");
         }
-        for target in targets {
+        for target in &targets {
             self.stop(&target.id, now)?;
         }
-        self.update()?.enter(InstallPhase::Disconnecting, now);
+        let update = self.update()?;
+        update.enter(InstallPhase::Disconnecting, now);
+        if let Some(install) = &mut update.install {
+            install.returning = targets
+                .into_iter()
+                .filter(|target| target.returns)
+                .map(|target| target.id)
+                .collect();
+        }
         Ok(())
     }
 
@@ -569,7 +580,9 @@ impl App {
                 // installation somebody confirms in the demo.
                 let label = String::leak(version.to_string());
                 let mode = update.state.record().mode;
+                let returning = install.returning.clone();
                 *update = DemoUpdate::new(version, label, mode, at);
+                self.turn_on_again(&returning, at);
                 return;
             }
             if next == InstallPhase::Ready {
@@ -580,6 +593,22 @@ impl App {
                 && let Some(install) = &mut update.install
             {
                 install.reason = Some(InstallFailure::Vpn);
+                let returning = std::mem::take(&mut install.returning);
+                self.turn_on_again(&returning, at);
+                return;
+            }
+        }
+    }
+
+    /// Only the ones still off: one that is not proved off stays as it is.
+    fn turn_on_again(&mut self, ids: &[String], at: Instant) {
+        for id in ids {
+            if self
+                .connection(id)
+                .is_ok_and(|connection| connection.session.state() == ConnectionState::Off)
+            {
+                // `start` refuses only an unknown profile, checked above.
+                let _ = self.start(id, false, at);
             }
         }
     }
@@ -802,6 +831,13 @@ impl App {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.complete_due(now);
+        self.advance_install(now);
+        // The installation may have turned VPNs on in the past.
+        self.complete_due(now);
+    }
+
+    fn complete_due(&mut self, now: Instant) {
         let (mut due, future): (Vec<_>, Vec<_>) = self
             .scheduled
             .drain(..)
@@ -822,7 +858,6 @@ impl App {
                 }
             }
         }
-        self.advance_install(now);
     }
 
     fn log(connection: &mut Connection) {
@@ -845,6 +880,7 @@ mod update_tests {
     use super::*;
 
     const CLUSTER: usize = 0;
+    const OFFICE: usize = 1;
 
     struct Demo {
         app: App,
@@ -949,14 +985,21 @@ mod update_tests {
         assert_eq!(demo.phase(61_000), Some(InstallPhase::Installing));
         let done = demo.at(62_500);
         assert_eq!(done.version, demo.next);
-        assert_eq!(done.vpns[CLUSTER].state, ConnectionState::Off);
+        // The VPN that returns begins with the new version, and not before.
+        assert_eq!(done.vpns[CLUSTER].state, ConnectionState::Connecting);
         let update = done.update.unwrap();
         assert_eq!(update.status, update::Status::Current);
         assert_eq!((update.latest, update.install), (None, None));
         assert!(!update.notice);
 
+        assert_eq!(
+            demo.at(63_600).vpns[CLUSTER].state,
+            ConnectionState::Connected
+        );
+        assert_eq!(demo.at(63_600).vpns[OFFICE].state, ConnectionState::Off);
+
         // It can be seen again: the next check finds one version more.
-        let found = demo.send(63_000, Command::CheckUpdate {}).unwrap();
+        let found = demo.send(64_000, Command::CheckUpdate {}).unwrap();
         assert_ne!(found.update.unwrap().latest, Some(demo.next.clone()));
     }
 
@@ -971,6 +1014,64 @@ mod update_tests {
         let targets = demo.install(4_000).unwrap().targets;
         assert_eq!(targets.len(), 1);
         assert!(!targets[0].returns);
+
+        demo.confirm(4_000, &["cluster"]).unwrap();
+        let done = demo.at(60_000);
+        assert_eq!(done.version, demo.next);
+        assert_eq!(done.vpns[CLUSTER].state, ConnectionState::Off);
+    }
+
+    #[test]
+    fn the_vpns_that_return_connect_again_after_the_failure() {
+        let mut demo = Demo::new();
+        demo.set(0, ConnectionState::Connected);
+        let office = Command::SetDemoState {
+            id: "office".into(),
+            state: ConnectionState::CleanupUnconfirmed,
+        };
+        demo.send(0, office).unwrap();
+        demo.begin(0);
+        demo.confirm(4_000, &["cluster"]).unwrap();
+        assert_eq!(demo.at(4_999).vpns[CLUSTER].state, ConnectionState::Off);
+
+        // One late look is enough: the panel may be closed meanwhile.
+        let failed = demo.at(60_000);
+        assert_eq!(
+            failed.update.unwrap().install.unwrap().reason,
+            Some(InstallFailure::Vpn)
+        );
+        assert_eq!(failed.vpns[CLUSTER].state, ConnectionState::Connected);
+        assert_eq!(
+            failed.vpns[OFFICE].state,
+            ConnectionState::CleanupUnconfirmed
+        );
+    }
+
+    #[test]
+    fn a_vpn_not_proved_off_is_not_turned_on_after_the_failure() {
+        let mut demo = Demo::new();
+        demo.set(0, ConnectionState::Connected);
+        demo.begin(0);
+        demo.confirm(4_000, &["cluster"]).unwrap();
+        demo.set(4_500, ConnectionState::CleanupUnconfirmed);
+        assert_eq!(demo.phase(60_000), Some(InstallPhase::Failed));
+        assert_eq!(
+            demo.at(60_000).vpns[CLUSTER].state,
+            ConnectionState::CleanupUnconfirmed
+        );
+    }
+
+    #[test]
+    fn the_chosen_mode_stays_after_the_installation() {
+        for mode in [update::Mode::Off, update::Mode::Notify] {
+            let mut demo = Demo::new();
+            demo.begin(0);
+            demo.send(1_000, Command::SetUpdateMode { mode }).unwrap();
+            demo.confirm(4_000, &[]).unwrap();
+            let done = demo.at(6_500);
+            assert_eq!(done.version, demo.next);
+            assert_eq!(done.update.unwrap().mode, mode);
+        }
     }
 
     #[test]

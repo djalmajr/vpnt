@@ -7,7 +7,10 @@ import { expect } from "e2e";
 // The notice of a new version, the Updates group and the whole installation.
 // The demo answers a check at once with the next patch version, and only the
 // clock moves its installation (src/app.rs): 3 s of download, 1 s of check, and
-// 2.5 s from the confirmation to the version announced. The whole run shares
+// 2.5 s from the confirmation to the version announced. A slow machine may miss
+// any of those moments, so a test that needs one holds it (`hold`), and the
+// others wait for the steps that stay: the question, a failure and the end.
+// The whole run shares
 // one demo server, so this file runs last (the runner takes the files in name
 // order) and each test leaves the notice hidden, no installation, the VPNs off
 // and the mode at "notify". What the demo never shows (the administrator
@@ -17,7 +20,14 @@ type Update = {
   mode: string;
   latest?: string;
   notice: boolean;
-  install?: { version: string; phase: string; received: number };
+  install?: Install;
+};
+type Install = {
+  version: string;
+  phase: string;
+  received: number;
+  targets?: { id: string; name: string; returns: boolean }[];
+  reason?: string;
 };
 
 const mode = (screen: Screen) => screen.getByLabel("When a new version is out");
@@ -48,6 +58,37 @@ const setCluster = (request: APIRequest, state: string) =>
 const progress = (browser: Browser) => browser.locator("dialog .progress-line");
 const paragraphs = (browser: Browser) =>
   browser.locator("dialog p:not(.sr-only)");
+
+/** Lets a test choose the installation the page sees, from the one the server
+ * has: a step stays for as long as the test needs. The commands still go to
+ * the server, and `sent` keeps them. */
+async function hold(browser: Browser) {
+  const held: {
+    show: (real?: Install) => Install | undefined;
+    sent: Record<string, unknown>[];
+  } = { show: (real) => real, sent: [] };
+  await browser.route("**/api/command", async (route) => {
+    const { command } = JSON.parse(route.request.postData ?? "{}");
+    if (command.type !== "get_snapshot") held.sent.push(command);
+    const response = await route.fetch();
+    const reply = (await response.json()) as {
+      snapshot?: { update: Update };
+    };
+    if (reply.snapshot) {
+      const { update } = reply.snapshot;
+      update.install = held.show(update.install);
+    }
+    await route.fulfill({
+      status: response.status,
+      contentType: "application/json",
+      body: JSON.stringify(reply),
+    });
+  });
+  return held;
+}
+/** The same installation in another step, only while the server has one. */
+const inStep = (step: Partial<Install>) => (real?: Install) =>
+  real && { ...real, received: 6_000_000, targets: [], ...step };
 
 /** No installation and every VPN off, wherever a test stopped. */
 async function settle(request: APIRequest) {
@@ -184,12 +225,23 @@ describe("demo update", () => {
       .getByRole("button", "Cluster: Connected")
       .waitFor({ timeout: 15_000 });
 
+    // The page itself writes down each step: one second is easy to miss.
+    await browser.evaluate(() => {
+      const steps: string[] = [];
+      Object.assign(window, { steps });
+      new MutationObserver(() => {
+        const text = document.querySelector(
+          "dialog .progress-line",
+        )?.textContent;
+        if (text && steps.at(-1) !== text) steps.push(text);
+      }).observe(document.body, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+      });
+      return true;
+    });
     await screen.getByRole("button", "Update").tap();
-    const running = screen.getByRole("dialog", `Updating to ${version}`);
-    await expect(
-      running.getByText(/^Downloading: \d+ of 15 MB$/),
-    ).toBeVisible();
-    await expect(running.getByRole("button", "Cancel")).toBeFocused();
 
     const question = screen.getByRole("dialog", `Update to ${version}?`);
     await question.waitFor({ timeout: 15_000 });
@@ -200,20 +252,24 @@ describe("demo update", () => {
       ),
     ).toBeVisible();
     await question.getByRole("button", "Disconnect and update").tap();
-    await expect(
-      progress(browser).getByText("Disconnecting the VPNs…"),
-    ).toBeVisible();
-    await expect(browser.locator("dialog .actions")).toHaveCount(0);
-    await expect(
-      progress(browser).getByText("Installing. The app will reopen…"),
-    ).toBeVisible();
 
     await screen
       .getByText(`VPN Tray ${version}`, { exact: true })
       .waitFor({ timeout: 15_000 });
     await expect(screen.getByRole("dialog")).toHaveCount(0);
+    // The answers of the two commands bring these steps, so the page always
+    // shows them.
+    const steps = await browser.evaluate(
+      () => (window as unknown as { steps: string[] }).steps,
+    );
+    expect(steps[0]).toMatch(/^Downloading: \d+ of 15 MB$/);
+    expect(steps).toContain("Disconnecting the VPNs…");
+    // What the question promised.
+    await screen
+      .getByRole("button", "Cluster: Connected")
+      .waitFor({ timeout: 15_000 });
     await expect(
-      screen.getByRole("button", "Cluster: Disconnected"),
+      screen.getByRole("button", "Escritório: Disconnected"),
     ).toBeVisible();
     await openPreferences(screen);
     await expect(screen.getByText(/^Up to date, checked /)).toBeVisible();
@@ -255,6 +311,7 @@ describe("demo update", () => {
     const running = screen.getByRole("dialog", `Updating to ${version}`);
     const question = screen.getByRole("dialog", `Update to ${version}?`);
     const step = progress(browser);
+    const held = await hold(browser);
     const isBack = async () => {
       await expect(screen.getByRole("dialog")).toHaveCount(0);
       await expect(update).toBeFocused();
@@ -262,25 +319,37 @@ describe("demo update", () => {
     };
     await app.open("/");
 
+    held.show = inStep({ phase: "downloading" });
     await update.tap();
-    await expect(step.getByText(/^Downloading: /)).toBeVisible();
+    await expect(
+      step.getByText("Downloading: 6 of 15 MB", { exact: true }),
+    ).toBeVisible();
+    await expect(running.getByRole("button", "Cancel")).toBeFocused();
     await running.getByRole("button", "Cancel").tap();
     await isBack();
 
+    held.show = inStep({ phase: "checking" });
     await update.tap();
-    await step.getByText("Verifying…").waitFor({ timeout: 15_000 });
+    await expect(step.getByText("Verifying…")).toBeVisible();
     await browser.keyboard.press("Escape");
     await isBack();
 
+    held.show = (real) => real;
     await update.tap();
     await question.waitFor({ timeout: 15_000 });
     await browser.keyboard.press("Escape");
     await isBack();
 
     // The package is already here: it does not arrive again.
+    const phases: string[] = [];
+    held.show = (real) => {
+      if (real) phases.push(real.phase);
+      return real;
+    };
     await update.tap();
-    await expect(step.getByText("Verifying…")).toBeVisible();
     await question.waitFor({ timeout: 15_000 });
+    expect(phases[0]).toBe("checking");
+    expect(phases).not.toContain("downloading");
     await question.getByRole("button", "Cancel").tap();
     await isBack();
   });
@@ -304,9 +373,10 @@ describe("demo update", () => {
       await question.waitFor({ timeout: 15_000 });
       await question.getByRole("button", "Update").tap();
       await failed.waitFor({ timeout: 15_000 });
-      await expect(paragraphs(browser)).toHaveText(
+      await expect(paragraphs(browser)).toHaveText([
         /^It was not possible to confirm that the VPNs are off, so nothing was replaced\. Version \d+\.\d+\.\d+ keeps working\.$/,
-      );
+        "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
+      ]);
       await expect(failed.getByRole("button", "Close")).toBeFocused();
       if (way === "Try again") break;
       if (way === "Escape") await browser.keyboard.press("Escape");
@@ -336,16 +406,11 @@ describe("demo update", () => {
     const version = await findVersion(request);
     await app.open("/");
     await screen.getByRole("button", "Update").tap();
-    const running = screen.getByRole("dialog", `Updating to ${version}`);
-    await expect(running).toBeVisible();
+    await expect(screen.getByRole("dialog")).toBeVisible();
 
-    // No page is left: only the server goes on.
+    // No page is left: only the server goes on, and it waits at the question.
     await app.open("about:blank");
-    const before = (await read(request)).install;
-    expect(before?.phase).toBe("downloading");
-    await expect
-      .poll(async () => (await read(request)).install?.received)
-      .toBeGreaterThan(before?.received ?? 0);
+    await expect.poll(() => phase(request), { timeout: 15_000 }).toBe("ready");
 
     await app.open("/");
     await expect(screen.getByRole("dialog")).toBeVisible();
@@ -374,6 +439,90 @@ describe("demo update", () => {
     await expect(question.getByRole("button", "Update")).toBeVisible();
     await expect(paragraphs(browser)).toHaveText([
       "The app will close and reopen.",
+      "The list of VPNs changed. Check it before updating.",
+    ]);
+  });
+
+  test("the main action waits for a screen that stayed", async ({
+    app,
+    browser,
+    request,
+  }) => {
+    const { clock, keyboard, mouse } = browser;
+    const version = await findVersion(request);
+    await setCluster(request, "connected");
+    // The server waits at the question; the page sees what each case shows.
+    await send(request, { type: "install_update", version });
+    await expect.poll(() => phase(request), { timeout: 15_000 }).toBe("ready");
+    const held = await hold(browser);
+    const main = browser.locator("dialog .actions .primary");
+    const isHeld = () =>
+      browser.evaluate(
+        () =>
+          document
+            .querySelector("dialog .actions .primary")
+            ?.getAttribute("aria-disabled") === "true",
+      );
+    const cancelAt = () =>
+      browser.evaluate(() => {
+        const box = document
+          .querySelector("dialog .actions button")
+          ?.getBoundingClientRect();
+        if (!box) throw new Error("no Cancel");
+        return [box.x + box.width / 2, box.y + box.height / 2];
+      });
+    await clock.install();
+
+    for (const { before, after, label } of [
+      {
+        before: inStep({ phase: "downloading" }),
+        after: inStep({ phase: "failed", reason: "download" }),
+        label: "Try again",
+      },
+      {
+        before: inStep({ phase: "checking" }),
+        after: (real?: Install) => real,
+        label: "Disconnect and update",
+      },
+    ]) {
+      held.show = before;
+      await app.open("/");
+      await expect(progress(browser)).toBeVisible();
+      // From here on the page has only the time the test gives it.
+      await clock.pauseAt((await browser.evaluate(() => Date.now())) + 5_000);
+      const [x, y] = await cancelAt();
+      await mouse.move(x, y);
+
+      // The step changes between the press and the release.
+      await mouse.down();
+      held.show = after;
+      await clock.runFor(500);
+      await expect(main).toHaveText(label);
+      await mouse.up();
+      // And right before a whole click on the same place.
+      await mouse.down();
+      await mouse.up();
+      expect(await isHeld()).toBe(true);
+
+      // The keyboard gets there, and waits too.
+      await main.focus();
+      await keyboard.press("Enter");
+      await keyboard.press("Space");
+      await clock.runFor(599);
+      expect(await isHeld()).toBe(true);
+      await keyboard.press("Enter");
+      expect(held.sent).toEqual([]);
+
+      await clock.runFor(1);
+      expect(await isHeld()).toBe(false);
+      await expect(main).toBeFocused();
+      if (label === "Try again") await clock.resume();
+    }
+
+    await keyboard.press("Space");
+    await expect.poll(() => held.sent.length).toBe(1);
+    expect(held.sent).toEqual([
+      { type: "confirm_update", version, confirmed_ids: ["cluster"] },
     ]);
   });
 
@@ -416,26 +565,43 @@ describe("demo update", () => {
     expect(await focus()).toEqual(control);
     await keyboard.press("Escape");
 
+    const held = await hold(browser);
     await app.open("/");
     await screen.getByRole("button", "Update").tap();
     const question = screen.getByRole("dialog", `Update to ${version}?`);
     await question.waitFor({ timeout: 15_000 });
     await keyboard.press("Tab");
-    await expect(
-      question.getByRole("button", "Disconnect and update"),
-    ).toBeFocused();
+    const confirm = question.getByRole("button", "Disconnect and update");
+    await expect(confirm).toBeFocused();
+    await expect(confirm).toBeEnabled();
     expect(await focus()).toEqual(control);
+    // From the confirmation on, the page stays in the step the test names.
+    const last = (name: string) => (real?: Install) =>
+      real?.phase === "ready"
+        ? real
+        : { version, phase: name, received: 15_000_000, targets: [] };
+    held.show = last("disconnecting");
     await keyboard.press("Enter");
-    for (const text of [
-      "Disconnecting the VPNs…",
-      "Installing. The app will reopen…",
-    ]) {
+    for (const [text, next] of [
+      ["Disconnecting the VPNs…", last("installing")],
+      ["Installing. The app will reopen…", (real?: Install) => real],
+    ] as const) {
       await expect(progress(browser).getByText(text)).toBeVisible();
+      await expect(browser.locator("dialog .actions")).toHaveCount(0);
       expect(await focus()).toEqual({
         tag: "DIALOG",
         visible: true,
         ring: "none",
       });
+      // Chromium closes a dialog by itself when Escape is pressed again.
+      for (let time = 0; time < 4; time += 1) await keyboard.press("Escape");
+      await expect(browser.locator("dialog[open]")).toHaveCount(1);
+      await expect(progress(browser).getByText(text)).toBeVisible();
+      held.show = next;
     }
+    expect(held.sent.map(({ type }) => type)).toEqual([
+      "install_update",
+      "confirm_update",
+    ]);
   });
 });

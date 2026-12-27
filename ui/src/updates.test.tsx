@@ -4,7 +4,7 @@ import {
   beforeAll,
   describe,
   expect,
-  setSystemTime,
+  jest,
   test,
 } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
@@ -96,7 +96,7 @@ afterEach(async () => {
     container = undefined;
     globalThis.fetch = originalFetch;
     localStorage.clear();
-    setSystemTime();
+    jest.useRealTimers();
   }
 });
 
@@ -115,8 +115,10 @@ afterAll(async () => {
 async function mount(
   update: UpdateView | undefined,
   locale: "pt-BR" | "en-US" = "en-US",
+  vpns: VpnView[] = [vpn],
 ) {
-  setSystemTime(new Date(NOW * 1000));
+  // The tests move the clock; nothing here waits for real time.
+  jest.useFakeTimers({ now: NOW * 1000 });
   commands = [];
   host = async () => undefined;
   snapshot = {
@@ -124,7 +126,7 @@ async function mount(
     demo: false,
     helper: "installed",
     preferences: defaultPreferences,
-    vpns: [vpn],
+    vpns,
     update,
   };
   localStorage.setItem(
@@ -153,10 +155,16 @@ async function mount(
   await act(async () => root?.render(createElement(App)));
 }
 
+/** Moves the clock, with the answers that the timers ask for. */
+const pass = (ms: number) =>
+  act(async () => {
+    jest.advanceTimersByTime(ms);
+    for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+  });
 /** The app reads the snapshot again every 500 ms. */
 async function publish(update: UpdateView) {
   snapshot = { ...snapshot, update };
-  await act(() => Bun.sleep(600));
+  await pass(500);
 }
 
 const all = <E extends Element>(selector: string) => [
@@ -286,8 +294,7 @@ describe("Updates group", () => {
     await mount({ ...current, checkedAt: NOW - 59 });
     await openPreferences();
     expect(row()[1]).toBe("Up to date, checked 59 s ago");
-    setSystemTime(new Date((NOW + 61) * 1000));
-    await act(() => Bun.sleep(1_100));
+    await pass(61_000);
     expect(row()[1]).toBe("Up to date, checked 2 min ago");
   });
 
@@ -523,6 +530,26 @@ const OFFICE = { id: "b", name: "Escritório", returns: true };
 const LAB = { id: "c", name: "Lab", returns: true };
 const HQ = { id: "d", name: "Matriz", returns: false };
 const BRANCH = { id: "e", name: "Filial", returns: false };
+const SITE = { id: "f", name: "Obra", returns: false };
+const DEPOT = { id: "g", name: "Porto", returns: false };
+/** The kind of a target is only in the list of VPNs. */
+const VPNS = (
+  [
+    [CLUSTER, "ipsec"],
+    [OFFICE, "ssl"],
+    [LAB, "ssl"],
+    [HQ, "ovpn"],
+    [BRANCH, "ovpn"],
+    [SITE, "ipsec"],
+    [DEPOT, "ssl"],
+  ] as const
+).map(
+  ([{ id, name }, kind]): VpnView => ({
+    ...vpn,
+    profile: { ...vpn.profile, id, name, kind },
+    state: "connected",
+  }),
+);
 
 const dialog = () => document.querySelector("dialog");
 const texts = (selector: string) =>
@@ -546,6 +573,13 @@ const pressEscape = () =>
       }),
     );
   });
+/** The main action takes a click only on a screen that stayed for 600 ms. */
+const HELD = 600;
+const main = () => {
+  const [found] = all<HTMLButtonElement>("dialog .actions .primary");
+  if (!found) throw new Error("no main action");
+  return found;
+};
 /** Records every text a region speaks from now on. */
 function listen(region: Element | null | undefined) {
   if (!region) throw new Error("no live region");
@@ -666,7 +700,7 @@ describe("installation under way", () => {
     expect(await read({ version: "0.6.2", received: 0 })).toBe(
       "Downloading: 0 of 15 MB",
     );
-  }, 15_000);
+  });
 
   test("a download of unknown size shows no number", async () => {
     await mount(during({ size: 0 }));
@@ -700,6 +734,10 @@ describe("installation under way", () => {
     async (phase) => {
       await mount(during({ phase }));
       expect(document.activeElement).toBe(dialog());
+      // Inside aria-busy a screen reader may never say the step.
+      const region = dialog()?.querySelector('[role="status"]');
+      expect(region?.textContent).not.toBe("");
+      expect(region?.closest('[aria-busy="true"]')).toBeNull();
       await pressEscape();
       await act(async () => {
         dialog()?.dispatchEvent(new Event("cancel", { cancelable: true }));
@@ -746,7 +784,7 @@ describe("installation under way", () => {
     }
     await publish(installable);
     expect(document.activeElement).toBe(update);
-  }, 15_000);
+  });
 
   test("the panel takes the focus when the control that had it is gone", async () => {
     await mount(installable);
@@ -776,9 +814,9 @@ describe("installation under way", () => {
       "Update to 0.6.1? Cluster will disconnect now and reconnect by itself when the app reopens.",
       "Disconnecting the VPNs…",
       "Installing. The app will reopen…",
-      "The update failed. The new version did not open, and the previous one is back. Version 0.6.0 keeps working.",
+      "The update failed. The new version did not open, and the previous one is back. Version 0.6.0 keeps working. Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
     ]);
-  }, 15_000);
+  });
 
   test("a panel that opens again shows the present step on any screen", async () => {
     await mount(installable);
@@ -884,16 +922,47 @@ describe("confirmation of the update", () => {
       { targets: [], component: true },
       [
         "Esta versão também atualiza o componente de administrador. O macOS vai pedir a sua senha.",
+        "As VPNs só ligam depois disso.",
       ],
       [
         "This version also updates the administrator component. macOS will ask for your password.",
+        "The VPNs connect only after that.",
       ],
       ["Atualizar", "Update"],
+    ],
+    [
+      "one that stays off and is not OpenVPN",
+      { targets: [SITE] },
+      ["Obra desliga e fica desligada."],
+      ["Obra will disconnect and stay off."],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "two that stay off and are not OpenVPN",
+      { targets: [SITE, DEPOT] },
+      ["Obra e Porto desligam e ficam desligadas."],
+      ["Obra and Porto will disconnect and stay off."],
+      ["Desligar e atualizar", "Disconnect and update"],
+    ],
+    [
+      "one of each kind",
+      { targets: [SITE, HQ, CLUSTER] },
+      [
+        "Cluster vai desligar agora e liga sozinha quando o app reabrir.",
+        "Matriz também desliga e fica desligada, porque precisa de nova aprovação no celular.",
+        "Obra desliga e fica desligada.",
+      ],
+      [
+        "Cluster will disconnect now and reconnect by itself when the app reopens.",
+        "Matriz will also disconnect and stay off, because it needs a new approval on the phone.",
+        "Obra will disconnect and stay off.",
+      ],
+      ["Desligar e atualizar", "Disconnect and update"],
     ],
   ] as [string, Partial<InstallView>, string[], string[], [string, string]][])(
     "says %s",
     async (_, install, pt, en, [confirmPt, confirmEn]) => {
-      await mount(ready(install), "pt-BR");
+      await mount(ready(install), "pt-BR", VPNS);
       expect(shown()).toEqual({
         title: "Atualizar para a 0.6.1?",
         body: pt,
@@ -901,13 +970,14 @@ describe("confirmation of the update", () => {
       });
       await act(async () => root?.unmount());
       container?.remove();
-      await mount(ready(install), "en-US");
+      await mount(ready(install), "en-US", VPNS);
       expect(shown()).toEqual({
         title: "Update to 0.6.1?",
         body: en,
         buttons: ["Cancel", confirmEn],
       });
-      await click(all<HTMLButtonElement>("dialog .primary")[0]);
+      await pass(HELD);
+      await click(main());
       expect(commands).toEqual([
         {
           type: "confirm_update",
@@ -919,7 +989,8 @@ describe("confirmation of the update", () => {
   );
 
   test("a list that changed keeps the dialog, shows the new one and sends it", async () => {
-    await mount(ready({ targets: [CLUSTER] }));
+    await mount(ready({ targets: [CLUSTER] }), "en-US", VPNS);
+    await pass(HELD);
     host = async () => {
       snapshot = { ...snapshot, update: ready({ targets: [CLUSTER, HQ] }) };
       return "update_changed";
@@ -945,6 +1016,7 @@ describe("confirmation of the update", () => {
       snapshot = { ...snapshot, update: during({ phase: "disconnecting" }) };
       return undefined;
     };
+    await pass(HELD);
     await click(confirm);
     expect(commands.at(-1)).toEqual({
       type: "confirm_update",
@@ -957,6 +1029,10 @@ describe("confirmation of the update", () => {
   test("a list that changes without a click is the one that is sent", async () => {
     await mount(ready({ targets: [CLUSTER, OFFICE] }));
     await publish(ready({ targets: [OFFICE] }));
+    expect(errors()).toEqual([
+      "The list of VPNs changed. Check it before updating.",
+    ]);
+    await pass(HELD);
     await click(button("Disconnect and update"));
     expect(commands).toEqual([
       { type: "confirm_update", version: "0.6.1", confirmed_ids: ["b"] },
@@ -980,7 +1056,9 @@ describe("confirmation of the update", () => {
     await mount(ready({ targets: [CLUSTER] }));
     const gate = Promise.withResolvers<string | undefined>();
     host = () => gate.promise;
+    await pass(HELD);
     await click(button("Disconnect and update"));
+    expect(commands).toHaveLength(1);
     snapshot = { ...snapshot, update: installable };
     await act(async () => gate.resolve("update_changed"));
     await publish(installable);
@@ -989,10 +1067,362 @@ describe("confirmation of the update", () => {
   });
 });
 
+describe("the main action waits for a screen that stayed", () => {
+  const ready = (install: Partial<InstallView>) =>
+    during({ phase: "ready", ...install });
+  const failed = during({ phase: "failed", reason: "vpn" });
+  const confirmed = (ids: string[], version = "0.6.1"): Command => ({
+    type: "confirm_update",
+    version,
+    confirmed_ids: ids,
+  });
+  const retry: Command = { type: "install_update", version: "0.6.1" };
+  const press = (element: HTMLElement) =>
+    act(async () => {
+      element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+  const show = async (hidden: boolean) => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: hidden,
+    });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+  };
+  afterEach(() => {
+    Reflect.deleteProperty(document, "hidden");
+  });
+
+  /** The clock of the screen starts at the end of `publish`. */
+  async function takesOnlyAfterTheHold(...expected: Command[]) {
+    const action = main();
+    const focused = document.activeElement;
+    expect(action.getAttribute("aria-disabled")).toBe("true");
+    expect(action.disabled).toBe(false);
+    await click(action);
+    await pass(599);
+    await click(action);
+    expect(commands).toEqual([]);
+    await pass(1);
+    expect(main()).toBe(action);
+    expect(action.getAttribute("aria-disabled")).toBeNull();
+    expect(document.activeElement).toBe(focused);
+    await act(async () => {
+      action.click();
+      action.click();
+    });
+    expect(commands).toEqual(expected);
+  }
+
+  test.each([
+    ["no VPN", [], []],
+    ["one that returns", [CLUSTER], ["a"]],
+    ["one that stays", [HQ], ["d"]],
+  ])("from checking to the question with %s", async (_, targets, ids) => {
+    await mount(during({ phase: "checking" }), "en-US", VPNS);
+    await pass(5_000);
+    await publish(ready({ targets }));
+    expect(errors()).toEqual([]);
+    await takesOnlyAfterTheHold(confirmed(ids));
+  });
+
+  test("from downloading to a failure", async () => {
+    await mount(during({}));
+    await pass(5_000);
+    await publish(during({ phase: "failed", reason: "download" }));
+    await takesOnlyAfterTheHold(retry);
+  });
+
+  test("from disconnecting to a failure", async () => {
+    await mount(during({ phase: "disconnecting" }));
+    await pass(5_000);
+    await publish(failed);
+    await takesOnlyAfterTheHold(retry);
+  });
+
+  test("Download manually as the main action", async () => {
+    await mount(during({ phase: "checking" }));
+    await pass(5_000);
+    await publish(during({ phase: "failed", reason: "untrusted" }));
+    await takesOnlyAfterTheHold(
+      { type: "open_release" },
+      { type: "cancel_update" },
+    );
+  });
+
+  test("another failure in the place of the first", async () => {
+    await mount(during({ phase: "failed", reason: "untrusted" }));
+    await pass(5_000);
+    await publish(during({ phase: "failed", reason: "download" }));
+    await takesOnlyAfterTheHold(retry);
+  });
+
+  test("a list that changes right before the click", async () => {
+    await mount(ready({ targets: [CLUSTER] }), "en-US", VPNS);
+    await pass(5_000);
+    main().focus();
+    await publish(ready({ targets: [CLUSTER, OFFICE] }));
+    expect(errors()).toEqual([
+      "The list of VPNs changed. Check it before updating.",
+    ]);
+    await takesOnlyAfterTheHold(confirmed(["a", "b"]));
+  });
+
+  test("a list that becomes empty keeps the button and its focus", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    const action = main();
+    action.focus();
+    await publish(ready({ targets: [] }));
+    expect(action.textContent).toBe("Update");
+    expect(document.activeElement).toBe(action);
+  });
+
+  test("another version with the same list", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    await publish(ready({ targets: [CLUSTER], version: "0.6.2" }));
+    expect(errors()).toEqual([]);
+    await takesOnlyAfterTheHold(confirmed(["a"], "0.6.2"));
+  });
+
+  test("a list that goes and comes back starts over", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    await publish(ready({ targets: [] }));
+    await publish(ready({ targets: [CLUSTER] }));
+    await takesOnlyAfterTheHold(confirmed(["a"]));
+  });
+
+  test("an unchanged screen does not start over at each poll", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await publish(ready({ targets: [{ ...CLUSTER }] }));
+    await pass(100);
+    await click(main());
+    expect(commands).toEqual([confirmed(["a"])]);
+  });
+
+  test("a panel that closes and opens starts over", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    await show(true);
+    await pass(5_000);
+    expect(main().getAttribute("aria-disabled")).toBe("true");
+    await show(false);
+    await takesOnlyAfterTheHold(confirmed(["a"]));
+  });
+
+  test.each([
+    ["step", failed, ready({ targets: [CLUSTER] }), confirmed(["a"])],
+    [
+      "version",
+      ready({ targets: [CLUSTER] }),
+      ready({ targets: [CLUSTER], version: "0.6.2" }),
+      confirmed(["a"], "0.6.2"),
+    ],
+    [
+      "list",
+      ready({ targets: [CLUSTER] }),
+      ready({ targets: [OFFICE] }),
+      confirmed(["b"]),
+    ],
+  ])(
+    "a press that began on another %s confirms nothing",
+    async (_, before, after, command) => {
+      await mount(before);
+      await pass(5_000);
+      await press(main());
+      await publish(after);
+      // However long the button is held down. The release of the mouse gives
+      // the click to the button only when it is still the same element.
+      await pass(5_000);
+      if (before.install?.phase === "ready") await click(main());
+      expect(commands).toEqual([]);
+
+      await press(main());
+      await click(main());
+      expect(commands).toEqual([command]);
+    },
+  );
+
+  test("a key held down since another list does not press again", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(5_000);
+    const key = async (repeat: boolean) => {
+      const event = new KeyboardEvent("keydown", {
+        key: "Enter",
+        repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        main().dispatchEvent(event);
+      });
+      // A browser clicks for each key that nobody refused.
+      if (!event.defaultPrevented) await click(main());
+    };
+    await publish(ready({ targets: [OFFICE] }));
+    await pass(5_000);
+    await key(true);
+    expect(commands).toEqual([]);
+    await key(false);
+    expect(commands).toEqual([confirmed(["b"])]);
+  });
+
+  test.each([
+    ["Cancel", ready({ targets: [CLUSTER] })],
+    ["Close", failed],
+  ])("%s never waits", async (name, update) => {
+    await mount(during({ phase: "checking" }));
+    await publish(update);
+    expect(button(name).getAttribute("aria-disabled")).toBeNull();
+    await click(button(name));
+    expect(commands).toEqual([{ type: "cancel_update" }]);
+  });
+});
+
+describe("messages of the update dialog", () => {
+  const CHANGED = "The list of VPNs changed. Check it before updating.";
+  const ready = (install: Partial<InstallView>) =>
+    during({ phase: "ready", ...install });
+
+  test("a changed list is not news in another step or version", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await publish(ready({ targets: [OFFICE] }));
+    expect(errors()).toEqual([CHANGED]);
+    await publish(ready({ targets: [OFFICE], version: "0.6.2" }));
+    expect(errors()).toEqual([]);
+
+    // The host may empty the list while the VPNs go down.
+    await publish(during({ phase: "disconnecting", targets: [OFFICE] }));
+    await publish(during({ phase: "disconnecting", targets: [] }));
+    expect(shown().body).toEqual(["Disconnecting the VPNs…"]);
+    expect(errors()).toEqual([]);
+  });
+
+  test("a late refusal says nothing about the next version", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await pass(HELD);
+    // After the refusal, the read of the new list is late, and the next one
+    // brings another version before it.
+    const late = Promise.withResolvers<void>();
+    const answer = globalThis.fetch;
+    let waiting = false;
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const { command } = JSON.parse(String(init?.body)) as {
+        command: Command;
+      };
+      if (command.type === "get_snapshot" && commands.length && !waiting) {
+        waiting = true;
+        await late.promise;
+      }
+      return answer(input, init);
+    }) as typeof fetch;
+    host = async () => "update_changed";
+    await click(main());
+    expect(waiting).toBe(true);
+    await publish(ready({ targets: [CLUSTER], version: "0.6.2" }));
+    expect(shown().title).toBe("Update to 0.6.2?");
+    await act(async () => late.resolve());
+    await pass(0);
+    expect(shown().title).toBe("Update to 0.6.2?");
+    expect(errors()).toEqual([]);
+  });
+
+  test("the warning about the list leaves with the next click", async () => {
+    await mount(ready({ targets: [CLUSTER] }));
+    await publish(ready({ targets: [OFFICE] }));
+    await pass(HELD);
+    expect(errors()).toEqual([CHANGED]);
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    await click(main());
+    expect(errors()).toEqual([]);
+    await act(async () => gate.resolve(undefined));
+  });
+
+  test("a step without a button shows no error of the connection", async () => {
+    await mount(during({ phase: "installing" }));
+    const answer = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("the app is closing");
+    }) as unknown as typeof fetch;
+    await pass(1_000);
+    expect(shown().body).toEqual(["Installing. The app will reopen…"]);
+    expect(errors()).toEqual([]);
+    // The same silence in a step with a way out would hide a problem.
+    globalThis.fetch = answer;
+    await publish(during({ phase: "checking" }));
+    globalThis.fetch = (async () => {
+      throw new Error("the app is closing");
+    }) as unknown as typeof fetch;
+    await pass(1_000);
+    expect(errors()).toHaveLength(1);
+  });
+
+  test("Cancel has no action while its answer is late", async () => {
+    await mount(during({}));
+    const gate = Promise.withResolvers<string | undefined>();
+    host = () => gate.promise;
+    const cancel = button("Cancel");
+    expect(cancel.getAttribute("aria-disabled")).toBeNull();
+    await click(cancel);
+    expect(cancel.getAttribute("aria-disabled")).toBe("true");
+    await act(async () => gate.resolve("unavailable"));
+    expect(cancel.getAttribute("aria-disabled")).toBeNull();
+  });
+
+  test("the region is in the page before its text", async () => {
+    await mount(installable);
+    const written: Node[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const { target } of records) written.push(target);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    await publish(during({ phase: "checking" }));
+    observer.disconnect();
+    const region = dialog()?.querySelector('[role="status"]');
+    expect(region?.textContent).toBe("Verifying…");
+    // A region born with its text is added whole, and never written to.
+    expect(written.filter((node) => node === region)).toHaveLength(1);
+  });
+});
+
+test("Escape that ends a text composition keeps the dialog of secrets", async () => {
+  await mount(undefined, "en-US", [
+    { ...vpn, state: "missing_secret", hasPassword: false },
+  ]);
+  await click(all<HTMLButtonElement>('button[aria-label^="Fixture VPN: "]')[0]);
+  expect(dialog()).not.toBeNull();
+  const pressIn = async (isComposing: boolean) => {
+    const event = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(event, "isComposing", { value: isComposing });
+    await act(async () => {
+      dialog()?.querySelector('input[type="password"]')?.dispatchEvent(event);
+    });
+  };
+  await pressIn(true);
+  expect(dialog()).not.toBeNull();
+  await pressIn(false);
+  expect(dialog()).toBeNull();
+});
+
 describe("update that failed", () => {
   const KEEPS = {
     pt: "A versão 0.6.0 continua funcionando.",
     en: "Version 0.6.0 keeps working.",
+  };
+  const RETURN = {
+    pt: "Se alguma VPN desligou, ela volta sozinha, menos a que pede aprovação no celular.",
+    en: "Any VPN that was disconnected reconnects by itself, except one that needs approval on the phone.",
   };
   test.each([
     [
@@ -1068,6 +1498,8 @@ describe("update that failed", () => {
       "The update could not be completed.",
     ],
   ])("%s has its text, and a new try is %p", async (reason, retry, pt, en) => {
+    // Only these come after the VPNs were asked to disconnect.
+    const off = ["install", "vpn", "restart"].includes(String(reason));
     const failed = during({
       phase: "failed",
       reason: reason as InstallView["reason"],
@@ -1075,7 +1507,7 @@ describe("update that failed", () => {
     await mount(failed, "pt-BR");
     expect(shown()).toEqual({
       title: "A atualização falhou",
-      body: [`${pt} ${KEEPS.pt}`],
+      body: [`${pt} ${KEEPS.pt}`, ...(off ? [RETURN.pt] : [])],
       buttons: ["Fechar", retry ? "Tentar de novo" : "Baixar à mão"],
     });
     expect(texts(".link")).toEqual(retry ? ["Baixar à mão"] : []);
@@ -1085,12 +1517,13 @@ describe("update that failed", () => {
     await mount(failed);
     expect(shown()).toEqual({
       title: "The update failed",
-      body: [`${en} ${KEEPS.en}`],
+      body: [`${en} ${KEEPS.en}`, ...(off ? [RETURN.en] : [])],
       buttons: ["Close", retry ? "Try again" : "Download manually"],
     });
     expect(texts(".link")).toEqual(retry ? ["Download manually"] : []);
     // One Close only, also for a screen reader.
     expect(texts("button")).toHaveLength(retry ? 3 : 2);
+    await pass(HELD);
     await click(button("Download manually"));
     if (retry) await click(button("Try again"));
     expect(commands).toEqual([
@@ -1133,6 +1566,7 @@ describe("ways out of a failure", () => {
           snapshot = { ...snapshot, update: installable };
         return undefined;
       };
+      await pass(HELD);
       const manual = button("Download manually");
       await act(async () => {
         manual.click();

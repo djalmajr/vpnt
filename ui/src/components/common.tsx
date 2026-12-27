@@ -309,6 +309,7 @@ export function Dialog({
   children,
   close,
   busy = false,
+  noWayOut = false,
   focusFallback,
   showsClose = false,
   t,
@@ -316,7 +317,11 @@ export function Dialog({
   title: string;
   children: ReactNode;
   close: () => void;
+  /** Nothing closes it, and a screen reader may wait for the end to speak. */
   busy?: boolean;
+  /** Nothing closes it, but its status region goes on speaking: `aria-busy`
+   * around a live region may silence it. */
+  noWayOut?: boolean;
   /** Takes the focus when the control that had it left the page meanwhile. */
   focusFallback?: () => void;
   /** The content has its own Close, so the one for a screen reader goes. */
@@ -326,6 +331,7 @@ export function Dialog({
   const ref = useRef<HTMLDialogElement>(null);
   const fallback = useRef(focusFallback);
   fallback.current = focusFallback;
+  const held = busy || noWayOut;
   useLayoutEffect(() => {
     const dialog = ref.current;
     const previous = document.activeElement;
@@ -338,8 +344,8 @@ export function Dialog({
     };
   }, []);
   useLayoutEffect(() => {
-    if (busy) ref.current?.focus({ preventScroll: true });
-  }, [busy]);
+    if (held) ref.current?.focus({ preventScroll: true });
+  }, [held]);
   return (
     <dialog
       ref={ref}
@@ -349,11 +355,11 @@ export function Dialog({
         // `cancel` again; the key itself can always be refused.
         if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
         event.preventDefault();
-        if (!busy) close();
+        if (!held) close();
       }}
       onCancel={(event) => {
         event.preventDefault();
-        if (!busy) close();
+        if (!held) close();
       }}
       aria-label={title}
       aria-busy={busy}
@@ -365,7 +371,7 @@ export function Dialog({
           type="button"
           className="sr-only"
           onClick={close}
-          disabled={busy}
+          disabled={held}
         >
           {t("close")}
         </button>

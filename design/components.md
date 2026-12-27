@@ -224,6 +224,18 @@ Os números são em MB (milhão de bytes), arredondados, e não recuam no mesmo
 download; sem tamanho, o texto é “Baixando…”. A linha de andamento usa
 `progress-line`: o loader em `blue` e o texto em `secondary`.
 
+A pergunta diz por que uma VPN fica desligada só quando ela é OpenVPN (nova
+aprovação no celular); as outras têm uma frase própria, sem motivo. Com
+`component`, “As VPNs só ligam depois disso.” aparece sempre. Nas falhas `vpn`,
+`install` e `restart`, um segundo parágrafo diz que as VPNs desligadas voltam
+sozinhas, menos a que pede aprovação no celular.
+
+A ação principal (a da direita na pergunta e na falha) só aceita clique ou tecla
+depois de 600 ms com o mesmo passo, a mesma versão e a mesma lista de VPNs na
+tela; na falha, também o mesmo motivo. Até lá usa `aria-disabled`, sem mudar de
+lugar nem perder o foco. Um aperto que começou em outra tela não vale, e fechar
+e abrir o painel recomeça a espera. Cancelar, Fechar e Escape nunca esperam.
+
 “Baixar à mão” abre a página e, se ela foi aceita, sai da falha; recusada, o
 diálogo fica com a mensagem. Na falha, a ação principal é a da direita.
 
@@ -234,7 +246,10 @@ ações, ao diálogo, que não desenha o anel de foco: o anel é dos controles. 
 fechar, volta para onde estava ou, se aquele controle saiu
 da página, ao primeiro controle do painel. Uma região `role="status"` oculta,
 dentro do diálogo, anuncia cada passo uma vez, sem os bytes. Se a lista de VPNs
-mudou (`update_changed`), o diálogo fica, com a lista nova e um `role="alert"`.
+mudou, sozinha ou na resposta `update_changed`, o diálogo fica, com a lista nova
+e um `role="alert"`, que sai no próximo clique aceito.
+Os passos sem botão, e a espera do diálogo de sair, usam `noWayOut` no `Dialog`,
+sem `aria-busy="true"`: um leitor de tela pode calar a região dentro dele.
 Um erro de comando aparece dentro do diálogo, não no painel atrás dele.
 
 ### Edição por teclado (menu Editar nativo)

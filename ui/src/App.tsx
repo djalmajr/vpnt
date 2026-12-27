@@ -535,6 +535,7 @@ export function App() {
             {install && (
               <UpdateDialog
                 install={install}
+                vpns={snapshot.vpns}
                 current={snapshot.version}
                 error={error}
                 clearError={clearError}
@@ -550,7 +551,7 @@ export function App() {
               <Dialog
                 title={t("quit")}
                 close={closeQuit}
-                busy={quit.phase === "waiting"}
+                noWayOut={quit.phase === "waiting"}
                 t={t}
               >
                 {quit.phase === "error" ? (
