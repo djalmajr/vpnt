@@ -7,7 +7,9 @@
 //!
 //! Three kinds of thread: the reader answers what needs no app and starts the
 //! calls, one thread runs each call, and a single writer owns stdout, so two
-//! lines never mix. [`serve`] waits for the end of stdin or of stdout.
+//! lines never mix. Nothing blocks on the writer: a client that sends without
+//! reading must not keep the reader from the end of stdin. [`serve`] waits for
+//! the end of stdin or of stdout.
 
 mod tools;
 
@@ -19,7 +21,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender},
+        mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
     time::Duration,
@@ -43,10 +45,11 @@ const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 /// Largest message, newline not included.
 const MAX_MESSAGE: usize = 1024 * 1024;
-/// Calls that may run at the same time.
+/// Calls that may run, or have an answer waiting for the writer, at the same
+/// time.
 const MAX_CALLS: usize = 8;
-/// Messages that may wait for the writer.
-const QUEUE: usize = 64;
+/// Bytes that may wait to be written. Past it the client is not reading.
+const MAX_UNREAD: usize = 64 * 1024 * 1024;
 /// After the end of stdin, how long the calls still running may take to
 /// answer. A call that waits for a tunnel is abandoned.
 const LAST_ANSWERS: Duration = Duration::from_millis(500);
@@ -74,6 +77,36 @@ enum End {
     /// Every answer was written after the end of the input.
     Written,
     Output(io::Error),
+    /// More than [`MAX_UNREAD`] bytes wait for a client that does not read.
+    Unread,
+}
+
+/// One line for the writer.
+struct Answer {
+    line: String,
+    /// The call it answers: its slot is free when the line leaves the queue.
+    call: Option<Call>,
+}
+
+/// The way to the writer. Sending never blocks.
+#[derive(Clone)]
+struct Answers {
+    queue: Sender<Answer>,
+    /// Bytes queued or being written.
+    unread: Arc<AtomicUsize>,
+    ended: Sender<End>,
+}
+
+impl Answers {
+    fn send(&self, line: String, call: Option<Call>) {
+        let size = line.len();
+        if self.unread.fetch_add(size, Ordering::Relaxed) + size > MAX_UNREAD {
+            let _ = self.ended.send(End::Unread);
+            return;
+        }
+        // The writer is gone only after stdout failed, and `serve` knows.
+        let _ = self.queue.send(Answer { line, call });
+    }
 }
 
 /// The input is built inside the reader thread because a stdin lock cannot
@@ -82,13 +115,21 @@ fn serve<R: BufRead>(
     input: impl FnOnce() -> R + Send + 'static,
     mut output: impl Write + Send + 'static,
 ) -> i32 {
-    let (answers, queue) = mpsc::sync_channel::<String>(QUEUE);
+    let (queue, queued) = mpsc::channel::<Answer>();
     let (ended, end) = mpsc::channel();
     let written = ended.clone();
+    let unread = Arc::new(AtomicUsize::new(0));
+    let answers = Answers {
+        queue,
+        unread: Arc::clone(&unread),
+        ended: ended.clone(),
+    };
     // The threads are never joined: a call may be waiting for a tunnel and
     // the reader for a client that keeps stdin open.
     let writer = thread::Builder::new().spawn(move || {
-        for line in queue {
+        for Answer { line, call } in queued {
+            // The slot is free before the client can see the answer.
+            drop(call);
             if let Err(error) = output
                 .write_all(line.as_bytes())
                 .and_then(|()| output.flush())
@@ -96,6 +137,7 @@ fn serve<R: BufRead>(
                 let _ = written.send(End::Output(error));
                 return;
             }
+            unread.fetch_sub(line.len(), Ordering::Relaxed);
         }
         let _ = written.send(End::Written);
     });
@@ -118,6 +160,10 @@ fn serve<R: BufRead>(
         // A client that closed its side is the other normal end.
         Ok(End::Output(error)) if error.kind() != io::ErrorKind::BrokenPipe => {
             let _ = writeln!(io::stderr(), "error: could not write to stdout");
+            1
+        }
+        Ok(End::Unread) => {
+            let _ = writeln!(io::stderr(), "error: the client is not reading stdout");
             1
         }
         _ => 0,
@@ -191,14 +237,14 @@ enum Era {
 }
 
 struct Server {
-    answers: SyncSender<String>,
+    answers: Answers,
     calls: Arc<Calls>,
     /// `initialize` was answered, so requests without metadata are served.
     initialized: bool,
 }
 
 impl Server {
-    fn new(answers: SyncSender<String>) -> Self {
+    fn new(answers: Answers) -> Self {
         Self {
             answers,
             calls: Arc::default(),
@@ -267,7 +313,7 @@ impl Server {
             Some(_) => Err(Refusal::new(INVALID_PARAMS, "params must be an object.")),
         };
         match answer {
-            Ok(Some(result)) => self.send(answer_line(id, &result)),
+            Ok(Some(result)) => self.answers.send(answer_line(id, &result), None),
             // The thread of the call answers.
             Ok(None) => {}
             Err(refusal) => self.refuse(Some(id), refusal),
@@ -417,10 +463,9 @@ impl Server {
         thread::Builder::new()
             .spawn(move || {
                 let outcome = run_action(action, &call.cancelled);
-                // The slot is free before the client can see the answer.
-                if call.finish() {
+                if call.claim() {
                     let result = complete(era, tool.result(outcome));
-                    let _ = answers.send(answer_line(&id, &result));
+                    answers.send(answer_line(&id, &result), Some(call));
                 }
             })
             // The closure was dropped, and the call with it.
@@ -438,12 +483,7 @@ impl Server {
         if let Some(id) = id {
             message["id"] = id.clone();
         }
-        self.send(format!("{message}\n"));
-    }
-
-    fn send(&self, line: String) {
-        // The writer is gone only after stdout failed, and `serve` knows.
-        let _ = self.answers.send(line);
+        self.answers.send(format!("{message}\n"), None);
     }
 }
 
@@ -496,8 +536,9 @@ struct Calls {
     /// The calls still to be answered, by the JSON text of their id, which
     /// keeps `1` and `"1"` apart.
     unanswered: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// The threads running, those of cancelled calls included.
-    running: AtomicUsize,
+    /// The slots taken: by the threads, those of cancelled calls included,
+    /// and by the answers in the queue.
+    taken: AtomicUsize,
 }
 
 impl Calls {
@@ -513,10 +554,10 @@ impl Calls {
 
     /// `None` when every slot is taken. Only the reader starts calls.
     fn start(calls: &Arc<Self>, id: &Value) -> Option<Call> {
-        if calls.running.load(Ordering::Acquire) >= MAX_CALLS {
+        if calls.taken.load(Ordering::Acquire) >= MAX_CALLS {
             return None;
         }
-        calls.running.fetch_add(1, Ordering::AcqRel);
+        calls.taken.fetch_add(1, Ordering::AcqRel);
         let call = Call {
             calls: Arc::clone(calls),
             id: id.to_string(),
@@ -536,7 +577,8 @@ impl Calls {
     }
 }
 
-/// One call; dropping it frees its slot and its id.
+/// One call, from its start until its answer leaves the queue; dropping it
+/// frees its slot and its id.
 struct Call {
     calls: Arc<Calls>,
     id: String,
@@ -544,14 +586,10 @@ struct Call {
 }
 
 impl Call {
-    /// Ends the call; false when it was cancelled and must not be answered.
-    fn finish(self) -> bool {
-        self.forget()
-    }
-
-    /// Takes the id out of the list if it still belongs to this call: after a
-    /// cancellation the client may have used it again.
-    fn forget(&self) -> bool {
+    /// Takes the id out of the list if it still belongs to this call: once it
+    /// is answered or cancelled the client may use it again. False when the
+    /// call was cancelled and must not be answered.
+    fn claim(&self) -> bool {
         let mut unanswered = self.calls.unanswered();
         let own = unanswered
             .get(&self.id)
@@ -565,8 +603,8 @@ impl Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        self.forget();
-        self.calls.running.fetch_sub(1, Ordering::AcqRel);
+        self.claim();
+        self.calls.taken.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

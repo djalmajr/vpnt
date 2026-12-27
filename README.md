@@ -36,7 +36,9 @@ Windows e no Linux, com a mesma interface nos três.
 `vpnt mcp` é um servidor [MCP](https://modelcontextprotocol.io) por stdio, no
 Linux e no macOS. Com ele, um agente vê o estado das VPNs e liga, religa ou
 desliga uma delas. O VPN Tray precisa estar aberto: cada ferramenta executa o
-comando equivalente do `vpnt ctl` e devolve o mesmo JSON.
+comando equivalente do `vpnt ctl` e devolve o JSON dele. Há duas diferenças de
+forma: o histórico do `vpn_log` vem dentro de `log`, e o `app_quit` aceito
+devolve um objeto vazio, porque o `vpnt ctl quit` não imprime nada.
 
 Para registrar o servidor num cliente MCP, use:
 
@@ -46,24 +48,25 @@ Para registrar o servidor num cliente MCP, use:
 
 | Ferramenta | Argumentos | O que faz |
 |---|---|---|
-| `vpn_status` | nenhum | Mostra os perfis, o estado e a sessão de cada um |
+| `vpn_status` | nenhum | Mostra os perfis, com o estado, a sessão e o histórico de cada um |
 | `vpn_log` | `profile` | Mostra o histórico de estados de um perfil |
 | `vpn_connect` | `profile`, `wait_seconds` | Liga um perfil e espera o túnel |
 | `vpn_reconnect` | `profile`, `wait_seconds` | Derruba o túnel, liga de novo e espera |
-| `vpn_disconnect` | `profile` | Desliga um perfil |
+| `vpn_disconnect` | `profile` | Pede ao app para desligar um perfil, sem esperar o túnel cair |
 | `vpn_probe` | `profile` | Pede ao app um teste de tráfego agora |
-| `app_quit` | `disconnect` | Fecha o app; com VPN ligada, recusa e devolve os perfis ligados, a menos que `disconnect` seja `true` |
+| `app_quit` | `disconnect` | Fecha o app. Com VPN ligada, recusa e devolve os perfis ligados; com `disconnect: true`, desliga todas as VPNs ligadas antes de fechar |
 
 `profile` aceita o id ou o nome exato do perfil. `wait_seconds` vai de 1 a 600;
-sem ele, a espera é de 45 segundos. Cancelar a chamada ou deixar o prazo acabar
-não interrompe a tentativa: ela continua no app até um `vpn_disconnect`. O
-servidor executa até 8 chamadas ao mesmo tempo. Quando um comando falha, o
-resultado traz `error` com o código do `vpnt ctl` e o código de saída dele em
-`exitCode`.
+sem ele, a espera é de 45 segundos. Depois que o app recebe o pedido, cancelar a
+chamada ou deixar o prazo acabar não interrompe a tentativa: ela continua no app,
+e `vpn_disconnect` a encerra. O servidor executa até 8 chamadas ao mesmo tempo.
+Quando um comando falha, o resultado traz `error`, com o código do `vpnt ctl` em
+`code` e o código de saída dele em `exitCode`.
 
 Ficam de fora do servidor: senha, PSK, PIN e aprovação; criar, mudar ou remover
 perfil; preferências; certificados; o componente privilegiado; e desligar todas
-as VPNs de uma vez. Para isso, use o app ou o `vpnt ctl`.
+as VPNs sem fechar o app. Essas ações ficam no app, e parte delas também no
+`vpnt ctl`.
 
 ## Desenvolvimento no macOS
 

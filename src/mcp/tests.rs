@@ -120,3 +120,76 @@ fn a_failed_write_ends_the_server_while_the_input_is_open() {
     assert_eq!(serve(|| io::BufReader::new(Open(input, ping)), Full), 1);
     drop(open);
 }
+
+/// An output whose first write waits until the test ends.
+struct Stuck(Receiver<()>);
+
+impl Write for Stuck {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let _ = self.0.recv();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A ping whose answer has exactly `size` bytes, newline included.
+fn ping_answered_in(size: usize) -> String {
+    let empty = "{\"id\":\"\",\"jsonrpc\":\"2.0\",\"result\":{}}\n".len();
+    let id = "x".repeat(size - empty);
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":\"{id}\",\"method\":\"ping\"}}\n")
+}
+
+#[test]
+fn sixty_four_mebibytes_may_wait_and_not_one_byte_more() {
+    for (extra, code) in [(0, 0), (1, 1)] {
+        // 128 answers of half a mebibyte.
+        let mut input = ping_answered_in(524_288).repeat(127);
+        input.push_str(&ping_answered_in(524_288 + extra));
+        let (open, output) = mpsc::channel();
+        assert_eq!(
+            serve(move || io::Cursor::new(input), Stuck(output)),
+            code,
+            "{extra}"
+        );
+        drop(open);
+    }
+}
+
+#[test]
+fn a_slot_comes_back_once_and_an_id_used_again_keeps_its_call() {
+    let calls = Arc::new(Calls::default());
+    let id = json!(1);
+    let answered = Calls::start(&calls, &id).unwrap();
+    assert!(answered.claim());
+    // The answer is still in the queue when the client uses the id again.
+    let again = Calls::start(&calls, &id).unwrap();
+    assert_eq!(calls.taken.load(Ordering::Relaxed), 2);
+    drop(answered);
+    assert_eq!(calls.taken.load(Ordering::Relaxed), 1);
+    assert!(calls.has(&id));
+    calls.cancel(&id);
+    assert!(again.cancelled.load(Ordering::Relaxed));
+    assert!(!again.claim());
+    drop(again);
+    assert_eq!(calls.taken.load(Ordering::Relaxed), 0);
+
+    // A writer that died takes its answers with it.
+    let (queue, queued) = mpsc::channel();
+    let (ended, _end) = mpsc::channel();
+    let answers = Answers {
+        queue,
+        unread: Arc::default(),
+        ended,
+    };
+    let waiting = Calls::start(&calls, &id).unwrap();
+    assert!(waiting.claim());
+    answers.send("a\n".to_owned(), Some(waiting));
+    assert_eq!(calls.taken.load(Ordering::Relaxed), 1);
+    drop(queued);
+    assert_eq!(calls.taken.load(Ordering::Relaxed), 0);
+    answers.send("b\n".to_owned(), Calls::start(&calls, &id));
+    assert_eq!(calls.taken.load(Ordering::Relaxed), 0);
+    assert!(!calls.has(&id));
+}

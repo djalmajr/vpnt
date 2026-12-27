@@ -9,7 +9,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
-    process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -110,9 +110,26 @@ struct State {
     /// becomes the current one.
     answers: HashMap<&'static str, Value>,
     commands: Vec<Value>,
+    /// While true, requests are recorded and their answers wait in `held`.
+    hold: bool,
+    held: Vec<Pending>,
 }
 
 impl State {
+    fn answer(&mut self, pending: Pending) {
+        let request: Value = serde_json::from_str(&pending.body).unwrap();
+        let kind = request["command"]["type"].as_str().unwrap();
+        let mut reply = match self.answers.get(kind) {
+            Some(answer) => answer.clone(),
+            None => json!({"snapshot": self.snapshot}),
+        };
+        if let Some(snapshot) = reply.get("snapshot") {
+            self.snapshot = snapshot.clone();
+        }
+        reply["id"] = pending.id.into();
+        let _ = pending.reply.send(reply.to_string());
+    }
+
     fn count(&self, kind: &str) -> usize {
         self.commands
             .iter()
@@ -136,26 +153,22 @@ impl App {
                 snapshot,
                 answers: answers.iter().cloned().collect(),
                 commands: Vec::new(),
+                hold: false,
+                held: Vec::new(),
             }),
             Condvar::new(),
         ));
         let app = Arc::clone(&shared);
         let listener = Listener::spawn(&home.socket(), move |pending: Pending| {
             let request: Value = serde_json::from_str(&pending.body).unwrap();
-            let command = request["command"].clone();
             let mut state = app.0.lock().unwrap();
-            let kind = command["type"].as_str().unwrap().to_owned();
-            state.commands.push(command);
-            let mut reply = match state.answers.get(kind.as_str()) {
-                Some(answer) => answer.clone(),
-                None => json!({"snapshot": state.snapshot}),
-            };
-            if let Some(snapshot) = reply.get("snapshot") {
-                state.snapshot = snapshot.clone();
-            }
-            reply["id"] = pending.id.into();
+            state.commands.push(request["command"].clone());
             app.1.notify_all();
-            let _ = pending.reply.send(reply.to_string());
+            if state.hold {
+                state.held.push(pending);
+            } else {
+                state.answer(pending);
+            }
         })
         .unwrap();
         Self {
@@ -200,6 +213,18 @@ impl App {
         });
     }
 
+    fn hold(&self) {
+        self.shared.0.lock().unwrap().hold = true;
+    }
+
+    fn release(&self) {
+        let mut state = self.shared.0.lock().unwrap();
+        state.hold = false;
+        for pending in std::mem::take(&mut state.held) {
+            state.answer(pending);
+        }
+    }
+
     fn become_connected(&self) {
         self.shared.0.lock().unwrap().snapshot = snapshot(alpha(2, "connected"));
     }
@@ -219,6 +244,8 @@ impl App {
 struct Client {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// Here until something reads it.
+    stdout: Option<ChildStdout>,
     lines: Receiver<String>,
     version: &'static str,
 }
@@ -240,6 +267,13 @@ impl Client {
     }
 
     fn closed(home: &Home, version: &'static str) -> Self {
+        let mut client = Self::unread(home, version);
+        client.read();
+        client
+    }
+
+    /// A client that keeps stdout open and does not read it.
+    fn unread(home: &Home, version: &'static str) -> Self {
         let mut child = home
             .command()
             .arg("mcp")
@@ -248,8 +282,20 @@ impl Client {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            child,
+            lines: mpsc::channel().1,
+            version,
+        }
+    }
+
+    /// Starts to read stdout.
+    fn read(&mut self) {
+        let stdout = BufReader::new(self.stdout.take().unwrap());
         let (sender, lines) = mpsc::channel();
+        self.lines = lines;
         thread::spawn(move || {
             for line in stdout.lines() {
                 if sender.send(line.unwrap()).is_err() {
@@ -257,12 +303,6 @@ impl Client {
                 }
             }
         });
-        Self {
-            stdin: child.stdin.take(),
-            child,
-            lines,
-            version,
-        }
     }
 
     fn bytes(&mut self, bytes: &[u8]) {
@@ -846,6 +886,11 @@ fn initialize_agrees_on_a_version_that_has_it() {
         assert_eq!(client.receive()["error"]["code"], -32602);
         client.send(2, "initialize", json!({"protocolVersion": 7}));
         assert_eq!(client.receive()["error"]["code"], -32602);
+        // The refused handshake opened nothing.
+        client.send(5, "tools/list", json!({}));
+        let refused = client.receive();
+        assert_eq!(refused["id"], 5);
+        assert_eq!(refused["error"]["code"], -32602);
         let result = client.result(3, "initialize", json!({"protocolVersion": requested}));
         assert_eq!(result["protocolVersion"], agreed);
         assert_eq!(result["capabilities"], json!({"tools": {}}));
@@ -856,6 +901,14 @@ fn initialize_agrees_on_a_version_that_has_it() {
         assert_eq!(
             tools.as_object().unwrap().keys().collect::<Vec<_>>(),
             ["tools"]
+        );
+        // The handshake does not change how a modern request is served.
+        let tools = client.result(6, "tools/list", json!({"_meta": meta(MODERN)}));
+        assert_eq!(tools["resultType"], "complete");
+        assert_eq!(tools["cacheScope"], "public");
+        assert_eq!(
+            tools["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "vpnt"
         );
     }
 }
@@ -1224,27 +1277,208 @@ fn a_call_that_can_end_is_answered_after_the_end_of_stdin() {
 #[test]
 fn a_closed_stdout_ends_the_server_without_a_panic() {
     let app = App::slow();
-    let mut child = app
-        .home
-        .command()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    drop(child.stdout.take());
-    let mut stdin = child.stdin.take().unwrap();
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
-        .unwrap();
+    let mut client = Client::unread(&app.home, MODERN);
+    drop(client.stdout.take());
+    client.raw(PING);
     // stdin stays open: the server ends by itself.
-    let mut client = Client {
-        child,
-        stdin: Some(stdin),
-        lines: mpsc::channel().1,
-        version: MODERN,
-    };
     assert_eq!(client.exit().code(), Some(0));
     assert_eq!(client.stderr(), "");
+}
+
+const PING: &str = r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#;
+
+/// Pings whose answers are more than the pipe of stdout holds.
+fn fill_stdout(client: &mut Client) {
+    let id = "p".repeat(200);
+    let ping = json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string();
+    client.raw(&vec![ping; 500].join("\n"));
+}
+
+/// Returns once the server has read everything sent before, without an
+/// answer: the blank line is far larger than what the pipe of stdin and the
+/// reader hold, so its end is only taken after all the rest.
+fn wait_until_read(client: &mut Client) {
+    client.raw(&" ".repeat(1_000_000));
+}
+
+fn assert_ends_unread(client: &mut Client) {
+    drop(client.stdin.take());
+    let start = Instant::now();
+    assert_eq!(client.exit().code(), Some(0));
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(client.stderr(), "");
+}
+
+#[test]
+fn the_end_of_stdin_ends_the_server_when_nobody_reads_its_answers() {
+    let home = Home::new();
+    let mut client = Client::unread(&home, MODERN);
+    fill_stdout(&mut client);
+    assert_ends_unread(&mut client);
+
+    let mut vpn = alpha(1, "off");
+    vpn["padding"] = "x".repeat(200_000).into();
+    let app = App::new(snapshot(vpn), &[]);
+    let mut client = Client::unread(&app.home, MODERN);
+    for id in 0..66 {
+        client.call(id, "vpn_status", json!({}));
+    }
+    client.raw(PING);
+    app.wait(|state| state.count("get_snapshot") >= 8);
+    assert_ends_unread(&mut client);
+}
+
+#[test]
+fn answers_wait_for_a_client_that_reads_late() {
+    let home = Home::new();
+    let mut client = Client::unread(&home, MODERN);
+    let burst: Vec<String> = (0..5_000)
+        .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string())
+        .collect();
+    client.raw(&burst.join("\n"));
+    wait_until_read(&mut client);
+    client.read();
+    for id in 0..5_000 {
+        assert_eq!(client.receive()["id"], id);
+    }
+    // More than 64 MiB in all, and never much at the same time.
+    let id = "p".repeat(1_000_000);
+    for _ in 0..70 {
+        let result = client.result(id.clone(), "ping", json!({}));
+        assert!(result.is_object());
+    }
+    let (rest, status, _) = client.close();
+    assert_eq!(rest, Vec::<Value>::new());
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(client.stderr(), "");
+}
+
+#[test]
+fn a_client_that_never_reads_is_given_up_after_64_mebibytes() {
+    let home = Home::new();
+    let mut client = Client::unread(&home, MODERN);
+    let ping = json!({"jsonrpc": "2.0", "id": "hunter2".repeat(140_000), "method": "ping"});
+    let line = format!("{ping}\n");
+    let stdin = client.stdin.as_mut().unwrap();
+    // The server may be gone before the last one.
+    let sent = (0..80)
+        .take_while(|_| stdin.write_all(line.as_bytes()).is_ok())
+        .count();
+    assert!(sent > 60, "it gave up after {sent}");
+    // stdin and stdout stay open: the server ends by itself.
+    assert_eq!(client.exit().code(), Some(1));
+    assert_eq!(client.stderr(), "error: the client is not reading stdout\n");
+}
+
+#[test]
+fn a_call_cancelled_during_its_first_request_sends_no_command() {
+    let connected = json!({"snapshot": snapshot(alpha(2, "connected"))});
+    let confirm = json!({"quit": {"type": "confirm", "targets": [{"id": "a", "name": "Alpha"}]}});
+    for (tool, arguments, first) in [
+        ("vpn_connect", json!({"profile": "a"}), "get_snapshot"),
+        ("vpn_reconnect", json!({"profile": "a"}), "get_snapshot"),
+        ("vpn_disconnect", json!({"profile": "a"}), "get_snapshot"),
+        ("vpn_probe", json!({"profile": "a"}), "get_snapshot"),
+        ("app_quit", json!({"disconnect": true}), "request_quit"),
+    ] {
+        let app = App::new(
+            snapshot(alpha(1, "off")),
+            &[
+                ("connect", connected.clone()),
+                ("reconnect", connected.clone()),
+                ("disconnect", connected.clone()),
+                ("probe", connected.clone()),
+                ("request_quit", confirm.clone()),
+            ],
+        );
+        app.hold();
+        let mut client = Client::new(&app.home, MODERN);
+        client.call(1, tool, arguments);
+        app.wait(|state| state.commands.len() == 1);
+        client.cancel(json!(1));
+        client.ping();
+        app.release();
+        // The exit comes when the thread of the call has ended.
+        let (rest, status, _) = client.close();
+        assert_eq!(rest, Vec::<Value>::new(), "{tool}");
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(app.commands(), [json!({"type": first})], "{tool}");
+    }
+}
+
+#[test]
+fn a_call_keeps_its_slot_until_its_answer_leaves_the_queue() {
+    let app = App::new(snapshot(alpha(1, "off")), &[]);
+    let mut client = Client::unread(&app.home, MODERN);
+    // The writer is stuck before the first answer of a call.
+    fill_stdout(&mut client);
+    for id in 1..=8 {
+        client.call(id, "vpn_status", json!({}));
+        app.wait(|state| state.commands.len() == id);
+    }
+    for id in 9..=300 {
+        client.call(id, "vpn_status", json!({}));
+    }
+    wait_until_read(&mut client);
+    client.read();
+    for _ in 0..500 {
+        assert!(client.receive()["id"].is_string());
+    }
+    let (mut served, mut refused) = (BTreeSet::new(), BTreeSet::new());
+    for _ in 1..=300 {
+        let answer = client.receive();
+        let id = answer["id"].as_u64().unwrap();
+        if answer["result"].is_object() {
+            served.insert(id);
+        } else {
+            assert_eq!(answer["error"]["code"], -32603);
+            refused.insert(id);
+        }
+    }
+    assert_eq!(served, (1..=8).collect());
+    assert_eq!(refused, (9..=300).collect());
+    assert_eq!(app.commands().len(), 8);
+
+    // Each slot came back, and only once: eight calls again, not nine.
+    app.hold();
+    for id in 1..=8 {
+        client.call(id, "vpn_status", json!({}));
+    }
+    client.call(9, "vpn_status", json!({}));
+    let refused = client.receive();
+    assert_eq!(refused["id"], 9);
+    assert_eq!(refused["error"]["code"], -32603);
+    app.wait(|state| state.commands.len() == 16);
+    app.release();
+    let served: BTreeSet<u64> = (0..8)
+        .map(|_| client.receive()["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(served, (1..=8).collect());
+}
+
+#[test]
+fn a_cancelled_call_frees_its_slot_while_the_writer_is_stuck() {
+    let app = App::new(snapshot(alpha(1, "off")), &[]);
+    let mut client = Client::unread(&app.home, MODERN);
+    fill_stdout(&mut client);
+    app.hold();
+    for id in 1..=8 {
+        client.call(id, "vpn_status", json!({}));
+    }
+    app.wait(|state| state.commands.len() == 8);
+    for id in 1..=8 {
+        client.cancel(json!(id));
+    }
+    wait_until_read(&mut client);
+    app.release();
+    // Nothing can be read, so a new call is known by its request.
+    let deadline = Instant::now() + PATIENCE;
+    let mut id = 100;
+    while app.commands().len() == 8 {
+        assert!(Instant::now() < deadline, "no slot came back");
+        client.call(id, "vpn_status", json!({}));
+        id += 1;
+        thread::sleep(Duration::from_millis(5));
+    }
 }
