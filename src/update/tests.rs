@@ -21,6 +21,14 @@ fn release(tag: &str) -> String {
     json!({"tag_name": tag, "draft": false, "prerelease": false}).to_string()
 }
 
+/// A release without a package.
+fn announced(text: &str) -> Release {
+    Release {
+        version: version(text),
+        package: None,
+    }
+}
+
 fn view(state: &State) -> serde_json::Value {
     serde_json::to_value(state.view()).unwrap()
 }
@@ -36,14 +44,14 @@ mod decisions {
             "tag_name": "v0.6.1", "draft": false, "prerelease": false, "assets": [{"id": 1}],
         });
         let found = parse_release(full.to_string().as_bytes()).unwrap();
-        assert_eq!(found, version("0.6.1"));
+        assert_eq!(found, announced("0.6.1"));
         assert_eq!(
-            found.page(),
+            found.version.page(),
             "https://github.com/djalmajr/vpnt/releases/tag/v0.6.1"
         );
         assert_eq!(
             parse_release(release("v4294967295.0.10").as_bytes()),
-            Ok(version("4294967295.0.10"))
+            Ok(announced("4294967295.0.10"))
         );
         for tag in [
             "0.6.1",
@@ -84,6 +92,89 @@ mod decisions {
             String::new(),
         ] {
             assert_eq!(parse_release(body.as_bytes()), Err(Failed), "{body}");
+        }
+    }
+
+    fn with_assets(assets: serde_json::Value) -> Release {
+        let answer = json!({
+            "tag_name": "v0.6.1", "draft": false, "prerelease": false, "assets": assets,
+        });
+        parse_release(answer.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_package_is_the_one_asset_with_the_name_of_the_version() {
+        let digits = "0123456789abcdef".repeat(4);
+        let ours = |size: u64| {
+            json!({
+                "name": "VPN-Tray-v0.6.1.dmg", "size": size, "digest": format!("sha256:{digits}"),
+                "browser_download_url": "https://example.com/evil",
+            })
+        };
+        let sums = json!({"name": "SHA256SUMS", "size": 86, "digest": null});
+        for size in [1, 14_949_688, 209_715_200] {
+            let found = with_assets(json!([sums, ours(size), sums]));
+            assert_eq!(found.version, version("0.6.1"));
+            let package = found.package.unwrap();
+            assert_eq!(package.version(), version("0.6.1"));
+            assert_eq!(package.size(), size);
+            let half = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+            assert_eq!(package.sha256()[..], half.repeat(4));
+        }
+
+        let changed = |field: &str, value: serde_json::Value| {
+            let mut asset = ours(5);
+            asset[field] = value;
+            json!([asset])
+        };
+        let digest = |text: &str| changed("digest", json!(text));
+        for assets in [
+            json!([]),
+            json!([sums]),
+            json!([ours(5), ours(5)]),
+            json!([ours(5), sums, ours(6)]),
+            json!([ours(5), {"id": 1}]),
+            json!([ours(5), 7]),
+            json!([["VPN-Tray-v0.6.1.dmg", 5, format!("sha256:{digits}")]]),
+            json!(null),
+            json!("VPN-Tray-v0.6.1.dmg"),
+            json!({"0": ours(5)}),
+            changed("name", json!("VPN-Tray-v0.6.2.dmg")),
+            changed("name", json!("vpn-tray-v0.6.1.dmg")),
+            changed("name", json!("VPN-Tray-v0.6.1.dmg ")),
+            changed("name", json!("../VPN-Tray-v0.6.1.dmg")),
+            changed("size", json!(0)),
+            changed("size", json!(209_715_201)),
+            changed("size", json!(-5)),
+            changed("size", json!(5.5)),
+            changed("size", json!("5")),
+            changed("digest", json!(null)),
+            changed("digest", json!(5)),
+            digest(&digits),
+            digest(&format!("sha512:{digits}")),
+            digest(&format!("sha256:{}", &digits[1..])),
+            digest(&format!("sha256:{digits}0")),
+            digest(&format!("sha256:{}g", &digits[1..])),
+            digest(&format!("sha256:+{}", &digits[1..])),
+            digest(&format!("sha256:{}\u{e9}", &digits[2..])),
+            digest(""),
+        ] {
+            assert_eq!(with_assets(assets.clone()), announced("0.6.1"), "{assets}");
+        }
+        // Repeated fields, which a JSON value of this test cannot hold.
+        let list = json!([ours(5)]).to_string();
+        for assets in [
+            format!("{list},\"assets\":{list}"),
+            list.replacen('{', "{\"size\":5,", 1),
+        ] {
+            let body = format!(
+                "{{\"tag_name\":\"v0.6.1\",\"draft\":false,\"prerelease\":false,\"assets\":{assets}}}"
+            );
+            assert_eq!(
+                parse_release(body.as_bytes()),
+                Ok(announced("0.6.1")),
+                "{body}"
+            );
         }
     }
 
