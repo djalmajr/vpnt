@@ -733,6 +733,7 @@ impl<S: SecretStore> Broker<S> {
                 .values()
                 .map(|c| {
                     let mut view = c.view.clone();
+                    view.attempt = c.generation;
                     view.cleanup_verifying = verifying == Some(view.profile.id.as_str());
                     view
                 })
@@ -811,6 +812,9 @@ mod pending_model;
 mod reconnect_model;
 // The rest of the broker suite builds only on macOS; the app signer also runs
 // on Linux, so its tests run there with a minimal secret store.
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+#[path = "tests/attempt_number.rs"]
+mod attempt_number;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/linux_signer.rs"]
 mod linux_signer_tests;

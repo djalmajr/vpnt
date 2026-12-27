@@ -882,6 +882,7 @@ fn tray_view(
         cleaning: false,
         cleanup_verifying: false,
         profile: tray_profile(id, kind),
+        attempt: 0,
         state,
         failure: None,
         notice_dismissed: false,

@@ -131,6 +131,7 @@ mod tests {
             cleaning: false,
             cleanup_verifying: false,
             profile: profile(id),
+            attempt: 0,
             state,
             failure: None,
             notice_dismissed: false,

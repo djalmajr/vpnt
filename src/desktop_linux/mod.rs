@@ -1016,6 +1016,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
             cleaning: false,
             cleanup_verifying: false,
             profile,
+            attempt: 0,
             state: Dropped,
             failure: None,
             notice_dismissed: false,
