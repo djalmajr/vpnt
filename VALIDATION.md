@@ -13,7 +13,7 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - dst: `cargo test --locked --lib tear_` (tear-pbt; a busca longa é `PBT_PROFILE=nightly cargo test --locked --lib tear_`)
 - design: `bun scripts/design/check-tokens.ts && bun scripts/design/check-classes.ts`
 - tear-ui: `cd ui && bun run test:tear`
-- coverage: manual: `node tools/coverage/coverage.mjs run` e depois `node tools/coverage/coverage.mjs report --missing`; só informa, por jornada, o que os testes unitários exercitaram: não bloqueia PR nem tem limite (precisa do `cargo-llvm-cov` 0.8.5 e do Rust 1.99.0; antes, `cd ui && bun install --frozen-lockfile && bun run build`)
+- coverage: manual: `node tools/coverage/coverage.mjs run` e depois `node tools/coverage/coverage.mjs report --missing`; só informa, por jornada, o que exercitaram os testes unitários, os testes do navegador sobre a demonstração e os testes de integração do `vpnt ctl`: não bloqueia PR nem tem limite. O filtro que tira os testes do Rust tem os seus: `node --test tools/coverage/rust-lcov.test.mjs` (precisa do `cargo-llvm-cov` 0.8.5, do Rust 1.99.0 e do Chromium em `.tmp/e2e-browsers` ou em `PLAYWRIGHT_BROWSERS_PATH`; antes, `cd ui && bun install --frozen-lockfile && bun run build`)
 
 ## PRs de release
 

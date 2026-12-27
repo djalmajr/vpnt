@@ -22,7 +22,7 @@
       "outcomes": ["0", "1", "2", "3", "4", "5", "6"],
       "list": { "command": ["node", "tools/coverage/surfaces.mjs", "command"] }
     },
-    "environment": { "title": "environments", "list": { "items": ["real-vpn", "installed-services", "native-window", "other-system-code", "not-in-test-builds", "keychain-tests"] } }
+    "environment": { "title": "environments", "list": { "items": ["real-vpn", "installed-services", "native-window", "other-system-code", "keychain-tests"] } }
   },
   "sources": {
     "ui-unit": {
@@ -36,19 +36,32 @@
       "command": ["node", "tools/coverage/rust-lcov.mjs", "--locked", "--lib", "--", "--test-threads=2", "--skip", "keychain"],
       "env": { "CARGO_LLVM_COV_TARGET_DIR": "{root}/target/llvm-cov-target" },
       "requires": ["ui/dist/index.html", "ui/dist/app.js", "ui/dist/app.css"],
-      "inputs": [{ "platform": "rust", "files": "unit.lcov" }],
+      "inputs": [{ "platform": "rust", "files": "product.lcov" }],
       "built": false
+    },
+    "ctl-integration": {
+      "command": ["node", "tools/coverage/rust-lcov.mjs", "--locked", "--test", "ctl"],
+      "env": { "CARGO_LLVM_COV_TARGET_DIR": "{root}/target/llvm-cov-target", "COVERAGE_RUNNER": "tools/coverage/ctl-runner.mjs" },
+      "requires": ["ui/dist/index.html", "ui/dist/app.js", "ui/dist/app.css"],
+      "inputs": [{ "platform": "rust", "files": "product.lcov" }],
+      "surfaces": ["command"],
+      "built": false
+    },
+    "demo-e2e": {
+      "command": ["bun", "tools/coverage/demo-e2e.mjs"],
+      "requires": ["ui/node_modules/e2e/package.json"],
+      "inputs": [{ "platform": "ui", "files": "browser-*.json" }],
+      "surfaces": ["screen"],
+      "built": { "ui": ["target/coverage-demo/ui/dist/app.js"] }
     }
   },
   "notMeasured": [
-    { "surface": "screen", "reason": "the unit tests mount the components in a simulated page and do not say which screen they used; the browser tests over the demo will report the screens in the next stage" },
-    { "surface": "command", "reason": "the unit tests call the functions of `vpnt ctl` in process, with a scripted app; the tests that start the program (tests/ctl.rs) are integration tests, and no source of this stage runs them" },
+    { "surface": "screen", "ids": ["onboarding"], "reason": "the first-use screen opens only while the component is missing, and the demo has no component; the unit tests mount it in a simulated page" },
     { "surface": "environment", "ids": ["real-vpn"], "reason": "no test opens a tunnel: it needs a gateway and credentials, and is checked by hand (VALIDATION.md, e2e)" },
     { "surface": "environment", "ids": ["installed-services"], "reason": "the privileged services run as root and are installed with an administrator password" },
-    { "surface": "environment", "ids": ["native-window"], "reason": "the tray, the panel window and the system dialogs need a desktop session; the unit tests open none" },
+    { "surface": "environment", "ids": ["native-window"], "reason": "the tray, the panel window and the system dialogs need a desktop session; no source opens one" },
     { "surface": "environment", "ids": ["other-system-code"], "reason": "measured files also have parts built only on Linux (about 1000 lines in 34 files, such as src/ctl/mod.rs, src/storage.rs and src/cli.rs); on macOS they are in no total and in no list of lines that never ran" },
-    { "surface": "environment", "ids": ["not-in-test-builds"], "reason": "product code under cfg(not(test)) is never compiled in a unit test, so it is in no total either" },
-    { "surface": "environment", "ids": ["keychain-tests"], "reason": "this source leaves out the 4 keychain tests, like the unit layer of VALIDATION.md, so src/keychain.rs shows zero here; the integration layer runs them" },
+    { "surface": "environment", "ids": ["keychain-tests"], "reason": "`rust-unit` leaves out the 4 keychain tests, like the unit layer of VALIDATION.md, so src/keychain.rs shows zero; the integration layer runs them" },
     {
       "platform": "rust",
       "files": [
@@ -58,7 +71,7 @@
       ],
       "reason": "it is built only on Linux, and this measurement runs on macOS"
     },
-    { "platform": "rust", "files": ["src/main.rs", "src/bin/**"], "reason": "the entry of each program, the privileged services included: the unit layer (`--lib`) builds no program" },
+    { "platform": "rust", "files": ["src/bin/**"], "reason": "the entry of each privileged service and of its installer: no source starts them, because they run as root" },
     {
       "platform": "rust",
       "files": [
@@ -66,8 +79,7 @@
         "src/connection/macos/routing/backend/utun_absence.rs", "src/connection/routes/mod.rs"
       ],
       "reason": "it only declares modules, types or constants: it has no function to run"
-    },
-    { "platform": "ui", "files": ["ui/src/main.tsx"], "reason": "it only starts the page in the browser, and no unit test loads it; the browser tests of the next stage will" }
+    }
   ],
   "journeys": { "path": "docs/ux/flows" }
 }
