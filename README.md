@@ -445,9 +445,11 @@ repetir uma tentativa recusada na mesma geração. Uma ação manual enfileirada
 interrompe a reconexão automática antes do envio após a leitura de segredos.
 Com a mesma preferência, uma VPN que funcionava e caiu volta sozinha: espera
 15 s, 30 s, 1 min, 2 min e depois 5 min entre as tentativas, até dez. Para antes
-quando repetir não resolve, como numa senha recusada, e avisa. No IPsec, em que
-a senha recusada chega sem código próprio, o limite é de três. A VPN que pede
-aprovação no celular nunca é religada sozinha: o app só avisa.
+quando repetir não resolve, como numa senha recusada, e avisa. No IPsec, a senha
+recusada chega sem código próprio: três falhas que possam ser isso encerram as
+tentativas. Depois que cai, a VPN que pede aprovação no celular não é religada
+pelo app, que só avisa. Numa falha curta, o próprio OpenVPN pode retomar a sessão
+e pedir outra aprovação.
 Notificações usam o catálogo bilíngue e um token revogável. O modo demo mantém
 apenas simulação em memória e não constrói esses adaptadores nativos.
 
