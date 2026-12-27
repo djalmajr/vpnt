@@ -68,6 +68,14 @@ perfil; preferências; certificados; o componente privilegiado; e desligar todas
 as VPNs sem fechar o app. Essas ações ficam no app, e parte delas também no
 `vpnt ctl`.
 
+### Skill para agentes
+
+`skills/vpnt/SKILL.md` ensina a um agente o que as ferramentas não dizem: quando
+religar uma VPN, quando parar e chamar uma pessoa e como não derrubar a VPN de
+outra sessão. Ela serve com o servidor MCP ou só com o `vpnt ctl`. Para usar,
+copie a pasta `skills/vpnt` para a pasta de skills do seu agente. No Claude Code:
+`~/.claude/skills/vpnt`.
+
 ## Desenvolvimento no macOS
 
 O canal é fixado no build por `VPNT_CHANNEL`: sem a variável, Cargo e todos
