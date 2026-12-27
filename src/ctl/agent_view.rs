@@ -490,7 +490,7 @@ fn finish(
             serde_json::to_string(&report).map_err(|_| Failure::invalid_response())?
         )
     } else if error.is_none() {
-        format!("{id}\t{}\n", vpn.state)
+        format!("{}\t{}\n", escape_field(id), escape_field(&vpn.state))
     } else {
         String::new()
     };

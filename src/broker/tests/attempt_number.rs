@@ -3,13 +3,13 @@
 //! messages and the real automatic queue.
 
 use super::*;
-use crate::{model::Profile, preferences::ProbeInterval};
+use crate::{model::Profile, preferences::ProbeInterval, secrets::SecretError};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use super::pending_model::PendingSecrets;
 
-struct Fixture {
-    broker: Broker<PendingSecrets>,
+struct Fixture<S: SecretStore = PendingSecrets> {
+    broker: Broker<S>,
     requests: Receiver<Request>,
     /// Kept open: the client fails when its helper end is dropped.
     messages: SyncSender<Message>,
@@ -24,16 +24,40 @@ fn profile(id: &str) -> Profile {
     .unwrap()
 }
 
+/// A store with nothing to load. `listed` is what it answers for the first
+/// helper snapshot: `true` is a secret that was there and is gone now.
+struct NoSecret {
+    listed: bool,
+}
+
+impl SecretStore for NoSecret {
+    fn contains(&self, _: &str, _: VpnKind) -> Result<bool, SecretError> {
+        Ok(self.listed)
+    }
+    fn load(&self, _: &str, _: VpnKind) -> Result<Credentials, SecretError> {
+        Err(SecretError::Missing)
+    }
+    fn save(&self, _: &str, _: VpnKind, _: &Credentials) -> Result<(), SecretError> {
+        unreachable!("these tests save no secret")
+    }
+    fn remove(&self, _: &str, _: VpnKind) -> Result<(), SecretError> {
+        unreachable!("these tests remove no secret")
+    }
+}
+
 impl Fixture {
-    /// Two profiles, `one` and `two`, as the first helper snapshot lists them.
     fn new() -> Self {
+        Self::with(PendingSecrets)
+    }
+}
+
+impl<S: SecretStore> Fixture<S> {
+    /// Two profiles, `one` and `two`, as the first helper snapshot lists them.
+    fn with(secrets: S) -> Self {
         let (requests, received) = mpsc::sync_channel(32);
         let (messages, output) = mpsc::sync_channel(32);
         let mut fixture = Self {
-            broker: Broker::new(
-                Some(Client::fixture_channels(requests, output)),
-                PendingSecrets,
-            ),
+            broker: Broker::new(Some(Client::fixture_channels(requests, output)), secrets),
             requests: received,
             messages,
         };
@@ -223,4 +247,25 @@ fn a_disconnect_changes_the_attempt() {
     );
     assert_eq!(state, "disconnecting");
     assert_ne!(next, number);
+}
+
+#[test]
+fn a_missing_secret_keeps_the_attempt() {
+    for command in [connect, reconnect] {
+        for (listed, start) in [(true, "off"), (false, "missing_secret")] {
+            let mut fixture = Fixture::with(NoSecret { listed });
+            let (number, state) = fixture.view("one");
+            assert_eq!(state, start);
+            let expected = (number, "missing_secret".to_owned());
+            assert_eq!(attempt(&fixture.dispatch(command()), "one"), expected);
+            assert_eq!(fixture.view("one"), expected);
+            assert!(
+                !fixture
+                    .requests
+                    .try_iter()
+                    .any(|request| matches!(request.command, protocol::Command::Connect { .. })),
+                "without the secret the helper gets no connect"
+            );
+        }
+    }
 }

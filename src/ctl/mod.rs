@@ -963,7 +963,11 @@ impl Failure {
             Self::QuitConfirmation { code, targets } => {
                 let mut message = (*code).to_owned();
                 for target in targets {
-                    message.push_str(&format!("\n{}\t{}", target.id, target.name));
+                    message.push_str(&format!(
+                        "\n{}\t{}",
+                        escape_field(&target.id),
+                        escape_field(&target.name)
+                    ));
                 }
                 message
             }
@@ -1104,7 +1108,10 @@ fn execute_with(
                 let profile = vpn.summary()?;
                 output.push_str(&format!(
                     "{}\t{}\t{}\t{}\n",
-                    profile.id, profile.name, profile.kind, vpn.state
+                    escape_field(&profile.id),
+                    escape_field(&profile.name),
+                    escape_field(&profile.kind),
+                    escape_field(&vpn.state)
                 ));
             }
             Ok(output)
@@ -1133,7 +1140,11 @@ fn execute_with(
             let mut output = String::new();
             for vpn in &view.vpns {
                 let profile = vpn.summary()?;
-                output.push_str(&format!("{}\t{}\n", profile.id, vpn.state));
+                output.push_str(&format!(
+                    "{}\t{}\n",
+                    escape_field(&profile.id),
+                    escape_field(&vpn.state)
+                ));
             }
             Ok(output)
         }
@@ -1155,7 +1166,7 @@ fn execute_with(
             // The reply snapshot no longer carries the profile; validate its
             // shape, then report the removal by the resolved id.
             let _ = SnapshotView::from_value(snapshot)?;
-            Ok(format!("{id}\tremoved\n"))
+            Ok(format!("{}\tremoved\n", escape_field(&id)))
         }
         Action::Log { profile, json } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
@@ -1180,9 +1191,13 @@ fn execute_with(
                 match &entry.failure {
                     Some(failure) => output.push_str(&format!(
                         "{timestamp}\t{}\t{}:{}\n",
-                        entry.state, failure.step, failure.code
+                        escape_field(&entry.state),
+                        escape_field(&failure.step),
+                        escape_field(&failure.code)
                     )),
-                    None => output.push_str(&format!("{timestamp}\t{}\n", entry.state)),
+                    None => {
+                        output.push_str(&format!("{timestamp}\t{}\n", escape_field(&entry.state)))
+                    }
                 }
             }
             Ok(output)
@@ -1257,7 +1272,11 @@ fn execute_with(
             let vpn = find_vpn(&saved, &id)?;
             let read_back: crate::model::Profile = serde_json::from_value(vpn.profile.clone())
                 .map_err(|_| Failure::invalid_response())?;
-            Ok(format!("{id}\tnetworks={}\n", read_back.networks.join(",")))
+            Ok(format!(
+                "{}\tnetworks={}\n",
+                escape_field(&id),
+                escape_field(&read_back.networks.join(","))
+            ))
         }
         Action::ProfileSave { file, ovpn_file } => {
             // The documents are read and the encoded request sized before
@@ -1302,7 +1321,11 @@ fn execute_with(
             let saved = SnapshotView::from_value(snapshot)?;
             let vpn = find_vpn(&saved, &id)?;
             let summary = vpn.summary()?;
-            Ok(format!("{}\t{}\n", summary.id, summary.name))
+            Ok(format!(
+                "{}\t{}\n",
+                escape_field(&summary.id),
+                escape_field(&summary.name)
+            ))
         }
         Action::ProfileSetSecrets { profile } => {
             // Secrets arrive as JSON on stdin only, never argv: a terminal
@@ -1337,7 +1360,7 @@ fn execute_with(
             if !vpn.has_password && !vpn.has_psk {
                 return Err(Failure::code("no_secret_stored"));
             }
-            Ok(format!("{id}\tstored\n"))
+            Ok(format!("{}\tstored\n", escape_field(&id)))
         }
         Action::Dismiss { profile } => {
             // The identity is built from the same snapshot that resolved
@@ -1363,7 +1386,8 @@ fn execute_with(
             {
                 return Err(Failure::code("notice_changed"));
             }
-            Ok(format!("{id}\t{state}\n"))
+            // `state` is one of the dismissible names by now.
+            Ok(format!("{}\t{state}\n", escape_field(&id)))
         }
         Action::HelperInstall => {
             let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
@@ -1531,8 +1555,8 @@ fn execute_with(
                 serde_json::from_value(ovpn).map_err(|_| Failure::invalid_response())?;
             Ok(format!(
                 "{}\t{}\t{}\n",
-                view.name.as_deref().unwrap_or_default(),
-                view.gateway,
+                escape_field(view.name.as_deref().unwrap_or_default()),
+                escape_field(&view.gateway),
                 view.port
             ))
         }
@@ -1683,6 +1707,8 @@ struct ReplyEnvelope {
     error: Option<String>,
 }
 
+/// An error code comes back escaped: it is printed as the one stderr line of
+/// whatever command asked, so no caller has to escape it again.
 fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
     let envelope: ReplyEnvelope =
         serde_json::from_str(raw).map_err(|_| Failure::invalid_response())?;
@@ -1690,7 +1716,7 @@ fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
         return Err(Failure::invalid_response());
     }
     if let Some(error) = envelope.error {
-        return Err(Failure::Code(error));
+        return Err(Failure::Code(escape_field(&error)));
     }
     let reply = envelope.reply.ok_or_else(Failure::invalid_response)?;
     if let Some(error) = reply.error {
@@ -1700,9 +1726,9 @@ fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
         // code keeps its bare form, as before.
         return Err(match (error.as_str(), &reply.detail) {
             ("invalid_ovpn", Some(detail)) if !detail.is_empty() => {
-                Failure::Code(format!("invalid_ovpn: {detail}"))
+                Failure::Code(format!("invalid_ovpn: {}", escape_field(detail)))
             }
-            _ => Failure::Code(error),
+            _ => Failure::Code(escape_field(&error)),
         });
     }
     Ok(reply)

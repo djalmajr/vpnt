@@ -439,6 +439,14 @@ fn error(name: &str) -> serde_json::Value {
     serde_json::json!({"error":name})
 }
 
+/// The `attempt` of one profile in the snapshot the bridge serializes.
+#[cfg(target_os = "macos")]
+fn snapshot_attempt(wire: &mut Wire, id: &str) -> u64 {
+    let snapshot = wire.broker.snapshot();
+    let view = snapshot.vpns.iter().find(|vpn| vpn.profile.id == id);
+    view.unwrap().attempt
+}
+
 // The closable MissingProgram warning exists only on macOS (`broker/mod.rs`).
 #[cfg(target_os = "macos")]
 #[test]
@@ -466,6 +474,7 @@ fn ovpn_component_missing_program_sets_the_card_state() {
         wire.broker.connections["one"].view.state,
         State::MissingProgram
     );
+    assert_eq!(snapshot_attempt(&mut wire, "one"), before);
 }
 
 #[cfg(target_os = "macos")]
@@ -496,6 +505,7 @@ fn ovpn_reconnect_missing_program_sets_the_card_state() {
     let restored = &wire.broker.connections["one"];
     assert_eq!(restored.view.state, State::MissingProgram);
     assert_eq!(restored.generation, before);
+    assert_eq!(snapshot_attempt(&mut wire, "one"), before);
 }
 
 // The contrast case for the macOS-only warning above.

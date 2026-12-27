@@ -10,6 +10,7 @@ use std::{
     io,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const NOW: u64 = 1_800_000_000;
 
@@ -115,10 +116,18 @@ impl App {
     }
 
     fn run(&self, args: &[&str]) -> Result<String, Failure> {
+        self.run_reading(args, "")
+    }
+
+    /// As `run`, with `input` as the content of any file and of stdin.
+    fn run_reading(&self, args: &[&str], input: &str) -> Result<String, Failure> {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let read = || Ok(Zeroizing::new(input.as_bytes().to_vec()));
         let inputs = Inputs {
+            read_path: Box::new(move |_, _| read()),
+            read_stdin: Box::new(move |_| read()),
+            stdin_is_tty: false,
             clock: &self.clock,
-            ..Inputs::real()
         };
         execute_with(
             Invocation::parse(&args).unwrap().action,
@@ -674,15 +683,26 @@ fn a_failure_only_a_person_can_solve_has_exit_six() {
 
 #[test]
 fn a_missing_secret_in_the_reply_ends_the_wait_at_once() {
-    let app = App::states(vec![
-        vpn(1, "off", &[]),
-        vpn(2, "missing_secret", &["missing_secret"]),
-    ]);
-    assert_eq!(
-        ended(app.run(&["connect", "Alpha", "--wait", "9"])),
-        (6, "missing_secret".to_owned(), String::new())
-    );
-    assert_eq!(app.calls.borrow().len(), 2);
+    // The app makes no attempt without the secret, so the number stays
+    // (`a_missing_secret_keeps_the_attempt` in the broker's tests).
+    for verb in ["connect", "reconnect"] {
+        for before in ["off", "missing_secret"] {
+            let app = App::states(vec![
+                vpn(4, before, &[before]),
+                vpn(4, "missing_secret", &[before, "missing_secret"]),
+            ]);
+            let (exit, code, output) = ended(app.run(&[verb, "Alpha", "--wait", "9", "--json"]));
+            assert_eq!(
+                (exit, code.as_str()),
+                (6, "missing_secret"),
+                "{verb} from {before}"
+            );
+            assert_eq!(report(&output)["outcome"], "needs_person");
+            assert_eq!(report(&output)["session"]["needsPerson"], "credentials");
+            assert_eq!(app.sent(verb), 1);
+            assert_eq!(app.calls.borrow().len(), 2);
+        }
+    }
 }
 
 #[test]
@@ -810,7 +830,7 @@ fn without_options_the_output_is_the_state_line() {
     for verb in ["connect", "reconnect"] {
         let app = App::states(vec![
             vpn(1, "off", &[]),
-            vpn(2, "missing_secret", &["missing_secret"]),
+            vpn(1, "missing_secret", &["missing_secret"]),
         ]);
         assert_eq!(app.run(&[verb, "Alpha"]).unwrap(), "a\tmissing_secret\n");
         assert_eq!(app.sent(verb), 1);
@@ -1060,5 +1080,224 @@ fn hostile_snapshots_give_null_or_a_typed_error() {
     assert_eq!(
         ended(app.run(&["connect", "Alpha", "--wait", "9"])),
         (4, "invalid_response".to_owned(), String::new())
+    );
+}
+
+/// Socket text that would break the line, colour the terminal, or start a
+/// control sequence with the one-character CSI.
+const HOSTILE: &str = "x\n\u{1b}[31m\u{9b}";
+const ESCAPED: &str = "x\\n\\u001b[31m\\u009b";
+
+#[test]
+fn an_error_code_from_the_socket_is_escaped_once() {
+    let refused = |code: &str| Step::Raw(json!({"protocol": 1, "error": code}).to_string());
+    let answered = |code: &str| {
+        Step::Raw(json!({"protocol": 1, "reply": {"id": "x", "error": code}}).to_string())
+    };
+    let started = || {
+        vec![
+            Step::Vpn(vpn(1, "off", &[])),
+            Step::Vpn(vpn(2, "connecting", &["connecting"])),
+        ]
+    };
+    for error in [refused, answered] {
+        // During the wait, and as the first answer of any command.
+        let mut steps = started();
+        steps.push(error(HOSTILE));
+        assert_eq!(
+            ended(App::new(steps).run(&["connect", "Alpha", "--wait", "9"])),
+            (4, ESCAPED.to_owned(), String::new())
+        );
+        for args in [&["connect", "Alpha", "--wait", "9"][..], &["status"][..]] {
+            assert_eq!(
+                ended(App::new(vec![error(HOSTILE)]).run(args)),
+                (1, ESCAPED.to_owned(), String::new())
+            );
+        }
+    }
+    let detail = json!({"protocol": 1, "reply": {
+        "id": "x", "error": "invalid_ovpn", "detail": HOSTILE,
+    }});
+    assert_eq!(
+        ended(
+            App::new(vec![Step::Raw(detail.to_string())])
+                .run_reading(&["ovpn", "inspect", "--file", "a.ovpn"], "client")
+        ),
+        (1, format!("invalid_ovpn: {ESCAPED}"), String::new())
+    );
+    // The code of a failure in the snapshot has its own path to stderr.
+    let mut steps = started();
+    steps.push(Step::Vpn(failed(2, "dropped", &["dropped"], HOSTILE)));
+    assert_eq!(
+        ended(App::new(steps).run(&["connect", "Alpha", "--wait", "9"])),
+        (1, ESCAPED.to_owned(), String::new())
+    );
+}
+
+#[test]
+fn text_output_escapes_every_field_from_the_socket() {
+    let snapshot = |vpn: Value| {
+        Step::Raw(
+            json!({"protocol": 1, "reply": {"id": "x", "snapshot": {"demo": false, "vpns": [vpn]}}})
+                .to_string(),
+        )
+    };
+    // The selector refuses control characters, so the name selects the id.
+    let entry = |state: &str| {
+        json!({
+            "profile": {
+                "id": HOSTILE, "name": "Alpha", "kind": "ssl", "gateway": "vpn.example.test",
+                "username": "fixture", "networks": [HOSTILE], "port": 443, "certificate": "",
+                "probeHost": "192.0.2.1", "probePort": 8443, "probeMethod": "tcp",
+            },
+            "state": state,
+            "hasPassword": true,
+            "log": [
+                {"timestamp": 0, "state": HOSTILE},
+                {"timestamp": 0, "state": HOSTILE, "failure": {"step": HOSTILE, "code": HOSTILE}},
+            ],
+        })
+    };
+    let state_line = format!("{ESCAPED}\t{ESCAPED}\n");
+    for args in [
+        &["connect", "Alpha"][..],
+        &["reconnect", "Alpha"][..],
+        &["disconnect", "Alpha"][..],
+        &["probe", "Alpha"][..],
+        &["disconnect-all"][..],
+    ] {
+        let app = App::new(vec![snapshot(entry("off")), snapshot(entry(HOSTILE))]);
+        assert_eq!(app.run(args).unwrap(), state_line, "{args:?}");
+    }
+    for (args, input, state, expected) in [
+        (
+            &["profile", "remove", "Alpha"][..],
+            "",
+            "off",
+            format!("{ESCAPED}\tremoved\n"),
+        ),
+        (
+            &["profile", "set-networks", "Alpha", "192.0.2.0/24"][..],
+            "",
+            "off",
+            format!("{ESCAPED}\tnetworks={ESCAPED}\n"),
+        ),
+        (
+            &["profile", "set-secrets", "Alpha"][..],
+            r#"{"password":"fixture"}"#,
+            "off",
+            format!("{ESCAPED}\tstored\n"),
+        ),
+        (
+            &["dismiss", "Alpha"][..],
+            "",
+            "dropped",
+            format!("{ESCAPED}\tdropped\n"),
+        ),
+    ] {
+        let app = App::new(vec![snapshot(entry(state)), snapshot(entry(state))]);
+        assert_eq!(app.run_reading(args, input).unwrap(), expected, "{args:?}");
+    }
+    // The first field is the local time, which depends on the machine.
+    let log = App::new(vec![snapshot(entry("off"))])
+        .run(&["log", "Alpha"])
+        .unwrap();
+    let fields: Vec<&str> = log
+        .lines()
+        .map(|line| line.split_once('\t').unwrap().1)
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ESCAPED.to_owned(),
+            format!("{ESCAPED}\t{ESCAPED}:{ESCAPED}")
+        ]
+    );
+
+    let named = json!({
+        "profile": {"id": HOSTILE, "name": HOSTILE, "kind": HOSTILE}, "state": HOSTILE,
+    });
+    assert_eq!(
+        App::new(vec![snapshot(named.clone())])
+            .run(&["status"])
+            .unwrap(),
+        format!("{ESCAPED}\t{ESCAPED}\t{ESCAPED}\t{ESCAPED}\n")
+    );
+    assert_eq!(
+        App::new(vec![snapshot(entry("off")), snapshot(named)])
+            .run_reading(
+                &["profile", "save", "--file", "a.json"],
+                &json!({"id": HOSTILE}).to_string()
+            )
+            .unwrap(),
+        state_line
+    );
+    let ovpn = json!({"protocol": 1, "reply": {"id": "x", "ovpn": {
+        "name": HOSTILE, "gateway": HOSTILE, "port": 1194,
+    }}});
+    assert_eq!(
+        App::new(vec![Step::Raw(ovpn.to_string())])
+            .run_reading(&["ovpn", "inspect", "--file", "a.ovpn"], "client")
+            .unwrap(),
+        format!("{ESCAPED}\t{ESCAPED}\t1194\n")
+    );
+    let helper = |fields: Value| {
+        let mut snapshot = json!({"demo": false, "vpns": []});
+        snapshot
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        Step::Raw(json!({"protocol": 1, "reply": {"id": "x", "snapshot": snapshot}}).to_string())
+    };
+    for (fields, expected) in [
+        (json!({"helper": HOSTILE}), format!("{ESCAPED}\n")),
+        (
+            json!({"helper": HOSTILE, "componentOperation": HOSTILE}),
+            state_line.clone(),
+        ),
+    ] {
+        let read = App::new(vec![helper(fields.clone())]);
+        assert_eq!(read.run(&["helper", "status"]).unwrap(), expected);
+        let install = App::new(vec![helper(json!({})), helper(fields)]);
+        assert_eq!(install.run(&["helper", "install"]).unwrap(), expected);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut reply = json!({"protocol": 1, "reply": {"id": "x", "snapshot": {
+            "demo": false, "vpns": [entry("connected")],
+        }}});
+        reply["reply"]["snapshot"]["ovpnRouteDiagnostic"] = json!({
+            "profileId": HOSTILE, "destination": "192.0.2.9", "status": HOSTILE,
+            "interface": HOSTILE, "coverage": HOSTILE, "configuration": HOSTILE,
+        });
+        let app = App::new(vec![
+            snapshot(entry("connected")),
+            Step::Raw(reply.to_string()),
+        ]);
+        assert_eq!(
+            app.run(&["ovpn", "inspect-route", "Alpha", "192.0.2.9"])
+                .unwrap(),
+            format!("{ESCAPED}\t192.0.2.9\t{ESCAPED}\t{ESCAPED}\t{ESCAPED}\t{ESCAPED}\n")
+        );
+    }
+    let certificates = json!({"protocol": 1, "reply": {"id": "x", "certificates": [{
+        "id": HOSTILE, "subject": HOSTILE, "issuer": HOSTILE, "notAfter": HOSTILE,
+    }]}});
+    assert_eq!(
+        App::new(vec![Step::Raw(certificates.to_string())])
+            .run(&["certificates", "list", "--module", "/fixture/module.so"])
+            .unwrap(),
+        format!("{ESCAPED}\t{ESCAPED}\t{ESCAPED}\t{ESCAPED}\n")
+    );
+    let quit = json!({"protocol": 1, "reply": {"id": "x", "quit": {
+        "type": "confirm", "targets": [{"id": HOSTILE, "name": HOSTILE}],
+    }}});
+    assert_eq!(
+        ended(App::new(vec![Step::Raw(quit.to_string())]).run(&["quit"])),
+        (
+            1,
+            format!("confirmation_required\n{ESCAPED}\t{ESCAPED}"),
+            String::new()
+        )
     );
 }
