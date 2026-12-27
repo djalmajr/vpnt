@@ -105,17 +105,22 @@ const ITEM = /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:default\s+)?(?:(?:async|unsafe|con
 // After the `}` of a pattern, of a constant in a type or of a value, the item goes on.
 const GOES_ON = /^\s*(?:else\b|\.|\?|=(?!=)|>|,|\|)/
 
+// After the pattern of a match arm comes its guard; after a statement, `if` is another one.
+const GUARD = /^\s*if\b/
+const STATEMENT = /^(?:\{|'\w+\s*:|(?:if|match|for|while|loop|unsafe|async)\b|[\w:]+\s*!)/
+
 /** Where the item that starts at `from` ends. */
 function endOfItem(bare, from) {
   // `const X`, `use`, `let`: the braces inside belong to the value.
   const kind = ITEM.exec(bare.slice(from, from + 200))?.[1]
   const value = ["use", "static", "const", "type", "let"].includes(kind)
   const field = kind === undefined
+  const pattern = field && !STATEMENT.test(bare.slice(from, from + 200))
   let angles = 0
   for (let at = from; at < bare.length; at += 1) {
     if ("([{".includes(bare[at])) {
       const end = closing(bare, at)
-      if (bare[at] === "{" && !value && !GOES_ON.test(bare.slice(end, end + 40))) return end
+      if (bare[at] === "{" && !value && !GOES_ON.test(bare.slice(end, end + 40)) && !(pattern && GUARD.test(bare.slice(end, end + 40)))) return end
       at = end - 1
     } else if (field && opensType(bare, at)) angles += 1
     else if (angles > 0 && bare[at] === ">" && !"-=".includes(bare[at - 1])) angles -= 1

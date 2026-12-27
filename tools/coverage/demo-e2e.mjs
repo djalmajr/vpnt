@@ -8,7 +8,8 @@
 // tree in target/coverage-demo, with a copy of the sources, its own ui/dist and its
 // own target, and runs the tests there. Nothing outside that folder is written, so
 // a run that fails or is stopped leaves the normal build as it was.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -22,19 +23,29 @@ const ui = join(root, "ui")
 const dir = process.env.COVERAGE_DIR
 if (!dir) throw new Error("COVERAGE_DIR is not set: start it with `node tools/coverage/coverage.mjs run --only demo-e2e`")
 
-/** Every file below a folder, without the ones that a build or a run writes. */
-function filesOf(base, path) {
-  if (!existsSync(join(base, path))) return []
-  if (!statSync(join(base, path)).isDirectory()) return [path]
-  return readdirSync(join(base, path)).filter((name) => !["node_modules", "dist", ".DS_Store", ".tear-failures"].includes(name)).flatMap((name) => filesOf(base, join(path, name)))
+/** The files of the project below these paths: what Git ignores, such as a secret, is not copied. */
+function sourcesOf(paths) {
+  const listed = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...paths], { cwd: root, encoding: "utf8", maxBuffer: 2 ** 26 })
+  return listed.split("\0").filter((path) => {
+    if (!path || !existsSync(join(root, path))) return false
+    if (!lstatSync(join(root, path)).isFile()) throw new Error(`${path} is not a regular file: a link is not copied, because it can lead out of the project`)
+    return true
+  })
+}
+
+/** Every file that an earlier run left below a path of the second tree. */
+function copiesOf(path) {
+  if (!existsSync(join(tree, path))) return []
+  if (!lstatSync(join(tree, path)).isDirectory()) return [path]
+  return readdirSync(join(tree, path)).filter((name) => !["node_modules", "dist"].includes(name)).flatMap((name) => copiesOf(join(path, name)))
 }
 
 // What the program, the page around the tests and the tests are made of. A file that
 // is the same stays, with its time, so that cargo builds only what changed.
 const SOURCES = ["Cargo.toml", "Cargo.lock", "build.rs", "src", "native", "packaging", "scripts", "ui/src/locales", "ui/e2e", "ui/package.json", "ui/tsconfig.json"]
 mkdirSync(tree, { recursive: true })
-const wanted = new Set(SOURCES.flatMap((path) => filesOf(root, path)))
-for (const path of SOURCES.flatMap((path) => filesOf(tree, path))) if (!wanted.has(path)) rmSync(join(tree, path))
+const wanted = new Set(sourcesOf(SOURCES))
+for (const path of SOURCES.flatMap(copiesOf)) if (!wanted.has(path)) rmSync(join(tree, path))
 for (const path of wanted) {
   const [from, to] = [join(root, path), join(tree, path)]
   if (existsSync(to) && readFileSync(from).equals(readFileSync(to))) continue

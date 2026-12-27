@@ -56,7 +56,7 @@
     }
   },
   "notMeasured": [
-    { "surface": "screen", "ids": ["onboarding"], "reason": "the first-use screen opens only while the component is missing, and the demo has no component; the unit tests mount it in a simulated page" },
+    { "surface": "screen", "ids": ["onboarding"], "reason": "the first-use screen opens only while the component is missing, and the demo always reports it as installed; the unit tests mount it in a simulated page" },
     { "surface": "environment", "ids": ["real-vpn"], "reason": "no test opens a tunnel: it needs a gateway and credentials, and is checked by hand (VALIDATION.md, e2e)" },
     { "surface": "environment", "ids": ["installed-services"], "reason": "the privileged services run as root and are installed with an administrator password" },
     { "surface": "environment", "ids": ["native-window"], "reason": "the tray, the panel window and the system dialogs need a desktop session; no source opens one" },
@@ -71,7 +71,7 @@
       ],
       "reason": "it is built only on Linux, and this measurement runs on macOS"
     },
-    { "platform": "rust", "files": ["src/bin/**"], "reason": "the entry of each privileged service and of its installer: no source starts them, because they run as root" },
+    { "platform": "rust", "files": ["src/bin/**"], "reason": "the entry of each privileged service and of its installer: no source starts them; the services need root, and vpnt-install inspect, policy and policy-enroll do not" },
     {
       "platform": "rust",
       "files": [
