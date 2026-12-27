@@ -397,18 +397,21 @@ fn every_image_of_ours_is_detached_at_once() {
     desk.assert_untouched();
 }
 
-#[test]
-fn a_stop_does_not_wait_for_an_answer_of_hdiutil() {
+/// A preparation is stopped while hdiutil hangs in `call`.
+fn is_stopped_during(call: &str) {
     let site = site();
-    let (mut desk, _) = desk_with(&site, WHOLE);
-    altered(&mut desk, "[ \"$1\" = info ] && exec /bin/sleep 60");
+    let (mut desk, image) = desk_with(&site, WHOLE);
+    attach(&image, &desk.cache().join("mount"));
+    let hang = format!("[ \"$1\" = {call} ] && exec /bin/sleep 60");
+    let real = altered(&mut desk, &hang);
     let package = package_of(NEW, new_image());
     let stop = AtomicBool::new(false);
     let start = Instant::now();
     let found = std::thread::scope(|scope| {
         scope.spawn(|| {
-            let asked = desk.folder.path("hdiutil.log");
-            while !asked.exists() && start.elapsed() < Duration::from_secs(20) {
+            let log = desk.folder.path("hdiutil.log");
+            let hangs = || log.exists() && calls(&desk).last().is_some_and(|last| last == call);
+            while !hangs() && start.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             stop.store(true, Ordering::Release);
@@ -418,7 +421,17 @@ fn a_stop_does_not_wait_for_an_answer_of_hdiutil() {
     });
     assert_eq!(found, Some(Reason::Stopped));
     assert!(start.elapsed() < Duration::from_secs(20));
-    assert_eq!(calls(&desk), ["info"]);
+    assert_eq!(calls(&desk).last().map(String::as_str), Some(call));
+    // What the stop left goes with the next cleaning.
+    desk.installer.hdiutil = real;
+    desk.installer.clean(None);
+    desk.assert_untouched();
+}
+
+#[test]
+fn a_stop_does_not_wait_for_an_answer_of_hdiutil() {
+    is_stopped_during("info");
+    is_stopped_during("detach");
 }
 
 #[test]
