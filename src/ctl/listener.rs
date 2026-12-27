@@ -463,6 +463,8 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::InstallHelper {}
             | crate::bridge::Command::RemoveHelper {}
             | crate::bridge::Command::RequestQuit { .. }
+            | crate::bridge::Command::CheckUpdate {}
+            | crate::bridge::Command::SetUpdateMode { .. }
     ) || {
         // The route-inspect variant exists only on Linux, like its broker arm.
         #[cfg(target_os = "linux")]
@@ -755,6 +757,28 @@ mod tests {
             r#"{"protocol":1,"reply":{"id":"ctl-test-quit","quit":{"type":"exit"}}}"#
         );
         assert_eq!(submitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_socket_takes_two_update_commands_and_refuses_the_ones_of_the_window() {
+        let root = TempRoot::new("update");
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            let reply = format!(r#"{{"id":"{}"}}"#, pending.id);
+            let _ = pending.reply.send(reply);
+        })
+        .unwrap();
+        let refused = r#"{"protocol":1,"error":"command_not_allowed"}"#;
+        let taken = r#"{"protocol":1,"reply":{"id":"ctl-test-update"}}"#;
+        for (command, expected) in [
+            (r#"{"type":"check_update"}"#, taken),
+            (r#"{"type":"set_update_mode","mode":"off"}"#, taken),
+            (r#"{"type":"open_release"}"#, refused),
+            (r#"{"type":"snooze_update","version":"0.6.1"}"#, refused),
+        ] {
+            let stream = connect(listener.path());
+            send(&stream, &request("ctl-test-update", command));
+            assert_eq!(receive(&stream), expected, "{command}");
+        }
     }
 
     #[test]

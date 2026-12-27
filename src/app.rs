@@ -3,6 +3,7 @@ use crate::{
     model::{LogEntry, Profile, Snapshot, VpnKind, VpnView},
     secrets::Credentials,
     session::{Completion, ConnectionState, Session},
+    update::{self, Record, State, Version},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +48,8 @@ pub struct App {
     preferences: crate::preferences::Preferences,
     connections: Vec<Connection>,
     scheduled: Vec<Scheduled>,
+    /// The demo's own update state. It has no service, so no request is made.
+    update: Option<State>,
     /// The wall clock the quit deadlines are measured against. Production is
     /// `Instant::now`; the demo model tests (`app_model_tests.rs`) point it at
     /// a controlled clock so they can pass `expires` without real time. Only
@@ -62,9 +65,18 @@ impl Default for App {
             preferences: crate::preferences::Preferences::default(),
             connections: Vec::new(),
             scheduled: Vec::new(),
+            update: None,
             deadline_clock: Instant::now,
         }
     }
+}
+
+/// An app that just learned it is up to date.
+fn demo_update() -> State {
+    let now = Instant::now();
+    let mut state = State::new(Version::current(), Record::default(), now);
+    state.finish(now, update::unix_seconds(), Ok(Version::current()));
+    state
 }
 
 impl App {
@@ -75,6 +87,7 @@ impl App {
     pub fn demo() -> Self {
         let mut app = Self {
             demo: true,
+            update: Some(demo_update()),
             ..Self::default()
         };
         for (id, name, kind) in [
@@ -142,6 +155,7 @@ impl App {
                 .collect(),
             ovpn_route_diagnostics_available: None,
             ovpn_route_diagnostic: None,
+            update: self.update.as_ref().map(State::view),
         }
     }
 
@@ -318,6 +332,19 @@ impl App {
                 self.scheduled.retain(|scheduled| scheduled.id != id);
             }
             Command::SetPreferences { preferences } => self.preferences = preferences,
+            Command::CheckUpdate {} => {
+                let next = Version::current().next_patch();
+                self.update()?.finish(now, update::unix_seconds(), Ok(next));
+            }
+            Command::SnoozeUpdate { version } => self
+                .update()?
+                .snooze(&version)
+                .map_err(|update::Failed| "unavailable")?,
+            Command::SetUpdateMode { mode } => self.update()?.set_mode(mode, now),
+            // Refused like in the app, but the demo opens nothing.
+            Command::OpenRelease {} => {
+                self.update()?.page().ok_or("unavailable")?;
+            }
             Command::InstallHelper {} | Command::RemoveHelper {} | Command::EnrollHelper {} => {
                 return Err("not_implemented");
             }
@@ -341,6 +368,10 @@ impl App {
             | Command::Dismiss { .. } => {}
         }
         Ok(self.snapshot_at(now))
+    }
+
+    fn update(&mut self) -> Result<&mut State, &'static str> {
+        self.update.as_mut().ok_or("unsupported")
     }
 
     fn quit_selection(&self) -> Vec<QuitTargetView> {

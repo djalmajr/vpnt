@@ -1030,6 +1030,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
         }],
         ovpn_route_diagnostics_available: None,
         ovpn_route_diagnostic: None,
+        update: None,
     };
     let mut routes = TrayRoutes::default();
     let mut reply = Reply {

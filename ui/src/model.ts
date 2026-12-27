@@ -106,6 +106,19 @@ export type OvpnRouteDiagnostic = {
     | "applied"
     | "withdrawn";
 };
+/** What the app knows about a new version. The host decides everything here,
+ * `notice` included: the UI only shows it. */
+export type UpdateMode = "notify" | "off";
+export type UpdateView = {
+  mode: UpdateMode;
+  status: "idle" | "checking" | "current" | "available" | "failed";
+  /** Only a version newer than this app; kept during a new check and after a
+   * failure. */
+  latest?: string;
+  /** Unix seconds of the last check that got an answer. */
+  checkedAt?: number;
+  notice: boolean;
+};
 export type Snapshot = {
   version: string;
   demo: boolean;
@@ -122,6 +135,8 @@ export type Snapshot = {
   // Absent means unavailable.
   ovpnRouteDiagnosticsAvailable?: boolean;
   ovpnRouteDiagnostic?: OvpnRouteDiagnostic;
+  // Absent when the app runs without the update service.
+  update?: UpdateView;
 };
 export type QuitTarget = {
   id: string;
@@ -141,6 +156,8 @@ export type Command =
         | "remove_helper"
         | "hide"
         | "open_project"
+        | "check_update"
+        | "open_release"
         | "quit";
     }
   // The typed quit contract, mirroring the backend: without `confirmed_ids` the
@@ -164,6 +181,9 @@ export type Command =
   | { type: "list_certificates"; module: string }
   | { type: "save_secrets"; id: string; password: string; psk: string }
   | { type: "set_preferences"; preferences: NativePreferences }
+  // Accepted only for the snapshot's present `latest`.
+  | { type: "snooze_update"; version: string }
+  | { type: "set_update_mode"; mode: UpdateMode }
   | { type: "set_demo_state"; id: string; state: ConnectionState }
   | { type: "resize"; height: number }
   | {
