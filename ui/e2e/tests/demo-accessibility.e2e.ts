@@ -14,60 +14,75 @@ import { expect } from "e2e";
 // "Cluster" (IPsec) and "Escritório" (SSL) are the demo profiles (src/app.rs).
 
 type Theme = "light" | "dark";
-type Violation = {
-  screen: string;
-  theme: Theme;
-  rule: string;
-  /** Elements the rule reports on that screen. */
-  count: number;
-};
-
 const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const AXE_SOURCE = readFileSync(
   createRequire(import.meta.url).resolve("axe-core/axe.min.js"),
   "utf8",
 );
 
-// The defects open today, exactly: a new violation fails, and so does one that
-// was fixed and is still listed here. All are text contrast below 4.5:1. Light
-// theme: the secondary text (3.87 to 3.94) and, in the form with errors, the
-// field messages (3.16). Dark theme: only those field messages (4.27).
-const KNOWN: Violation[] = [
-  { screen: "panel", theme: "light", rule: "color-contrast", count: 4 },
-  {
-    screen: "panel, connected",
-    theme: "light",
-    rule: "color-contrast",
-    count: 9,
+// The defects open today, exactly: a new one fails, and so does one that was
+// fixed and is still listed here. Each entry is the rule, the colours axe
+// measured and the number of elements. All are text contrast below 4.5:1.
+const KNOWN: Record<string, Record<string, number>> = {
+  "panel | light": {
+    "color-contrast #797979 on #f2f2f2": 2,
+    "color-contrast #808080 on #ffffff": 2,
   },
-  {
-    screen: "panel, failure notice",
-    theme: "light",
-    rule: "color-contrast",
-    count: 9,
+  "panel, connected | light": {
+    "color-contrast #787878 on #f0f0f0": 3,
+    "color-contrast #797979 on #f2f2f2": 2,
+    "color-contrast #808080 on #ffffff": 4,
   },
-  {
-    screen: "panel, not responding",
-    theme: "light",
-    rule: "color-contrast",
-    count: 9,
+  "panel, failure notice | light": {
+    "color-contrast #787878 on #f0f0f0": 2,
+    "color-contrast #797979 on #f2f2f2": 2,
+    "color-contrast #808080 on #ffffff": 5,
   },
-  { screen: "options menu", theme: "light", rule: "color-contrast", count: 4 },
-  { screen: "dialog", theme: "light", rule: "color-contrast", count: 1 },
-  { screen: "preferences", theme: "light", rule: "color-contrast", count: 10 },
-  { screen: "form, IPsec", theme: "light", rule: "color-contrast", count: 6 },
-  {
-    screen: "form, Fortinet SSL",
-    theme: "light",
-    rule: "color-contrast",
-    count: 8,
+  "panel, not responding | light": {
+    "color-contrast #787878 on #f0f0f0": 2,
+    "color-contrast #797979 on #f2f2f2": 2,
+    "color-contrast #808080 on #ffffff": 5,
   },
-  { screen: "form, OpenVPN", theme: "light", rule: "color-contrast", count: 7 },
-  { screen: "form, errors", theme: "light", rule: "color-contrast", count: 11 },
-  { screen: "form, errors", theme: "dark", rule: "color-contrast", count: 5 },
-  { screen: "log", theme: "light", rule: "color-contrast", count: 3 },
-  { screen: "help balloon", theme: "light", rule: "color-contrast", count: 10 },
-];
+  "options menu | light": {
+    "color-contrast #797979 on #f2f2f2": 2,
+    "color-contrast #808080 on #ffffff": 2,
+  },
+  "dialog | light": {
+    "color-contrast #808080 on #ffffff": 1,
+  },
+  "preferences | light": {
+    "color-contrast #797979 on #f2f2f2": 5,
+    "color-contrast #808080 on #ffffff": 5,
+  },
+  "form, IPsec | light": {
+    "color-contrast #797979 on #f2f2f2": 3,
+    "color-contrast #808080 on #ffffff": 3,
+  },
+  "form, Fortinet SSL | light": {
+    "color-contrast #797979 on #f2f2f2": 5,
+    "color-contrast #808080 on #ffffff": 3,
+  },
+  "form, OpenVPN | light": {
+    "color-contrast #797979 on #f2f2f2": 4,
+    "color-contrast #808080 on #ffffff": 3,
+  },
+  "form, errors | light": {
+    "color-contrast #797979 on #f2f2f2": 3,
+    "color-contrast #808080 on #ffffff": 3,
+    "color-contrast #ff3b30 on #f2f2f2": 5,
+  },
+  "form, errors | dark": {
+    "color-contrast #ff453a on #292929": 5,
+  },
+  "log | light": {
+    "color-contrast #787878 on #f0f0f0": 1,
+    "color-contrast #808080 on #ffffff": 2,
+  },
+  "help balloon | light": {
+    "color-contrast #797979 on #f2f2f2": 5,
+    "color-contrast #808080 on #ffffff": 5,
+  },
+};
 
 /** Sets the state of a profile in the demo controls, closed until now. */
 async function setDemoState(screen: Screen, name: string, state: string) {
@@ -195,16 +210,18 @@ const SCREENS: { name: string; reach: (screen: Screen) => Promise<void> }[] = [
   {
     name: "log",
     reach: async (screen) => {
-      // Only a real connection writes lines; the state control writes none.
-      await screen.getByRole("button", "Cluster: Disconnected").tap();
+      // Only a real connection writes lines, and they stay in the shared server:
+      // use Escritório, because demo-agent.e2e.ts expects the Cluster log empty.
+      await screen.getByRole("button", "Escritório: Disconnected").tap();
       await screen
-        .getByRole("button", "Cluster: Connected")
+        .getByRole("button", "Escritório: Connected")
         .waitFor({ timeout: 15_000 });
       await screen.getByRole("button", "Options").tap();
       await screen.getByRole("menuitem", "View log").tap();
       await expect(screen.getByRole("heading", "Log")).toBeVisible();
+      await screen.getByRole("tab", "Escritório").tap();
       await expect(
-        screen.getByRole("tab", "Cluster", { selected: true }),
+        screen.getByRole("tab", "Escritório", { selected: true }),
       ).toBeVisible();
       await expect(screen.getByText("Last 60 lines")).toBeVisible();
     },
@@ -253,24 +270,41 @@ async function setTheme(screen: Screen, browser: Browser, theme: Theme) {
   await screen.getByRole("heading", "VPNs").waitFor();
 }
 
-/** Runs axe on the whole document: every rule of the tags, no exclusion. */
+/** Runs axe on the whole document: every rule of the tags, no exclusion.
+ * Returns how many elements fail, by rule and measured colours, and what axe
+ * could not decide. */
 async function scan(browser: Browser) {
+  // axe skips the contrast of text scrolled out of view, so the panel grows to
+  // its full height first.
+  await browser.evaluate(() => {
+    const panel = document.querySelector("main");
+    if (!panel) throw new Error("the page has no main element");
+    panel.style.maxHeight = "none";
+    return true;
+  });
   await browser.evaluate(`(() => { ${AXE_SOURCE}\n; return true; })()`);
   return browser.evaluate(async (tags: string[]) => {
     const { axe } = window as unknown as {
       axe: { run: (options: RunOptions) => Promise<AxeResults> };
     };
-    const { violations } = await axe.run({
+    const results = await axe.run({
       runOnly: { type: "tag", values: tags },
     });
-    return violations.map(({ id, nodes }) => ({
-      rule: id,
-      count: nodes.length,
-      details: nodes.map(
-        ({ target, failureSummary }) =>
-          `${target.join(" ")}: ${failureSummary ?? ""}`,
-      ),
-    }));
+    const failures: Record<string, number> = {};
+    const details: string[] = [];
+    for (const { id, nodes } of results.violations)
+      for (const { any, target, failureSummary } of nodes) {
+        const colors = any.find((check) => check.id === "color-contrast")?.data;
+        const failure = colors
+          ? `${id} ${colors.fgColor} on ${colors.bgColor}`
+          : id;
+        failures[failure] = (failures[failure] ?? 0) + 1;
+        details.push(`${id} ${target.join(" ")}: ${failureSummary ?? ""}`);
+      }
+    const undecided = results.incomplete.flatMap(({ id, nodes }) =>
+      nodes.map(({ target }) => `${id} ${target.join(" ")}`),
+    );
+    return { failures, undecided, details };
   }, TAGS);
 }
 
@@ -322,8 +356,7 @@ describe("demo accessibility", () => {
       "help balloon | dark",
     ]);
     // A known defect of a screen nobody scans would never be compared.
-    for (const { screen, theme } of KNOWN)
-      expect(covered).toContain(`${screen} | ${theme}`);
+    for (const known of Object.keys(KNOWN)) expect(covered).toContain(known);
   });
 
   test.each(CASES)(
@@ -333,21 +366,11 @@ describe("demo accessibility", () => {
       await setTheme(screen, browser, theme);
       await reach(screen);
 
-      const violations = await scan(browser);
+      const { failures, undecided, details } = await scan(browser);
 
-      expect(
-        violations.map(({ rule, count }) => ({
-          screen: name,
-          theme,
-          rule,
-          count,
-        })),
-        `${name}, ${theme} theme\n${violations
-          .flatMap(({ rule, details }) => details.map((d) => `${rule} ${d}`))
-          .join("\n")}`,
-      ).toEqual(
-        KNOWN.filter((known) => known.screen === name && known.theme === theme),
-      );
+      const context = `${name}, ${theme} theme\n${details.join("\n")}`;
+      expect(failures, context).toEqual(KNOWN[`${name} | ${theme}`] ?? {});
+      expect(undecided, context).toEqual([]);
     },
   );
 
@@ -369,11 +392,58 @@ describe("demo accessibility", () => {
       .getByRole("button", "Preferences")
       .waitFor({ state: "hidden" });
 
-    const violations = await scan(browser);
+    const { failures } = await scan(browser);
 
-    expect(violations.map(({ rule, count }) => ({ rule, count }))).toEqual([
-      { rule: "button-name", count: 1 },
-    ]);
+    expect(failures).toEqual({ "button-name": 1 });
+  });
+
+  test("reports unreadable text scrolled out of view", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    // The longest form: its end is below the visible part of the panel.
+    await openIdlePanel(app, screen);
+    await setTheme(screen, browser, "dark");
+    await openNewProfile(screen, "openfortivpn");
+    const hidden = await browser.evaluate(() => {
+      const panel = document.querySelector("main");
+      const hint = document.createElement("p");
+      hint.textContent = "Unreadable hint";
+      hint.style.color = "#333333";
+      document.querySelector("form")?.append(hint);
+      if (!panel) throw new Error("the page has no main element");
+      return (
+        hint.getBoundingClientRect().top > panel.getBoundingClientRect().bottom
+      );
+    });
+    expect(hidden).toBe(true);
+
+    const { failures } = await scan(browser);
+
+    expect(Object.keys(failures)).toHaveLength(1);
+    expect(Object.keys(failures)[0]).toMatch(/^color-contrast #333333 on /);
+  });
+
+  test("reports text whose contrast axe cannot decide", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    await openIdlePanel(app, screen);
+    await setTheme(screen, browser, "dark");
+    await browser.evaluate(() => {
+      const title = document.querySelector<HTMLElement>("h1");
+      if (!title) throw new Error("the panel has no title");
+      title.style.background = "linear-gradient(#111111, #222222)";
+      return true;
+    });
+
+    const { failures, undecided } = await scan(browser);
+
+    expect(failures).toEqual({});
+    expect(undecided).toHaveLength(1);
+    expect(undecided[0]).toMatch(/^color-contrast /);
   });
 
   test("walks the panel, Preferences and Options by keyboard alone", async ({
