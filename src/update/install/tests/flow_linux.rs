@@ -190,7 +190,8 @@ esac
 dir=$(dirname "$0")
 printf 'CALL' >> "$dir/pkexec.log"
 cat > "$dir/pkexec.stdin"
-if [ -f "$dir/pkexec_hold" ]; then while [ ! -f "$dir/pkexec_go" ]; do sleep 0.01; done; fi
+# The folder goes with the scenario: without it, nobody will say go.
+if [ -f "$dir/pkexec_hold" ]; then while [ -d "$dir" ] && [ ! -f "$dir/pkexec_go" ]; do sleep 0.01; done; fi
 if [ -f "$dir/pkexec_exit" ]; then exit "$(cat "$dir/pkexec_exit")"; fi
 exit 0
 "#,
