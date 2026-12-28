@@ -13,7 +13,11 @@ use std::{
     ffi::CString,
     fs::{self, File},
     io::{Read, Write},
-    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, io::FromRawFd as _},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::PermissionsExt as _,
+        io::{AsRawFd as _, FromRawFd as _},
+    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -89,6 +93,9 @@ for a in "$@"; do printf ' %s' "$a" >> "$dir/curl.log"; done
 printf '\n' >> "$dir/curl.log"
 env | sed -E 's/=.*//' >> "$dir/curl.env"
 if [ -f "$dir/curl_fail" ]; then exit 1; fi
+if [ -f "$dir/swap_folder" ]; then
+  folder=$(cat "$dir/swap_folder"); rm "$dir/swap_folder"
+  mv "$folder" "$folder-moved"; ln -s "$dir/../elsewhere" "$folder"; fi
 url=""
 for a in "$@"; do url="$a"; done
 case "$url" in
@@ -111,6 +118,7 @@ case "${1:-}" in
  -Qoq)
    if [ -f "$dir/qoq_fail" ]; then exit 1; fi
    if [ -f "$dir/qoq_wrong" ]; then printf 'other\n'; else printf 'vpnt\n'; fi
+   if [ -f "$dir/qoq_long" ]; then head -c 5000 /dev/zero | tr '\0' '\n'; fi
    exit 0 ;;
  -Q)
    if [ -f "$dir/q_fail" ]; then exit 1; fi
@@ -138,6 +146,8 @@ printf 'CALL' >> "$dir/bsdtar.log"
 for a in "$@"; do printf ' %s' "$a" >> "$dir/bsdtar.log"; done
 printf '\n' >> "$dir/bsdtar.log"
 if [ -f "$dir/bsdtar_fail" ]; then exit 1; fi
+if [ -f "$dir/change_stored" ]; then printf changed > "$(cat "$dir/change_stored")"; fi
+cat -- "$2" > "$dir/bsdtar.read"
 cat -- "$dir/pkginfo"
 "#,
         );
@@ -723,6 +733,84 @@ fn install_sends_the_checked_descriptor_not_the_replaced_path() {
 }
 
 #[test]
+fn bytes_that_were_checked_cannot_change() {
+    let scenario = Scenario::new();
+    let package = package_of(NEW, &scenario.package);
+    let stored = scenario
+        .folder()
+        .join(format!("vpnt-{NEW}-1-x86_64.pkg.tar.zst"));
+    // The same file, changed in place before and after the last check.
+    scenario.write_flag("change_stored", stored.to_str().unwrap());
+    let prepared = prepare_ok(&scenario, &package);
+    assert_eq!(fs::read(&stored).unwrap(), b"changed");
+    assert_eq!(
+        fs::read(scenario.bin.join("bsdtar.read")).unwrap(),
+        scenario.package
+    );
+    // Any process of the person can open the memory by this path.
+    let memory = format!("/proc/self/fd/{}", prepared.checked.as_raw_fd());
+    let mut opened = fs::OpenOptions::new().write(true).open(&memory).unwrap();
+    assert!(opened.write_all(b"changed").is_err());
+    assert!(opened.set_len(0).is_err());
+    prepared.install().unwrap();
+    assert_eq!(pkexec_input(&scenario).2, scenario.package);
+}
+
+/// Another folder takes the name of ours during the first download.
+#[test]
+fn folder_swapped_during_the_download_changes_nothing_outside() {
+    let scenario = Scenario::new();
+    let package = package_of(NEW, &scenario.package);
+    let name = format!("vpnt-{NEW}-1-x86_64.pkg.tar.zst");
+    let elsewhere = scenario.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let theirs = elsewhere.join(format!("{name}.partial"));
+    fs::write(&theirs, b"theirs").unwrap();
+    let folder = scenario.folder();
+    scenario.write_flag("swap_folder", folder.to_str().unwrap());
+    drop(prepare_ok(&scenario, &package));
+    assert!(fs::symlink_metadata(&folder).unwrap().is_symlink());
+    assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+    let moved = folder.with_file_name("update-moved");
+    assert_eq!(fs::read(moved.join(name)).unwrap(), scenario.package);
+}
+
+#[test]
+fn stop_ends_the_check_of_the_bytes() {
+    let scenario = Scenario::new();
+    let path = scenario.root.join("bytes");
+    fs::write(&path, &scenario.package).unwrap();
+    let package = package_of(NEW, &scenario.package);
+    let check = |stop| {
+        let mut file = File::open(&path).unwrap();
+        super::verify(
+            &mut file,
+            package.size(),
+            package.sha256(),
+            &AtomicBool::new(stop),
+        )
+    };
+    drop(check(false).unwrap());
+    expect_reason(check(true), Reason::Stopped);
+}
+
+#[test]
+fn tools_that_print_too_much_are_refused() {
+    let scenario = Scenario::new();
+    let package = package_of(NEW, &scenario.package);
+    // Without its size, each of the two answers would be good.
+    let long = pkginfo(NEW_PKGVER) + &"# note\n".repeat(10_000);
+    scenario.write_flag("pkginfo", &long);
+    expect_reason(prepare(&scenario, &package), Reason::Untrusted);
+    scenario.write_flag("pkginfo", &pkginfo(NEW_PKGVER));
+    scenario.flag("qoq_long");
+    expect_reason(prepare(&scenario, &package), Reason::Location);
+    fs::remove_file(scenario.bin.join("qoq_long")).unwrap();
+    drop(prepare_ok(&scenario, &package));
+}
+
+#[test]
 fn interrupted_write_is_not_the_result() {
     let large = vec![b'x'; 200_000];
     for (code, expected) in [(0, None), (126, Some(Reason::Canceled))] {
@@ -748,7 +836,10 @@ fn current_is_location_when_not_installed_at_usr_bin_vpnt() {
 fn private_folder_is_0700_and_refuses_a_link() {
     let scenario = Scenario::new();
     let installer = scenario.installer();
-    let folder = installer.private_folder().unwrap();
+    let folder = scenario.folder();
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(installer.private_folder().unwrap());
     assert_eq!(
         fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
         0o700

@@ -2,8 +2,9 @@
 //! manifest and the signature, checks everything without a password and
 //! without touching the system, and hands the checked bytes to the
 //! administrator program through `pkexec`. Other processes of the same user
-//! can write wherever this module does, so the one that counts is the
-//! descriptor opened here: [`Prepared::install`] sends that, never the path.
+//! can write wherever this module does, so the folder stays open while it is
+//! used, and the checked bytes stay in memory that nobody can change:
+//! [`Prepared::install`] sends those, never a file.
 
 #[path = "../package/download.rs"]
 mod download;
@@ -26,7 +27,10 @@ use std::{
     ffi::OsStr,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::AtomicBool,
@@ -173,14 +177,14 @@ impl Installer {
             };
         }
         halt(stop)?;
-        let file = self.package(&folder, package, &name, progress, stop)?;
+        let checked = self.package(&folder, package, &name, progress, stop)?;
         progress(package.size());
         halt(stop)?;
-        self.check_package(&folder, &name, &manifest, stop)?;
+        self.check_package(&checked, &manifest, stop)?;
         Ok(Prepared {
             signature,
             text,
-            file,
+            checked,
             version: package.version(),
             pkexec: self.tools.pkexec.clone(),
             helper: self.tools.helper.clone(),
@@ -192,12 +196,12 @@ impl Installer {
     /// every version but `keep`. Only names this app creates go, and no link
     /// is followed. For the start of the app, before any [`Self::prepare`].
     pub fn clean(&self, keep: Option<Version>) {
-        let parent = self.caches.join(identifiers::APP);
-        let folder = parent.join(FOLDER);
-        if !is_real_dir(&parent) || !is_real_dir(&folder) {
+        let Ok(folder) =
+            Folder::open(&self.caches.join(identifiers::APP)).and_then(|app| app.folder(FOLDER))
+        else {
             return;
-        }
-        let Ok(entries) = fs::read_dir(&folder) else {
+        };
+        let Ok(entries) = fs::read_dir(folder.path()) else {
             return;
         };
         for entry in entries.flatten() {
@@ -211,23 +215,20 @@ impl Installer {
     }
 
     /// The folder of the downloads, closed to other users.
-    pub(in crate::update) fn private_folder(&self) -> Result<PathBuf, Reason> {
-        let parent = self.caches.join(identifiers::APP);
-        let folder = parent.join(FOLDER);
-        for path in [&parent, &folder] {
-            match DirBuilder::new().mode(0o700).create(path) {
-                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-                    return Err(io_reason(&error, Reason::Download));
-                }
-                _ => {}
-            }
-            let metadata = fs::symlink_metadata(path).map_err(|_| Reason::Download)?;
-            if !metadata.is_dir() || !is_owned_by(path, self.user) {
-                return Err(Reason::Download);
-            }
+    pub(in crate::update) fn private_folder(&self) -> Result<Folder, Reason> {
+        let failed = |error: io::Error| io_reason(&error, Reason::Download);
+        let app = self.caches.join(identifiers::APP);
+        create_dir(&app).map_err(failed)?;
+        let app = Folder::open(&app).map_err(failed)?;
+        create_dir(&app.join(FOLDER)).map_err(failed)?;
+        let folder = app.folder(FOLDER).map_err(failed)?;
+        if !app.is_owned_by(self.user) || !folder.is_owned_by(self.user) {
+            return Err(Reason::Download);
         }
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))
-            .map_err(|_| Reason::Download)?;
+        folder
+            .dir
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(failed)?;
         Ok(folder)
     }
 
@@ -250,7 +251,7 @@ impl Installer {
     /// each sidecar.
     fn fetch_manifest(
         &self,
-        folder: &Path,
+        folder: &Folder,
         name: &str,
         version: Version,
         stop: &AtomicBool,
@@ -284,12 +285,11 @@ impl Installer {
         Ok((text, signature))
     }
 
-    /// The checked package: the one kept from before, opened first, or a new
-    /// download in `.partial` that is renamed into place while its
-    /// descriptor stays open.
+    /// The checked bytes: of the package kept from before, or of a new
+    /// download in `.partial` that is then renamed into place.
     fn package(
         &self,
-        folder: &Path,
+        folder: &Folder,
         package: &Package,
         name: &str,
         progress: &mut dyn FnMut(u64),
@@ -298,7 +298,7 @@ impl Installer {
         let path = folder.join(name);
         if let Ok(mut file) = open_checked(&path) {
             match verify(&mut file, package.size(), package.sha256(), stop) {
-                Ok(()) => return Ok(file),
+                Ok(checked) => return Ok(checked),
                 Err(Reason::Stopped) => return Err(Reason::Stopped),
                 Err(_) => {}
             }
@@ -318,9 +318,9 @@ impl Installer {
             )
             .and_then(|()| {
                 let mut file = open_checked(&partial).map_err(|_| Reason::Damaged)?;
-                verify(&mut file, package.size(), package.sha256(), stop)?;
+                let checked = verify(&mut file, package.size(), package.sha256(), stop)?;
                 fs::rename(&partial, &path).map_err(|error| io_reason(&error, Reason::Download))?;
-                Ok(file)
+                Ok(checked)
             });
         if let Err(reason) = result {
             let _ = discard_file(&partial);
@@ -333,18 +333,14 @@ impl Installer {
     /// administrator program, and `pacman -T` for every dependency.
     fn check_package(
         &self,
-        folder: &Path,
-        name: &str,
+        checked: &File,
         manifest: &manifest::Manifest,
         stop: &AtomicBool,
     ) -> Result<(), Reason> {
-        let path = folder.join(name);
-        let Some(path) = path.to_str() else {
-            return Err(Reason::Untrusted);
-        };
+        let path = format!("/proc/{}/fd/{}", std::process::id(), checked.as_raw_fd());
         let output = self.query(
             &self.tools.bsdtar,
-            &["-xOf", path, ".PKGINFO"],
+            &["-xOf", &path, ".PKGINFO"],
             PKGINFO_LIMIT,
             stop,
             Reason::Untrusted,
@@ -399,12 +395,12 @@ impl Installer {
     }
 }
 
-/// A checked package, not yet installed. Dropping it closes the descriptor;
-/// the file in the folder stays for the next cleaning.
+/// A checked package, not yet installed. Dropping it frees the bytes; the file
+/// in the folder stays for the next cleaning.
 pub struct Prepared {
     signature: Vec<u8>,
     text: Vec<u8>,
-    file: File,
+    checked: File,
     version: Version,
     pkexec: PathBuf,
     helper: PathBuf,
@@ -425,7 +421,7 @@ impl Prepared {
     /// typing the password. A write that ends early is not the result; the
     /// exit code decides, and the process is always reaped.
     pub fn install(mut self) -> Result<Installed, Reason> {
-        self.file
+        self.checked
             .seek(SeekFrom::Start(0))
             .map_err(|_| Reason::Install)?;
         let mut command = Command::new(&self.pkexec);
@@ -446,7 +442,7 @@ impl Prepared {
             let _ = stdin.write_all(&self.signature);
             let _ = stdin.write_all(&(self.text.len() as u16).to_be_bytes());
             let _ = stdin.write_all(&self.text);
-            let _ = io::copy(&mut self.file, stdin);
+            let _ = io::copy(&mut self.checked, stdin);
         }
         drop(stdin);
         let status = child.wait();
@@ -553,13 +549,49 @@ fn root_file(path: &Path) -> bool {
     })
 }
 
-/// A real folder, not a link to one.
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+/// An open folder. What is done through its path happens in this folder, even
+/// when another one takes its name meanwhile.
+pub(in crate::update) struct Folder {
+    dir: File,
+    path: PathBuf,
 }
 
-fn is_owned_by(path: &Path, user: u32) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.uid() == user)
+impl Folder {
+    /// A real folder, not a link to one.
+    fn open(path: &Path) -> io::Result<Self> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        let path = format!("/proc/self/fd/{}", dir.as_raw_fd()).into();
+        Ok(Self { dir, path })
+    }
+
+    fn folder(&self, name: &str) -> io::Result<Self> {
+        Self::open(&self.join(name))
+    }
+
+    /// Good only while this value lives, and only in this process.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn join(&self, name: impl AsRef<Path>) -> PathBuf {
+        self.path.join(name)
+    }
+
+    fn is_owned_by(&self, user: u32) -> bool {
+        self.dir
+            .metadata()
+            .is_ok_and(|metadata| metadata.uid() == user)
+    }
+}
+
+fn create_dir(path: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        created => created,
+    }
 }
 
 /// The version of a name this app creates, or `None` for any other name.
@@ -593,9 +625,12 @@ fn open_checked(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Size and digest of the open file, read from the start.
-fn verify(file: &mut File, size: u64, sha: &[u8; 32], stop: &AtomicBool) -> Result<(), Reason> {
+/// The bytes of the open file, read once from the start, when they have this
+/// size and digest. They are in memory that nobody can change any more.
+fn verify(file: &mut File, size: u64, sha: &[u8; 32], stop: &AtomicBool) -> Result<File, Reason> {
+    let failed = |error: io::Error| io_reason(&error, Reason::Download);
     file.seek(SeekFrom::Start(0)).map_err(|_| Reason::Damaged)?;
+    let mut checked = memory().map_err(failed)?;
     let mut hasher = Sha256::new();
     let mut read: u64 = 0;
     let mut buffer = vec![0; 1024 * 1024];
@@ -609,13 +644,37 @@ fn verify(file: &mut File, size: u64, sha: &[u8; 32], stop: &AtomicBool) -> Resu
                     return Err(Reason::Damaged);
                 }
                 hasher.update(&buffer[..length]);
+                checked.write_all(&buffer[..length]).map_err(failed)?;
             }
         }
     }
     if read != size || hasher.finalize().as_slice() != sha {
         return Err(Reason::Damaged);
     }
-    // Left at the end: `Prepared::install` returns to the start itself.
+    seal(&checked).map_err(failed)?;
+    Ok(checked)
+}
+
+/// A file without a name, which lives in memory.
+fn memory() -> io::Result<File> {
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    // SAFETY: the name is a live string that ends in zero.
+    let file = unsafe { libc::memfd_create(c"vpnt-update".as_ptr(), flags) };
+    if file < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor is new and has no other owner.
+    Ok(unsafe { File::from_raw_fd(file) })
+}
+
+/// Another process of the person can open the file through `/proc`, but not
+/// change it.
+fn seal(file: &File) -> io::Result<()> {
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    // SAFETY: a live descriptor and a plain number.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
