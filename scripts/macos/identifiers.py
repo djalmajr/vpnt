@@ -24,8 +24,10 @@ def component_version(path=None):
     """
     target = Path(path) if path is not None else ROOT / 'native/component-version'
     try:
-        raw = target.read_text()
-    except OSError as error:
+        # Bytes, not read_text(): that would turn CRLF into LF and accept here
+        # what build.rs refuses.
+        raw = target.read_bytes().decode('utf-8')
+    except (OSError, UnicodeDecodeError) as error:
         raise RuntimeError(f'{target}: cannot read the component version file: {error}') from error
     if raw == '':
         raise RuntimeError(f'{target}: the file is empty')

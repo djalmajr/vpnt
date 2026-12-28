@@ -159,7 +159,7 @@ class ComponentVersion(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='vpnt-component-version-') as temporary:
             target = Path(temporary) / 'component-version'
             if content is not None:
-                target.write_text(content)
+                target.write_bytes(content if isinstance(content, bytes) else content.encode())
             result = subprocess.run([sys.executable, '-c',
                 'from identifiers import component_version; import sys; print(component_version(sys.argv[1]))',
                 str(target)], cwd=ROOT, env=env(None), capture_output=True, text=True)
@@ -174,7 +174,8 @@ class ComponentVersion(unittest.TestCase):
 
     def test_refusals_name_the_file(self):
         for content in [None, '', '\n', '1.0\n', '1.0.0.0\n', '01.0.0\n', '1.00.0\n',
-                        '1.0.0-rc.1\n', '1.0.0\n2.0.0\n', '1.0.0\n\n', ' 1.0.0\n', '1.0.0 \n']:
+                        '1.0.0-rc.1\n', '1.0.0\n2.0.0\n', '1.0.0\n\n', ' 1.0.0\n', '1.0.0 \n',
+                        '1.0.0\r\n', '1.0.0\r', b'1.0.\xff\n']:
             result = self.call(content)
             self.assertNotEqual(result.returncode, 0, content)
             self.assertIn('component-version', result.stderr, content)
