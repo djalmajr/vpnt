@@ -1,0 +1,641 @@
+//! The Linux equivalent of `package/mod.rs`: downloads the package, its
+//! manifest and the signature, checks everything without a password and
+//! without touching the system, and hands the checked bytes to the
+//! administrator program through `pkexec`. Other processes of the same user
+//! can write wherever this module does, so the one that counts is the
+//! descriptor opened here: [`Prepared::install`] sends that, never the path.
+
+#[path = "../package/download.rs"]
+mod download;
+#[allow(dead_code)]
+#[path = "../package/process.rs"]
+mod process;
+
+use super::{
+    manifest::{self, MANIFEST_LIMIT, SIGNATURE_SIZE},
+    program::{self, ExitCode},
+};
+use crate::{
+    identifiers,
+    update::{Package, Version},
+};
+use download::Source;
+use process::halt;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+
+const FOLDER: &str = "update";
+const PARTIAL: &str = ".partial";
+const PKGINFO_LIMIT: usize = 64 * 1024;
+const QUERY_LIMIT: Duration = Duration::from_secs(10);
+
+/// Why an update stopped. It carries no text from outside.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reason {
+    Download,
+    /// Another size or digest than the announced ones.
+    Damaged,
+    /// The signature, the manifest or the package does not match.
+    Untrusted,
+    /// This app cannot be replaced where it is.
+    Location,
+    Space,
+    /// It was asked to stop: the only one that is not a failure.
+    Stopped,
+    /// The administrator program or the install failed.
+    Install,
+    /// The person canceled the password prompt.
+    Canceled,
+    /// The password was refused.
+    Denied,
+    /// A dependency of the new version is missing.
+    Dependency,
+    /// Another update is already running.
+    Busy,
+}
+
+fn io_reason(error: &io::Error, other: Reason) -> Reason {
+    match error.raw_os_error() {
+        Some(libc::ENOSPC | libc::EDQUOT) => Reason::Space,
+        _ => other,
+    }
+}
+
+struct Tools {
+    pacman: PathBuf,
+    bsdtar: PathBuf,
+    pkexec: PathBuf,
+    helper: PathBuf,
+    keys: Vec<[u8; 32]>,
+    source: Source,
+    query_timeout: Duration,
+}
+
+fn production_tools() -> Tools {
+    Tools {
+        pacman: "/usr/bin/pacman".into(),
+        bsdtar: "/usr/bin/bsdtar".into(),
+        pkexec: "/usr/bin/pkexec".into(),
+        helper: "/usr/lib/vpnt/vpnt-update".into(),
+        keys: manifest::KEYS.to_vec(),
+        source: Source::default(),
+        query_timeout: QUERY_LIMIT,
+    }
+}
+
+/// Brings the package of a new version beside the installed one and checks it.
+/// The installed app is not touched, and no password is asked.
+pub struct Installer {
+    /// The version of the running app: only a newer one replaces it.
+    running: Version,
+    /// Who must own the folder of the downloads.
+    user: u32,
+    /// The user's cache folder.
+    caches: PathBuf,
+    tools: Tools,
+}
+
+impl Installer {
+    /// For the running app, or [`Reason::Location`] where it cannot be
+    /// replaced. Looks at files only: it runs nothing.
+    pub fn current() -> Result<Self, Reason> {
+        let executable = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|_| Reason::Location)?;
+        if executable != Path::new("/usr/bin/vpnt") {
+            return Err(Reason::Location);
+        }
+        if !root_file(Path::new("/usr/bin/pkexec"))
+            || !root_file(Path::new("/usr/lib/vpnt/vpnt-update"))
+        {
+            return Err(Reason::Location);
+        }
+        let caches = cache_home().ok_or(Reason::Location)?;
+        // SAFETY: it has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        Ok(Self::at(
+            Version::current(),
+            user,
+            caches,
+            production_tools(),
+        ))
+    }
+
+    fn at(running: Version, user: u32, caches: PathBuf, tools: Tools) -> Self {
+        Self {
+            running,
+            user,
+            caches,
+            tools,
+        }
+    }
+
+    /// Brings the package of `package` and checks it. The installed app is
+    /// not touched. `progress` gets only the bytes of the package; a package
+    /// kept from a former attempt reports all of them at once. A version
+    /// that is not newer than the running app is refused before anything
+    /// else.
+    pub fn prepare(
+        &self,
+        package: &Package,
+        progress: &mut dyn FnMut(u64),
+        stop: &AtomicBool,
+    ) -> Result<Prepared, Reason> {
+        if package.version() <= self.running {
+            return Err(Reason::Untrusted);
+        }
+        halt(stop)?;
+        self.require_pacman(stop)?;
+        halt(stop)?;
+        let folder = self.private_folder()?;
+        let name = Package::file_name(package.version());
+        let (text, signature) = self.fetch_manifest(&folder, &name, package.version(), stop)?;
+        let manifest =
+            manifest::open(&text, &signature, &self.tools.keys).map_err(|_| Reason::Untrusted)?;
+        halt(stop)?;
+        if manifest.file() != name
+            || manifest.size() != package.size()
+            || manifest.sha256() != package.sha256()
+        {
+            return if manifest.file() != name {
+                Err(Reason::Untrusted)
+            } else {
+                Err(Reason::Damaged)
+            };
+        }
+        halt(stop)?;
+        let file = self.package(&folder, package, &name, progress, stop)?;
+        progress(package.size());
+        halt(stop)?;
+        self.check_package(&folder, &name, &manifest, stop)?;
+        Ok(Prepared {
+            signature,
+            text,
+            file,
+            version: package.version(),
+            pkexec: self.tools.pkexec.clone(),
+            helper: self.tools.helper.clone(),
+            pacman: self.tools.pacman.clone(),
+        })
+    }
+
+    /// Removes the packages, manifests, signatures and partial downloads of
+    /// every version but `keep`. Only names this app creates go, and no link
+    /// is followed. For the start of the app, before any [`Self::prepare`].
+    pub fn clean(&self, keep: Option<Version>) {
+        let parent = self.caches.join(identifiers::APP);
+        let folder = parent.join(FOLDER);
+        if !is_real_dir(&parent) || !is_real_dir(&folder) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Some(version) = owned_version(&entry.file_name()) else {
+                continue;
+            };
+            if Some(version) != keep {
+                let _ = discard_file(&entry.path());
+            }
+        }
+    }
+
+    /// The folder of the downloads, closed to other users.
+    pub(in crate::update) fn private_folder(&self) -> Result<PathBuf, Reason> {
+        let parent = self.caches.join(identifiers::APP);
+        let folder = parent.join(FOLDER);
+        for path in [&parent, &folder] {
+            match DirBuilder::new().mode(0o700).create(path) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(io_reason(&error, Reason::Download));
+                }
+                _ => {}
+            }
+            let metadata = fs::symlink_metadata(path).map_err(|_| Reason::Download)?;
+            if !metadata.is_dir() || !is_owned_by(path, self.user) {
+                return Err(Reason::Download);
+            }
+        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))
+            .map_err(|_| Reason::Download)?;
+        Ok(folder)
+    }
+
+    /// `/usr/bin/vpnt` must be installed by pacman itself.
+    fn require_pacman(&self, stop: &AtomicBool) -> Result<(), Reason> {
+        let output = self.query(
+            &self.tools.pacman,
+            &["-Qoq", "/usr/bin/vpnt"],
+            4096,
+            stop,
+            Reason::Location,
+        )?;
+        (output.trim_ascii() == b"vpnt")
+            .then_some(())
+            .ok_or(Reason::Location)
+    }
+
+    /// Downloads the manifest and its signature into the folder and reads
+    /// them back. The address is the one of the download, with the name of
+    /// each sidecar.
+    fn fetch_manifest(
+        &self,
+        folder: &Path,
+        name: &str,
+        version: Version,
+        stop: &AtomicBool,
+    ) -> Result<(Vec<u8>, Vec<u8>), Reason> {
+        let manifest_name = format!("{name}.manifest");
+        let signature_name = format!("{name}.manifest.sig");
+        let manifest_path = folder.join(&manifest_name);
+        let signature_path = folder.join(&signature_name);
+        discard_file(&manifest_path).map_err(|error| io_reason(&error, Reason::Download))?;
+        discard_file(&signature_path).map_err(|error| io_reason(&error, Reason::Download))?;
+        let mut ignore = |_: u64| {};
+        self.tools.source.fetch(
+            version,
+            &manifest_name,
+            MANIFEST_LIMIT as u64,
+            &manifest_path,
+            &mut ignore,
+            stop,
+        )?;
+        halt(stop)?;
+        self.tools.source.fetch(
+            version,
+            &signature_name,
+            SIGNATURE_SIZE as u64,
+            &signature_path,
+            &mut ignore,
+            stop,
+        )?;
+        let text = read_bounded(&manifest_path, MANIFEST_LIMIT)?;
+        let signature = read_bounded(&signature_path, SIGNATURE_SIZE)?;
+        Ok((text, signature))
+    }
+
+    /// The checked package: the one kept from before, opened first, or a new
+    /// download in `.partial` that is renamed into place while its
+    /// descriptor stays open.
+    fn package(
+        &self,
+        folder: &Path,
+        package: &Package,
+        name: &str,
+        progress: &mut dyn FnMut(u64),
+        stop: &AtomicBool,
+    ) -> Result<File, Reason> {
+        let path = folder.join(name);
+        if let Ok(mut file) = open_checked(&path) {
+            match verify(&mut file, package.size(), package.sha256(), stop) {
+                Ok(()) => return Ok(file),
+                Err(Reason::Stopped) => return Err(Reason::Stopped),
+                Err(_) => {}
+            }
+        }
+        let partial = folder.join(format!("{name}{PARTIAL}"));
+        discard_file(&partial).map_err(|error| io_reason(&error, Reason::Download))?;
+        let result = self
+            .tools
+            .source
+            .fetch(
+                package.version(),
+                name,
+                package.size(),
+                &partial,
+                progress,
+                stop,
+            )
+            .and_then(|()| {
+                let mut file = open_checked(&partial).map_err(|_| Reason::Damaged)?;
+                verify(&mut file, package.size(), package.sha256(), stop)?;
+                fs::rename(&partial, &path).map_err(|error| io_reason(&error, Reason::Download))?;
+                Ok(file)
+            });
+        if let Err(reason) = result {
+            let _ = discard_file(&partial);
+            return Err(reason);
+        }
+        result
+    }
+
+    /// `.PKGINFO` out of the package, with the same strict reading as the
+    /// administrator program, and `pacman -T` for every dependency.
+    fn check_package(
+        &self,
+        folder: &Path,
+        name: &str,
+        manifest: &manifest::Manifest,
+        stop: &AtomicBool,
+    ) -> Result<(), Reason> {
+        let path = folder.join(name);
+        let Some(path) = path.to_str() else {
+            return Err(Reason::Untrusted);
+        };
+        let output = self.query(
+            &self.tools.bsdtar,
+            &["-xOf", path, ".PKGINFO"],
+            PKGINFO_LIMIT,
+            stop,
+            Reason::Untrusted,
+        )?;
+        let pkginfo =
+            program::parse_pkginfo(&output, manifest.version()).map_err(|_| Reason::Untrusted)?;
+        halt(stop)?;
+        for depend in &pkginfo.depends {
+            match self.query(
+                &self.tools.pacman,
+                &["-T", depend],
+                4096,
+                stop,
+                Reason::Dependency,
+            ) {
+                Ok(output) if output.is_empty() => {}
+                Ok(_) => return Err(Reason::Dependency),
+                Err(Reason::Stopped) => return Err(Reason::Stopped),
+                Err(_) => return Err(Reason::Dependency),
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one tool with fixed arguments, an empty environment and the
+    /// query deadline, collecting at most `limit` bytes of its output.
+    fn query(
+        &self,
+        program: &Path,
+        args: &[&str],
+        limit: usize,
+        stop: &AtomicBool,
+        failure: Reason,
+    ) -> Result<Vec<u8>, Reason> {
+        let mut command = Command::new(program);
+        command.args(args);
+        let mut output = Vec::new();
+        process::read(
+            &mut command,
+            self.tools.query_timeout,
+            stop,
+            failure,
+            |bytes| {
+                if output.len() + bytes.len() > limit {
+                    return Err(failure);
+                }
+                output.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .map(|()| output)
+    }
+}
+
+/// A checked package, not yet installed. Dropping it closes the descriptor;
+/// the file in the folder stays for the next cleaning.
+pub struct Prepared {
+    signature: Vec<u8>,
+    text: Vec<u8>,
+    file: File,
+    version: Version,
+    pkexec: PathBuf,
+    helper: PathBuf,
+    pacman: PathBuf,
+}
+
+impl Prepared {
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    pub fn changes_component(&self) -> bool {
+        false
+    }
+
+    /// Sends the signature, the manifest and the checked package to the
+    /// administrator program through `pkexec`. No deadline: the person is
+    /// typing the password. A write that ends early is not the result; the
+    /// exit code decides, and the process is always reaped.
+    pub fn install(mut self) -> Result<Installed, Reason> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| Reason::Install)?;
+        let mut command = Command::new(&self.pkexec);
+        command
+            .arg("--disable-internal-agent")
+            .arg(&self.helper)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => return self.fallback(),
+        };
+        let mut stdin = child.stdin.take();
+        if let Some(stdin) = stdin.as_mut() {
+            let _ = stdin.write_all(&self.signature);
+            let _ = stdin.write_all(&(self.text.len() as u16).to_be_bytes());
+            let _ = stdin.write_all(&self.text);
+            let _ = io::copy(&mut self.file, stdin);
+        }
+        drop(stdin);
+        let status = child.wait();
+        let Some(code) = status.ok().and_then(|status| status.code()) else {
+            return self.fallback();
+        };
+        match code {
+            126 => Err(Reason::Canceled),
+            127 => Err(Reason::Denied),
+            _ => match ExitCode::from_code(code) {
+                Some(ExitCode::Installed) => Ok(Installed {
+                    version: self.version,
+                }),
+                Some(
+                    ExitCode::Signature | ExitCode::Format | ExitCode::PkgInfo | ExitCode::NotNewer,
+                ) => Err(Reason::Untrusted),
+                Some(ExitCode::Package) => Err(Reason::Damaged),
+                Some(ExitCode::NotInstalled) => Err(Reason::Location),
+                Some(ExitCode::Dependency) => Err(Reason::Dependency),
+                Some(ExitCode::Busy) => Err(Reason::Busy),
+                _ => self.fallback(),
+            },
+        }
+    }
+
+    /// Any other outcome, including a signal: `pacman -Q vpnt` decides.
+    fn fallback(&self) -> Result<Installed, Reason> {
+        let mut command = Command::new(&self.pacman);
+        command.args(["-Q", "vpnt"]);
+        let mut output = Vec::new();
+        process::read(
+            &mut command,
+            QUERY_LIMIT,
+            &AtomicBool::new(false),
+            Reason::Install,
+            |bytes| {
+                if output.len() + bytes.len() > 4096 {
+                    return Err(Reason::Install);
+                }
+                output.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .map_err(|_| Reason::Install)?;
+        let text = std::str::from_utf8(&output).map_err(|_| Reason::Install)?;
+        let mut parts = text.split_whitespace();
+        let Some(name) = parts.next() else {
+            return Err(Reason::Install);
+        };
+        let Some(pkgver) = parts.next() else {
+            return Err(Reason::Install);
+        };
+        if name != "vpnt" || parts.next().is_some() {
+            return Err(Reason::Install);
+        }
+        (pkgver_version(pkgver) == Some(self.version))
+            .then_some(Installed {
+                version: self.version,
+            })
+            .ok_or(Reason::Install)
+    }
+}
+
+/// The new version is in place.
+pub struct Installed {
+    version: Version,
+}
+
+impl Installed {
+    pub fn version(&self) -> Version {
+        self.version
+    }
+}
+
+/// The version part of a `pkgver`, when it is well formed.
+fn pkgver_version(text: &str) -> Option<Version> {
+    let (version, revision) = text.split_once('-')?;
+    if revision.is_empty()
+        || !revision.bytes().all(|byte| byte.is_ascii_digit())
+        || (revision.len() > 1 && revision.starts_with('0'))
+    {
+        return None;
+    }
+    let revision = revision.parse::<u32>().ok()?;
+    (1..=65535)
+        .contains(&revision)
+        .then(|| Version::parse(version))?
+}
+
+fn cache_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("XDG_CACHE_HOME") {
+        let path = PathBuf::from(home);
+        if path.is_absolute() {
+            return Some(path);
+        }
+    }
+    std::env::home_dir().map(|home| home.join(".cache"))
+}
+
+/// A regular file owned by root, with no group or other write.
+fn root_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+    })
+}
+
+/// A real folder, not a link to one.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+fn is_owned_by(path: &Path, user: u32) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.uid() == user)
+}
+
+/// The version of a name this app creates, or `None` for any other name.
+fn owned_version(name: &OsStr) -> Option<Version> {
+    let name = name.to_str()?;
+    let stem = if let Some(stripped) = name.strip_suffix(".manifest.sig") {
+        stripped
+    } else if let Some(stripped) = name.strip_suffix(".manifest") {
+        stripped
+    } else if let Some(stripped) = name.strip_suffix(PARTIAL) {
+        stripped
+    } else {
+        name
+    };
+    let version = stem
+        .strip_prefix("vpnt-")?
+        .strip_suffix("-1-x86_64.pkg.tar.zst")?;
+    let parsed = Version::parse(version)?;
+    (parsed.to_string() == version).then_some(parsed)
+}
+
+/// A regular file, never through a link in its last part.
+fn open_checked(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// Size and digest of the open file, read from the start.
+fn verify(file: &mut File, size: u64, sha: &[u8; 32], stop: &AtomicBool) -> Result<(), Reason> {
+    file.seek(SeekFrom::Start(0)).map_err(|_| Reason::Damaged)?;
+    let mut hasher = Sha256::new();
+    let mut read: u64 = 0;
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        halt(stop)?;
+        match file.read(&mut buffer).map_err(|_| Reason::Damaged)? {
+            0 => break,
+            length => {
+                read += length as u64;
+                if read > size {
+                    return Err(Reason::Damaged);
+                }
+                hasher.update(&buffer[..length]);
+            }
+        }
+    }
+    if read != size || hasher.finalize().as_slice() != sha {
+        return Err(Reason::Damaged);
+    }
+    // Left at the end: `Prepared::install` returns to the start itself.
+    Ok(())
+}
+
+/// The bytes of a file, up to `limit + 1`, never through a link.
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, Reason> {
+    let file = open_checked(path).map_err(|_| Reason::Download)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Reason::Download)?;
+    Ok(bytes)
+}
+
+/// Removes a file or a link itself. Something absent is already removed.
+fn discard_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests;

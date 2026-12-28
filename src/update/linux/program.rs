@@ -59,6 +59,26 @@ impl ExitCode {
         }
     }
 
+    /// The code this program returns, or `None` for one it never uses.
+    pub fn from_code(code: i32) -> Option<Self> {
+        [
+            Self::Installed,
+            Self::Signature,
+            Self::Format,
+            Self::Package,
+            Self::PkgInfo,
+            Self::NotInstalled,
+            Self::NotNewer,
+            Self::Dependency,
+            Self::Busy,
+            Self::System,
+            Self::NotChanged,
+            Self::Usage,
+        ]
+        .into_iter()
+        .find(|variant| variant.code() == code)
+    }
+
     fn message(self) -> &'static str {
         match self {
             Self::Installed => "installed",
@@ -358,8 +378,8 @@ fn stream_package(
     Ok(())
 }
 
-struct PkgInfo {
-    depends: Vec<String>,
+pub(super) struct PkgInfo {
+    pub(super) depends: Vec<String>,
 }
 
 fn read_pkginfo(config: &Config, copy: &Path, expected_version: &str) -> Result<PkgInfo, ExitCode> {
@@ -377,7 +397,7 @@ fn read_pkginfo(config: &Config, copy: &Path, expected_version: &str) -> Result<
     parse_pkginfo(&outcome.stdout, expected_version)
 }
 
-fn parse_pkginfo(output: &[u8], expected_version: &str) -> Result<PkgInfo, ExitCode> {
+pub(super) fn parse_pkginfo(output: &[u8], expected_version: &str) -> Result<PkgInfo, ExitCode> {
     let Ok(text) = std::str::from_utf8(output) else {
         return Err(ExitCode::PkgInfo);
     };

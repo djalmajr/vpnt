@@ -2,7 +2,7 @@ use super::{
     super::{Reason, download::Source},
     fixture::*,
 };
-use crate::test_support::write_script;
+use crate::{test_support::write_script, update::Package};
 use std::{
     fs,
     io::Cursor,
@@ -20,7 +20,14 @@ fn fetch(source: &Source, file: &Path) -> (Result<(), Reason>, Vec<u64>) {
     let mut arrived = Vec::new();
     let mut progress = |bytes| arrived.push(bytes);
     let package = package_of(NEW, BODY);
-    let found = source.fetch(&package, file, &mut progress, &AtomicBool::new(false));
+    let found = source.fetch(
+        package.version(),
+        &Package::file_name(package.version()),
+        package.size(),
+        file,
+        &mut progress,
+        &AtomicBool::new(false),
+    );
     (found, arrived)
 }
 
@@ -254,7 +261,14 @@ fn a_stop_ends_the_download_soon_and_leaves_no_curl() {
         stop.store(true, Ordering::Release);
         asked.get_or_insert_with(Instant::now);
     };
-    let found = source.fetch(&package, &folder.path("file"), &mut progress, &stop);
+    let found = source.fetch(
+        package.version(),
+        &Package::file_name(package.version()),
+        package.size(),
+        &folder.path("file"),
+        &mut progress,
+        &stop,
+    );
     assert_eq!(found, Err(Reason::Stopped));
     assert!(asked.unwrap().elapsed() < 2 * SECOND);
     assert!(is_gone(pid(&folder)));

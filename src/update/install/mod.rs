@@ -135,6 +135,10 @@ impl InstallFailure {
             Self::Install => "install",
             Self::Vpn => "vpn",
             Self::Restart => "restart",
+            Self::Canceled => "canceled",
+            Self::Denied => "denied",
+            Self::Dependency => "dependency",
+            Self::Busy => "busy",
         }
     }
 }

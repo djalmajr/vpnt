@@ -25,6 +25,8 @@ pub(crate) use curl::has_test_feed;
 #[cfg(target_os = "macos")]
 pub use install::{Former, HandOver, Native, take_swap};
 pub use install::{Kit, Opened, Swap, install_targets, returns};
+#[cfg(target_os = "linux")]
+pub use linux::{Installed, Installer, Prepared, Reason};
 #[cfg(target_os = "macos")]
 pub use package::{Installed, Installer, Prepared, Reason};
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
@@ -125,6 +127,14 @@ pub enum InstallFailure {
     Vpn,
     /// The new version did not open.
     Restart,
+    /// The person canceled the password prompt.
+    Canceled,
+    /// The password was refused.
+    Denied,
+    /// A dependency of the new version is missing.
+    Dependency,
+    /// Another update is already running.
+    Busy,
 }
 
 /// `InstallView` in `ui/src/model.ts`.

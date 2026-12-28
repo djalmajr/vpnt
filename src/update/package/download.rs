@@ -2,7 +2,7 @@
 //! fixed arguments, an empty environment and an address built by the app.
 use super::{Reason, io_reason, process};
 use crate::update::{
-    Package, Version,
+    Version,
     curl::{self, FEED},
 };
 use std::{
@@ -51,7 +51,7 @@ pub(super) fn downloads(feed: Option<&str>) -> Option<String> {
 }
 
 impl Source {
-    fn command(&self, version: Version) -> Option<Command> {
+    fn command(&self, version: Version, file_name: &str) -> Option<Command> {
         let base = self.address.as_deref()?;
         let scheme = if base.starts_with("https://") {
             "=https"
@@ -72,20 +72,23 @@ impl Source {
             .args(["--speed-time", &self.stall.as_secs().to_string()])
             .args(["--user-agent", concat!("vpnt/", env!("CARGO_PKG_VERSION"))])
             .arg("--url")
-            .arg(format!("{base}/v{version}/{}", Package::file_name(version)));
+            .arg(format!("{base}/v{version}/{file_name}"));
         Some(command)
     }
 
-    /// Writes the image to `file`, which must not exist, and reports how many
-    /// bytes arrived so far. The bytes are still to be checked.
+    /// Writes the file to `file`, which must not exist, and reports how many
+    /// bytes arrived so far. The bytes are still to be checked. More than
+    /// `limit` bytes is [`Reason::Damaged`].
     pub fn fetch(
         &self,
-        package: &Package,
+        version: Version,
+        file_name: &str,
+        limit: u64,
         file: &Path,
         progress: &mut dyn FnMut(u64),
         stop: &AtomicBool,
     ) -> Result<(), Reason> {
-        let mut command = self.command(package.version()).ok_or(Reason::Download)?;
+        let mut command = self.command(version, file_name).ok_or(Reason::Download)?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -95,7 +98,7 @@ impl Source {
         let mut arrived = 0;
         process::read(&mut command, self.total, stop, Reason::Download, |bytes| {
             arrived += bytes.len() as u64;
-            if arrived > package.size() {
+            if arrived > limit {
                 return Err(Reason::Damaged);
             }
             output
