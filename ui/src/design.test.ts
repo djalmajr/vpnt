@@ -77,6 +77,66 @@ test("tokens geométricos não podem formar referências diretas a si mesmos", (
   }
 });
 
+test("realce promove o texto secundário a text, inclusive nos controles próprios", () => {
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  const hover =
+    css.match(
+      /button:not\(:disabled\):not\(\[aria-disabled="true"\]\):hover,\s*a\.button:hover\s*\{([^}]*)\}/s,
+    )?.[1] ?? "";
+  expect(hover).toContain("background: var(--button-hover)");
+  expect(hover).toContain("--secondary: var(--text)");
+  expect(hover).toContain("--link: var(--text)");
+  // Controls whose highlight is their own rule, not the shared hover rule.
+  expect(css).toMatch(
+    /\.card-cancel:hover\s*\{[^}]*--secondary:\s*var\(--text\)/s,
+  );
+  expect(css).toMatch(
+    /\.options-trigger:hover,\s*\.options-trigger\[data-state="open"\]\s*\{[^}]*--secondary:\s*var\(--text\)/s,
+  );
+  expect(css).toMatch(
+    /\.menu-item\[data-highlighted\]\s*\{[^}]*--secondary:\s*var\(--text\)/s,
+  );
+  expect(css).toMatch(
+    /\.demo-controls summary:hover\s*\{[^}]*color:\s*var\(--text\)[^}]*--secondary:\s*var\(--text\)/s,
+  );
+  expect(css).toMatch(
+    /select:not\(:disabled\):hover\s*\{[^}]*color:\s*var\(--text\)[^}]*--secondary:\s*var\(--text\)/s,
+  );
+});
+
+test("desligado usa o token --disabled, não --secondary", () => {
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+  const root = css.match(/^:root\s*\{([\s\S]*?)\n\}/m)?.[1] ?? "";
+  const dark = css.match(/^\.dark\s*\{([\s\S]*?)\n\}/m)?.[1] ?? "";
+  expect(root).toContain("--disabled: var(--secondary)");
+  expect(dark).toContain("--disabled: var(--secondary)");
+  expect(css).toMatch(
+    /button:disabled,\s*button\[aria-disabled="true"\]\s*\{[^}]*color:\s*var\(--disabled\)/s,
+  );
+  expect(css).toMatch(
+    /\.select-control > select:disabled\s*\{[^}]*color:\s*var\(--disabled\)/s,
+  );
+  expect(css).toMatch(
+    /\.primary:disabled,\s*\.primary\[aria-disabled="true"\]\s*\{[^}]*color:\s*var\(--disabled\)/s,
+  );
+  const omarchy = readFileSync(
+    new URL("./omarchy.css", import.meta.url),
+    "utf8",
+  );
+  const modes = [
+    ...omarchy.matchAll(
+      /:root\[data-desktop="omarchy"\]\[data-omarchy-mode="(?:light|dark)"\]\s*\{([\s\S]*?)\n\}/g,
+    ),
+  ];
+  expect(modes).toHaveLength(2);
+  for (const [, body] of modes) {
+    expect(body).toContain(
+      "--disabled: color-mix(in srgb, var(--text) 55%, var(--surface));",
+    );
+    expect(body).not.toMatch(/--disabled:\s*var\(--secondary\)/);
+  }
+});
+
 // The scrolling surface must stop above the footer, including short windows.
 test("rodapé reserva espaço fora da superfície rolável e usa texto pequeno", () => {
   const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");

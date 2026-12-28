@@ -103,6 +103,13 @@ const SCREENS: {
     },
   },
   {
+    name: "panel, connecting",
+    reach: async (screen) => {
+      await setDemoState(screen, "Escritório", "connecting");
+      await expect(screen.getByRole("button", "Cancel")).toBeVisible();
+    },
+  },
+  {
     name: "panel, failure notice",
     reach: async (screen) => {
       await setDemoState(screen, "Escritório", "credentials_rejected");
@@ -389,6 +396,110 @@ async function scan(browser: Browser) {
   }, TAGS);
 }
 
+/** Every control whose highlight can wash out secondary text. */
+const HOVER_SELECTOR =
+  'button:not(:disabled):not([aria-disabled="true"]), a.button, select:not(:disabled), summary, .menu-item:not([data-disabled])';
+
+/** Visible, enabled controls, grouped by pre-hover appearance (class,
+ *  background and the colour of every text inside) so each distinct look is
+ *  hovered once, not every element. */
+async function hoverCandidates(browser: Browser) {
+  const found = await browser.evaluate((selector: string) => {
+    const elements = [...document.querySelectorAll(selector)];
+    return elements.flatMap((element, index) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      if (
+        rect.width === 0 ||
+        rect.height === 0 ||
+        style.visibility === "hidden" ||
+        style.display === "none" ||
+        element.closest("details:not([open])")
+      )
+        return [];
+      // Covered by a modal dialog or the open menu: the topmost element at
+      // the centre is not this control or one of its descendants.
+      const top = document.elementFromPoint(
+        rect.left + rect.width / 2,
+        rect.top + rect.height / 2,
+      );
+      if (!top || (top !== element && !element.contains(top))) return [];
+      return [
+        {
+          index,
+          signature: [
+            element.className,
+            style.color,
+            style.backgroundColor,
+            style.backgroundImage,
+            element.getAttribute("aria-selected") ?? "",
+            ...[...element.querySelectorAll("*")].map(
+              (child) =>
+                `${child.getAttribute("class") ?? ""} ${getComputedStyle(child).color}`,
+            ),
+          ].join(" | "),
+        },
+      ];
+    });
+  }, HOVER_SELECTOR);
+  const seen = new Set<string>();
+  return found.filter(({ signature }) => {
+    if (seen.has(signature)) return false;
+    seen.add(signature);
+    return true;
+  });
+}
+
+/** Minimum distinct appearances the hover scan must find per screen. The
+ *  disconnecting and installing dialogs have no buttons at all, so 0 there
+ *  and at least 1 everywhere else. */
+const HOVER_MINIMUM: Record<string, number> = {
+  "update, disconnecting": 0,
+  "update, installing": 0,
+};
+
+/** Hovers each distinct appearance with a real pointer and runs only the
+ *  color-contrast rule on the hovered element. Returns the failures, and what
+ *  axe could not decide counts as one. */
+async function scanHovered(browser: Browser) {
+  const candidates = await hoverCandidates(browser);
+  await browser.evaluate(`(() => { ${AXE_SOURCE}\n; return true; })()`);
+  const failures: string[] = [];
+  for (const { index } of candidates) {
+    await browser.locator(HOVER_SELECTOR).nth(index).hover({ timeout: 2000 });
+    const found = await browser.evaluate(
+      async ({ selector, target }) => {
+        const element = document.querySelectorAll(selector)[target];
+        if (!element?.matches(":hover"))
+          throw new Error(`the pointer is not over target ${target}`);
+        const { axe } = window as unknown as {
+          axe: {
+            run: (context: Element, options: RunOptions) => Promise<AxeResults>;
+          };
+        };
+        const results = await axe.run(element, {
+          runOnly: { type: "rule", values: ["color-contrast"] },
+        });
+        const problems = [...results.violations, ...results.incomplete];
+        return problems.flatMap(({ id, nodes }) =>
+          nodes.map(({ target: nodeTarget, failureSummary, any }) => {
+            const colors = any.find(
+              (check) => check.id === "color-contrast",
+            )?.data;
+            return colors
+              ? `${id} ${nodeTarget.join(" ")}: ${colors.fgColor} on ${colors.bgColor} (${colors.contrastRatio}:1): ${failureSummary ?? ""}`
+              : `${id} ${nodeTarget.join(" ")}: ${failureSummary ?? ""}`;
+          }),
+        );
+      },
+      { selector: HOVER_SELECTOR, target: index },
+    );
+    failures.push(...found);
+    await browser.mouse.move(0, 0);
+  }
+  return { candidates, failures };
+}
+
 describe("demo accessibility", () => {
   // Leave the shared demo server idle, whatever the test reached.
   afterEach(async ({ request }) => {
@@ -413,6 +524,8 @@ describe("demo accessibility", () => {
       "panel | dark",
       "panel, connected | light",
       "panel, connected | dark",
+      "panel, connecting | light",
+      "panel, connecting | dark",
       "panel, failure notice | light",
       "panel, failure notice | dark",
       "panel, not responding | light",
@@ -470,6 +583,13 @@ describe("demo accessibility", () => {
       const context = `${name}, ${theme} theme\n${details.join("\n")}`;
       expect(failures, context).toEqual(KNOWN[`${name} | ${theme}`] ?? {});
       expect(undecided, context).toEqual([]);
+
+      const hovered = await scanHovered(browser);
+      expect(
+        hovered.candidates.length,
+        `${name}, ${theme} theme`,
+      ).toBeGreaterThanOrEqual(HOVER_MINIMUM[name] ?? 1);
+      expect(hovered.failures, `${name}, ${theme} theme`).toEqual([]);
     },
   );
 
@@ -634,5 +754,116 @@ describe("demo accessibility", () => {
     await keyboard.press("Escape");
     await expect(screen.getByRole("menu")).toHaveCount(0);
     await expect(options).toBeFocused();
+  });
+
+  test("Omarchy: a disabled primary differs from enabled controls", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    await openIdlePanel(app, screen);
+    // Reference palette of design/linux-omarchy.md (dark: popup #1a1b26,
+    // text #a9b1d6, card #24283b, filled-button text #13141c). The light
+    // mode uses the classic light surfaces with opaque black text, so the
+    // 55% mix in omarchy.css resolves to a distinct grey in both modes.
+    const palettes = {
+      light: {
+        background: "#ffffff",
+        popup: "#ffffff",
+        text: "#000000",
+        card: "#f2f2f2",
+        filledText: "#ffffff",
+      },
+      dark: {
+        background: "#1a1b26",
+        popup: "#1a1b26",
+        text: "#a9b1d6",
+        card: "#24283b",
+        filledText: "#13141c",
+      },
+    } as const;
+    for (const mode of ["light", "dark"] as const) {
+      const palette = palettes[mode];
+      const colors = await browser.evaluate(
+        (input: { mode: string; palette: Record<string, string> }) => {
+          const root = document.documentElement;
+          root.dataset.desktop = "omarchy";
+          root.dataset.omarchyMode = input.mode;
+          root.style.setProperty(
+            "--omarchy-background",
+            input.palette.background,
+          );
+          root.style.setProperty(
+            "--omarchy-popup-background",
+            input.palette.popup,
+          );
+          root.style.setProperty("--omarchy-foreground", input.palette.text);
+          root.style.setProperty("--omarchy-popup-text", input.palette.text);
+          root.style.setProperty(
+            "--omarchy-lighter-background",
+            input.palette.card,
+          );
+          root.style.setProperty(
+            "--omarchy-dark-background",
+            input.palette.filledText,
+          );
+          root.style.setProperty("--omarchy-accent", "#3b82f6");
+          root.style.setProperty("--omarchy-blue", "#3b82f6");
+          const panel = document.querySelector("main");
+          if (!panel) throw new Error("the page has no main element");
+          const make = (
+            className: string,
+            disabled: boolean,
+            label: string,
+          ) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = className;
+            button.disabled = disabled;
+            button.textContent = label;
+            panel.append(button);
+            return button;
+          };
+          const disabledPrimary = make("primary", true, "Disabled primary");
+          const enabledPrimary = make("primary", false, "Enabled primary");
+          const common = make("", false, "Common enabled");
+          const read = (element: Element) => getComputedStyle(element).color;
+          const probe = (variable: string) => {
+            const span = document.createElement("span");
+            span.style.color = `var(${variable})`;
+            span.textContent = "probe";
+            panel.append(span);
+            const color = read(span);
+            span.remove();
+            return color;
+          };
+          const result = {
+            disabled: read(disabledPrimary),
+            enabledPrimary: read(enabledPrimary),
+            common: read(common),
+            secondary: probe("--secondary"),
+            text: probe("--text"),
+          };
+          disabledPrimary.remove();
+          enabledPrimary.remove();
+          common.remove();
+          return result;
+        },
+        { mode, palette: palette as unknown as Record<string, string> },
+      );
+      expect(colors.disabled, `Omarchy ${mode}`).not.toBe(
+        colors.enabledPrimary,
+      );
+      expect(colors.disabled, `Omarchy ${mode}`).not.toBe(colors.common);
+      expect(colors.disabled, `Omarchy ${mode}`).not.toBe(colors.secondary);
+      expect(colors.disabled, `Omarchy ${mode}`).not.toBe(colors.text);
+    }
+    await browser.evaluate(() => {
+      const root = document.documentElement;
+      delete root.dataset.desktop;
+      delete root.dataset.omarchyMode;
+      for (const name of [...root.style]) root.style.removeProperty(name);
+      return true;
+    });
   });
 });
