@@ -133,7 +133,11 @@ export type InstallFailure =
   | "space"
   | "install"
   | "vpn"
-  | "restart";
+  | "restart"
+  | "canceled"
+  | "denied"
+  | "dependency"
+  | "busy";
 export type InstallView = {
   version: string;
   phase:
@@ -148,6 +152,9 @@ export type InstallView = {
   /** macOS will ask for the password after the app opens again, and no VPN
    * connects before that. */
   component: boolean;
+  /** The system asks for the administrator password to install. Absent
+   * when it does not. */
+  password?: boolean;
   /** With `ready`: the VPNs that the installation turns off, now. `returns`
    * says which of them the app turns on again. */
   targets?: { id: string; name: string; returns: boolean }[];

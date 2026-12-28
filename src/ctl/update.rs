@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     io::{self, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The app gives its own request 20 s, and this command may join one.
@@ -22,6 +22,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const PREPARE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// From the confirmation to the answer of the new app.
 const RESTART_LIMIT: Duration = Duration::from_secs(90);
+/// Waiting for the person to type the password in the system window.
+const PASSWORD_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateAction {
@@ -199,6 +201,9 @@ struct Installation {
     to: Option<String>,
     /// macOS will ask for the password of the administrator component.
     component: bool,
+    /// The system asks for the administrator password to install.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    password: bool,
 }
 
 impl Installation {
@@ -250,6 +255,7 @@ fn install(
         from: from.to_string(),
         to: None,
         component: false,
+        password: false,
     };
     // The outcomes of `update check`.
     match update.status {
@@ -285,6 +291,7 @@ fn install(
             .installation(&to)
             .ok_or_else(|| document.ended(1, "operation_canceled", json))?;
         document.component = install.component;
+        document.password = install.password;
         show(install, &mut shown, follow);
         match install.phase {
             InstallPhase::Failed => return Err(failed(&document, install, json)),
@@ -300,13 +307,17 @@ fn install(
         view = View::from_reply(call(exchange, &get_snapshot_line(), SHORT_TIMEOUT)?.snapshot)?;
     }
 
-    let deadline = clock.now() + RESTART_LIMIT;
+    let confirmed = clock.now();
     if view.installation(&to).map(|install| install.phase) == Some(InstallPhase::Ready) {
         refuse_active(view.active()?)?;
         let command =
             serde_json::json!({"type": "confirm_update", "version": to, "confirmed_ids": []});
         view = View::from_reply(call(exchange, &request_line(command), SHORT_TIMEOUT)?.snapshot)?;
     }
+    // While the app says that the system waits for the password, the 90 s start
+    // over at each answer, up to a limit. Silence is the app that closed.
+    let mut deadline = confirmed + RESTART_LIMIT;
+    let mut password_deadline: Option<Instant> = None;
     loop {
         if view.version == to {
             document.status = "installed".into();
@@ -315,7 +326,16 @@ fn install(
         let install = view
             .installation(&to)
             .ok_or_else(|| document.ended(1, "operation_canceled", json))?;
+        document.password = install.password;
         show(install, &mut shown, follow);
+        if install.password && install.phase == InstallPhase::Installing {
+            let now = clock.now();
+            let limit = *password_deadline.get_or_insert_with(|| {
+                follow("The system asks for the administrator password.");
+                now + PASSWORD_LIMIT
+            });
+            deadline = limit.min(now + RESTART_LIMIT);
+        }
         if install.phase == InstallPhase::Failed {
             return Err(failed(&document, install, json));
         }
@@ -536,6 +556,13 @@ mod tests {
     fn follow(
         answer: impl Fn(Duration, &str) -> Option<Value>,
     ) -> (Result<String, Failure>, Duration, Vec<String>) {
+        follow_json(answer, false)
+    }
+
+    fn follow_json(
+        answer: impl Fn(Duration, &str) -> Option<Value>,
+        json: bool,
+    ) -> (Result<String, Failure>, Duration, Vec<String>) {
         let clock = FakeClock {
             base: Instant::now(),
             elapsed: Cell::new(Duration::ZERO),
@@ -555,18 +582,26 @@ mod tests {
                 }
             },
             &clock,
-            false,
+            json,
             &mut |phase| shown.push(phase.to_owned()),
         );
         (outcome, clock.elapsed.get(), shown)
     }
 
     fn app(version: &str, phase: Option<&str>) -> Option<Value> {
+        app_password(version, phase, false)
+    }
+
+    fn app_password(version: &str, phase: Option<&str>, password: bool) -> Option<Value> {
         let mut update = json!({"mode": "off", "status": "available", "latest": "0.6.1",
             "notice": false, "installable": true});
         if let Some(phase) = phase {
-            update["install"] = json!({"version": "0.6.1", "phase": phase, "received": 1,
+            let mut install = json!({"version": "0.6.1", "phase": phase, "received": 1,
                 "size": 1, "component": false});
+            if password {
+                install["password"] = json!(true);
+            }
+            update["install"] = install;
         }
         Some(json!({"version": version, "demo": false, "vpns": [], "update": update}))
     }
@@ -600,6 +635,90 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(elapsed, 20 * MINUTE + Duration::from_secs(90));
+    }
+
+    /// Ready at 10 s; the new app answers after `password_for` seconds in
+    /// `installing` with `password`, or never.
+    fn password_run(
+        password_for: Option<Duration>,
+    ) -> (Result<String, Failure>, Duration, Vec<String>) {
+        follow_json(
+            move |elapsed, command| {
+                let back = password_for
+                    .map(|for_| Duration::from_secs(10) + for_)
+                    .unwrap_or(Duration::MAX);
+                match command {
+                    "confirm_update" => app("0.5.0", Some("disconnecting")),
+                    "install_update" => app("0.5.0", Some("downloading")),
+                    _ if elapsed.is_zero() => app("0.5.0", None),
+                    _ if elapsed < Duration::from_secs(10) => app("0.5.0", Some("downloading")),
+                    _ if elapsed == Duration::from_secs(10) => app("0.5.0", Some("ready")),
+                    _ if elapsed < back => app_password("0.5.0", Some("installing"), true),
+                    _ => app("0.6.1", None),
+                }
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn the_password_wait_runs_past_90_seconds_and_reports_password() {
+        // 100 s in the system window: past the 90 s of the new app.
+        let (outcome, elapsed, shown) = password_run(Some(Duration::from_secs(100)));
+        assert_eq!(
+            outcome.unwrap(),
+            "{\"status\":\"installed\",\"from\":\"0.5.0\",\"to\":\"0.6.1\",\"component\":false,\"password\":true}\n"
+        );
+        assert_eq!(elapsed, Duration::from_secs(110));
+        assert_eq!(
+            shown,
+            [
+                "downloading",
+                "ready",
+                "disconnecting",
+                "installing",
+                "The system asks for the administrator password.",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_password_wait_stops_at_10_minutes() {
+        let (outcome, elapsed, _) = password_run(None);
+        assert!(
+            matches!(&outcome, Err(Failure::Attempt { exit: 5, code, .. }) if code == "wait_timeout"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            elapsed,
+            Duration::from_secs(10) + Duration::from_millis(500) + 10 * MINUTE
+        );
+    }
+
+    #[test]
+    fn after_the_password_the_new_app_has_90_seconds() {
+        // The app closes at 110 s, or goes on without the password, and the new
+        // one never answers.
+        for closed in [true, false] {
+            let (outcome, elapsed, _) = follow(move |elapsed, command| match command {
+                "confirm_update" => app("0.5.0", Some("disconnecting")),
+                "install_update" => app("0.5.0", Some("downloading")),
+                _ if elapsed.is_zero() => app("0.5.0", None),
+                _ if elapsed < Duration::from_secs(10) => app("0.5.0", Some("downloading")),
+                _ if elapsed == Duration::from_secs(10) => app("0.5.0", Some("ready")),
+                _ if elapsed < Duration::from_secs(110) => {
+                    app_password("0.5.0", Some("installing"), true)
+                }
+                _ if closed => None,
+                _ => app("0.5.0", Some("installing")),
+            });
+            assert!(
+                matches!(&outcome, Err(Failure::Attempt { exit: 5, code, .. }) if code == "wait_timeout"),
+                "{outcome:?}"
+            );
+            // The last answer about the password came at 109.5 s.
+            assert_eq!(elapsed, Duration::from_millis(199_500), "closed: {closed}");
+        }
     }
 
     #[test]

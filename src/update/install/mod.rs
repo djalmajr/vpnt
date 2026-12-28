@@ -83,6 +83,8 @@ pub trait Kit: Send + 'static {
         stop: &AtomicBool,
     ) -> Result<Self::Prepared, Option<InstallFailure>>;
     fn changes_component(&mut self, prepared: &Self::Prepared) -> bool;
+    /// The system asks for the administrator password to install.
+    fn asks_password(&self) -> bool;
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed>;
     fn remove_record(&mut self);
     fn install(
@@ -201,8 +203,9 @@ fn work<K: Kit>(shared: &Shared, kit: &mut K, job: Job) {
         Err(reason) => return fail(reason, ""),
     };
     let component = kit.changes_component(&prepared);
+    let password = kit.asks_password();
     let mut inner = shared.lock();
-    inner.install.prepared(ticket, component);
+    inner.install.prepared(ticket, component, password);
     let (again, component) = loop {
         let decision = match shared.is_ending() {
             true => Decision::Discard,

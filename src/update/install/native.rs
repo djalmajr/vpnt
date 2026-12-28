@@ -80,6 +80,10 @@ impl Kit for Native {
         prepared.changes_component()
     }
 
+    fn asks_password(&self) -> bool {
+        false
+    }
+
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed> {
         let folder: PathBuf = self.installer.private_folder().map_err(|_| Failed)?;
         write(&folder, swap).map_err(|_| Failed)?;

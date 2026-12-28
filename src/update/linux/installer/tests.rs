@@ -796,6 +796,57 @@ fn stop_ends_the_check_of_the_bytes() {
 }
 
 #[test]
+fn a_system_failure_creating_or_sealing_the_memory_is_install() {
+    let scenario = Scenario::new();
+    let package = package_of(NEW, &scenario.package);
+    let sha = package.sha256();
+    fs::write(scenario.root.join("bytes"), &scenario.package).unwrap();
+    let check = |make_memory: fn() -> std::io::Result<File>,
+                 seal_it: fn(&File) -> std::io::Result<()>| {
+        let mut file = File::open(scenario.root.join("bytes")).unwrap();
+        super::verify_with(
+            &mut file,
+            package.size(),
+            sha,
+            &AtomicBool::new(false),
+            make_memory,
+            seal_it,
+        )
+    };
+    let refuse = || Err::<File, _>(std::io::Error::from_raw_os_error(libc::EINVAL));
+    expect_reason(check(refuse, super::seal), Reason::Install);
+    let full = || Err::<File, _>(std::io::Error::from_raw_os_error(libc::ENOSPC));
+    expect_reason(check(full, super::seal), Reason::Space);
+    // The seal failing is an install failure too, and a digest that does
+    // not match stays damaged.
+    let mut file = File::open(scenario.root.join("bytes")).unwrap();
+    expect_reason(
+        super::verify_with(
+            &mut file,
+            package.size(),
+            sha,
+            &AtomicBool::new(false),
+            super::memory,
+            |_| Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+        ),
+        Reason::Install,
+    );
+    let mut file = File::open(scenario.root.join("bytes")).unwrap();
+    let other = [0u8; 32];
+    expect_reason(
+        super::verify_with(
+            &mut file,
+            package.size(),
+            &other,
+            &AtomicBool::new(false),
+            super::memory,
+            super::seal,
+        ),
+        Reason::Damaged,
+    );
+}
+
+#[test]
 fn tools_that_print_too_much_are_refused() {
     let scenario = Scenario::new();
     let package = package_of(NEW, &scenario.package);

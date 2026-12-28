@@ -142,6 +142,7 @@ impl DemoUpdate {
             },
             size: PACKAGE_BYTES,
             component: false,
+            password: false,
             targets: if install.phase == InstallPhase::Ready {
                 targets
             } else {

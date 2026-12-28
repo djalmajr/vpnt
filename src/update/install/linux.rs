@@ -62,6 +62,10 @@ impl Kit for Native {
         false
     }
 
+    fn asks_password(&self) -> bool {
+        true
+    }
+
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed> {
         let folder = self.installer.private_folder().map_err(|_| Failed)?;
         super::record::write(folder.path(), swap).map_err(|_| Failed)?;

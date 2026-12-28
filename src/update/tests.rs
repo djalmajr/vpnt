@@ -1139,6 +1139,7 @@ fn the_installation_has_a_closed_contract() {
         received: 5,
         size: 5,
         component: true,
+        password: false,
         targets: vec![InstallTarget {
             id: "a".into(),
             name: "Matriz".into(),
@@ -1151,6 +1152,9 @@ fn the_installation_has_a_closed_contract() {
         json!({"version": "0.6.1", "phase": "ready", "received": 5, "size": 5, "component": true,
                "targets": [{"id": "a", "name": "Matriz", "returns": false}]})
     );
+    view.password = true;
+    assert_eq!(json!(view)["password"], true);
+    view.password = false;
     view.phase = InstallPhase::Failed;
     view.targets.clear();
     view.reason = Some(InstallFailure::Vpn);

@@ -74,6 +74,12 @@ fn io_reason(error: &io::Error, other: Reason) -> Reason {
     }
 }
 
+/// A failure of the system itself, in the sealed memory or through
+/// `/proc/self/fd`: the install, not the download. No space stays `Space`.
+fn system_reason(error: &io::Error) -> Reason {
+    io_reason(error, Reason::Install)
+}
+
 struct Tools {
     pacman: PathBuf,
     bsdtar: PathBuf,
@@ -257,11 +263,22 @@ impl Installer {
     /// The folder of the downloads, closed to other users.
     pub(in crate::update) fn private_folder(&self) -> Result<Folder, Reason> {
         let failed = |error: io::Error| io_reason(&error, Reason::Download);
+        // Opening a folder through `/proc/self/fd`: a link is still a
+        // download refusal, any other system failure is an install one.
+        let proc_failed = |error: io::Error| {
+            // Through `/proc/self/fd`, a link in the last part answers
+            // `ENOTDIR` (and a real path `ELOOP`): still a refusal.
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                Reason::Download
+            } else {
+                system_reason(&error)
+            }
+        };
         let app = self.caches.join(identifiers::APP);
         create_dir(&app).map_err(failed)?;
-        let app = Folder::open(&app).map_err(failed)?;
+        let app = Folder::open(&app).map_err(proc_failed)?;
         create_dir(&app.join(FOLDER)).map_err(failed)?;
-        let folder = app.folder(FOLDER).map_err(failed)?;
+        let folder = app.folder(FOLDER).map_err(proc_failed)?;
         if !app.is_owned_by(self.user) || !folder.is_owned_by(self.user) {
             return Err(Reason::Download);
         }
@@ -686,9 +703,22 @@ fn open_checked(path: &Path) -> io::Result<File> {
 /// The bytes of the open file, read once from the start, when they have this
 /// size and digest. They are in memory that nobody can change any more.
 fn verify(file: &mut File, size: u64, sha: &[u8; 32], stop: &AtomicBool) -> Result<File, Reason> {
+    verify_with(file, size, sha, stop, memory, seal)
+}
+
+/// As [`verify`], with the memory and its seal injected, so a test can
+/// fail the system at each of them.
+fn verify_with(
+    file: &mut File,
+    size: u64,
+    sha: &[u8; 32],
+    stop: &AtomicBool,
+    make_memory: impl FnOnce() -> io::Result<File>,
+    seal_it: impl Fn(&File) -> io::Result<()>,
+) -> Result<File, Reason> {
     let failed = |error: io::Error| io_reason(&error, Reason::Download);
     file.seek(SeekFrom::Start(0)).map_err(|_| Reason::Damaged)?;
-    let mut checked = memory().map_err(failed)?;
+    let mut checked = make_memory().map_err(|error| system_reason(&error))?;
     let mut hasher = Sha256::new();
     let mut read: u64 = 0;
     let mut buffer = vec![0; 1024 * 1024];
@@ -709,7 +739,7 @@ fn verify(file: &mut File, size: u64, sha: &[u8; 32], stop: &AtomicBool) -> Resu
     if read != size || hasher.finalize().as_slice() != sha {
         return Err(Reason::Damaged);
     }
-    seal(&checked).map_err(failed)?;
+    seal_it(&checked).map_err(|error| system_reason(&error))?;
     Ok(checked)
 }
 

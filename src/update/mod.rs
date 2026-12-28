@@ -150,6 +150,10 @@ pub struct InstallView {
     /// The new version also brings another administrator component: macOS will
     /// ask for the password, and no VPN connects before that.
     pub component: bool,
+    /// The system asks for the administrator password to install. Linux
+    /// asks; macOS does not, so the field is absent there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub password: bool,
     /// With `ready`: the VPNs that the installation turns off, now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<InstallTarget>,

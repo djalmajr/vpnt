@@ -315,6 +315,7 @@ fn start_and_confirm(scenario: &Scenario) -> Updates {
         .unwrap();
     let view = wait_phase(&updates, InstallPhase::Ready);
     assert_eq!(view.version, new().to_string());
+    assert!(view.password, "the Linux kit asks for the password");
     updates.confirmable(&new().to_string()).unwrap();
     updates.disconnecting(vec!["office".into(), "site".into()]);
     updates.proved(true);
@@ -396,6 +397,10 @@ fn the_kit_writes_and_removes_a_private_record_and_never_changes_the_component()
         )
         .unwrap();
     assert!(!native.changes_component(&prepared));
+    assert!(
+        native.asks_password(),
+        "Linux installs ask for the password"
+    );
     native.write_record(&swap).unwrap();
     let metadata = fs::metadata(scenario.record_file()).unwrap();
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);

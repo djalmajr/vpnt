@@ -120,11 +120,15 @@ const en = {
   updateComponent:
     "This version also updates the administrator component. macOS will ask for your password.",
   updateComponentFirst: "The VPNs connect only after that.",
+  updatePassword:
+    "The system will ask for the administrator password. After that, the app closes and reopens.",
   updateReopens: "The app will close and reopen.",
   updateListChanged: "The list of VPNs changed. Check it before updating.",
   updateConfirm: "Disconnect and update",
   updateDisconnecting: "Disconnecting the VPNs…",
   updateInstalling: "Installing. The app will reopen…",
+  updateInstallingPassword:
+    "Authorize it in the system window. The app will then reopen…",
   updateInstallFailed: "The update failed",
   updateManual: "Download manually",
   updateKeepsWorking: "Version {version} keeps working.",
@@ -145,6 +149,13 @@ const en = {
     "It was not possible to confirm that the VPNs are off, so nothing was replaced.",
   "updateFailure.restart":
     "The new version did not open, and the previous one is back.",
+  "updateFailure.canceled":
+    "The password was not given, so nothing was replaced.",
+  "updateFailure.denied": "The system did not authorize the replacement.",
+  "updateFailure.dependency":
+    "The system is missing a package that the new version needs. Update the system before trying again.",
+  "updateFailure.busy":
+    "The system is installing another package. Wait for it to finish before trying again.",
   "updateFailure.other": "The update could not be completed.",
   notifyStale: "Notify when unresponsive",
   autoReconnect: "Reconnect automatically",
@@ -518,11 +529,15 @@ const pt: Record<MessageKey, string> = {
   updateComponent:
     "Esta versão também atualiza o componente de administrador. O macOS vai pedir a sua senha.",
   updateComponentFirst: "As VPNs só ligam depois disso.",
+  updatePassword:
+    "O sistema vai pedir a senha de administrador. Depois disso, o app fecha e reabre.",
   updateReopens: "O app vai fechar e reabrir.",
   updateListChanged: "A lista de VPNs mudou. Confira antes de atualizar.",
   updateConfirm: "Desligar e atualizar",
   updateDisconnecting: "Desligando as VPNs…",
   updateInstalling: "Instalando. O app vai reabrir…",
+  updateInstallingPassword:
+    "Autorize na janela do sistema. Depois, o app vai reabrir…",
   updateInstallFailed: "A atualização falhou",
   updateManual: "Baixar à mão",
   updateKeepsWorking: "A versão {version} continua funcionando.",
@@ -541,6 +556,12 @@ const pt: Record<MessageKey, string> = {
   "updateFailure.vpn":
     "Não foi possível confirmar que as VPNs desligaram, e nada foi trocado.",
   "updateFailure.restart": "A versão nova não abriu, e a anterior voltou.",
+  "updateFailure.canceled": "A senha não foi informada, e nada foi trocado.",
+  "updateFailure.denied": "O sistema não autorizou a troca.",
+  "updateFailure.dependency":
+    "Falta no sistema um pacote que a versão nova exige. Atualize o sistema antes de tentar de novo.",
+  "updateFailure.busy":
+    "O sistema está instalando outro pacote. Espere terminar antes de tentar de novo.",
   "updateFailure.other": "Não foi possível concluir a atualização.",
   notifyStale: "Avisar se ficar sem resposta",
   autoReconnect: "Reconectar sozinho",
