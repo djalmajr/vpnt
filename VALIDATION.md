@@ -15,6 +15,53 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - tear-ui: `cd ui && bun run test:tear`
 - coverage: manual: `node tools/coverage/coverage.mjs run` e depois `node tools/coverage/coverage.mjs report --missing`; só informa, por jornada, o que exercitaram os testes unitários, os testes do navegador sobre a demonstração e os testes de integração do `vpnt ctl`: não bloqueia PR nem tem limite. O filtro que tira os testes do Rust tem os seus: `node --test tools/coverage/rust-lcov.test.mjs` (precisa do `cargo-llvm-cov` 0.8.5, do Rust 1.99.0 e do Chromium em `.tmp/e2e-browsers` ou em `PLAYWRIGHT_BROWSERS_PATH`; antes, `cd ui && bun install --frozen-lockfile && bun run build`)
 
+## Quando rodar cada teste
+
+Durante o trabalho roda só o afetado. A completa roda no CI do PR, no conteúdo
+já junto com a base, e só ela aprova o merge.
+
+**Comandos**
+
+- Afetado, na máquina: `cargo test --locked --lib <módulo>`, ou `bun test <arquivo>`
+  em `ui`. No CI, `scripts/ci/release_scope.py` escolhe as etapas pelos caminhos
+  alterados.
+- Completa: os workflows `check.yml` e `check-ready-oracles.yml`. Não há comando
+  único local, porque parte dela exige macOS e parte exige Linux.
+- Antes de repetir a completa numa junção, compare a árvore:
+  `git merge-tree --write-tree <base> <head>`. Igual à testada, não repita.
+
+**O que obriga a rodar tudo**
+
+- `Cargo.toml`, `Cargo.lock`, a versão do Rust, `build.rs` e os workflows.
+- `scripts/ci`, o apoio de teste compartilhado e `tests/fixtures`.
+- As versões dos programas empacotados: charon, OpenVPN e openfortivpn.
+- Código com `cfg` de sistema não obriga tudo: compila, passa no clippy e roda o
+  afetado em cada sistema. Verde no Linux não vale para o macOS.
+- A tela entra no binário (`ui/dist`): mudar `ui` também compila o Rust.
+
+**Etapa cara:** os `macos-oracles`, medidos no PR #244 em 28/12/2026: `control`
+153 min, `network` 111 min e `installation` 97 min. Rodam com o PR pronto.
+`scripts/macos/check_mutation_anchors.py` confere em segundos, a cada PR, se os
+defeitos plantados ainda se aplicam.
+
+**O que nenhuma suíte cobre,** e quem publica confere no app instalado:
+
+- VPN real de cada tipo, com rotas, DNS e acesso aos hosts internos.
+- A janela de senha do sistema e a troca do componente.
+- A atualização de uma versão publicada para a seguinte.
+- Assinatura, notarização e o consumo do app parado e conectado.
+
+**Sensíveis a porta ou concorrência,** que rodam de novo na release:
+
+- Porta local: `src/update/tests.rs`, `src/update/package/tests/fixture.rs`,
+  `src/helper/server/tests.rs`, `tests/preview.rs`, `tests/ovpn_session/` e
+  `scripts/linux/check-openfortivpn-*.sh`.
+- Concorrência: os testes `tear_*`. A falha imprime a semente; guarde-a.
+
+**Ainda fora da regra:** o PR de release repete a completa mesmo com a árvore
+igual à do último PR de fatia, e o PR de fatia em rascunho roda os jobs comuns a
+cada push.
+
 ## PRs de release
 
 Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
