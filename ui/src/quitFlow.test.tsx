@@ -428,13 +428,21 @@ for (const locale of ["en-US", "pt-BR"] as const) {
   test(`${locale}: espera bloqueia nova confirmação e fechamento`, async () => {
     const test = await openDialog(locale, [{ id: "atlas", name: "Atlas VPN" }]);
     await click(confirmButton());
-    expect(dialog()?.getAttribute("aria-busy")).toBe("true");
     expect(dialogText()).toContain(t(locale, "quitWaiting"));
-    expect(dialog()?.querySelector("[role=status]")).not.toBeNull();
+    const status = dialog()?.querySelector("[role=status]");
+    expect(status?.textContent).toBe(t(locale, "quitWaiting"));
+    // Inside aria-busy a screen reader may never say it.
+    expect(status?.closest('[aria-busy="true"]')).toBeNull();
     const confirm = confirmButton();
+    expect(confirm.getAttribute("aria-busy")).toBe("true");
     expect(confirm.disabled).toBe(true);
     expect(confirm.querySelector("svg")).not.toBeNull();
     expect(cancelButton(locale).disabled).toBe(true);
+    // The Close for a screen reader must not leave the wait either.
+    const close = dialog()?.querySelector<HTMLButtonElement>(".sr-only");
+    expect(close?.disabled).toBe(true);
+    await click(close as HTMLButtonElement);
+    expect(dialog()).not.toBeNull();
     const dialogEl = dialog();
     if (!dialogEl) throw new Error("Dialog not found");
     await act(async () => {

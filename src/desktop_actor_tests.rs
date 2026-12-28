@@ -24,6 +24,8 @@ struct FixtureQuitState {
     /// external arm exists for: the fixture returns a confirmation outcome
     /// on demand.
     external_needs_confirmation: bool,
+    /// How many times what the former app left was dropped.
+    arrivals_dropped: usize,
 }
 
 type SharedQuitState = Arc<std::sync::Mutex<FixtureQuitState>>;
@@ -208,6 +210,29 @@ impl Runtime for FixtureRuntime {
         state.pending = false;
         snapshot()
     }
+
+    // The updates of these tests install nothing: the flow has its own tests in
+    // `src/update/install/tests`, with the real broker.
+    fn operation_in_progress(&self) -> bool {
+        unreachable!()
+    }
+    fn begin_update(
+        &mut self,
+        _: &[String],
+        _: Instant,
+    ) -> Result<UpdateStop<QuitHandle>, &'static str> {
+        unreachable!()
+    }
+    fn poll_update(&mut self, _: Option<&QuitHandle>, _: Instant) -> Result<bool, &'static str> {
+        unreachable!()
+    }
+    fn come_back(&mut self, ids: Vec<String>) {
+        assert!(ids.is_empty());
+    }
+    fn connect_returning(&mut self) {}
+    fn drop_arrival(&mut self) {
+        self.quit.lock().unwrap().arrivals_dropped += 1;
+    }
 }
 
 fn snapshot() -> Snapshot {
@@ -252,6 +277,7 @@ impl Fixture {
             calls: Vec::new(),
             external_deadlines: Vec::new(),
             external_needs_confirmation: false,
+            arrivals_dropped: 0,
         }));
         let runtime = FixtureRuntime {
             polls: polls.clone(),
@@ -473,6 +499,7 @@ fn blocked_certificate_listing_does_not_block_actor() {
         calls: Vec::new(),
         external_deadlines: Vec::new(),
         external_needs_confirmation: false,
+        arrivals_dropped: 0,
     }));
     let runtime = FixtureRuntime {
         polls: polls.clone(),
@@ -1110,6 +1137,11 @@ fn the_production_external_quit_deadline_is_twenty_five_seconds() {
 }
 
 #[test]
+fn the_proof_of_an_update_has_twenty_five_seconds() {
+    assert_eq!(UPDATE_PROOF_TIMEOUT, Duration::from_secs(25));
+}
+
+#[test]
 fn the_external_quit_stops_every_active_vpn_without_confirmation_and_exits() {
     // [E1] The live selection is the confirmation: no NeedsConfirmation
     // reply ever, the teardown runs to proof, then the exit reply.
@@ -1230,6 +1262,32 @@ fn the_external_quit_is_refused_while_admin_is_in_progress() {
     assert_eq!(reply.error.as_deref(), Some("admin_busy"));
     assert!(reply.quit.is_none());
     assert!(!fixture.quit_pending());
+}
+
+/// Whatever the answer of a quit is, the VPNs of the former app stay off. The
+/// question about the VPNs that are on is not a quit yet.
+#[test]
+fn a_quit_drops_what_the_former_app_left_also_when_it_is_refused() {
+    let dropped = |ask: &dyn Fn(&Fixture)| {
+        let fixture = Fixture::new();
+        fixture.set_quit_targets(quit_targets(&[("one", "One")]));
+        ask(&fixture);
+        fixture.reply();
+        fixture.quit.lock().unwrap().arrivals_dropped > 0
+    };
+    assert!(dropped(&|fixture| {
+        fixture.set_admin_in_progress(true);
+        fixture.external_quit("quit", Instant::now());
+    }));
+    assert!(dropped(&|fixture| {
+        fixture.set_admin_in_progress(true);
+        fixture.quit_request("quit", None);
+    }));
+    assert!(dropped(&|fixture| {
+        fixture.quit.lock().unwrap().error = Some("backend_unavailable");
+        fixture.quit_request("quit", None);
+    }));
+    assert!(!dropped(&|fixture| fixture.quit_request("quit", None)));
 }
 
 #[test]
@@ -1515,7 +1573,7 @@ fn a_selection_query_without_confirmation_does_not_suspend_the_automatic() {
 
 mod updates {
     use super::*;
-    use crate::update::{Failed, Fetch, Mode, Record, Store, Version};
+    use crate::update::{Failed, Fetch, Mode, Record, Release, Store, Version};
     use std::sync::atomic::AtomicBool;
 
     struct NoStore;
@@ -1534,9 +1592,13 @@ mod updates {
         answers: Receiver<Version>,
     }
     impl Fetch for Dead {
-        fn latest(&mut self, _: &AtomicBool) -> Result<Version, Failed> {
+        fn latest(&mut self, _: &AtomicBool) -> Result<Release, Failed> {
             self.asked.send(()).map_err(|_| Failed)?;
-            self.answers.recv().map_err(|_| Failed)
+            let version = self.answers.recv().map_err(|_| Failed)?;
+            Ok(Release {
+                version,
+                package: None,
+            })
         }
     }
 

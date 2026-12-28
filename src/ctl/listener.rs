@@ -443,6 +443,15 @@ fn reply_timeout(command: &crate::bridge::Command) -> Duration {
     }
 }
 
+/// A confirmation of an update that turns no VPN off: an agent never does it
+/// this way.
+pub(crate) fn confirms_without_vpns(command: &crate::bridge::Command) -> bool {
+    matches!(
+        command,
+        crate::bridge::Command::ConfirmUpdate { confirmed_ids, .. } if confirmed_ids.is_empty()
+    )
+}
+
 /// Only these bridge commands may cross the socket.
 fn allowed(command: &crate::bridge::Command) -> bool {
     matches!(
@@ -465,17 +474,20 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::RequestQuit { .. }
             | crate::bridge::Command::CheckUpdate {}
             | crate::bridge::Command::SetUpdateMode { .. }
-    ) || {
-        // The route-inspect variant exists only on Linux, like its broker arm.
-        #[cfg(target_os = "linux")]
-        {
-            matches!(command, crate::bridge::Command::InspectOvpnRoute { .. })
+            | crate::bridge::Command::InstallUpdate { .. }
+            | crate::bridge::Command::CancelUpdate {}
+    ) || confirms_without_vpns(command)
+        || {
+            // The route-inspect variant exists only on Linux, like its broker arm.
+            #[cfg(target_os = "linux")]
+            {
+                matches!(command, crate::bridge::Command::InspectOvpnRoute { .. })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    }
 }
 
 #[cfg(test)]
@@ -760,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_takes_two_update_commands_and_refuses_the_ones_of_the_window() {
+    fn the_socket_takes_the_update_commands_and_refuses_the_ones_of_the_window() {
         let root = TempRoot::new("update");
         let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
             let reply = format!(r#"{{"id":"{}"}}"#, pending.id);
@@ -774,6 +786,17 @@ mod tests {
             (r#"{"type":"set_update_mode","mode":"off"}"#, taken),
             (r#"{"type":"open_release"}"#, refused),
             (r#"{"type":"snooze_update","version":"0.6.1"}"#, refused),
+            (r#"{"type":"install_update","version":"0.6.1"}"#, taken),
+            (r#"{"type":"cancel_update"}"#, taken),
+            (
+                r#"{"type":"confirm_update","version":"0.6.1","confirmed_ids":[]}"#,
+                taken,
+            ),
+            // An agent never turns a VPN off this way.
+            (
+                r#"{"type":"confirm_update","version":"0.6.1","confirmed_ids":["one"]}"#,
+                refused,
+            ),
         ] {
             let stream = connect(listener.path());
             send(&stream, &request("ctl-test-update", command));

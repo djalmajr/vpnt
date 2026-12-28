@@ -29,27 +29,40 @@ async page => {
     await page.reload();
     if (kind === 'remove') await page.getByRole('button', {name: pt ? 'Preferências' : 'Preferences', exact:true}).click();
     const opener = page.getByRole('button', {name:action, exact:true});
-    await opener.click();
     const dialog = page.getByRole('dialog');
-    await dialog.waitFor();
-    check(requests.length === start, 'operation sent before confirmation');
-    check((await dialog.textContent()).includes(pt ? 'mantidos' : 'kept'), 'preservation not explained');
-    await page.keyboard.press('Escape');
-    await dialog.waitFor({state:'hidden'});
-    check(requests.length === start, 'cancel sent an operation');
-    check(await opener.evaluate(el => el === document.activeElement), 'focus was not restored');
-    await opener.click();
-    await dialog.getByRole('button', {name:action, exact:true}).click();
-    await page.waitForFunction(() => document.querySelector('dialog')?.getAttribute('aria-busy') === 'true');
-    check(requests.length === start + 1, 'confirmation did not send exactly once');
-    check(await dialog.getByRole('button', {name:pt ? 'Cancelar' : 'Cancel', exact:true}).isDisabled(), 'busy dialog can cancel locally');
+    // Installing acts at once and waits in its own button; only removing asks first.
+    const waiting = kind === 'install' ? 'main button.primary[aria-busy="true"]' : 'dialog .danger-fill[aria-busy="true"]';
+    const send = async from => {
+      await from.click();
+      if (kind === 'remove') await dialog.getByRole('button', {name:action, exact:true}).click();
+      await page.locator(waiting).waitFor();
+    };
+    await opener.waitFor();
+    if (kind === 'remove') {
+      await opener.click();
+      await dialog.waitFor();
+      check(requests.length === start, 'operation sent before confirmation');
+      check((await dialog.textContent()).includes(pt ? 'mantidos' : 'kept'), 'preservation not explained');
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({state:'hidden'});
+      check(requests.length === start, 'cancel sent an operation');
+      check(await opener.evaluate(el => el === document.activeElement), 'focus was not restored');
+    }
+    await send(opener);
+    check(requests.length === start + 1, 'the action did not send exactly once');
+    check(await page.locator(waiting).isDisabled(), 'pending action can be repeated');
+    if (kind === 'remove') {
+      check(await dialog.getByRole('button', {name:pt ? 'Cancelar' : 'Cancel', exact:true}).isDisabled(), 'busy dialog can cancel locally');
+      // A screen reader may stay silent about a region inside aria-busy.
+      check(await dialog.getByRole('status').evaluate(el => !el.closest('[aria-busy="true"]')), 'the wait is announced inside aria-busy');
+    } else check(await dialog.count() === 0, 'installing opened a dialog');
     await page.keyboard.press('Escape');
     await page.keyboard.press('Enter');
-    check(await dialog.isVisible() && requests.length === start + 1, 'pending dialog dismissed or replayed');
-    const geometry = await dialog.evaluate(el => ({
+    check(await page.locator(waiting).isVisible() && requests.length === start + 1, 'pending operation dismissed or replayed');
+    const geometry = await page.locator(kind === 'remove' ? 'dialog' : 'main').evaluate(el => ({
       width: el.getBoundingClientRect().width,
       overflow: el.scrollWidth > el.clientWidth,
-      focusInside: el.contains(document.activeElement),
+      focusInside: el.contains(document.activeElement) || el.localName === 'main',
       panelWidth: document.querySelector('#panel').getBoundingClientRect().width,
       pageOverflow: document.documentElement.scrollWidth > innerWidth,
       lang: document.documentElement.lang,
@@ -67,11 +80,11 @@ async page => {
     check(requests.length === start + 1, 'timeout replayed automatically');
     await page.screenshot({path:`output/playwright/component-${locale}-${theme}-${width}-${kind}-settling.png`,fullPage:true});
     delete state.componentOperation;
-    if (kind === 'install') await opener.waitFor();
+    // After a failure, installing offers a new try under its own name.
+    const again = kind === 'install' ? page.getByRole('button', {name:pt ? 'Tentar de novo' : 'Try again', exact:true}) : opener;
+    if (kind === 'install') await again.waitFor();
     else await page.waitForFunction(() => !document.querySelector('button.danger')?.disabled);
-    await opener.click();
-    await dialog.getByRole('button', {name:action, exact:true}).click();
-    await page.waitForFunction(() => document.querySelector('dialog')?.getAttribute('aria-busy') === 'true');
+    await send(again);
     state.helper = kind === 'install' ? 'installed' : 'missing';
     if (kind === 'install' && width === 420) state.vpns = [{
       profile: {id:'retained-fixture',name:'Retained fixture VPN',kind:'ssl',gateway:'vpn.example.com',username:'fixture',networks:[],port:443,certificate:'',probeHost:'192.0.2.1',probePort:8443,probeMethod:'tcp'},
@@ -89,7 +102,7 @@ async page => {
       check(await page.getByRole('button', {name:action,exact:true}).count() === 0, 'removed component still has a removal action');
     }
     check(requests.length === start + 2 && requests.slice(start).every(r => r.locale === locale && r.type === `${kind}_helper`), 'wrong command or locale');
-    receipts.push({locale,theme,width,kind,geometry,confirmed:true,canceledWithoutRequest:true,pendingRetained:true,timeoutNoReplay:true,successNavigation:true});
+    receipts.push({locale,theme,width,kind,geometry,confirmed:kind === 'remove',canceledWithoutRequest:kind === 'remove',pendingRetained:true,timeoutNoReplay:true,successNavigation:true});
   }
   await page.unroute('**/api/command');
   return {receipts,requests,limits:'Isolated Chromium, synthetic component transport. No native tray/WKWebView, authorization, Installer, installation or VPN.'};

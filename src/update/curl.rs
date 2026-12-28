@@ -1,7 +1,7 @@
 //! The request, made by the system's curl: the app has no HTTPS client of its
 //! own. curl gets an empty environment and fixed arguments, and everything it
 //! prints is untrusted.
-use super::{Failed, Fetch, Version, parse_release};
+use super::{Failed, Fetch, Release, parse_release};
 use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -17,7 +17,7 @@ use std::{
 const LATEST: &str = "https://api.github.com/repos/djalmajr/vpnt/releases/latest";
 /// A build made to test the update asks this address instead. The published
 /// build has no setting for it.
-const FEED: Option<&str> = option_env!("VPNT_UPDATE_FEED");
+pub(super) const FEED: Option<&str> = option_env!("VPNT_UPDATE_FEED");
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const TOTAL_LIMIT: Duration = Duration::from_secs(20);
 const BODY_LIMIT: usize = 1024 * 1024;
@@ -103,10 +103,10 @@ impl Curl {
             .spawn()
             .map_err(|_| Failed)
     }
-}
 
-impl Fetch for Curl {
-    fn latest(&mut self, stop: &AtomicBool) -> Result<Version, Failed> {
+    /// The latest release and, when the answer names a valid one, its package.
+    /// It gives up soon after `stop` is set.
+    pub fn release(&mut self, stop: &AtomicBool) -> Result<Release, Failed> {
         let deadline = Instant::now() + self.total;
         let mut child = self.spawn(self.address.as_deref().ok_or(Failed)?)?;
         let answer = answer(&mut child, deadline, stop);
@@ -120,6 +120,12 @@ impl Fetch for Curl {
             return Err(Failed);
         }
         parse_release(body)
+    }
+}
+
+impl Fetch for Curl {
+    fn latest(&mut self, stop: &AtomicBool) -> Result<Release, Failed> {
+        self.release(stop)
     }
 }
 

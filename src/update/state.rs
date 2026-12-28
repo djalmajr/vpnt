@@ -1,6 +1,6 @@
 //! What is known about updates and when to ask again. Time comes in with each
 //! call, so nothing here waits or reads a clock.
-use super::{Failed, Mode, Record, Status, UpdateView, Version};
+use super::{Failed, Mode, Package, Record, Release, Status, UpdateView, Version};
 use std::time::{Duration, Instant};
 
 const FIRST_CHECK: Duration = Duration::from_secs(30);
@@ -20,6 +20,8 @@ pub struct State {
     current: Version,
     record: Record,
     latest: Option<Version>,
+    /// Of `latest`, when its release has a valid one.
+    package: Option<Package>,
     checked_at: Option<u64>,
     /// The status while no explicit check is running.
     settled: Status,
@@ -34,6 +36,7 @@ impl State {
             current,
             record,
             latest: None,
+            package: None,
             checked_at: None,
             settled: Status::Idle,
             check: None,
@@ -75,11 +78,22 @@ impl State {
         self.due
     }
 
+    /// [`Self::answered`] for a release without a package.
     pub fn finish(&mut self, now: Instant, unix: u64, outcome: Result<Version, Failed>) {
+        let release = outcome.map(|version| Release {
+            version,
+            package: None,
+        });
+        self.answered(now, unix, release);
+    }
+
+    pub fn answered(&mut self, now: Instant, unix: u64, outcome: Result<Release, Failed>) {
         let explicit = self.check.take().is_some_and(|check| check.explicit);
         let pause = match outcome {
-            Ok(version) => {
-                self.latest = (version > self.current).then_some(version);
+            Ok(release) => {
+                let release = Some(release).filter(|release| release.version > self.current);
+                self.latest = release.as_ref().map(|release| release.version);
+                self.package = release.and_then(|release| release.package);
                 self.settled = match self.latest {
                     Some(_) => Status::Available,
                     None => Status::Current,
@@ -119,6 +133,19 @@ impl State {
         self.record
     }
 
+    pub fn current(&self) -> Version {
+        self.current
+    }
+
+    pub fn latest(&self) -> Option<Version> {
+        self.latest
+    }
+
+    /// The package of the present `latest`.
+    pub fn package(&self) -> Option<&Package> {
+        self.package.as_ref()
+    }
+
     /// The page of the present `latest`.
     pub fn page(&self) -> Option<String> {
         self.latest.map(Version::page)
@@ -137,6 +164,8 @@ impl State {
             notice: self.record.mode == Mode::Notify
                 && self.latest.is_some()
                 && self.latest > self.record.snoozed,
+            installable: false,
+            install: None,
         }
     }
 }

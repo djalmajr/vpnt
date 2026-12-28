@@ -129,7 +129,7 @@ export function ComponentDialog({
     <Dialog
       title={t("componentRemoveTitle")}
       close={close}
-      busy={pending}
+      noWayOut={pending}
       t={t}
     >
       <ComponentDialogBody

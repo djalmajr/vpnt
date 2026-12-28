@@ -3,7 +3,10 @@ use crate::{
     model::{LogEntry, Profile, Snapshot, VpnKind, VpnView},
     secrets::Credentials,
     session::{Completion, ConnectionState, Session},
-    update::{self, Record, State, Version},
+    update::{
+        self, InstallFailure, InstallPhase, InstallTarget, InstallView, Record, State, UpdateView,
+        Version,
+    },
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,7 +52,7 @@ pub struct App {
     connections: Vec<Connection>,
     scheduled: Vec<Scheduled>,
     /// The demo's own update state. It has no service, so no request is made.
-    update: Option<State>,
+    update: Option<DemoUpdate>,
     /// The wall clock the quit deadlines are measured against. Production is
     /// `Instant::now`; the demo model tests (`app_model_tests.rs`) point it at
     /// a controlled clock so they can pass `expires` without real time. Only
@@ -71,12 +74,87 @@ impl Default for App {
     }
 }
 
-/// An app that just learned it is up to date.
-fn demo_update() -> State {
-    let now = Instant::now();
-    let mut state = State::new(Version::current(), Record::default(), now);
-    state.finish(now, update::unix_seconds(), Ok(Version::current()));
-    state
+/// The invented package: 15 MB that arrive in three seconds.
+const PACKAGE_BYTES: u64 = 15_000_000;
+const DOWNLOAD: Duration = Duration::from_secs(3);
+const CHECK: Duration = Duration::from_secs(1);
+/// Longer than the simulated stop of a VPN.
+const DISCONNECT: Duration = Duration::from_secs(1);
+const REPLACE: Duration = Duration::from_millis(1500);
+
+struct DemoInstall {
+    version: Version,
+    phase: InstallPhase,
+    /// When `phase` began.
+    since: Instant,
+    reason: Option<InstallFailure>,
+    /// The VPNs it turned off that come back by themselves.
+    returning: Vec<String>,
+}
+
+/// The demo's updates: the real rules about what to announce, and an
+/// installation that only the clock moves.
+struct DemoUpdate {
+    /// The version the demo says it is; a finished installation raises it.
+    version: Version,
+    label: &'static str,
+    state: State,
+    install: Option<DemoInstall>,
+    /// The package that was already checked, so it does not arrive twice.
+    package: Option<Version>,
+}
+
+impl DemoUpdate {
+    /// An app that just learned it is up to date.
+    fn new(version: Version, label: &'static str, mode: update::Mode, now: Instant) -> Self {
+        let record = Record {
+            mode,
+            snoozed: None,
+        };
+        let mut state = State::new(version, record, now);
+        state.finish(now, update::unix_seconds(), Ok(version));
+        Self {
+            version,
+            label,
+            state,
+            install: None,
+            package: None,
+        }
+    }
+
+    fn enter(&mut self, phase: InstallPhase, at: Instant) {
+        if let Some(install) = &mut self.install {
+            install.phase = phase;
+            install.since = at;
+        }
+    }
+
+    fn view(&self, targets: Vec<InstallTarget>, now: Instant) -> UpdateView {
+        let install = self.install.as_ref().map(|install| InstallView {
+            version: install.version.to_string(),
+            phase: install.phase,
+            received: if install.phase == InstallPhase::Downloading {
+                let elapsed = now.saturating_duration_since(install.since);
+                PACKAGE_BYTES * elapsed.min(DOWNLOAD).as_millis() as u64
+                    / DOWNLOAD.as_millis() as u64
+            } else {
+                PACKAGE_BYTES
+            },
+            size: PACKAGE_BYTES,
+            component: false,
+            targets: if install.phase == InstallPhase::Ready {
+                targets
+            } else {
+                Vec::new()
+            },
+            reason: install.reason,
+        });
+        UpdateView {
+            installable: true,
+            install,
+            ..self.state.view()
+        }
+    }
 }
 
 impl App {
@@ -87,7 +165,12 @@ impl App {
     pub fn demo() -> Self {
         let mut app = Self {
             demo: true,
-            update: Some(demo_update()),
+            update: Some(DemoUpdate::new(
+                Version::current(),
+                env!("CARGO_PKG_VERSION"),
+                update::Mode::Notify,
+                Instant::now(),
+            )),
             ..Self::default()
         };
         for (id, name, kind) in [
@@ -130,7 +213,10 @@ impl App {
     pub fn snapshot_at(&mut self, now: Instant) -> Snapshot {
         self.tick(now);
         Snapshot {
-            version: env!("CARGO_PKG_VERSION"),
+            version: self
+                .update
+                .as_ref()
+                .map_or(env!("CARGO_PKG_VERSION"), |update| update.label),
             demo: self.demo,
             helper: if self.demo { "installed" } else { "missing" },
             component_operation: None,
@@ -155,7 +241,10 @@ impl App {
                 .collect(),
             ovpn_route_diagnostics_available: None,
             ovpn_route_diagnostic: None,
-            update: self.update.as_ref().map(State::view),
+            update: self
+                .update
+                .as_ref()
+                .map(|update| update.view(self.install_targets(), now)),
         }
     }
 
@@ -333,17 +422,36 @@ impl App {
             }
             Command::SetPreferences { preferences } => self.preferences = preferences,
             Command::CheckUpdate {} => {
-                let next = Version::current().next_patch();
-                self.update()?.finish(now, update::unix_seconds(), Ok(next));
+                let update = self.update()?;
+                let next = update.version.next_patch();
+                update.state.finish(now, update::unix_seconds(), Ok(next));
             }
             Command::SnoozeUpdate { version } => self
                 .update()?
+                .state
                 .snooze(&version)
                 .map_err(|update::Failed| "unavailable")?,
-            Command::SetUpdateMode { mode } => self.update()?.set_mode(mode, now),
+            Command::SetUpdateMode { mode } => self.update()?.state.set_mode(mode, now),
             // Refused like in the app, but the demo opens nothing.
             Command::OpenRelease {} => {
-                self.update()?.page().ok_or("unavailable")?;
+                self.update()?.state.page().ok_or("unavailable")?;
+            }
+            Command::InstallUpdate { version } => self.install_update(&version, now)?,
+            Command::ConfirmUpdate {
+                version,
+                confirmed_ids,
+            } => self.confirm_update(&version, &confirmed_ids, now)?,
+            Command::CancelUpdate {} => {
+                let update = self.update()?;
+                if update.install.as_ref().is_some_and(|install| {
+                    matches!(
+                        install.phase,
+                        InstallPhase::Disconnecting | InstallPhase::Installing
+                    )
+                }) {
+                    return Err("unavailable");
+                }
+                update.install = None;
             }
             Command::InstallHelper {} | Command::RemoveHelper {} | Command::EnrollHelper {} => {
                 return Err("not_implemented");
@@ -370,8 +478,139 @@ impl App {
         Ok(self.snapshot_at(now))
     }
 
-    fn update(&mut self) -> Result<&mut State, &'static str> {
+    fn update(&mut self) -> Result<&mut DemoUpdate, &'static str> {
         self.update.as_mut().ok_or("unsupported")
+    }
+
+    /// The VPNs an installation would turn off now. Like in the app, OpenVPN
+    /// asks for an approval on the phone and does not come back by itself.
+    fn install_targets(&self) -> Vec<InstallTarget> {
+        self.connections
+            .iter()
+            .filter(|connection| connection.session.state().active())
+            .map(|connection| InstallTarget {
+                id: connection.profile.id.clone(),
+                name: connection.profile.name.clone(),
+                returns: connection.profile.kind != VpnKind::Ovpn,
+            })
+            .collect()
+    }
+
+    fn install_update(&mut self, version: &str, now: Instant) -> Result<(), &'static str> {
+        let update = self.update()?;
+        let version = Version::parse(version)
+            .filter(|version| update.state.view().latest == Some(version.to_string()))
+            .ok_or("unavailable")?;
+        if update.install.as_ref().is_some_and(|install| {
+            install.version == version && install.phase != InstallPhase::Failed
+        }) {
+            return Ok(());
+        }
+        update.install = Some(DemoInstall {
+            version,
+            phase: if update.package == Some(version) {
+                InstallPhase::Checking
+            } else {
+                InstallPhase::Downloading
+            },
+            since: now,
+            reason: None,
+            returning: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn confirm_update(
+        &mut self,
+        version: &str,
+        confirmed: &[String],
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        let targets = self.install_targets();
+        let ready = self.update()?.install.as_ref().is_some_and(|install| {
+            install.phase == InstallPhase::Ready && install.version.to_string() == version
+        });
+        if !ready {
+            return Err("unavailable");
+        }
+        if confirmed.len() != targets.len()
+            || !targets.iter().all(|target| confirmed.contains(&target.id))
+        {
+            return Err("update_changed");
+        }
+        for target in &targets {
+            self.stop(&target.id, now)?;
+        }
+        let update = self.update()?;
+        update.enter(InstallPhase::Disconnecting, now);
+        if let Some(install) = &mut update.install {
+            install.returning = targets
+                .into_iter()
+                .filter(|target| target.returns)
+                .map(|target| target.id)
+                .collect();
+        }
+        Ok(())
+    }
+
+    /// Moves the installation to where the clock says it is.
+    fn advance_install(&mut self, now: Instant) {
+        // The same proof as the app: a VPN that is not off stops everything.
+        // `set_demo_state` with `cleanup_unconfirmed` is the way to see it.
+        let vpns_off = self.install_targets().is_empty() && self.quit_teardowns().is_empty();
+        let Some(update) = &mut self.update else {
+            return;
+        };
+        while let Some(install) = &update.install {
+            let (version, since) = (install.version, install.since);
+            let (pause, next) = match install.phase {
+                InstallPhase::Downloading => (DOWNLOAD, InstallPhase::Checking),
+                InstallPhase::Checking => (CHECK, InstallPhase::Ready),
+                InstallPhase::Disconnecting if vpns_off => (DISCONNECT, InstallPhase::Installing),
+                InstallPhase::Disconnecting => (DISCONNECT, InstallPhase::Failed),
+                InstallPhase::Installing => (REPLACE, InstallPhase::Installing),
+                InstallPhase::Ready | InstallPhase::Failed => return,
+            };
+            let at = since + pause;
+            if now < at {
+                return;
+            }
+            if install.phase == InstallPhase::Installing {
+                // `Snapshot::version` is static: a few bytes for each
+                // installation somebody confirms in the demo.
+                let label = String::leak(version.to_string());
+                let mode = update.state.record().mode;
+                let returning = install.returning.clone();
+                *update = DemoUpdate::new(version, label, mode, at);
+                self.turn_on_again(&returning, at);
+                return;
+            }
+            if next == InstallPhase::Ready {
+                update.package = Some(version);
+            }
+            update.enter(next, at);
+            if next == InstallPhase::Failed
+                && let Some(install) = &mut update.install
+            {
+                install.reason = Some(InstallFailure::Vpn);
+                let returning = std::mem::take(&mut install.returning);
+                self.turn_on_again(&returning, at);
+                return;
+            }
+        }
+    }
+
+    /// Only the ones still off: one that is not proved off stays as it is.
+    fn turn_on_again(&mut self, ids: &[String], at: Instant) {
+        for id in ids {
+            if self
+                .connection(id)
+                .is_ok_and(|connection| connection.session.state() == ConnectionState::Off)
+            {
+                // `start` refuses only an unknown profile, checked above.
+                let _ = self.start(id, false, at);
+            }
+        }
     }
 
     fn quit_selection(&self) -> Vec<QuitTargetView> {
@@ -592,6 +831,13 @@ impl App {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.complete_due(now);
+        self.advance_install(now);
+        // The installation may have turned VPNs on in the past.
+        self.complete_due(now);
+    }
+
+    fn complete_due(&mut self, now: Instant) {
         let (mut due, future): (Vec<_>, Vec<_>) = self
             .scheduled
             .drain(..)
@@ -626,6 +872,296 @@ impl App {
         if connection.log.len() > 60 {
             connection.log.remove(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    const CLUSTER: usize = 0;
+    const OFFICE: usize = 1;
+
+    struct Demo {
+        app: App,
+        start: Instant,
+        next: String,
+    }
+
+    impl Demo {
+        /// A demo that already found the next version.
+        fn new() -> Self {
+            let mut demo = Self {
+                app: App::demo(),
+                start: Instant::now(),
+                next: String::new(),
+            };
+            demo.next = demo
+                .send(0, Command::CheckUpdate {})
+                .unwrap()
+                .update
+                .unwrap()
+                .latest
+                .unwrap();
+            demo
+        }
+
+        fn send(&mut self, ms: u64, command: Command) -> Result<Snapshot, &'static str> {
+            self.app
+                .dispatch_at(command, self.start + Duration::from_millis(ms))
+        }
+
+        fn at(&mut self, ms: u64) -> Snapshot {
+            self.app.snapshot_at(self.start + Duration::from_millis(ms))
+        }
+
+        fn install(&mut self, ms: u64) -> Option<InstallView> {
+            self.at(ms).update.unwrap().install
+        }
+
+        fn phase(&mut self, ms: u64) -> Option<InstallPhase> {
+            self.install(ms).map(|install| install.phase)
+        }
+
+        fn begin(&mut self, ms: u64) {
+            let version = self.next.clone();
+            self.send(ms, Command::InstallUpdate { version }).unwrap();
+        }
+
+        fn confirm(&mut self, ms: u64, ids: &[&str]) -> Result<Snapshot, &'static str> {
+            let version = self.next.clone();
+            let confirmed_ids = ids.iter().map(ToString::to_string).collect();
+            self.send(
+                ms,
+                Command::ConfirmUpdate {
+                    version,
+                    confirmed_ids,
+                },
+            )
+        }
+
+        fn set(&mut self, ms: u64, state: ConnectionState) {
+            let id = "cluster".into();
+            self.send(ms, Command::SetDemoState { id, state }).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_demo_walks_from_the_download_to_the_new_version() {
+        let mut demo = Demo::new();
+        demo.set(0, ConnectionState::Connected);
+        assert!(demo.at(0).update.unwrap().installable);
+        demo.begin(0);
+        let first = demo.install(0).unwrap();
+        assert_eq!(
+            (first.phase, first.received, first.size),
+            (InstallPhase::Downloading, 0, 15_000_000)
+        );
+        assert_eq!(demo.install(1_200).unwrap().received, 6_000_000);
+        // Asked again, it does not begin again.
+        demo.begin(1_200);
+        assert_eq!(demo.install(2_400).unwrap().received, 12_000_000);
+        assert_eq!(demo.phase(2_999), Some(InstallPhase::Downloading));
+        assert_eq!(demo.phase(3_000), Some(InstallPhase::Checking));
+        assert!(demo.install(3_999).unwrap().targets.is_empty());
+        let ready = demo.install(4_000).unwrap();
+        assert_eq!(ready.phase, InstallPhase::Ready);
+        assert_eq!(
+            ready.targets,
+            [InstallTarget {
+                id: "cluster".into(),
+                name: "Cluster".into(),
+                returns: true
+            }]
+        );
+        // The VPN is up until the confirmation, however long it takes.
+        assert_eq!(
+            demo.at(60_000).vpns[CLUSTER].state,
+            ConnectionState::Connected
+        );
+
+        demo.confirm(60_000, &["cluster"]).unwrap();
+        assert_eq!(demo.phase(60_000), Some(InstallPhase::Disconnecting));
+        assert_eq!(demo.phase(61_000), Some(InstallPhase::Installing));
+        let done = demo.at(62_500);
+        assert_eq!(done.version, demo.next);
+        // The VPN that returns begins with the new version, and not before.
+        assert_eq!(done.vpns[CLUSTER].state, ConnectionState::Connecting);
+        let update = done.update.unwrap();
+        assert_eq!(update.status, update::Status::Current);
+        assert_eq!((update.latest, update.install), (None, None));
+        assert!(!update.notice);
+
+        assert_eq!(
+            demo.at(63_600).vpns[CLUSTER].state,
+            ConnectionState::Connected
+        );
+        assert_eq!(demo.at(63_600).vpns[OFFICE].state, ConnectionState::Off);
+
+        // It can be seen again: the next check finds one version more.
+        let found = demo.send(64_000, Command::CheckUpdate {}).unwrap();
+        assert_ne!(found.update.unwrap().latest, Some(demo.next.clone()));
+    }
+
+    #[test]
+    fn an_openvpn_target_does_not_return_by_itself() {
+        let mut demo = Demo::new();
+        let mut profile = demo.at(0).vpns[CLUSTER].profile.clone();
+        profile.kind = VpnKind::Ovpn;
+        demo.app.connection("cluster").unwrap().profile = profile;
+        demo.set(0, ConnectionState::AwaitingApproval);
+        demo.begin(0);
+        let targets = demo.install(4_000).unwrap().targets;
+        assert_eq!(targets.len(), 1);
+        assert!(!targets[0].returns);
+
+        demo.confirm(4_000, &["cluster"]).unwrap();
+        let done = demo.at(60_000);
+        assert_eq!(done.version, demo.next);
+        assert_eq!(done.vpns[CLUSTER].state, ConnectionState::Off);
+    }
+
+    #[test]
+    fn the_vpns_that_return_connect_again_after_the_failure() {
+        let mut demo = Demo::new();
+        demo.set(0, ConnectionState::Connected);
+        let office = Command::SetDemoState {
+            id: "office".into(),
+            state: ConnectionState::CleanupUnconfirmed,
+        };
+        demo.send(0, office).unwrap();
+        demo.begin(0);
+        demo.confirm(4_000, &["cluster"]).unwrap();
+        assert_eq!(demo.at(4_999).vpns[CLUSTER].state, ConnectionState::Off);
+
+        // One late look is enough: the panel may be closed meanwhile.
+        let failed = demo.at(60_000);
+        assert_eq!(
+            failed.update.unwrap().install.unwrap().reason,
+            Some(InstallFailure::Vpn)
+        );
+        assert_eq!(failed.vpns[CLUSTER].state, ConnectionState::Connected);
+        assert_eq!(
+            failed.vpns[OFFICE].state,
+            ConnectionState::CleanupUnconfirmed
+        );
+    }
+
+    #[test]
+    fn a_vpn_not_proved_off_is_not_turned_on_after_the_failure() {
+        let mut demo = Demo::new();
+        demo.set(0, ConnectionState::Connected);
+        demo.begin(0);
+        demo.confirm(4_000, &["cluster"]).unwrap();
+        demo.set(4_500, ConnectionState::CleanupUnconfirmed);
+        assert_eq!(demo.phase(60_000), Some(InstallPhase::Failed));
+        assert_eq!(
+            demo.at(60_000).vpns[CLUSTER].state,
+            ConnectionState::CleanupUnconfirmed
+        );
+    }
+
+    #[test]
+    fn the_chosen_mode_stays_after_the_installation() {
+        for mode in [update::Mode::Off, update::Mode::Notify] {
+            let mut demo = Demo::new();
+            demo.begin(0);
+            demo.send(1_000, Command::SetUpdateMode { mode }).unwrap();
+            demo.confirm(4_000, &[]).unwrap();
+            let done = demo.at(6_500);
+            assert_eq!(done.version, demo.next);
+            assert_eq!(done.update.unwrap().mode, mode);
+        }
+    }
+
+    #[test]
+    fn a_confirmation_of_another_list_changes_nothing() {
+        let mut demo = Demo::new();
+        demo.set(0, ConnectionState::Connected);
+        demo.begin(0);
+        assert_eq!(demo.confirm(3_999, &["cluster"]).err(), Some("unavailable"));
+        for ids in [&[][..], &["office"], &["cluster", "office"]] {
+            assert_eq!(demo.confirm(4_000, ids).err(), Some("update_changed"));
+        }
+        assert_eq!(demo.phase(9_000), Some(InstallPhase::Ready));
+        assert_eq!(
+            demo.at(9_000).vpns[CLUSTER].state,
+            ConnectionState::Connected
+        );
+        let other = Command::ConfirmUpdate {
+            version: "999.0.0".into(),
+            confirmed_ids: vec!["cluster".into()],
+        };
+        assert_eq!(demo.send(9_000, other).err(), Some("unavailable"));
+        demo.confirm(9_000, &["cluster"]).unwrap();
+    }
+
+    #[test]
+    fn cancel_goes_back_to_the_notice_and_keeps_the_checked_package() {
+        let mut demo = Demo::new();
+        for ms in [1_000, 3_500] {
+            demo.begin(ms - 1_000);
+            demo.send(ms, Command::CancelUpdate {}).unwrap();
+            let update = demo.at(ms).update.unwrap();
+            assert_eq!((update.install, update.notice), (None, true));
+        }
+        // Canceled before the end of the check: it arrives again.
+        demo.begin(10_000);
+        assert_eq!(demo.phase(10_000), Some(InstallPhase::Downloading));
+        assert_eq!(demo.phase(14_000), Some(InstallPhase::Ready));
+        demo.send(14_000, Command::CancelUpdate {}).unwrap();
+        demo.begin(15_000);
+        assert_eq!(demo.phase(15_000), Some(InstallPhase::Checking));
+        assert_eq!(demo.phase(16_000), Some(InstallPhase::Ready));
+
+        demo.confirm(16_000, &[]).unwrap();
+        for ms in [16_500, 17_500] {
+            assert_eq!(
+                demo.send(ms, Command::CancelUpdate {}).err(),
+                Some("unavailable")
+            );
+            assert!(demo.phase(ms).is_some());
+        }
+    }
+
+    #[test]
+    fn a_vpn_that_is_not_proved_off_fails_and_a_new_try_works() {
+        let mut demo = Demo::new();
+        demo.set(0, ConnectionState::CleanupUnconfirmed);
+        demo.begin(0);
+        assert_eq!(demo.install(4_000).unwrap().reason, None);
+        demo.confirm(4_000, &[]).unwrap();
+        let failed = demo.install(5_000).unwrap();
+        assert_eq!(
+            (failed.phase, failed.reason),
+            (InstallPhase::Failed, Some(InstallFailure::Vpn))
+        );
+        assert_eq!(demo.at(9_000).version, env!("CARGO_PKG_VERSION"));
+
+        demo.set(9_000, ConnectionState::Off);
+        demo.begin(9_000);
+        let again = demo.install(9_000).unwrap();
+        assert_eq!((again.phase, again.reason), (InstallPhase::Checking, None));
+        demo.confirm(10_000, &[]).unwrap();
+        assert_eq!(demo.at(12_500).version, demo.next);
+    }
+
+    #[test]
+    fn only_the_announced_version_can_be_installed() {
+        let mut demo = Demo::new();
+        for version in ["999.0.0", "", env!("CARGO_PKG_VERSION")] {
+            let version = version.into();
+            assert_eq!(
+                demo.send(0, Command::InstallUpdate { version }).err(),
+                Some("unavailable")
+            );
+        }
+        assert_eq!(demo.phase(0), None);
+        let mut plain = App::new();
+        assert_eq!(
+            plain.dispatch(Command::CancelUpdate {}).err(),
+            Some("not_implemented")
+        );
     }
 }
 

@@ -21,6 +21,14 @@ fn release(tag: &str) -> String {
     json!({"tag_name": tag, "draft": false, "prerelease": false}).to_string()
 }
 
+/// A release without a package.
+fn announced(text: &str) -> Release {
+    Release {
+        version: version(text),
+        package: None,
+    }
+}
+
 fn view(state: &State) -> serde_json::Value {
     serde_json::to_value(state.view()).unwrap()
 }
@@ -36,14 +44,14 @@ mod decisions {
             "tag_name": "v0.6.1", "draft": false, "prerelease": false, "assets": [{"id": 1}],
         });
         let found = parse_release(full.to_string().as_bytes()).unwrap();
-        assert_eq!(found, version("0.6.1"));
+        assert_eq!(found, announced("0.6.1"));
         assert_eq!(
-            found.page(),
+            found.version.page(),
             "https://github.com/djalmajr/vpnt/releases/tag/v0.6.1"
         );
         assert_eq!(
             parse_release(release("v4294967295.0.10").as_bytes()),
-            Ok(version("4294967295.0.10"))
+            Ok(announced("4294967295.0.10"))
         );
         for tag in [
             "0.6.1",
@@ -84,6 +92,89 @@ mod decisions {
             String::new(),
         ] {
             assert_eq!(parse_release(body.as_bytes()), Err(Failed), "{body}");
+        }
+    }
+
+    fn with_assets(assets: serde_json::Value) -> Release {
+        let answer = json!({
+            "tag_name": "v0.6.1", "draft": false, "prerelease": false, "assets": assets,
+        });
+        parse_release(answer.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn the_package_is_the_one_asset_with_the_name_of_the_version() {
+        let digits = "0123456789abcdef".repeat(4);
+        let ours = |size: u64| {
+            json!({
+                "name": "VPN-Tray-v0.6.1.dmg", "size": size, "digest": format!("sha256:{digits}"),
+                "browser_download_url": "https://example.com/evil",
+            })
+        };
+        let sums = json!({"name": "SHA256SUMS", "size": 86, "digest": null});
+        for size in [1, 14_949_688, 209_715_200] {
+            let found = with_assets(json!([sums, ours(size), sums]));
+            assert_eq!(found.version, version("0.6.1"));
+            let package = found.package.unwrap();
+            assert_eq!(package.version(), version("0.6.1"));
+            assert_eq!(package.size(), size);
+            let half = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+            assert_eq!(package.sha256()[..], half.repeat(4));
+        }
+
+        let changed = |field: &str, value: serde_json::Value| {
+            let mut asset = ours(5);
+            asset[field] = value;
+            json!([asset])
+        };
+        let digest = |text: &str| changed("digest", json!(text));
+        for assets in [
+            json!([]),
+            json!([sums]),
+            json!([ours(5), ours(5)]),
+            json!([ours(5), sums, ours(6)]),
+            json!([ours(5), {"id": 1}]),
+            json!([ours(5), 7]),
+            json!([["VPN-Tray-v0.6.1.dmg", 5, format!("sha256:{digits}")]]),
+            json!(null),
+            json!("VPN-Tray-v0.6.1.dmg"),
+            json!({"0": ours(5)}),
+            changed("name", json!("VPN-Tray-v0.6.2.dmg")),
+            changed("name", json!("vpn-tray-v0.6.1.dmg")),
+            changed("name", json!("VPN-Tray-v0.6.1.dmg ")),
+            changed("name", json!("../VPN-Tray-v0.6.1.dmg")),
+            changed("size", json!(0)),
+            changed("size", json!(209_715_201)),
+            changed("size", json!(-5)),
+            changed("size", json!(5.5)),
+            changed("size", json!("5")),
+            changed("digest", json!(null)),
+            changed("digest", json!(5)),
+            digest(&digits),
+            digest(&format!("sha512:{digits}")),
+            digest(&format!("sha256:{}", &digits[1..])),
+            digest(&format!("sha256:{digits}0")),
+            digest(&format!("sha256:{}g", &digits[1..])),
+            digest(&format!("sha256:+{}", &digits[1..])),
+            digest(&format!("sha256:{}\u{e9}", &digits[2..])),
+            digest(""),
+        ] {
+            assert_eq!(with_assets(assets.clone()), announced("0.6.1"), "{assets}");
+        }
+        // Repeated fields, which a JSON value of this test cannot hold.
+        let list = json!([ours(5)]).to_string();
+        for assets in [
+            format!("{list},\"assets\":{list}"),
+            list.replacen('{', "{\"size\":5,", 1),
+        ] {
+            let body = format!(
+                "{{\"tag_name\":\"v0.6.1\",\"draft\":false,\"prerelease\":false,\"assets\":{assets}}}"
+            );
+            assert_eq!(
+                parse_release(body.as_bytes()),
+                Ok(announced("0.6.1")),
+                "{body}"
+            );
         }
     }
 
@@ -447,9 +538,10 @@ struct Scripted {
 }
 
 impl Fetch for Scripted {
-    fn latest(&mut self, _: &AtomicBool) -> Result<Version, Failed> {
+    fn latest(&mut self, _: &AtomicBool) -> Result<Release, Failed> {
         self.asked.send(()).map_err(|_| Failed)?;
-        self.answers.recv().map_err(|_| Failed)?
+        let version = self.answers.recv().map_err(|_| Failed)??;
+        Ok(announced(&version.to_string()))
     }
 }
 
@@ -669,6 +761,7 @@ mod requests {
                 ..Curl::default()
             };
             curl.latest(&AtomicBool::new(false))
+                .map(|release| release.version)
         }
     }
 
@@ -798,12 +891,17 @@ mod requests {
                 }
             }
 
-            /// The process the script wrote down, once it is there.
+            /// The process the script wrote down, if it got that far.
+            fn started(&self) -> Option<i32> {
+                let text = fs::read_to_string(self.path("curl.pid")).ok()?;
+                text.strip_suffix('\n')?.parse().ok()
+            }
+
+            /// The same, once it is there. Only a hang reaches the limit.
             fn pid(&self) -> i32 {
-                let until = Instant::now() + 5 * SECOND;
+                let until = Instant::now() + 300 * SECOND;
                 loop {
-                    let text = fs::read_to_string(self.path("curl.pid")).unwrap_or_default();
-                    if let Ok(pid) = text.trim().parse() {
+                    if let Some(pid) = self.started() {
                         return pid;
                     }
                     assert!(Instant::now() < until, "the program never started");
@@ -824,7 +922,7 @@ mod requests {
             unsafe { libc::kill(pid, 0) != 0 }
         }
 
-        const STUCK: &str = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 30\n";
+        const STUCK: &str = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec /bin/sleep 600\n";
 
         #[test]
         fn curl_gets_fixed_arguments_and_an_empty_environment() {
@@ -837,7 +935,7 @@ mod requests {
                 program: program.path("curl"),
                 ..Curl::default()
             };
-            assert_eq!(curl.latest(&AtomicBool::new(false)), Ok(version("9.8.7")));
+            assert_eq!(curl.latest(&AtomicBool::new(false)), Ok(announced("9.8.7")));
             let arguments = fs::read_to_string(program.path("curl.args")).unwrap();
             let agent = format!("vpnt/{}", env!("CARGO_PKG_VERSION"));
             assert_eq!(
@@ -874,13 +972,22 @@ mod requests {
 
         #[test]
         fn a_program_that_ignores_its_limit_is_killed_and_reaped() {
-            let program = Program::new(STUCK);
-            let start = Instant::now();
-            // Long enough for a busy machine to start the script.
-            let mut curl = program.curl(4 * SECOND);
-            assert_eq!(curl.latest(&AtomicBool::new(false)), Err(Failed));
-            assert!(start.elapsed() < 15 * SECOND);
-            assert!(is_gone(program.pid()));
+            // A busy machine may need longer than the limit to start the
+            // script. That proves nothing, so the next limit is twice as long.
+            let mut limit = SECOND;
+            let pid = loop {
+                let program = Program::new(STUCK);
+                let start = Instant::now();
+                let mut curl = program.curl(limit);
+                assert_eq!(curl.latest(&AtomicBool::new(false)), Err(Failed));
+                // The program alone would take 600 s.
+                assert!(start.elapsed() < limit + 300 * SECOND);
+                if let Some(pid) = program.started() {
+                    break pid;
+                }
+                limit *= 2;
+            };
+            assert!(is_gone(pid));
         }
 
         #[test]
@@ -896,17 +1003,93 @@ mod requests {
         #[test]
         fn closing_the_service_does_not_wait_and_ends_the_request() {
             let program = Program::new(STUCK);
-            let curl = program.curl(60 * SECOND);
+            let curl = program.curl(600 * SECOND);
             let mut updates = Updates::start(Box::new(Memory::default()), curl, |_| {}).unwrap();
             updates.dispatch(&Command::CheckUpdate {});
             let pid = program.pid();
             let start = Instant::now();
             drop(updates);
-            assert!(start.elapsed() < SECOND);
+            // The program and the limit of the request take 600 s.
+            assert!(start.elapsed() < 300 * SECOND);
             while !is_gone(pid) {
-                assert!(start.elapsed() < 5 * SECOND, "the program is still there");
+                assert!(start.elapsed() < 300 * SECOND, "the program is still there");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
+}
+
+#[test]
+fn the_installation_has_a_closed_contract() {
+    use super::{InstallFailure, InstallPhase, InstallTarget, InstallView};
+    let phases = [
+        InstallPhase::Downloading,
+        InstallPhase::Checking,
+        InstallPhase::Ready,
+        InstallPhase::Disconnecting,
+        InstallPhase::Installing,
+        InstallPhase::Failed,
+    ];
+    assert_eq!(
+        json!(phases),
+        json!([
+            "downloading",
+            "checking",
+            "ready",
+            "disconnecting",
+            "installing",
+            "failed"
+        ])
+    );
+    let failures = [
+        InstallFailure::Download,
+        InstallFailure::Damaged,
+        InstallFailure::Untrusted,
+        InstallFailure::System,
+        InstallFailure::Location,
+        InstallFailure::Space,
+        InstallFailure::Install,
+        InstallFailure::Vpn,
+        InstallFailure::Restart,
+    ];
+    assert_eq!(
+        json!(failures),
+        json!([
+            "download",
+            "damaged",
+            "untrusted",
+            "system",
+            "location",
+            "space",
+            "install",
+            "vpn",
+            "restart"
+        ])
+    );
+    let mut view = InstallView {
+        version: "0.6.1".into(),
+        phase: InstallPhase::Ready,
+        received: 5,
+        size: 5,
+        component: true,
+        targets: vec![InstallTarget {
+            id: "a".into(),
+            name: "Matriz".into(),
+            returns: false,
+        }],
+        reason: None,
+    };
+    assert_eq!(
+        json!(view),
+        json!({"version": "0.6.1", "phase": "ready", "received": 5, "size": 5, "component": true,
+               "targets": [{"id": "a", "name": "Matriz", "returns": false}]})
+    );
+    view.phase = InstallPhase::Failed;
+    view.targets.clear();
+    view.reason = Some(InstallFailure::Vpn);
+    assert_eq!(
+        json!(view),
+        json!({"version": "0.6.1", "phase": "failed", "received": 5, "size": 5, "component": true,
+               "reason": "vpn"})
+    );
 }

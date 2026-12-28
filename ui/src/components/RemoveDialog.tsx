@@ -75,7 +75,7 @@ export function RemoveDialog({
     <Dialog
       title={t("removeTitle", { name: vpn.profile.name })}
       close={close}
-      busy={saving}
+      noWayOut={saving}
       t={t}
     >
       <RemoveDialogBody

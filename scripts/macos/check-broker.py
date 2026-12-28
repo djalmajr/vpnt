@@ -40,7 +40,10 @@ def native_job_expiry(source):
 def quit_shutdown(source):
     finalize = "    pub(crate) fn finalize_quit(&mut self) -> Snapshot {\n"
     if finalize in source:
-        return replace(source, finalize + "        self.component.close();\n        self.retry = None;\n", finalize)
+        start = source.index(finalize)
+        end = source.index("\n    }\n", start)
+        body = replace(source[start:end], "        self.component.close();\n        self.retry = None;\n", "")
+        return source[:start] + body + source[end:]
     legacy = "            Command::Quit {} => {\n"
     return replace(source, legacy + "                self.component.close();\n                self.retry = None;\n", legacy)
 
@@ -148,7 +151,7 @@ def main():
         ("old-poll-restores-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision || appliedPollSeq > seq) {","if (!live() || appliedPollSeq > seq) {"),poll),
         ("old-poll-restores-error",ui,lambda s:replace(s,"if (live() && started === revision && appliedPollSeq <= seq)","if (live() && appliedPollSeq <= seq)"),poll),
         ("old-action-overwrites-or-navigates",ui,lambda s:replace(s,"      const snapshot = await invoke(command);\n      if (!current()) return { ok: false, superseded: true };\n","      const snapshot = await invoke(command);\n"),action),
-        ("old-action-restores-error",ui,lambda s:replace(s,"if (!superseded) fail(code);","fail(code);"),action),
+        ("old-action-restores-error",ui,lambda s:replace(s,"if (!superseded) report(code);","report(code);"),action),
         ("polling-overlaps-actions",ui,lambda s:replace(s,"      if (running) return false;\n",""),"polling pauses for all pending actions and resumes after both success and failure"),
         ("disposed-poll-publishes-snapshot",ui,lambda s:replace(s,"if (!live() || started !== revision || appliedPollSeq > seq) {","if (started !== revision || appliedPollSeq > seq) {"),"disposed polling cannot affect the active page"),
         ("disposed-poll-publishes-error",ui,lambda s:replace(s,"if (live() && started === revision && appliedPollSeq <= seq)","if (started === revision && appliedPollSeq <= seq)"),"disposed polling cannot affect the active page"),

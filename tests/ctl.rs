@@ -2046,10 +2046,452 @@ fn update_usage_errors_never_touch_the_socket() {
         &["check", "--json", "--json"],
         &["mode", "auto"],
         &["mode", "off", "notify"],
-        &["install"],
+        &["install", "0.6.1"],
+        &["install", "--force"],
     ] {
         let (code, stdout, _, sent) = run_update(args, false, &[IDLE]);
         assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}");
         assert!(sent.is_empty(), "{args:?}");
     }
+}
+
+/// One snapshot of the scripted app.
+fn update_snapshot(version: &str, state: &str, install: &str) -> String {
+    format!(
+        r#"{{"version":"{version}","demo":false,"vpns":[{}],"update":{{"mode":"notify","status":"available","latest":"0.6.1","notice":true,"installable":true{install}}}}}"#,
+        alpha_vpn(state)
+    )
+}
+
+fn install_field(phase: &str, component: bool, more: &str) -> String {
+    format!(
+        r#","install":{{"version":"0.6.1","phase":"{phase}","received":5,"size":5,"component":{component}{more}}}"#
+    )
+}
+
+/// Runs `update install` against an app that gives `snapshots` in turn. After
+/// it answers the confirmation the app leaves, and the new one takes its place.
+fn run_install(
+    args: &[&str],
+    snapshots: Vec<String>,
+) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
+    let new = r#"{"version":"0.6.1","demo":false,"vpns":[],"update":{"mode":"notify","status":"idle","notice":false}}"#;
+    run_install_until(args, snapshots, new.into())
+}
+
+/// The same, and who answers after the confirmation gives `then`.
+fn run_install_until(
+    args: &[&str],
+    snapshots: Vec<String>,
+    then: String,
+) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
+    let fixture = Fixture::new("install");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::clone(&recorded);
+    let (confirmed, wait) = std::sync::mpsc::channel();
+    let listener = Listener::spawn(&fixture.socket(), move |pending: Pending| {
+        let mut sent = sent.lock().unwrap();
+        let snapshot = &snapshots[sent.len().min(snapshots.len() - 1)];
+        sent.push((*pending.body).clone());
+        let reply = format!(r#"{{"id":"{}","snapshot":{snapshot}}}"#, pending.id);
+        let _ = pending.reply.send(reply);
+        if pending.body.contains("confirm_update") {
+            confirmed.send(()).unwrap();
+        }
+    })
+    .unwrap();
+    let socket = fixture.socket();
+    let sent = Arc::clone(&recorded);
+    let restart = std::thread::spawn(move || {
+        if wait.recv().is_err() {
+            return None;
+        }
+        // The answer is on its way.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(listener);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let listener = Listener::spawn(&socket, move |pending: Pending| {
+            sent.lock().unwrap().push((*pending.body).clone());
+            let reply = format!(r#"{{"id":"{}","snapshot":{then}}}"#, pending.id);
+            let _ = pending.reply.send(reply);
+        });
+        Some(listener.unwrap())
+    });
+    let output = fixture.run(&[&["update", "install"], args].concat());
+    let commands = recorded_commands(&recorded);
+    // The second app, when there was one, may go now.
+    if commands.iter().any(|sent| sent["type"] == "confirm_update") {
+        drop(restart.join().unwrap());
+    }
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        stderr(&output),
+        commands,
+    )
+}
+
+#[test]
+fn update_install_follows_the_app_until_the_new_one_answers() {
+    for (args, component, expected) in [
+        (&[][..], false, "installed\t0.5.0\t0.6.1\n".to_owned()),
+        (
+            &[],
+            true,
+            "installed\t0.5.0\t0.6.1\nmacOS will ask for the password to update the administrator component.\n".into(),
+        ),
+        (
+            &["--json"],
+            true,
+            "{\"status\":\"installed\",\"from\":\"0.5.0\",\"to\":\"0.6.1\",\"component\":true}\n".into(),
+        ),
+    ] {
+        let at = |phase: &str| update_snapshot("0.5.0", "off", &install_field(phase, component, ""));
+        let idle = || update_snapshot("0.5.0", "off", "");
+        let snapshots = vec![
+            idle(),
+            idle(),
+            at("downloading"),
+            at("checking"),
+            at("ready"),
+            at("disconnecting"),
+        ];
+        let (code, stdout, stderr, sent) = run_install(args, snapshots);
+        assert_eq!((code, stdout), (Some(0), expected));
+        assert_eq!(stderr, "downloading\nchecking\nready\ndisconnecting\n");
+        let names: Vec<_> = sent[..6].iter().map(|command| &command["type"]).collect();
+        assert_eq!(
+            names,
+            [
+                "get_snapshot",
+                "check_update",
+                "install_update",
+                "get_snapshot",
+                "get_snapshot",
+                "confirm_update"
+            ]
+        );
+        assert_eq!(
+            sent[2],
+            serde_json::json!({"type": "install_update", "version": "0.6.1"})
+        );
+        assert_eq!(
+            sent[5],
+            serde_json::json!({"type": "confirm_update", "version": "0.6.1", "confirmed_ids": []})
+        );
+    }
+}
+
+/// The new app did not open: the former one gave way for a while, and is back.
+#[test]
+fn update_install_says_that_the_former_app_is_back() {
+    let at = |phase: &str, more: &str| {
+        update_snapshot("0.5.0", "off", &install_field(phase, true, more))
+    };
+    let idle = || update_snapshot("0.5.0", "off", "");
+    let snapshots = vec![idle(), idle(), at("ready", ""), at("disconnecting", "")];
+    let back = at("failed", r#","reason":"restart""#);
+    let (code, stdout, stderr, _) = run_install_until(&["--json"], snapshots, back);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        stdout,
+        "{\"status\":\"restart\",\"from\":\"0.5.0\",\"to\":\"0.6.1\",\"component\":true}\n"
+    );
+    assert!(stderr.starts_with("ready\ndisconnecting\n"), "{stderr}");
+}
+
+#[test]
+fn update_install_refuses_a_vpn_that_is_on_before_and_after_the_download() {
+    let refusal = "error: profile_busy\nfixture-a\tAlpha\n";
+    let on = || update_snapshot("0.5.0", "connected", "");
+    let (code, stdout, stderr, sent) = run_install(&[], vec![on()]);
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(1), "", refusal)
+    );
+    let names: Vec<_> = sent.iter().map(|command| &command["type"]).collect();
+    assert_eq!(names, ["get_snapshot", "check_update"]);
+
+    let off = || update_snapshot("0.5.0", "off", "");
+    let ready = update_snapshot("0.5.0", "verifying", &install_field("ready", false, ""));
+    let (code, stdout, stderr, sent) = run_install(&[], vec![off(), off(), ready]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(stderr, format!("ready\n{refusal}"));
+    assert_eq!(sent.len(), 3);
+}
+
+#[test]
+fn update_install_ends_well_without_a_newer_version() {
+    const CURRENT: &str =
+        r#"{"mode":"off","status":"current","checkedAt":1700000000,"notice":false}"#;
+    for (args, expected) in [
+        (&["install"][..], "current\t0.5.0\n"),
+        (
+            &["install", "--json"],
+            "{\"status\":\"current\",\"from\":\"0.5.0\",\"to\":null,\"component\":false}\n",
+        ),
+    ] {
+        let (code, stdout, stderr, sent) = run_update(args, false, &[IDLE, CURRENT]);
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (Some(0), expected, "")
+        );
+        assert_eq!(sent.len(), 2);
+    }
+}
+
+#[test]
+fn update_install_refuses_the_demo_and_an_app_that_cannot_replace_itself() {
+    for (demo, updates, expected, count) in [
+        (true, &[IDLE][..], "error: demo_mode\n", 1),
+        (false, &["null"], "error: unsupported\n", 1),
+        // `AVAILABLE` says nothing about installing.
+        (false, &[IDLE, AVAILABLE], "error: unsupported\n", 2),
+    ] {
+        let (code, stdout, stderr, sent) = run_update(&["install"], demo, updates);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""));
+        assert_eq!(stderr, expected);
+        assert_eq!(sent.len(), count);
+    }
+}
+
+#[test]
+fn update_install_says_why_it_failed_and_when_somebody_canceled_it() {
+    let off = || update_snapshot("0.5.0", "off", "");
+    let failed = install_field("failed", false, r#","reason":"space""#);
+    let failed = update_snapshot("0.5.0", "off", &failed);
+    let (code, stdout, stderr, _) = run_install(&["--json"], vec![off(), off(), failed]);
+    assert_eq!((code, stderr.as_str()), (Some(1), "error: space\n"));
+    assert_eq!(
+        stdout,
+        "{\"status\":\"space\",\"from\":\"0.5.0\",\"to\":\"0.6.1\",\"component\":false}\n"
+    );
+    let checking = update_snapshot("0.5.0", "off", &install_field("checking", false, ""));
+    let snapshots = vec![off(), off(), checking, off()];
+    let (code, stdout, stderr, _) = run_install(&[], snapshots);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(stderr, "checking\nerror: operation_canceled\n");
+}
+
+const MATRIZ_PROFILE: &str = r#"{"id":"matriz-id","name":"Matriz","kind":"ipsec","gateway":"vpn.example.com","username":"fixture","networks":["10.20.0.0/24"],"port":500,"certificate":"","probeHost":"192.0.2.5","probePort":8443,"probeMethod":"ping_tcp"}"#;
+const ESCRITORIO_PROFILE: &str = r#"{"id":"escritorio-id","name":"Escritório","kind":"ssl","gateway":"vpn.example.com","username":"fixture","networks":[],"port":443,"certificate":"","probeHost":"192.0.2.6","probePort":8443,"probeMethod":"tcp"}"#;
+
+/// Two connected VPNs whose secrets are stored. `disconnect` changes only the
+/// VPN it names; `alter` rewrites each reply before it is sent.
+fn spawn_office_fixture(
+    path: &Path,
+    recorded: Arc<Mutex<Vec<String>>>,
+    alter: fn(&str, serde_json::Value) -> serde_json::Value,
+) -> Listener {
+    Listener::spawn(path, move |pending: Pending| {
+        recorded.lock().unwrap().push((*pending.body).clone());
+        let body: serde_json::Value = serde_json::from_str(pending.body.as_str()).unwrap();
+        let kind = body["command"]["type"].as_str().unwrap().to_owned();
+        let vpns: Vec<_> = [MATRIZ_PROFILE, ESCRITORIO_PROFILE]
+            .iter()
+            .map(|profile| {
+                let profile: serde_json::Value = serde_json::from_str(profile).unwrap();
+                let stopped = kind == "disconnect" && body["command"]["id"] == profile["id"];
+                serde_json::json!({
+                    "profile": profile,
+                    "state": if stopped { "disconnecting" } else { "connected" },
+                    "hasPassword": true,
+                    "hasPsk": true,
+                    "log": [],
+                })
+            })
+            .collect();
+        let reply = serde_json::json!({
+            "id": pending.id,
+            "snapshot": {"demo": false, "vpns": vpns},
+        });
+        let _ = pending.reply.send(alter(&kind, reply).to_string());
+    })
+    .unwrap()
+}
+
+/// One run against [`spawn_office_fixture`]: the exit code, stdout, stderr
+/// and the commands the app received.
+fn run_office(
+    args: &[&str],
+    alter: fn(&str, serde_json::Value) -> serde_json::Value,
+) -> (Option<i32>, String, String, Vec<serde_json::Value>) {
+    let fixture = Fixture::new("office");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_office_fixture(&fixture.socket(), Arc::clone(&recorded), alter);
+    let output = fixture.run(args);
+    drop(listener);
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        stderr(&output),
+        recorded_commands(&recorded),
+    )
+}
+
+#[test]
+fn disconnect_sends_the_id_of_the_named_profile_and_prints_its_state() {
+    // By name and by id, and never the first of the list by accident.
+    for (selector, id) in [
+        ("Matriz", "matriz-id"),
+        ("Escritório", "escritorio-id"),
+        ("escritorio-id", "escritorio-id"),
+    ] {
+        let (code, stdout, stderr, commands) =
+            run_office(&["disconnect", selector], |_, reply| reply);
+        assert_eq!(code, Some(0), "{selector}: {stderr}");
+        assert_eq!(stdout, format!("{id}\tdisconnecting\n"));
+        assert_eq!(stderr, "");
+        assert_eq!(
+            commands,
+            [
+                serde_json::json!({"type": "get_snapshot"}),
+                serde_json::json!({"type": "disconnect", "id": id}),
+            ]
+        );
+    }
+}
+
+#[test]
+fn disconnect_json_prints_the_report_of_the_request() {
+    let (code, stdout, stderr, _) =
+        run_office(&["disconnect", "Escritório", "--json"], |_, reply| reply);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "{\"id\":\"escritorio-id\",\"name\":\"Escritório\",\"state\":\"disconnecting\",\"outcome\":\"requested\",\"failure\":null,\"session\":{\"connectedSince\":null,\"connectedSeconds\":null,\"lastDrop\":null,\"needsPerson\":null}}\n"
+    );
+}
+
+#[test]
+fn profile_get_prints_the_profile_and_no_secret() {
+    // The app stores both secrets. It never sends them, so this one puts them
+    // beside the profile: whatever `profile get` adds to its output shows.
+    let (code, stdout, stderr, commands) =
+        run_office(&["profile", "get", "Matriz"], |_, mut reply| {
+            for vpn in reply["snapshot"]["vpns"].as_array_mut().unwrap() {
+                vpn["password"] = "fixture-password".into();
+                vpn["psk"] = "fixture-key".into();
+            }
+            reply
+        });
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        r#"{
+  "certificate": "",
+  "gateway": "vpn.example.com",
+  "id": "matriz-id",
+  "kind": "ipsec",
+  "name": "Matriz",
+  "networks": [
+    "10.20.0.0/24"
+  ],
+  "port": 500,
+  "probeHost": "192.0.2.5",
+  "probeMethod": "ping_tcp",
+  "probePort": 8443,
+  "username": "fixture"
+}
+"#
+    );
+    assert_eq!(stderr, "");
+    assert_eq!(commands, [serde_json::json!({"type": "get_snapshot"})]);
+
+    let (code, stdout, stderr, _) =
+        run_office(&["profile", "get", "escritorio-id"], |_, reply| reply);
+    assert_eq!(code, Some(0), "{stderr}");
+    let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::from_str::<serde_json::Value>(ESCRITORIO_PROFILE).unwrap()
+    );
+}
+
+/// What the scripted app does to a reply, and how the program ends.
+type Refusal = (
+    fn(&str, serde_json::Value) -> serde_json::Value,
+    i32,
+    &'static str,
+);
+
+#[test]
+fn disconnect_and_profile_get_fail_with_the_code_of_the_cause() {
+    let read_only = [serde_json::json!({"type": "get_snapshot"})];
+    for verb in [&["disconnect"][..], &["profile", "get"][..]] {
+        // An unknown profile: nothing but the read reaches the app.
+        let (code, stdout, stderr, commands) =
+            run_office(&[verb, &["Filial"]].concat(), |_, reply| reply);
+        assert_eq!(code, Some(1), "{verb:?}");
+        assert_eq!(stdout, "", "{verb:?}");
+        assert_eq!(stderr, "error: not_found\n", "{verb:?}");
+        assert_eq!(commands, read_only, "{verb:?}");
+
+        // No profile, or two: the app is never asked.
+        for extra in [&[][..], &["Matriz", "Escritório"][..]] {
+            let (code, stdout, stderr, commands) =
+                run_office(&[verb, extra].concat(), |_, reply| reply);
+            assert_eq!(code, Some(2), "{verb:?} {extra:?}");
+            assert_eq!(stdout, "", "{verb:?} {extra:?}");
+            assert!(
+                stderr.contains("Provide exactly one profile selector."),
+                "{verb:?} {extra:?}: {stderr}"
+            );
+            assert!(commands.is_empty(), "{verb:?} {extra:?}: {commands:?}");
+        }
+
+        // The app is closed.
+        let output = Fixture::new("closed").run(&[verb, &["Matriz"]].concat());
+        assert_eq!(output.status.code(), Some(3), "{verb:?}");
+        assert!(output.stdout.is_empty(), "{verb:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: VPN Tray is not running\n",
+            "{verb:?}"
+        );
+
+        let refusals: [Refusal; 2] = [
+            // An answer without the state of the VPNs.
+            (
+                |_, reply| serde_json::json!({"id": reply["id"]}),
+                4,
+                "error: invalid_response\n",
+            ),
+            // The app refuses the read.
+            (
+                |_, reply| serde_json::json!({"id": reply["id"], "error": "unavailable"}),
+                1,
+                "error: unavailable\n",
+            ),
+        ];
+        for (alter, expected, message) in refusals {
+            let (code, stdout, stderr, commands) = run_office(&[verb, &["Matriz"]].concat(), alter);
+            assert_eq!(code, Some(expected), "{verb:?}: {stderr}");
+            assert_eq!(stdout, "", "{verb:?}");
+            assert_eq!(stderr, message, "{verb:?}");
+            assert_eq!(commands, read_only, "{verb:?}");
+        }
+    }
+}
+
+#[test]
+fn disconnect_reports_a_refused_request_and_never_acts_on_the_demo() {
+    let (code, stdout, stderr, commands) =
+        run_office(&["disconnect", "Matriz"], |kind, reply| match kind {
+            "disconnect" => serde_json::json!({"id": reply["id"], "error": "profile_busy"}),
+            _ => reply,
+        });
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: profile_busy\n");
+    assert_eq!(commands.len(), 2, "{commands:?}");
+
+    let (code, stdout, stderr, commands) = run_office(&["disconnect", "Matriz"], |_, mut reply| {
+        reply["snapshot"]["demo"] = true.into();
+        reply
+    });
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: demo_mode\n");
+    assert_eq!(commands, [serde_json::json!({"type": "get_snapshot"})]);
 }

@@ -14,6 +14,7 @@ mod update;
 mod wait_tests;
 
 pub use agent_view::AttemptOptions;
+pub(crate) use agent_view::MAX_WAIT_SECONDS;
 pub use listener::{Listener, Pending};
 pub use update::UpdateAction;
 
@@ -237,7 +238,7 @@ impl Invocation {
 }
 
 /// Exactly one non-empty profile selector.
-fn selector(args: &[String]) -> Result<String, &'static str> {
+pub(crate) fn selector(args: &[String]) -> Result<String, &'static str> {
     let [selector] = args else {
         return Err("Provide exactly one profile selector.");
     };
@@ -920,7 +921,7 @@ fn report(failure: Failure) -> i32 {
     exit_code(&failure)
 }
 
-fn exit_code(failure: &Failure) -> i32 {
+pub(crate) fn exit_code(failure: &Failure) -> i32 {
     match failure {
         Failure::Usage(_) => 2,
         Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
@@ -932,7 +933,7 @@ fn exit_code(failure: &Failure) -> i32 {
 
 /// The one error shape every subcommand reports through.
 #[derive(Debug)]
-enum Failure {
+pub(crate) enum Failure {
     /// The app or the listener answered this code; the path rule may also
     /// produce one (`no_runtime_dir`, `socket_path_too_long`).
     Code(String),
@@ -961,7 +962,7 @@ enum Failure {
 }
 
 impl Failure {
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             Self::Code(code) | Self::Attempt { code, .. } => code.clone(),
             Self::QuitConfirmation { code, targets } => {
@@ -989,7 +990,7 @@ impl Failure {
         }
     }
 
-    fn invalid_response() -> Self {
+    pub(crate) fn invalid_response() -> Self {
         Self::Io("invalid_response".to_owned())
     }
 
@@ -1082,7 +1083,7 @@ fn read_capped<R: Read>(reader: &mut R, cap: usize) -> Result<Zeroizing<Vec<u8>>
 
 /// Runs one action against the injected exchange so the whole subcommand
 /// contract is testable without a socket.
-fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
+pub(crate) fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
     let inputs = Inputs::real();
     execute_with(action, exchange, &inputs)
 }
@@ -1609,9 +1610,9 @@ enum QuitOutcome {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct QuitTarget {
-    id: String,
-    name: String,
+pub(crate) struct QuitTarget {
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 fn snapshot_value(

@@ -899,7 +899,7 @@ function splitNetworks(text: string): string[] {
  *  control by `aria-describedby`. */
 function FieldError({ id, text }: { id: string; text: string }) {
   return (
-    <small id={id} className="field-error danger-text" role="alert">
+    <small id={id} className="field-error" role="alert">
       {text}
     </small>
   );

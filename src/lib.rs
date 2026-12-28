@@ -27,6 +27,8 @@ pub mod install;
 #[cfg(target_os = "macos")]
 pub mod keychain;
 pub mod localization;
+#[cfg(unix)]
+pub mod mcp;
 pub mod model;
 #[cfg(target_os = "linux")]
 pub mod netd;

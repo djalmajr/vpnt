@@ -174,6 +174,7 @@ fn queued_notices(fx: &ReconnectFixture) -> Vec<(String, &'static str)> {
                     crate::broker::approval_notice::ApprovalKind::Terminal => "approval-terminal",
                 },
             )),
+            QueuedAction::Dropped { id, kind, .. } => Some((id.clone(), kind.suffix())),
             QueuedAction::Reconnect { .. } => None,
         })
         .collect()
@@ -529,11 +530,11 @@ impl Notifier for RecordingNotifier {
     }
 }
 
-fn fixture_profile(id: &str) -> Profile {
+fn fixture_profile(id: &str, kind: &str) -> Profile {
     serde_json::from_value(serde_json::json!({
         "id": id,
         "name": format!("Fixture {id}"),
-        "kind": "ssl",
+        "kind": kind,
         "gateway": "vpn.example.test",
         "username": "fixture",
         "networks": [],
@@ -564,6 +565,10 @@ struct ReconnectFixture {
 
 impl ReconnectFixture {
     fn new() -> Self {
+        Self::with_profiles(&PROFILES.map(|id| (id, "ssl")))
+    }
+
+    fn with_profiles(profiles: &[(&str, &str)]) -> Self {
         let (requests, rx) = mpsc::sync_channel(32);
         let (messages, out) = mpsc::sync_channel(64);
         let notifier = RecordingNotifier::default();
@@ -579,7 +584,7 @@ impl ReconnectFixture {
             auto_connects: BTreeMap::new(),
             checked_deliveries: 0,
         };
-        fixture.bootstrap();
+        fixture.bootstrap(profiles);
         fixture
     }
 
@@ -588,17 +593,20 @@ impl ReconnectFixture {
     /// `pending_model.rs`). As conexões nascem com `has_password`
     /// (`SecretStore::contains` verdadeiro), sem o qual o Reconnect não
     /// passaria.
-    fn bootstrap(&mut self) {
+    fn bootstrap(&mut self, profiles: &[(&str, &str)]) {
         let snapshot = Message::Snapshot {
             id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
             protocol_version: protocol::VERSION,
             version: env!("CARGO_PKG_VERSION").into(),
             build: None,
-            profiles: PROFILES.into_iter().map(fixture_profile).collect(),
-            connections: PROFILES
-                .into_iter()
-                .map(|id| protocol::TunnelStatus {
-                    id: id.into(),
+            profiles: profiles
+                .iter()
+                .map(|(id, kind)| fixture_profile(id, kind))
+                .collect(),
+            connections: profiles
+                .iter()
+                .map(|(id, _)| protocol::TunnelStatus {
+                    id: (*id).into(),
                     generation: 0,
                     state: State::Off,
                     failures: 0,
@@ -798,6 +806,25 @@ fn actor_observe_request(fx: &mut ReconnectFixture, build: impl FnOnce() -> Comm
     fx.broker.interrupt_automatic(&build());
 }
 
+/// O helper põe `Accepted` na fila antes de qualquer nota da geração nova (fim
+/// de `dispatch`, em `engine/dispatch.rs`), e só recusa sem aceitar o pedido
+/// que não começou. Sem isto, uma nota seguida de recusa devolveria a geração
+/// antiga, e a tentativa seguinte reusaria um número já visto.
+fn accept_before_note(fx: &mut ReconnectFixture, cx: &mut PropCx, profile: usize) {
+    let c = &fx.broker.connections[PROFILES[profile]];
+    let Some(id) = c
+        .pending
+        .as_ref()
+        .filter(|pending| !pending.accepted && pending.previous.0 != c.generation)
+        .map(|pending| pending.id.clone())
+    else {
+        return;
+    };
+    cx.collect("aceito-antes-da-nota");
+    let res = fx.broker.receive(Message::Accepted { id });
+    prop_assert_eq!(res, Ok(()), "aceito-antes-da-nota-ok");
+}
+
 /// Aplica uma ação ao broker e confere as invariantes do card.
 fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
     let before = observe(fx);
@@ -818,6 +845,10 @@ fn apply_action(fx: &mut ReconnectFixture, cx: &mut PropCx, action: &Action) {
                 cx.collect("changed-geracao-invalida");
                 return;
             };
+            if target == cur {
+                accept_before_note(fx, cx, *profile);
+            }
+            let before = observe(fx);
             let res = fx.changed(*profile, target, *state, *failures, *cleaning, note.clone());
             fx.drain();
             if target < cur {
@@ -1149,6 +1180,55 @@ fn tear_reconnect_automatic_vs_manual() {
         },
         Action::Manual {
             profile: 1,
+            command: ManualCommand::Connect,
+        },
+    ])
+    // VPT-180 (semente 283): uma nota da geração nova seguida de recusa. O
+    // helper aceita antes da nota, então a recusa encontra o pedido já aceito
+    // e só o retira, sem devolver a geração. A segunda queda usa uma geração
+    // nova, que religa.
+    .example(vec![
+        Action::Episode {
+            profile: 1,
+            close: true,
+        },
+        Action::SetPreferences {
+            notify: false,
+            reconnect: true,
+        },
+        Action::Manual {
+            profile: 1,
+            command: ManualCommand::Connect,
+        },
+        Action::Respond {
+            profile: 1,
+            accept: false,
+        },
+        Action::Episode {
+            profile: 1,
+            close: true,
+        },
+    ])
+    // VPT-180, segundo ponto: a recusa da geração 2 já informada devolvia a
+    // 1, e a ação em outro perfil trocava a entrada velha da fila pela atual.
+    .example(vec![
+        Action::Episode {
+            profile: 1,
+            close: true,
+        },
+        Action::Episode {
+            profile: 1,
+            close: true,
+        },
+        Action::Run {
+            current: Current::CancelAfterStart,
+        },
+        Action::Respond {
+            profile: 1,
+            accept: false,
+        },
+        Action::Manual {
+            profile: 0,
             command: ManualCommand::Connect,
         },
     ])
@@ -1869,3 +1949,6 @@ fn reconnect_queued_helper_note_does_not_swallow_the_manual_interrupt() {
         );
     }
 }
+
+#[path = "redial_model.rs"]
+mod redial;
