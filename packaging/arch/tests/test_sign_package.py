@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sign_package as signer
@@ -33,9 +34,9 @@ class SignTests(unittest.TestCase):
         lines = ""
         for key in keys:
             public = signer.with_key(signer.openssl(), ["pkey", "-pubout", "-outform", "DER"], key)[-32:]
-            lines += "    [\n        " + ", ".join(f"0x{byte:02x}" for byte in public) + ",\n    ],\n"
+            lines += "    // 0xaa, before a key\n    [\n        " + ", ".join(f"0x{byte:02x}" for byte in public) + ", // 0xbb\n    ],\n"
         path = self.folder / "manifest.rs"
-        path.write_text(f"/// 0xff in a comment\npub const KEYS: [[u8; 32]; {len(keys)}] = [\n{lines}];\n")
+        path.write_text(f"/// 0xff in a comment\npub const KEYS: [[u8; 32]; {len(keys)}] = [\n{lines}];\nconst OTHER: [u8; 1] = [0xcc];\n")
         return path
 
     def package(self, name=NAME, info=INFO):
@@ -88,9 +89,57 @@ class SignTests(unittest.TestCase):
 
     def test_a_name_out_of_the_format_is_refused(self):
         for name in ("vpnt-0.7.0-x86_64.pkg.tar.zst", "vpnt-0.7.0rc1-1-x86_64.pkg.tar.zst", "vpnt-0.07.0-1-x86_64.pkg.tar.zst",
+                     "vpnt-0.7.0-65536-x86_64.pkg.tar.zst", "vpnt-0.4294967296.0-1-x86_64.pkg.tar.zst", "vpnt-0.7.\u0660-1-x86_64.pkg.tar.zst",
                      "vpnt-0.7.0-0-x86_64.pkg.tar.zst", "vpnt-debug-0.7.0-1-x86_64.pkg.tar.zst", NAME + ".old"):
             with self.subTest(name), self.assertRaisesRegex(signer.Refused, "is not the name"):
                 signer.manifest(self.folder / name)
+
+    def test_the_largest_numbers_of_the_app_are_signed(self):
+        version = "4294967295.0.10-65535"
+        package = self.package(f"vpnt-{version}-x86_64.pkg.tar.zst", INFO.replace("0.7.0-1", version))
+        self.assertIn(f"pkgver={version}\n".encode(), signer.manifest(package))
+
+    def test_the_information_of_the_package_has_a_limit_and_is_text(self):
+        padding = "#" * (signer.INFO_LIMIT - len(INFO) - 1) + "\n"
+        self.assertTrue(signer.manifest(self.package(info=INFO + padding)))
+        with self.assertRaisesRegex(signer.Refused, "too large"):
+            signer.manifest(self.package(info=INFO + padding + "\n"))
+        with self.assertRaisesRegex(signer.Refused, "pkgname"):
+            signer.manifest(self.package(info=INFO.replace("\n", "\r\n")))
+        package = self.package()
+        (self.folder / ".PKGINFO").write_bytes(b"\xff\xfe")
+        with tarfile.open(package, "w") as archive:
+            archive.add(self.folder / ".PKGINFO", ".PKGINFO")
+        with self.assertRaisesRegex(signer.Refused, "is not text"):
+            signer.manifest(package)
+        package.write_bytes(b"not a package")
+        with self.assertRaisesRegex(signer.Refused, "has no .PKGINFO"):
+            signer.manifest(package)
+
+    def test_the_size_has_the_limit_of_the_app(self):
+        self.assertEqual(signer.LIMIT, 200 * 1024 * 1024)
+        package = self.package()
+        size = package.stat().st_size
+        with mock.patch.object(signer, "LIMIT", size):
+            self.assertTrue(signer.manifest(package))
+        with mock.patch.object(signer, "LIMIT", size - 1), self.assertRaisesRegex(signer.Refused, "is not a size"):
+            signer.manifest(package)
+        package.write_bytes(b"")
+        with self.assertRaisesRegex(signer.Refused, "is not a size"):
+            signer.manifest(package)
+
+    def test_a_write_that_fails_leaves_nothing(self):
+        package = self.package()
+        real = Path.open
+
+        def full(path, mode="r", *rest, **options):
+            if path.name.endswith(".manifest.sig") and "x" in mode:
+                raise OSError(28, "No space left on device")
+            return real(path, mode, *rest, **options)
+
+        with mock.patch.object(Path, "open", full), self.assertRaisesRegex(signer.Refused, "No space left"):
+            signer.sign(package, self.key, self.known)
+        self.assertEqual(self.left(), [NAME])
 
     def test_nothing_is_written_over(self):
         for suffix in (".manifest", ".manifest.sig"):
@@ -110,10 +159,10 @@ class SignTests(unittest.TestCase):
 
     def run_script(self, package, key):
         program = Path(signer.__file__)
-        return subprocess.run([sys.executable, str(program), str(package)], input=key, capture_output=True)
+        return subprocess.run([sys.executable, str(program), str(package)], input=key, capture_output=True, timeout=20)
 
     def test_a_refusal_never_repeats_the_key(self):
-        for secret in (b"not a key: hunter2", base64.b64encode(b"hunter2" * 4), self.key):
+        for secret in (b"not a key: hunter2", b"hunter2" * 200_000, base64.b64encode(b"hunter2" * 4), self.key):
             done = self.run_script(self.package(), secret)
             self.assertEqual(done.returncode, 1)
             self.assertIn(b"refused: ", done.stderr)

@@ -23,8 +23,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 KEYS = ROOT / "src/update/linux/manifest.rs"
+# The limits of the app: PACKAGE_LIMIT, PKGINFO_LIMIT and the numbers of a version.
 LIMIT = 200 * 1024 * 1024
-NAME = re.compile(r"vpnt-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-[1-9]\d{0,4})-x86_64\.pkg\.tar\.zst")
+INFO_LIMIT = 64 * 1024
+KEY_LIMIT = 4096
+NUMBER = "(0|[1-9][0-9]*)"
+NAME = re.compile(rf"vpnt-({NUMBER}\.{NUMBER}\.{NUMBER}-([1-9][0-9]*))-x86_64\.pkg\.tar\.zst")
 
 
 class Refused(Exception):
@@ -44,6 +48,8 @@ def openssl():
 def pem(text):
     """The key as PEM. The error never repeats what came in."""
     text = text.strip()
+    if len(text) > KEY_LIMIT:
+        raise Refused("the standard input is not a private key")
     if not text.startswith(b"-----BEGIN PRIVATE KEY-----"):
         try:
             base64.b64decode(b"".join(text.split()), validate=True)
@@ -79,19 +85,30 @@ def public_keys(path=KEYS):
         source = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise Refused(f"{path} is missing") from None
-    block = re.search(r"pub const KEYS: \[\[u8; 32\]; \d+\] = \[(.*?)\n\];", source, re.S)
-    data = bytes(int(byte, 16) for byte in re.findall(r"0x([0-9a-f]{2})", block.group(1))) if block else b""
-    if not data or len(data) % 32:
+    block = re.search(r"pub const KEYS: \[\[u8; 32\]; (?P<count>\d+)\] = \[(?P<keys>.*?)\n\];", source, re.S)
+    text = re.sub(r"//.*", "", block["keys"]) if block else ""
+    data = bytes(int(byte, 16) for byte in re.findall(r"0x([0-9a-f]{2})", text))
+    if not data or len(data) != 32 * int(block["count"]):
         raise Refused(f"no public keys in {path}")
     return [data[at:at + 32] for at in range(0, len(data), 32)]
 
 
 def package_info(package):
-    done = subprocess.run(["tar", "-xOf", str(package), ".PKGINFO"], capture_output=True, text=True)
+    with subprocess.Popen(
+        ["tar", "-xOf", str(package), ".PKGINFO"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as done:
+        data = done.stdout.read(INFO_LIMIT + 1)
+        if len(data) > INFO_LIMIT:
+            done.kill()
+            raise Refused("the .PKGINFO of the package is too large")
     if done.returncode != 0:
         raise Refused("the package has no .PKGINFO")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("the .PKGINFO of the package is not text") from None
     fields = {}
-    for line in done.stdout.splitlines():
+    for line in text.split("\n"):
         name, separator, value = line.partition(" = ")
         if separator:
             fields.setdefault(name, []).append(value)
@@ -100,7 +117,7 @@ def package_info(package):
 
 def manifest(package):
     match = NAME.fullmatch(package.name)
-    if not match:
+    if not match or int(match[5]) > 65535 or max(int(match[at]) for at in (2, 3, 4)) >= 2**32:
         raise Refused(f"{package.name} is not the name of a package of vpnt")
     size = package.stat().st_size
     if not 0 < size <= LIMIT:
@@ -142,9 +159,16 @@ def sign(package, key, keys=KEYS):
         )
         if checked.returncode != 0 or len(signature) != 64:
             raise Refused("the signature does not verify")
-        for path, data in zip(outputs, (text, signature)):
-            with path.open("xb") as file:
-                file.write(data)
+        written = []
+        try:
+            for path, data in zip(outputs, (text, signature)):
+                with path.open("xb") as file:
+                    written.append(path)
+                    file.write(data)
+        except OSError as error:
+            for path in written:
+                path.unlink()
+            raise Refused(f"could not write the files: {error.strerror}") from None
     return outputs
 
 
