@@ -31,6 +31,14 @@ impl Drop for Process {
         let _ = self.child.wait();
     }
 }
+/// A peer that is alive and does not run, until this is dropped.
+pub(super) struct Frozen(libc::pid_t);
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        // SAFETY: the harness still owns this child, so the pid is not reused.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
 struct Directory(PathBuf);
 impl Drop for Directory {
     fn drop(&mut self) {
@@ -61,6 +69,19 @@ impl Harness {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    pub fn freeze(&self) -> Frozen {
+        let pid = self.process.lock().unwrap().child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: the pid is this harness's own child, and `status` is valid.
+        // Waiting for the stop does not reap it.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+            assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+        }
+        let frozen = Frozen(pid);
+        assert!(libc::WIFSTOPPED(status));
+        frozen
     }
     pub fn stop(&self) {
         self.retire.store(true, Ordering::Release);
