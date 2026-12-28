@@ -1,16 +1,14 @@
 //! The installation on macOS: the package piece, the record on the disk and
 //! the hand-over to the new app.
-use super::{Failed, InstallFailure, Kit, Opened, Package, Swap, Version};
+use super::{
+    Failed, InstallFailure, Kit, Opened, Package, Swap, Version,
+    record::{PARTIAL, RECORD, remove, write},
+};
 use crate::{
     install::bundle::signed_policy,
     update::package::{Installed, Installer, Prepared, Reason},
 };
 use std::{path::PathBuf, sync::atomic::AtomicBool};
-
-#[cfg(test)]
-pub(super) use super::record::write_record_for_test;
-use super::record::{PARTIAL, remove};
-pub(super) use super::record::{RECORD, write};
 
 /// Opens the new app, already in the place of this one.
 pub trait HandOver: Send {

@@ -36,15 +36,29 @@ pub(super) fn folder(home: &Path) -> std::path::PathBuf {
 /// gone from the disk when this returns.
 pub fn take_swap() -> Option<Swap> {
     #[cfg(target_os = "macos")]
-    let folder = folder(&std::env::home_dir()?);
+    return take_swap_from_home();
     #[cfg(target_os = "linux")]
-    let held = crate::update::linux::installer::open_private_folder()?;
+    return take_swap_from(&crate::update::linux::installer::cache_home_path()?);
+}
+
+/// The record, from the private folder of `home` on macOS.
+#[cfg(target_os = "macos")]
+fn take_swap_from_home() -> Option<Swap> {
+    let folder = folder(&std::env::home_dir()?);
+    take_swap_in(&folder)
+}
+
+/// The record, from the private folder of the downloads under `caches`.
+#[cfg(target_os = "linux")]
+pub(super) fn take_swap_from(caches: &Path) -> Option<Swap> {
+    let held = crate::update::linux::installer::open_private_folder_in(caches)?;
+    take_swap_in(held.path())
+}
+
+fn take_swap_in(path: &Path) -> Option<Swap> {
     // SAFETY: it has no preconditions.
     let user = unsafe { libc::geteuid() };
-    #[cfg(target_os = "macos")]
-    let taken = take(&folder, user, Version::current(), unix_seconds())?;
-    #[cfg(target_os = "linux")]
-    let taken = take(held.path(), user, Version::current(), unix_seconds())?;
+    let taken = take(path, user, Version::current(), unix_seconds())?;
     let outcome = match &taken {
         Ok(_) => "used".to_owned(),
         Err(reason) => format!("refused reason={reason}"),

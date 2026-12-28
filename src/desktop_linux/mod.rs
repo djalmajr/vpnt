@@ -50,7 +50,7 @@ mod icon;
 mod launcher_icon;
 mod omarchy;
 mod placement;
-mod preferences;
+pub(crate) mod preferences;
 #[cfg(test)]
 mod tests;
 mod tray_menu;

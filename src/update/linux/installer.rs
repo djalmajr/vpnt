@@ -275,8 +275,7 @@ impl Installer {
     /// The private folder, held open, without creating it. `None` when it
     /// is not there yet.
     pub(in crate::update) fn open_private_folder(&self) -> Option<Folder> {
-        let app = Folder::open(&self.caches.join(identifiers::APP)).ok()?;
-        app.folder(FOLDER).ok()
+        open_private_folder_in(&self.caches)
     }
 
     /// `/usr/bin/vpnt` must be installed by pacman itself.
@@ -603,12 +602,16 @@ pub(in crate::update) struct Folder {
     path: PathBuf,
 }
 
-/// The private folder of the downloads, held open, without creating it.
-/// `None` when there is no cache folder or the folder is not there yet.
-pub(in crate::update) fn open_private_folder() -> Option<Folder> {
-    let app = cache_home()?.join(identifiers::APP);
-    let app = Folder::open(&app).ok()?;
+/// The private folder of the downloads under `caches`, held open, without
+/// creating it. `None` when it is not there yet.
+pub(in crate::update) fn open_private_folder_in(caches: &Path) -> Option<Folder> {
+    let app = Folder::open(&caches.join(identifiers::APP)).ok()?;
     app.folder(FOLDER).ok()
+}
+
+/// The cache folder of the running app, as the installer decides it.
+pub(in crate::update) fn cache_home_path() -> Option<PathBuf> {
+    cache_home()
 }
 
 impl Folder {

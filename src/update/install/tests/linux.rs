@@ -414,23 +414,6 @@ fn the_kit_writes_and_removes_a_private_record_and_never_changes_the_component()
 fn take_swap_reads_the_record_from_the_cache_folder_once() {
     use std::os::unix::fs::PermissionsExt;
     let scenario = Scenario::new();
-    let previous = std::env::var_os("XDG_CACHE_HOME");
-    struct Restore(Option<std::ffi::OsString>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: only this test touches XDG_CACHE_HOME, and it restores
-            // the previous value before any other test can observe it.
-            unsafe {
-                match &self.0 {
-                    Some(value) => std::env::set_var("XDG_CACHE_HOME", value),
-                    None => std::env::remove_var("XDG_CACHE_HOME"),
-                }
-            }
-        }
-    }
-    let _restore = Restore(previous);
-    // SAFETY: same single-test ownership as the restore above.
-    unsafe { std::env::set_var("XDG_CACHE_HOME", &scenario.caches) };
     // The running app is the version `to`: the record of the former one.
     let swap = crate::update::Swap {
         from: Version::parse("0.5.0").unwrap(),
@@ -444,9 +427,56 @@ fn take_swap_reads_the_record_from_the_cache_folder_once() {
     fs::set_permissions(scenario.folder(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(scenario.record_file(), serde_json::to_vec(&swap).unwrap()).unwrap();
     fs::set_permissions(scenario.record_file(), fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(super::super::take_swap(), Some(swap));
+    assert_eq!(
+        super::super::arrival::take_swap_from(&scenario.caches),
+        Some(swap)
+    );
     assert!(!scenario.record_file().exists());
-    assert_eq!(super::super::take_swap(), None);
+    assert_eq!(
+        super::super::arrival::take_swap_from(&scenario.caches),
+        None
+    );
+}
+
+#[test]
+fn only_a_kit_attached_by_with_installer_makes_the_service_installable() {
+    let scenario = Scenario::new();
+    let announce = |updates: &mut Updates| {
+        updates
+            .dispatch(&crate::bridge::Command::CheckUpdate {})
+            .unwrap()
+            .unwrap();
+        let until = Instant::now() + PATIENCE;
+        while updates.publisher().view().latest.is_none() {
+            assert!(Instant::now() < until, "the release was never announced");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut updates = crate::desktop::preferences::with_installer(
+        updates_for_kit(&scenario),
+        Some(scenario.native()),
+    );
+    announce(&mut updates);
+    assert!(
+        updates.publisher().view().installable,
+        "a kit was attached but the service is not installable"
+    );
+    let mut updates =
+        crate::desktop::preferences::with_installer(updates_for_kit(&scenario), None::<Native>);
+    announce(&mut updates);
+    assert!(
+        !updates.publisher().view().installable,
+        "without a kit the service must stay a notice only"
+    );
+}
+
+fn updates_for_kit(_scenario: &Scenario) -> Updates {
+    Updates::start(
+        Box::new(MemoryStore(Arc::new(Mutex::new(None)))),
+        Only(release_of(new(), PACKAGE_BYTES)),
+        |_| {},
+    )
+    .unwrap()
 }
 
 #[test]

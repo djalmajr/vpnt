@@ -186,7 +186,7 @@ impl<S: SecretStore> Broker<S> {
         }
         Instant::now()
     }
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn fixture(client: Client, secrets: S) -> Self {
         Self::new(Some(client), secrets)
     }

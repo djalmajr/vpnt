@@ -78,7 +78,7 @@ impl<S: SecretStore> Broker<S> {
         self
     }
 
-    pub(super) fn is_arriving(&self, id: &str) -> bool {
+    pub(crate) fn is_arriving(&self, id: &str) -> bool {
         let arrival = self.arrival.as_ref();
         arrival.is_some_and(|arrival| arrival.again.contains_key(id))
     }
