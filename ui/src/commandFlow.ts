@@ -56,6 +56,7 @@ export function commandFlow(
       const snapshot = await invoke({ type: "get_snapshot" });
       if (!current()) return { ok: false, superseded: true };
       receive(snapshot);
+      fail(undefined, { type: "get_snapshot" });
       return { ok: true, snapshot };
     } catch {
       // The action owns its error. A pending read may be retried.

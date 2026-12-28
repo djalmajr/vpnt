@@ -229,6 +229,21 @@ test("component results survive unrelated preference commands", async () => {
   }
 });
 
+test("a read that works during a component operation retires the error of a read", async () => {
+  const s = scenario();
+  const failed = s.flow.poll(() => true);
+  s.pending[0].reject(new Error("gone"));
+  await failed;
+  expect(s.error()).toBe("backend_unavailable");
+  const operation = s.flow.run({ type: "install_helper" });
+  const progress = s.flow.pollComponent(() => true);
+  s.pending[2].resolve(s.snapshot("progress"));
+  await progress;
+  expect(s.error()).toBeUndefined();
+  s.pending[1].resolve(s.snapshot("done"));
+  expect(await operation).toBe(true);
+});
+
 test("component progress survives another action and keeps its final result", async () => {
   const s = scenario();
   const ordinaryPoll = s.flow.poll(() => true);

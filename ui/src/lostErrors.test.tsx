@@ -1,7 +1,8 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { act, createElement } from "react";
+import { act, createElement, type ReactElement } from "react";
 import type { Root } from "react-dom/client";
+import type { MessageKey } from "./i18n";
 import type { Command, Snapshot, VpnView } from "./model";
 import { defaultPreferences } from "./settings";
 
@@ -296,6 +297,23 @@ test("trying again inside a dialog retires what the same command left on the pag
   expect(state().pageErrors.map(({ key }) => key)).toEqual(["secretDenied"]);
 });
 
+test("two errors with the same text are two notices, so closing one is seen and heard", async () => {
+  const app = await mount();
+  await click(button("Fixture One: Disconnected"));
+  await app.answerFirst("connect", "one", "unavailable");
+  const first = document.querySelector('[role="alert"]');
+  await click(button("Fixture Two: Disconnected"));
+  await app.answerFirst("connect", "two", "unavailable");
+  const second = document.querySelector('[role="alert"]');
+  expect(alerts()).toEqual([GENERIC]);
+  expect(second).not.toBe(first);
+  await closeError();
+  expect(alerts()).toEqual([GENERIC]);
+  expect(document.querySelector('[role="alert"]')).not.toBe(second);
+  await closeError();
+  expect(alerts()).toEqual([]);
+});
+
 test("AC4: an error stays for another VPN and leaves on the same retry", async () => {
   const app = await mount();
   await click(button("Fixture One: Disconnected"));
@@ -344,6 +362,60 @@ test("a failed removal of the component shows inside its dialog and can be retri
   expect(alerts()).toEqual([]);
 });
 
+/** One dialog alone. It goes away before its answer, as when the VPN of the
+ * dialog leaves the list. */
+async function lateAnswer(
+  dialogOf: (
+    run: () => Promise<MessageKey | undefined>,
+    report: (...error: unknown[]) => void,
+  ) => ReactElement,
+) {
+  const gate = Promise.withResolvers<MessageKey | undefined>();
+  const reported: unknown[][] = [];
+  const element = dialogOf(
+    () => gate.promise,
+    (...error) => reported.push(error),
+  );
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => root?.render(element));
+  await click(button("remove", dialog()));
+  await act(async () => root?.render(null));
+  await act(async () => gate.resolve("profileBusy"));
+  return reported;
+}
+
+test("a removal refused after its dialog went away shows on the page", async () => {
+  const { RemoveDialog } = await import("./components/RemoveDialog");
+  const reported = await lateAnswer((run, reportPageError) =>
+    createElement(RemoveDialog, {
+      vpn: vpn("one", "Fixture One"),
+      run,
+      reportPageError,
+      close: () => {},
+      removed: () => {},
+      t: (key) => key,
+    }),
+  );
+  expect(reported).toEqual([
+    ["profileBusy", { type: "remove_profile", id: "one" }],
+  ]);
+});
+
+test("a component removal refused after its dialog went away shows on the page", async () => {
+  const { ComponentDialog } = await import("./components/ComponentDialog");
+  const reported = await lateAnswer((run, reportPageError) =>
+    createElement(ComponentDialog, {
+      run,
+      reportPageError,
+      close: () => {},
+      t: (key) => key,
+    }),
+  );
+  expect(reported).toEqual([["profileBusy"]]);
+});
+
 const installUpdate = (phase: "downloading" | "checking" | "ready") => ({
   mode: "notify" as const,
   status: "available" as const,
@@ -378,6 +450,22 @@ test("AC1: with the update dialog open, a VPN failure stays off the dialog", asy
   });
   expect(document.querySelector("dialog")).toBeNull();
   expect(messages()).toEqual([[BUSY, false]]);
+});
+
+test("an update error that nobody read is still there when the update dialog opens", async () => {
+  const app = await mount();
+  await app.publish({
+    mode: "notify",
+    status: "available",
+    latest: "0.6.1",
+    notice: true,
+    installable: true,
+  });
+  await click(button("See what changed"));
+  await app.answerFirst("open_release", undefined, "unavailable");
+  expect(messages()).toEqual([[GENERIC, false]]);
+  await app.publish(installUpdate("downloading"));
+  expect(messages()).toEqual([[GENERIC, true]]);
 });
 
 test("AC2: a change of step retires only the update error, not the VPN one", async () => {

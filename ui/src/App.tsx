@@ -152,6 +152,8 @@ export function App() {
         {/* Behind the update dialog nobody could read it: that dialog shows it. */}
         {shownError && !install && (
           <Notice
+            // Two errors may have the same text. A new notice says each one.
+            key={shownError.seq}
             tone="error"
             t={t}
             onDismiss={() => {
