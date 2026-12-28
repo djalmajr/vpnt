@@ -167,8 +167,8 @@ fn done(code: ExitCode) -> ExitCode {
 }
 
 /// Streams the package into a fresh private copy, checks it, installs it
-/// and re-reads the installed version. The copy is deleted on every way
-/// out, by [`CopyGuard`].
+/// and re-reads the installed version. [`CopyGuard`] deletes the copy on the
+/// way out, unless an installation may still read it.
 fn finish(config: &Config, dir: File, manifest: Manifest, fd: i32, deadline: Instant) -> ExitCode {
     let code = finish_locked(config, dir, &manifest, fd, deadline);
     done(code)
@@ -190,7 +190,7 @@ fn finish_locked(
         Ok(created) => created,
         Err(code) => return code,
     };
-    let _guard = CopyGuard(&copy_path);
+    let guard = CopyGuard(&copy_path);
     if let Err(code) = stream_package(&mut copy, manifest, fd, deadline) {
         return code;
     }
@@ -212,8 +212,11 @@ fn finish_locked(
     if let Err(code) = require_idle(config) {
         return code;
     }
-    if let Err(code) = install(config, &copy_path) {
-        return code;
+    match install(config, &copy_path) {
+        Ok(true) => {}
+        // The next request removes it, once no installation is running.
+        Ok(false) => std::mem::forget(guard),
+        Err(code) => return code,
     }
     match installed_version(config) {
         Ok(version) if version == manifest.version() => ExitCode::Installed,
@@ -477,7 +480,9 @@ fn check_dependencies(config: &Config, depends: &[String]) -> Result<(), ExitCod
     Ok(())
 }
 
-fn install(config: &Config, copy: &Path) -> Result<(), ExitCode> {
+/// Whether the installation surely ended. Without that, `pacman` may still read
+/// the copy.
+fn install(config: &Config, copy: &Path) -> Result<bool, ExitCode> {
     let copy = copy.to_str().ok_or(ExitCode::System)?;
     let mut command = base_command(&config.systemd_run);
     command.args([
@@ -497,12 +502,21 @@ fn install(config: &Config, copy: &Path) -> Result<(), ExitCode> {
     let mut child = command.spawn().map_err(|_| ExitCode::System)?;
     // The installed version after this decides the result, not the exit
     // code of the unit; a wait error is decided by the re-read too.
-    let _ = child.wait();
-    // The wait can end before the unit does, and `pacman` still reads the copy.
-    while is_installing(config) == Some(true) {
+    // Killed, it says nothing about the unit, which may even start later.
+    let mut has_run = child.wait().is_ok_and(|status| status.code().is_some());
+    let mut give_up = Instant::now() + config.query_timeout;
+    loop {
+        match is_installing(config) {
+            Some(true) => {
+                has_run = true;
+                give_up = Instant::now() + config.query_timeout;
+            }
+            Some(false) if has_run => return Ok(true),
+            _ if Instant::now() >= give_up => return Ok(false),
+            _ => {}
+        }
         std::thread::sleep(UNIT_POLL);
     }
-    Ok(())
 }
 
 struct Outcome {

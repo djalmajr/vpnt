@@ -531,6 +531,59 @@ kill -9 $$
     assert!(!scenario.copy_present());
 }
 
+/// `systemd-run` dies, and `unit` is what goes on without it.
+fn run_with_killed_wait(scenario: &Scenario, unit: &str, limit: Duration) -> ExitCode {
+    let script = format!(
+        r#"#!/bin/sh
+dir=$(dirname "$0")
+while [ "$1" != "--" ]; do shift; done; shift
+{unit}
+kill -9 $$
+"#
+    );
+    write_script(&scenario.bin.join("systemd-run"), &script);
+    let mut config = scenario.config();
+    config.query_timeout = limit;
+    let (read, mut write) = pipe();
+    write.write_all(&scenario.input(PACKAGE, NEW)).unwrap();
+    drop(write);
+    run(&[], 0, &read, &config)
+}
+
+#[test]
+fn unit_that_starts_after_the_wait_died_is_waited_for() {
+    let scenario = Scenario::new();
+    let unit = r#"(sleep 0.4; echo active > "$dir/unit_state"; sleep 0.4; "$@"; rm "$dir/unit_state") >/dev/null 2>&1 &"#;
+    let code = run_with_killed_wait(&scenario, unit, Duration::from_secs(5));
+    assert_eq!(code, ExitCode::Installed);
+    assert!(!scenario.copy_present());
+}
+
+#[test]
+fn systemd_that_does_not_answer_for_a_moment_is_asked_again() {
+    let scenario = Scenario::new();
+    let unit = r#"echo active > "$dir/unit_state"; touch "$dir/unit_silent"
+(sleep 0.4; rm "$dir/unit_silent"; sleep 0.4; "$@"; rm "$dir/unit_state") >/dev/null 2>&1 &"#;
+    let code = run_with_killed_wait(&scenario, unit, Duration::from_secs(5));
+    assert_eq!(code, ExitCode::Installed);
+    assert!(!scenario.copy_present());
+}
+
+/// Nobody can say whether `pacman` still reads the copy.
+#[test]
+fn copy_stays_when_the_end_is_not_certain() {
+    for unit in [r#"touch "$dir/unit_silent""#, ":"] {
+        let scenario = Scenario::new();
+        let code = run_with_killed_wait(&scenario, unit, Duration::from_millis(300));
+        assert_eq!(code, ExitCode::NotChanged, "{unit}");
+        assert!(scenario.copy_present(), "{unit}");
+        let _ = fs::remove_file(scenario.bin.join("unit_silent"));
+        write_script(&scenario.bin.join("systemd-run"), "#!/bin/sh\nexit 1\n");
+        assert_eq!(run_scenario(&scenario), ExitCode::NotChanged, "{unit}");
+        assert!(!scenario.copy_present(), "{unit}");
+    }
+}
+
 #[test]
 fn unreadable_comparison_is_18() {
     let scenario = Scenario::new();

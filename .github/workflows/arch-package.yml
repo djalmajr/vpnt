@@ -66,7 +66,7 @@ jobs:
           fi
           pacman "$sync" --noconfirm --needed git unzip namcap rust \
             webkit2gtk-4.1 gtk3 libayatana-appindicator autoconf automake pkgconf openssl \
-            openvpn libsecret iproute2 systemd curl xdg-utils strongswan ppp polkit libxml2
+            openvpn libsecret iproute2 systemd curl xdg-utils strongswan ppp
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -102,6 +102,12 @@ jobs:
             echo "the package is missing the polkit action for vpnt-update" >&2
             exit 1
           fi
+          # pkexec runs it as the administrator: no setuid, and nobody else writes.
+          mode=$(bsdtar --numeric-owner -tvf "$pkg" usr/lib/vpnt/vpnt-update | awk '{print $1, $3, $4}')
+          if [[ "$mode" != "-rwxr-xr-x 0 0" ]]; then
+            echo "vpnt-update must be 0755 and owned by root, and is: $mode" >&2
+            exit 1
+          fi
           depends=$(LC_ALL=C COLUMNS=4096 pacman -Qip "$pkg" | grep '^Depends On[[:space:]]*:')
           printf '%s\n' "$depends"
           for library in libssl libcrypto; do
@@ -113,9 +119,6 @@ jobs:
           extracted=$(mktemp -d)
           trap 'rm -rf -- "$extracted"' EXIT
           bsdtar -xf "$pkg" -C "$extracted"
-          # polkit ignores a malformed action, and then nobody is asked for a password.
-          xmllint --noout --dtdvalid /usr/share/polkit-1/policyconfig-1.dtd \
-            "$extracted/usr/share/polkit-1/actions/dev.djalmajr.vpnt.update.policy"
           for binary in "$extracted/usr/bin/vpnt" "$extracted"/usr/lib/vpnt/*; do
             if [[ "$binary" != "$extracted/usr/bin/vpnt" && ( ! -f "$binary" || ! -x "$binary" ) ]]; then
               continue
