@@ -76,6 +76,7 @@ printf 'CALL' >> "$dir/bsdtar.log"
 for a in "$@"; do printf ' %s' "$a" >> "$dir/bsdtar.log"; done
 printf '\n' >> "$dir/bsdtar.log"
 if [ -f "$dir/bsdtar_fail" ]; then exit 1; fi
+if [ -f "$dir/lock_meanwhile" ]; then cp "$dir/lock_meanwhile" "$dir/../db.lck"; fi
 cat -- "$dir/pkginfo"
 "#,
         );
@@ -536,6 +537,70 @@ fn unreadable_comparison_is_18() {
     fs::write(scenario.bin.join("vercmp_result"), "?\n").unwrap();
     assert_eq!(run_scenario(&scenario), ExitCode::System);
     scenario.assert_no_install();
+}
+
+/// Another `pacman` starts while the package is being checked.
+#[test]
+fn db_lock_that_appears_during_the_checks_is_17() {
+    let scenario = Scenario::new();
+    fs::write(scenario.bin.join("lock_meanwhile"), b"held\n").unwrap();
+    assert_eq!(run_scenario(&scenario), ExitCode::Busy);
+    assert_eq!(fs::read(&scenario.db_lock).unwrap(), b"held\n");
+    scenario.assert_no_install();
+}
+
+/// The mask, the folder and the environment belong to the whole process, so
+/// this one runs [`children_of_a_hostile_caller`] in a process of its own.
+#[test]
+fn children_get_nothing_from_the_caller() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "--ignored", "--nocapture"])
+        .arg("update::linux::program::tests::children_of_a_hostile_caller")
+        .env("LD_LIBRARY_PATH", "/hostile")
+        .current_dir(std::env::temp_dir());
+    // SAFETY: umask is safe between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "run by children_get_nothing_from_the_caller"]
+fn children_of_a_hostile_caller() {
+    let scenario = Scenario::new();
+    let tools = ["pacman", "bsdtar", "vercmp", "systemd-run", "systemctl"];
+    for tool in tools {
+        let path = scenario.bin.join(tool);
+        let body = fs::read_to_string(&path).unwrap();
+        let probe = r#"#!/bin/sh
+{ umask; pwd; env | sed -E '/^(PATH|LC_ALL)=/!s/=.*//'; } > "$(dirname "$0")/seen-$(basename "$0")"
+"#;
+        write_script(&path, &body.replacen("#!/bin/sh\n", probe, 1));
+    }
+    assert_eq!(run_scenario(&scenario), ExitCode::Installed);
+    for tool in tools {
+        let seen = scenario.log(&format!("seen-{tool}"));
+        let mut lines = seen.lines();
+        assert_eq!(lines.next(), Some("0022"), "{tool}: {seen}");
+        assert_eq!(lines.next(), Some("/"), "{tool}: {seen}");
+        // The shell of the fixture adds the last three. Only names are kept: a
+        // failure must not print a value of the machine.
+        let mut names: Vec<_> = lines.collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["LC_ALL=C", "PATH=/usr/bin", "PWD", "SHLVL", "_"],
+            "{tool}"
+        );
+    }
 }
 
 #[test]

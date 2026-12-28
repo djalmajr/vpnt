@@ -6,8 +6,9 @@ fn main() {
     unsafe { libc::umask(0o077) };
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     // SAFETY: standalone process before threads; fd 0 is the caller's input
-    // and is duplicated so the program reads it as a file.
-    let dup = unsafe { libc::dup(0) };
+    // and is duplicated so the program reads it as a file that no child
+    // inherits.
+    let dup = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
     if dup < 0 {
         std::process::exit(18);
     }
