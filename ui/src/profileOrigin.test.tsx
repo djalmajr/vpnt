@@ -542,7 +542,7 @@ test("aviso Update envia uma vez, permanece na tela e libera retry após falha",
   expect(button.querySelector("svg.spin")).not.toBeNull();
   expect(
     [...document.querySelectorAll('[role="status"]')].filter(
-      (item) => item.textContent === t("en-US", "componentInstallPending"),
+      (item) => item.textContent === t("en-US", "componentUpdateStarting"),
     ),
   ).toHaveLength(1);
   await click(button);
@@ -617,7 +617,7 @@ test("instalação em voo bloqueia os outros pontos de entrada", async () => {
   expect(actions()).toEqual([{ type: "install_helper" }]);
   expect(
     [...document.querySelectorAll('[role="status"]')].filter(
-      (item) => item.textContent === t("en-US", "componentInstallPending"),
+      (item) => item.textContent === t("en-US", "componentUpdateStarting"),
     ),
   ).toHaveLength(1);
   await act(async () => pendingInstall?.(true));
@@ -635,7 +635,12 @@ test("Update em voo conserva rótulo e aviso após snapshot missing", async () =
   await click(byLabel(t("en-US", "preferences")));
   await click(byLabel(t("en-US", "startAtLogin")));
   await click(byLabel(t("en-US", "back")));
+  // The next poll names the operation: this account uses the Installer.
+  await act(async () => Bun.sleep(700));
   expect(document.body.textContent).toContain(t("en-US", "helperOutdated"));
+  expect(document.body.textContent).not.toContain(
+    t("en-US", "componentUpdateStarting"),
+  );
   const button = byText(t("en-US", "update"));
   expect(button.disabled).toBe(true);
   expect(button.getAttribute("aria-busy")).toBe("true");
@@ -990,7 +995,7 @@ test("erro de componente some quando polling confirma instalação, sem nova ins
   for (const error of ["componentExpired", "componentUnconfirmed"] as const) {
     await poll({ ...snapshot, helper: "outdated" });
     if (!appState) throw new Error("hook not mounted");
-    await act(async () => appState?.setError(error));
+    await act(async () => appState?.reportPageError(error));
     expect(document.querySelector("output")?.textContent).toBe(error);
     await poll({ ...snapshot, helper: "installed" });
     expect(document.querySelector("output")?.textContent).toBe("none");

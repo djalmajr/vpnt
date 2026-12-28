@@ -415,11 +415,13 @@ fn hand_over_waits_twenty_seconds_for_the_process_it_opened() {
         scope.spawn(|| {
             let place = Place::new("serves");
             let mut passage = place.passage();
-            place.set("at", &(milliseconds() + 19_000).to_string());
+            let at = milliseconds() + 19_000;
+            place.set("at", &at.to_string());
             let started = Instant::now();
             assert_eq!(passage.run(), Opened::Up);
             place.print("after 19 s", started);
-            assert!(started.elapsed() >= SECOND * 19);
+            // By the clock that the app reads: writing `at` takes time too.
+            assert!(milliseconds() >= at);
         });
         scope.spawn(|| {
             let place = Place::new("silent");

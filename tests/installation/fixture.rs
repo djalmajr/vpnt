@@ -65,6 +65,7 @@ impl Repository {
     pub fn run(&self) -> std::process::Output {
         Command::new("python3")
             .arg(self.root.join("scripts/macos/prepare-installation.py"))
+            .env("VPNT_BUILD_PROFILE", "debug")
             .output()
             .unwrap()
     }

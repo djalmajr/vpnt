@@ -179,6 +179,14 @@ impl<'a> Producer<'a> {
         utun_observer::observe(self.context.controller, child, &expected, expires, cancel)
             .map_err(map_observe)
     }
+    /// A binding that changed ends the attempt for good. The end of the time
+    /// says nothing about it, so the next call asks again.
+    fn refuse(&mut self, error: Error) -> Error {
+        if error != Error::Timeout {
+            self.failure = Some(error.clone());
+        }
+        error
+    }
     pub fn open(
         &mut self,
         owner: &Owner,
@@ -209,8 +217,7 @@ impl<'a> Producer<'a> {
             if let Some(binding) = self.binding.as_ref()
                 && let Err(error) = binding.validate(expires, &cancel)
             {
-                self.failure = Some(error.clone());
-                return Err(error);
+                return Err(self.refuse(error));
             }
             let path = self.lease.directory.path.join("v");
             match socket::stamp(&path, self.context.runtime.owner()) {
@@ -237,8 +244,7 @@ impl<'a> Producer<'a> {
                     if let Some(binding) = self.binding.as_ref()
                         && let Err(error) = binding.validate(expires, &cancel)
                     {
-                        self.failure = Some(error.clone());
-                        return Err(error);
+                        return Err(self.refuse(error));
                     }
                     Self::call(expires, &cancel)?;
                     // Pin the observed socket even while it is not listening:

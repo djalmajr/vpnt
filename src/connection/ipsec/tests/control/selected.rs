@@ -137,6 +137,23 @@ fn expired_or_canceled_selected_performs_no_vici() {
     settle(&mut control, &harness, &observation, &registry);
 }
 
+// Mutation: report a peer that does not run as a failure, or leave the attempt
+// unusable after the call that gave up.
+#[test]
+fn a_frozen_peer_is_only_late_and_answers_the_next_selection() {
+    let (mut control, harness, observation, registry) = started("normal");
+    let expected = control.selected(until(), token()).unwrap();
+    let mut audit = harness.audit();
+    let frozen = harness.freeze();
+    let deadline = Instant::now() + Duration::from_millis(300);
+    assert_eq!(control.selected(deadline, token()), Err(Error::Timeout));
+    drop(frozen);
+    assert_eq!(control.selected(until(), token()), Ok(expected));
+    audit.push("list-sas".into());
+    assert_eq!(harness.audit(), audit);
+    settle(&mut control, &harness, &observation, &registry);
+}
+
 #[test]
 fn released_control_denies_selected_again() {
     let (mut control, harness, observation, registry) = started("normal");

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prepare and inspect a closed installation payload. Never install or elevate."""
-from identifiers import component_version, require_binary_channel, CHANNEL
+from identifiers import component_version, require_binary_channel, BUILD_PROFILE, CHANNEL
 import argparse
 import hashlib
 import json
@@ -95,6 +95,17 @@ def verify_developer_id(binary, team):
     subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '--all-architectures', f'-R={requirement}', str(binary)], check=True, capture_output=True)
 
 
+def require_private_output(output):
+    """Create (if needed) and prove a private output directory owned by this user."""
+    if output.is_symlink():
+        raise RuntimeError('Output cannot be a symlink')
+    output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = output.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError('Output must be private and owned by this user')
+    return output
+
+
 def inspect(binary, directory):
     require_binary_channel(binary)
     result = subprocess.run([str(binary), 'inspect', str(directory)], capture_output=True, check=True)
@@ -105,7 +116,7 @@ def prepare(output, build_dir=None, app_identity=None):
     if app_identity is not None:
         require_app_identity(app_identity)
     team = team_from_identity(app_identity) if app_identity else None
-    build_dir = build_dir or ROOT / 'target/debug'
+    build_dir = build_dir or ROOT / 'target' / BUILD_PROFILE
     binary = build_dir / 'vpnt-install'
     for executable in ADAPTERS.values():
         require_binary_channel(build_dir / executable)
@@ -116,12 +127,7 @@ def prepare(output, build_dir=None, app_identity=None):
         source = source.resolve()
         if canonical == source or source in canonical.parents or canonical in source.parents:
             raise RuntimeError('Output overlaps a build input')
-    if output.is_symlink():
-        raise RuntimeError('Output cannot be a symlink')
-    output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = output.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError('Output must be private and owned by this user')
+    require_private_output(output)
     with tempfile.TemporaryDirectory(prefix='vpnt-install-payload-', dir=output) as temporary:
         payload = Path(temporary)
         for name, executable in ADAPTERS.items():
@@ -177,7 +183,7 @@ def main():
         raise SystemExit('Prepare on macOS as an ordinary user; no elevation')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=ROOT / 'target/vpnt-installation')
-    parser.add_argument('--build-dir', type=Path, help='Directory of already-built debug adapters (for an isolated CARGO_TARGET_DIR)')
+    parser.add_argument('--build-dir', type=Path, help='Directory of the built adapters (for an isolated CARGO_TARGET_DIR); without it, the folder of VPNT_BUILD_PROFILE in target/')
     parser.add_argument('--app-identity', help='Public Developer ID Application selector (never a secret) ending with a 10-character uppercase team; distribution mode requires VPNT_CHANNEL=prd. Each private adapter copy is signed hardened with a timestamp and then verified against the same-team Developer ID requirement; copied runtime Mach-O files are verified with that requirement (passed as -R=<literal>, a bare -R would be read as a path) but never re-signed. Without the flag the development pipeline behavior is unchanged.')
     args = parser.parse_args()
     if args.app_identity and CHANNEL != 'prd':

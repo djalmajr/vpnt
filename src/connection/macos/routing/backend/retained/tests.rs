@@ -148,6 +148,13 @@ impl Table for TestTable {
     fn exact(&mut self, _key: Key) -> Result<Option<Route>, Error> {
         Ok(self.0)
     }
+    fn snapshot(&mut self) -> Result<std::collections::BTreeMap<Key, Result<Route, Error>>, Error> {
+        Ok(self
+            .0
+            .map(|route| (route.key, Ok(route)))
+            .into_iter()
+            .collect())
+    }
     fn add_default(
         &mut self,
         _: TransportDefault,

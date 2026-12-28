@@ -162,7 +162,12 @@ export type Snapshot = {
   componentVersion: string;
   demo: boolean;
   helper: "installed" | "missing" | "outdated" | "previous_session_finishing";
-  componentOperation?: "installing" | "enrolling" | "removing" | "settling";
+  componentOperation?:
+    | "installing"
+    | "updating"
+    | "enrolling"
+    | "removing"
+    | "settling";
   enrollment?: "required" | "pending";
   // Required: the backend that ships inside this app always produces it. The
   // UI only falls back to documented defaults before the first snapshot (or a

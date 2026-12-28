@@ -1,16 +1,20 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import type { MessageKey } from "../i18n";
 import type { Snapshot } from "../model";
-import type { Run } from "../navigation";
 import { Dialog, Icon, Notice, type T } from "./common";
 
 export function ComponentStatus({
   snapshot,
   installing,
+  updating = false,
   enrolling = false,
   t,
 }: {
   snapshot: Snapshot;
   installing: boolean;
+  /** The request changes a component that was already there. Until the snapshot
+   *  names the operation, nobody knows which window macOS opens. */
+  updating?: boolean;
   enrolling?: boolean;
   t: T;
 }) {
@@ -26,11 +30,13 @@ export function ComponentStatus({
             ? "componentSettling"
             : pendingEnrollment
               ? "enrollPending"
-              : installing
-                ? "componentInstallPending"
-                : state === "installing"
-                  ? "componentInstallPending"
-                  : "componentRemovePending",
+              : state === "updating"
+                ? "componentUpdatePending"
+                : !state && updating
+                  ? "componentUpdateStarting"
+                  : state === "installing" || installing
+                    ? "componentInstallPending"
+                    : "componentRemovePending",
         )}
       </p>
     </Notice>
@@ -85,17 +91,25 @@ export function ComponentDialogBody({
   confirm,
   close,
   t,
+  error,
 }: {
   pending: boolean;
   confirm: () => void;
   close: () => void;
   t: T;
+  /** A refusal of the removal, shown inside the dialog. */
+  error?: MessageKey;
 }) {
   return (
     <>
       <p role="status">
         {t(pending ? "componentRemovePending" : "componentRemoveHint")}
       </p>
+      {error && (
+        <Notice tone="error">
+          <p role="alert">{t(error)}</p>
+        </Notice>
+      )}
       <div className="actions end">
         <button type="button" onClick={close} disabled={pending}>
           {t("cancel")}
@@ -117,14 +131,26 @@ export function ComponentDialogBody({
 
 export function ComponentDialog({
   run,
+  reportPageError,
   close,
   t,
 }: {
-  run: Run;
+  /** Resolves to the message of a failure, or to nothing when it was done. */
+  run: (command: { type: "remove_helper" }) => Promise<MessageKey | undefined>;
+  /** Reports a late failure on the page if the dialog closed first. */
+  reportPageError?: (key: MessageKey) => void;
   close: () => void;
   t: T;
 }) {
   const [pending, setPending] = useState(false);
+  const [error, setError] = useState<MessageKey>();
+  const open = useRef(false);
+  useLayoutEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
   return (
     <Dialog
       title={t("componentRemoveTitle")}
@@ -136,9 +162,19 @@ export function ComponentDialog({
         pending={pending}
         close={close}
         t={t}
+        error={error}
         confirm={() => {
           setPending(true);
-          void run({ type: "remove_helper" }).then(close);
+          setError(undefined);
+          void run({ type: "remove_helper" }).then((failure) => {
+            if (!open.current) {
+              if (failure) reportPageError?.(failure);
+              return;
+            }
+            setPending(false);
+            if (failure) setError(failure);
+            else close();
+          });
         }}
       />
     </Dialog>

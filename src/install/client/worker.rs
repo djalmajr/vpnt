@@ -48,17 +48,13 @@ pub(super) fn run(
             client
                 .set_nonblocking(true)
                 .map_err(|_| Error::Unavailable)?;
-            let remaining = expires.saturating_duration_since(Instant::now());
-            let until = crate::helper::admin_client::monotonic_ns()
-                .map_err(|_| Error::Unavailable)?
-                .checked_add(u64::try_from(remaining.as_nanos()).map_err(|_| Error::Expired)?)
-                .ok_or(Error::Expired)?;
-            plan.command
-                .env("SUDO_ASKPASS", crate::helper::paths::ASKPASS)
-                .env("VPNT_AUTH_LOCALE", locale.code())
-                .env("VPNT_AUTH_UNTIL_NS", until.to_string())
-                .stdin(Stdio::from(OwnedFd::from(capability)));
+            set_auth_env(&mut plan.command, locale, expires)?;
+            plan.command.stdin(Stdio::from(OwnedFd::from(capability)));
             channel = Some(client);
+        } else if state.updating {
+            let package = plan.take_package().ok_or(Error::Untrusted)?;
+            set_auth_env(&mut plan.command, locale, expires)?;
+            plan.command.stdin(Stdio::from(package));
         } else {
             plan.command.stdin(Stdio::null());
         }
@@ -90,6 +86,11 @@ pub(super) fn run(
         };
         reaped = true;
         check(&state, expires)?;
+        if state.updating && !status.success() {
+            let code = status.code().unwrap_or(-1);
+            eprintln!("vpnt: the component update ended with code {code}");
+            return Err(update_exit_error(code));
+        }
         if !status.success() {
             return Err(Error::Unavailable);
         }
@@ -101,4 +102,33 @@ pub(super) fn run(
     })();
     publish(&state, result);
     state.finished.store(reaped, Ordering::Release);
+}
+fn set_auth_env(
+    command: &mut std::process::Command,
+    locale: Locale,
+    expires: Instant,
+) -> Result<(), Error> {
+    let remaining = expires.saturating_duration_since(Instant::now());
+    let until = crate::helper::admin_client::monotonic_ns()
+        .map_err(|_| Error::Unavailable)?
+        .checked_add(u64::try_from(remaining.as_nanos()).map_err(|_| Error::Expired)?)
+        .ok_or(Error::Expired)?;
+    command
+        .env("SUDO_ASKPASS", crate::helper::paths::ASKPASS)
+        .env("VPNT_AUTH_LOCALE", locale.code())
+        .env("VPNT_AUTH_UNTIL_NS", until.to_string());
+    Ok(())
+}
+pub(super) fn update_exit_error(code: i32) -> Error {
+    use crate::install::Error as Refusal;
+    match code {
+        // sudo: the password was cancelled or refused.
+        1 => Error::Canceled,
+        // The steps of update.sh.
+        71 | 72 | 73 | 79 => Error::Rejected(Refusal::Io),
+        74 => Error::Rejected(Refusal::Integrity),
+        75..=77 => Error::Untrusted,
+        78 => Error::Rejected(Refusal::Incompatible),
+        _ => Error::Unavailable,
+    }
 }

@@ -117,6 +117,7 @@ fn read_only_preparation_has_no_environment_or_argument_switch_to_activation() {
     );
     let nested = repository.root.join("target/debug/payload-output");
     let overlap = Command::new("python3")
+        .env("VPNT_BUILD_PROFILE", "debug")
         .arg(
             repository
                 .root

@@ -39,6 +39,8 @@ struct State {
     stop: AtomicBool,
     finished: AtomicBool,
     published: AtomicBool,
+    /// Decided before the thread starts and never changed.
+    updating: bool,
     result: Mutex<Option<Result<Receipt, Error>>>,
 }
 pub struct Operation {
@@ -49,13 +51,17 @@ impl Operation {
         if unsafe { libc::getuid() == 0 || libc::getuid() != libc::geteuid() } {
             return Err(Error::Untrusted);
         }
-        Self::spawn(kind, id, locale, expires, move || plan::Plan::admit(kind))
+        let updating = kind == Kind::Install && plan::password_eligible();
+        Self::spawn(kind, id, locale, expires, updating, move || {
+            plan::Plan::admit(kind, updating)
+        })
     }
     fn spawn(
         kind: Kind,
         id: String,
         locale: Locale,
         expires: Instant,
+        updating: bool,
         prepare: impl FnOnce() -> Result<plan::Plan, Error> + Send + 'static,
     ) -> Result<Self, Error> {
         if id.is_empty()
@@ -74,6 +80,7 @@ impl Operation {
             stop: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             published: AtomicBool::new(false),
+            updating,
             result: Mutex::new(None),
         });
         let task = state.clone();
@@ -85,6 +92,10 @@ impl Operation {
     }
     pub fn prepared(&self) -> bool {
         self.state.prepared.load(Ordering::Acquire)
+    }
+    /// The component is updated with its own password window, not the Installer.
+    pub fn updating(&self) -> bool {
+        self.state.updating
     }
     pub fn proceed(&self) {
         self.state.proceed.store(true, Ordering::Release);
@@ -106,8 +117,21 @@ impl Operation {
         locale: Locale,
         expires: Instant,
     ) -> Result<Self, Error> {
-        Self::spawn(kind, id, locale, expires, move || {
+        Self::spawn(kind, id, locale, expires, false, move || {
             Ok(plan::Plan::fixture(kind, command))
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_update(
+        kind: Kind,
+        command: std::process::Command,
+        package: std::fs::File,
+        id: String,
+        locale: Locale,
+        expires: Instant,
+    ) -> Result<Self, Error> {
+        Self::spawn(kind, id, locale, expires, true, move || {
+            Ok(plan::Plan::fixture_update(kind, command, package))
         })
     }
 }
