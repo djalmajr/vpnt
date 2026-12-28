@@ -69,6 +69,7 @@ fn view_with_log(
 fn snapshot(demo: bool, helper: &'static str, vpns: Vec<VpnView>) -> Snapshot {
     Snapshot {
         version: "0.1.0",
+        component_version: crate::identifiers::COMPONENT_VERSION,
         demo,
         helper,
         component_operation: None,

@@ -8,6 +8,9 @@ use std::{
 mod helper {
     pub use vpnt::helper::paths;
 }
+mod identifiers {
+    pub use vpnt::identifiers::COMPONENT_VERSION;
+}
 #[path = "installation/fixture.rs"]
 mod fixture;
 use fixture::Repository;
@@ -151,7 +154,10 @@ fn native_packaged_host_admits_only_its_audited_component_and_preserves_the_app_
         .root
         .join("target/vpnt-packages")
         .join(metadata["build"].as_str().unwrap())
-        .join(format!("vpnt-component-{}.pkg", env!("CARGO_PKG_VERSION")));
+        .join(format!(
+            "vpnt-component-{}.pkg",
+            vpnt::identifiers::COMPONENT_VERSION
+        ));
     fs::write(source, b"corrupted source package").unwrap();
     let replacement = f.package(true);
     assert!(

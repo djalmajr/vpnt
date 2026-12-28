@@ -37,7 +37,7 @@ with socket.socket(fileno=0) as channel:
         .arg(root)
         .args([
             outcome,
-            env!("CARGO_PKG_VERSION"),
+            crate::identifiers::COMPONENT_VERSION,
             if held { "hold" } else { "go" },
         ]);
     command
@@ -269,7 +269,7 @@ fn removal(f: &Fixture, case: &str, expires: Duration) -> Operation {
         "../../../tests/fixtures/component-client/peer.py"
     ));
     command
-        .arg(env!("CARGO_PKG_VERSION"))
+        .arg(crate::identifiers::COMPONENT_VERSION)
         .arg(case)
         .arg(crate::helper::paths::ASKPASS)
         .env("VPNT_TEST_UNTRUSTED", "not inherited");
@@ -415,7 +415,7 @@ else:
         let mut command = fixture.command(source);
         command.args([
             case,
-            env!("CARGO_PKG_VERSION"),
+            crate::identifiers::COMPONENT_VERSION,
             crate::helper::paths::ASKPASS,
         ]);
         let mut op = Operation::fixture(
@@ -459,7 +459,7 @@ except BrokenPipeError:
 s.close()
 "#,
         );
-        command.arg(env!("CARGO_PKG_VERSION"));
+        command.arg(crate::identifiers::COMPONENT_VERSION);
         // Property: Expired must be published at 24 s, before the reply that
         // is released just after the result is observed. 18 s lost a run here
         // (child still starting when the worker closed its socket), so 24 s
@@ -538,7 +538,7 @@ time.sleep(5.3)
 s.shutdown(socket.SHUT_WR);s.close()
 "#,
     );
-    command.arg(env!("CARGO_PKG_VERSION"));
+    command.arg(crate::identifiers::COMPONENT_VERSION);
     let mut op = Operation::fixture(
         Kind::Remove,
         command,
@@ -577,7 +577,7 @@ request=json.loads(data)
 s.sendall((json.dumps({'type':'failed','id':request['id'],'error':'previous_session_finishing'})+'\n').encode())
 s.shutdown(socket.SHUT_WR)
 s.close()
-"#.replace("VERSION", env!("CARGO_PKG_VERSION"));
+"#.replace("VERSION", crate::identifiers::COMPONENT_VERSION);
     let mut operation = Operation::fixture(
         Kind::Remove,
         fixture.command(&source),

@@ -70,7 +70,7 @@ def main():
     enroll = 'install::policy::tests::enrollment_is_one_digest_pinned_command_with_password_for_local_admins'
     preparation = 'preparation_is_repeatable_parses_its_own_policy_and_refuses_to_replace_a_corrupted_build'
     mutants = [
-        ('payload-version-ignored', payload, lambda s: replace(s, '|| manifest.app_version != env!("CARGO_PKG_VERSION")', '|| false'), ['--lib', schema], schema),
+        ('payload-version-ignored', payload, lambda s: replace(s, '|| manifest.app_version != crate::identifiers::COMPONENT_VERSION', '|| false'), ['--lib', schema], schema),
         ('file-set-incomplete', payload, lambda s: replace(s, 'if expected != manifest.files.keys().cloned().collect()', 'if false'), ['--lib', schema], schema),
         ('unknown-manifest-fields-accepted', 'src/install/payload/manifest.rs', lambda s: replace(s, ', deny_unknown_fields', ''), ['--lib', schema], schema),
         ('duplicate-paths-accepted', 'src/install/payload/manifest.rs', lambda s: replace(s, 'files.insert(name, value).is_some()', '{ files.insert(name, value); false }'), ['--lib', schema], schema),

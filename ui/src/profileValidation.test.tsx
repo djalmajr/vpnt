@@ -967,6 +967,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     commands = [];
     const snapshot: Snapshot = {
       version: "0.1.0",
+      componentVersion: "1.0.0",
       demo: false,
       helper: "installed",
       preferences: defaultPreferences,

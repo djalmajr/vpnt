@@ -217,7 +217,7 @@ with os.fdopen(os.dup(0), "w") as out:
             assert command["id"] == "one" and command["generation"] == 1
             assert command["credentials"] == {"password":"","psk":""}
             Path(__file__).with_suffix(".accepted").touch()
-"#.replace("FIXTURE_VERSION", env!("CARGO_PKG_VERSION")).replace("FIXTURE_PROTOCOL", &crate::helper::protocol::VERSION.to_string()));
+"#.replace("FIXTURE_VERSION", crate::identifiers::COMPONENT_VERSION).replace("FIXTURE_PROTOCOL", &crate::helper::protocol::VERSION.to_string()));
         let client = Client::linux_for_executable(&executable).unwrap();
         let secrets = Secrets::default();
         let mut fixture_broker = RuntimeBroker(Broker::new(Some(client), secrets.clone()));

@@ -13,7 +13,7 @@ fn newly_discovered_blocked_profile_requires_negotiated_capability() {
         let result = broker.receive(Message::Snapshot {
             id: id.into(),
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: None,
             profiles: vec![profile.clone()],
             connections: vec![protocol::TunnelStatus {
@@ -117,7 +117,7 @@ fn previous_session_status_survives_busy_eof_and_clears_after_snapshot() {
     fn waiting() -> Message {
         Message::PreviousSessionFinishing {
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
         }
     }
     let mut broker = Broker::new(None, Secrets::new());
@@ -139,7 +139,7 @@ fn previous_session_status_survives_busy_eof_and_clears_after_snapshot() {
         .receive(Message::Snapshot {
             id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: None,
             profiles: vec![],
             connections: vec![],
@@ -339,14 +339,14 @@ s.sendall((json.dumps(dict(type='previous_session_finishing',protocol_version=3,
 s.shutdown(socket.SHUT_WR)
 s.close()
 "#,
-            env!("CARGO_PKG_VERSION"),
+            crate::identifiers::COMPONENT_VERSION,
             if suffix.is_empty() {
                 String::new()
             } else if suffix == "snapshot" {
                 format!(
                     "s.sendall((json.dumps(dict(type='snapshot',id='{}',protocol_version=3,version='{}',profiles=[],connections=[]))+'\\n').encode())",
                     protocol::WAIT_CAPABILITY_SNAPSHOT_ID,
-                    env!("CARGO_PKG_VERSION")
+                    crate::identifiers::COMPONENT_VERSION
                 )
             } else {
                 format!("s.sendall({suffix})")
@@ -393,8 +393,8 @@ s.sendall((json.dumps(dict(type='previous_session_finishing',protocol_version=3,
 s.shutdown(socket.SHUT_WR)
 s.close()
 "#,
-        env!("CARGO_PKG_VERSION"),
-        env!("CARGO_PKG_VERSION")
+        crate::identifiers::COMPONENT_VERSION,
+        crate::identifiers::COMPONENT_VERSION
     );
     let mut command = std::process::Command::new("/usr/bin/python3");
     command.args(["-c", &script]);
@@ -438,7 +438,7 @@ fn cleanup_verification_snapshot_tracks_correlation_failure_and_channel_loss() {
     let response = |id: String, blocked: bool| Message::Snapshot {
         id,
         protocol_version: protocol::VERSION,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::identifiers::COMPONENT_VERSION.into(),
         build: None,
         profiles: profiles.clone(),
         connections: profiles
@@ -574,4 +574,59 @@ fn cleanup_verification_snapshot_tracks_correlation_failure_and_channel_loss() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn component_version_helper_is_accepted_and_the_one_of_0_6_0_is_outdated() {
+    // A helper carrying the component version (not the app version) is
+    // admitted: ready, installed against the expected build, usable.
+    let mut broker = Broker::new(None, Secrets::new());
+    broker.expected_build = Some("a".repeat(64));
+    broker
+        .receive(Message::Snapshot {
+            id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
+            protocol_version: protocol::VERSION,
+            version: crate::identifiers::COMPONENT_VERSION.into(),
+            build: Some("a".repeat(64)),
+            profiles: vec![],
+            connections: vec![],
+        })
+        .unwrap();
+    assert!(broker.ready);
+    assert_eq!(broker.helper, "installed");
+    // The interface receives both, each in its own field.
+    let shown = broker.snapshot();
+    assert_eq!(shown.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        shown.component_version,
+        crate::identifiers::COMPONENT_VERSION
+    );
+
+    // The 0.6.0 component carried the version of its app. It is outdated, and
+    // the profile it offers is not usable.
+    let profile: crate::model::Profile = serde_json::from_value(serde_json::json!({"id":"one","name":"Fixture","kind":"ssl","gateway":"vpn.example.test","username":"fixture","networks":[],"port":443,"certificate":"","probeHost":"192.0.2.1","probePort":8443,"probeMethod":"tcp"})).unwrap();
+    let mut broker = Broker::new(None, Secrets::new());
+    broker.expected_build = Some("a".repeat(64));
+    broker
+        .receive(Message::Snapshot {
+            id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
+            protocol_version: protocol::VERSION,
+            version: "0.6.0".into(),
+            build: Some("a".repeat(64)),
+            profiles: vec![profile],
+            connections: vec![protocol::TunnelStatus {
+                id: "one".into(),
+                generation: 0,
+                state: State::Off,
+                failures: 0,
+                cleaning: false,
+                failure: None,
+            }],
+        })
+        .unwrap();
+    assert!(!broker.ready);
+    assert_eq!(broker.helper, "outdated");
+    assert!(broker.connections.is_empty());
+    assert_eq!(broker.snapshot().version, env!("CARGO_PKG_VERSION"));
+    assert!(broker.snapshot().vpns.is_empty());
 }

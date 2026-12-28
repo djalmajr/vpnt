@@ -155,7 +155,11 @@ export type InstallView = {
   reason?: InstallFailure;
 };
 export type Snapshot = {
+  /** The version of the app. */
   version: string;
+  /** The version of the component this app carries; the installed one while
+   *  `helper` is `installed`. Always sent. */
+  componentVersion: string;
   demo: boolean;
   helper: "installed" | "missing" | "outdated" | "previous_session_finishing";
   componentOperation?: "installing" | "enrolling" | "removing" | "settling";

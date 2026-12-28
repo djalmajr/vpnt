@@ -69,7 +69,7 @@ def main():
         ('inherited-environment', worker, lambda s: replace(s, '            .env_clear()\n', ''), owned, False),
         ('selected-locale-lost', worker, lambda s: replace(s, '.env("VPNT_AUTH_LOCALE", locale.code())', '.env("VPNT_AUTH_LOCALE", "en-US")'), owned, False),
         ('format-ignored', wire, lambda s: replace(s, 'format == protocol::FORMAT && ', ''), invalid, False),
-        ('version-ignored', wire, lambda s: replace(s, 'version == env!("CARGO_PKG_VERSION")', 'true'), invalid, False),
+        ('version-ignored', wire, lambda s: replace(s, 'version == crate::identifiers::COMPONENT_VERSION', 'true'), invalid, False),
         ('reply-id-ignored', wire, lambda s: s.replace('if got == id', 'if true'), invalid, False),
         ('extra-reply-accepted', wire, without_eof, invalid, False),
         ('request-eof-omitted', wire, lambda s: replace(s, '    stream\n        .shutdown(Shutdown::Write)\n        .map_err(|_| Error::Unavailable)?;\n', ''), owned, False),

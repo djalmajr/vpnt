@@ -8,6 +8,9 @@ use std::{
 mod helper {
     pub use vpnt::helper::paths;
 }
+mod identifiers {
+    pub use vpnt::identifiers::COMPONENT_VERSION;
+}
 #[path = "installation/fixture.rs"]
 mod fixture;
 use fixture::Repository;
@@ -91,7 +94,10 @@ fn native_package_is_repeatable_audited_and_scripts_refuse_volume_or_unprivilege
     let package = PathBuf::from(result["package"].as_str().unwrap());
     assert_eq!(
         package.file_name().unwrap().to_str().unwrap(),
-        format!("vpnt-component-{}.pkg", env!("CARGO_PKG_VERSION"))
+        format!(
+            "vpnt-component-{}.pkg",
+            vpnt::identifiers::COMPONENT_VERSION
+        )
     );
     let inode = fs::metadata(&package).unwrap().ino();
     assert_eq!(f.build(), result);

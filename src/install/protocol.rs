@@ -10,6 +10,7 @@ pub struct Request {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    // `version` holds the component version (native/component-version), not the app version.
     Ready { format: u32, version: String },
     Removed { id: String, component_present: bool },
     Enrolled { id: String, uid: u32 },

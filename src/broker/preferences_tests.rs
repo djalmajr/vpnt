@@ -183,7 +183,7 @@ fn previous_session_notice_keeps_the_helper_during_a_thirty_second_recovery() {
             send_reply
                 .send(Message::PreviousSessionFinishing {
                     protocol_version: protocol::VERSION,
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: crate::identifiers::COMPONENT_VERSION.into(),
                 })
                 .unwrap();
             broker.poll();
@@ -200,7 +200,7 @@ fn previous_session_notice_keeps_the_helper_during_a_thirty_second_recovery() {
                 .send(Message::Snapshot {
                     id: initial.id,
                     protocol_version: protocol::VERSION,
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: crate::identifiers::COMPONENT_VERSION.into(),
                     build: None,
                     profiles: vec![],
                     connections: vec![],
@@ -236,7 +236,7 @@ fn review_startup_deadline_without_a_wait_notice_retires_the_helper() {
             replies
                 .try_send(Message::PreviousSessionFinishing {
                     protocol_version: protocol::VERSION,
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: crate::identifiers::COMPONENT_VERSION.into(),
                 })
                 .unwrap();
         }

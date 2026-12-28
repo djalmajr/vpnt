@@ -375,7 +375,7 @@ mod tests {
             .send(Message::Snapshot {
                 id: initial.id,
                 protocol_version: protocol::VERSION,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: crate::identifiers::COMPONENT_VERSION.into(),
                 build: None,
                 profiles: profiles.clone(),
                 connections: profiles
@@ -408,7 +408,7 @@ mod tests {
         let snapshot = |id: String| Message::Snapshot {
             id,
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: None,
             profiles: profiles.clone(),
             connections: profiles
@@ -1185,7 +1185,7 @@ mod tests {
         send_reply
             .send(Message::PreviousSessionFinishing {
                 protocol_version: protocol::VERSION,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: crate::identifiers::COMPONENT_VERSION.into(),
             })
             .unwrap();
         broker.poll();
@@ -1227,7 +1227,7 @@ mod tests {
             .send(Message::Snapshot {
                 id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
                 protocol_version: protocol::VERSION,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: crate::identifiers::COMPONENT_VERSION.into(),
                 build: None,
                 profiles: vec![profile("one", "One")],
                 connections: vec![protocol::TunnelStatus {
@@ -1261,7 +1261,7 @@ mod tests {
         send_reply
             .send(Message::PreviousSessionFinishing {
                 protocol_version: protocol::VERSION,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: crate::identifiers::COMPONENT_VERSION.into(),
             })
             .unwrap();
         broker.poll();
@@ -1329,7 +1329,7 @@ mod tests {
         send_reply
             .send(Message::PreviousSessionFinishing {
                 protocol_version: protocol::VERSION + 1,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: crate::identifiers::COMPONENT_VERSION.into(),
             })
             .unwrap();
         broker.poll();
@@ -1469,7 +1469,7 @@ mod tests {
             .send(Message::Snapshot {
                 id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
                 protocol_version: protocol::VERSION,
-                version: env!("CARGO_PKG_VERSION").into(),
+                version: crate::identifiers::COMPONENT_VERSION.into(),
                 build: None,
                 profiles: vec![profile("one", "One")],
                 connections: vec![protocol::TunnelStatus {

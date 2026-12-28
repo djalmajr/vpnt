@@ -31,6 +31,11 @@ impl Repository {
         )
         .unwrap();
         fs::copy(
+            source.join("native/component-version"),
+            root.join("native/component-version"),
+        )
+        .unwrap();
+        fs::copy(
             source.join("scripts/macos/identifiers.py"),
             root.join("scripts/macos/identifiers.py"),
         )

@@ -97,7 +97,7 @@ impl Desk {
         let message = Message::Snapshot {
             id,
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: None,
             profiles: vec![profile("site")],
             connections: vec![site],

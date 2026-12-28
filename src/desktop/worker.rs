@@ -220,7 +220,7 @@ except Exception as exc:
         command
             .arg("-c")
             .arg(source)
-            .arg(env!("CARGO_PKG_VERSION"))
+            .arg(crate::identifiers::COMPONENT_VERSION)
             .arg(&marker.0);
         let mut admin = Admin::fixture(
             command,
@@ -302,7 +302,7 @@ s.sendall((json.dumps(dict(type='previous_session_finishing',protocol_version=3,
 while s.recv(4096): pass
 s.close()
 "#,
-            env!("CARGO_PKG_VERSION")
+            crate::identifiers::COMPONENT_VERSION
         );
         let mut command = std::process::Command::new("/usr/bin/python3");
         command.args(["-c", &script]);

@@ -98,6 +98,7 @@ async function mount(options: {
   commands = [];
   snapshot = {
     version: "0.4.0",
+    componentVersion: "1.0.0",
     demo: options.demo,
     helper: options.helper ?? "installed",
     preferences: defaultPreferences,
@@ -183,7 +184,7 @@ for (const locale of ["en-US", "pt-BR"] as const) {
     expect(host.textContent).toContain(t("installedHint"));
     // The installed version is status text and stays (design/components.md);
     // no Install/Remove action and no enrollment action.
-    expect(host.querySelector(".component-version")?.textContent).toBe("0.4.0");
+    expect(host.querySelector(".component-version")?.textContent).toBe("1.0.0");
     expect(host.querySelector(".component-remove")).toBeNull();
     expect(host.querySelector(".component-install")).toBeNull();
     const shown = labels();

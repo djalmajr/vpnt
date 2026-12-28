@@ -215,7 +215,7 @@ fn pump(
                     waiting_previous = matches!(
                         &message,
                         Message::PreviousSessionFinishing { version, .. }
-                            if version == env!("CARGO_PKG_VERSION")
+                            if version == crate::identifiers::COMPONENT_VERSION
                     );
                     output.try_send(message).map_err(|_| Error::Unavailable)?;
                     began = None;
