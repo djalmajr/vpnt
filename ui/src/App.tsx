@@ -152,8 +152,6 @@ export function App() {
         {/* Behind the update dialog nobody could read it: that dialog shows it. */}
         {shownError && !install && (
           <Notice
-            // Two errors may have the same text. A new notice says each one.
-            key={shownError.seq}
             tone="error"
             t={t}
             onDismiss={() => {
@@ -161,7 +159,11 @@ export function App() {
               focusFirstControl();
             }}
           >
-            <p role="alert">{t(shownError.key)}</p>
+            {/* Two errors may have the same text. A new alert says each one,
+                and the button keeps the focus. */}
+            <p key={shownError.seq} role="alert">
+              {t(shownError.key)}
+            </p>
           </Notice>
         )}
         {!snapshot ? (

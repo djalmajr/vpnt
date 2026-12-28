@@ -297,16 +297,18 @@ test("trying again inside a dialog retires what the same command left on the pag
   expect(state().pageErrors.map(({ key }) => key)).toEqual(["secretDenied"]);
 });
 
-test("two errors with the same text are two notices, so closing one is seen and heard", async () => {
+test("two errors with the same text are two alerts, and the button keeps the focus", async () => {
   const app = await mount();
   await click(button("Fixture One: Disconnected"));
   await app.answerFirst("connect", "one", "unavailable");
   const first = document.querySelector('[role="alert"]');
+  document.querySelector<HTMLButtonElement>(".notice-dismiss")?.focus();
   await click(button("Fixture Two: Disconnected"));
   await app.answerFirst("connect", "two", "unavailable");
   const second = document.querySelector('[role="alert"]');
   expect(alerts()).toEqual([GENERIC]);
   expect(second).not.toBe(first);
+  expect(document.activeElement?.className).toContain("notice-dismiss");
   await closeError();
   expect(alerts()).toEqual([GENERIC]);
   expect(document.querySelector('[role="alert"]')).not.toBe(second);
