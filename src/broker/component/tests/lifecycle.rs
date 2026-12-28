@@ -1,11 +1,14 @@
 use super::*;
 mod preferences;
+use std::sync::Mutex;
 struct Harness {
     broker: Broker<Secrets>,
     old: Peer,
     _next: Peer,
     calls: Arc<AtomicUsize>,
     removes: Arc<AtomicUsize>,
+    /// Each operation that started, in order.
+    started: Arc<Mutex<Vec<Kind>>>,
     root: std::path::PathBuf,
 }
 impl Harness {
@@ -26,7 +29,10 @@ impl Harness {
         let script = root.join("operation.py");
         fs::write(&script, source).unwrap();
         let directory = root.clone();
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let operations = started.clone();
         broker.component.connect = Box::new(move |kind, id, locale, expires| {
+            operations.lock().unwrap().push(kind);
             if kind == Kind::Enroll {
                 return Operation::fixture(
                     kind,
@@ -49,6 +55,7 @@ impl Harness {
             _next: next,
             calls,
             removes,
+            started,
             root,
         }
     }
@@ -272,7 +279,7 @@ fn an_update_that_kept_the_access_asks_for_no_enrollment() {
     assert_eq!(snapshot.helper, "installed");
     assert_eq!(snapshot.enrollment, None);
     assert!(h.root.join("finished").exists());
-    assert!(!h.root.join("enrolling").exists());
+    assert_eq!(*h.started.lock().unwrap(), [Kind::Install]);
     assert_eq!(h.calls.load(Ordering::Relaxed), 1);
 }
 
@@ -308,7 +315,7 @@ fn an_installation_that_refuses_the_account_enrolls_it_once() {
     assert_eq!(snapshot.helper, "installed");
     assert_eq!(snapshot.enrollment, None);
     assert!(asked);
-    assert!(h.root.join("enrolling").exists());
+    assert_eq!(*h.started.lock().unwrap(), [Kind::Install, Kind::Enroll]);
     // The refused probe and the runtime after the enrollment.
     assert_eq!(h.calls.load(Ordering::Relaxed), 2);
 }
