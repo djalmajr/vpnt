@@ -7,7 +7,7 @@ import plistlib
 import shutil
 import tempfile
 import tomllib
-from identifiers import identifier, require_binary_channel, require_binary_team, text_sections
+from identifiers import BUILD_PROFILE, identifier, require_binary_channel, require_binary_team, text_sections
 from app_component import include as include_component, require_signed_config, finalize_signed
 
 root = Path(__file__).resolve().parents[2]
@@ -23,7 +23,7 @@ def require_bundle_binary(binary, signed):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--binary", type=Path, default=Path("target/debug/vpnt"))
+parser.add_argument("--binary", type=Path, default=Path("target") / BUILD_PROFILE / "vpnt")
 parser.add_argument("--output", type=Path, default=Path("target/VPN Tray.app"))
 parser.add_argument("--replace", action="store_true")
 parser.add_argument("--component-payload", type=Path, help="Include the audited local component from this admitted payload")

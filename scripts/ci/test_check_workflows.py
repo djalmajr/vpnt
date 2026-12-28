@@ -285,6 +285,18 @@ class CheckWorkflowsTests(unittest.TestCase):
             self.assert_merge_checkout(self.check, job)
         self.assert_merge_checkout(self.ready, "macos-oracles")
 
+    def test_the_component_guard_compares_a_release_with_main(self):
+        block = job_block(self.check, "macos")
+        step = block.split("- name: Refuse a changed component that kept its version\n")[1].split("      - name:")[0]
+        self.assertIn("if: github.base_ref == 'main'\n", step)
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}\n", step)
+        # The guard calls plain cargo: the toolchain is the one of the release.
+        toolchain = re.search(r"rustup toolchain install (\S+)", block).group(1)
+        self.assertIn(f"RUSTUP_TOOLCHAIN: {toolchain}\n", step)
+        # A shallow checkout may lack the base commit.
+        fetch = step.index('git fetch --no-tags --depth=1 origin "$BASE_SHA"')
+        self.assertLess(fetch, step.index('component_guard.py --base "$BASE_SHA"'))
+
     def test_release_scope_keeps_full_fetch_and_explicit_sha_diff(self):
         block = job_block(self.check, "release-scope")
         self.assertEqual(block.count("fetch-depth: 0"), 2)

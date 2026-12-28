@@ -120,7 +120,7 @@ const Snapshot = z.object({
     "previous_session_finishing",
   ]),
   componentOperation: z
-    .enum(["installing", "enrolling", "removing", "settling"])
+    .enum(["installing", "updating", "enrolling", "removing", "settling"])
     .optional(),
   enrollment: z.enum(["required", "pending"]).optional(),
   preferences: z.object({

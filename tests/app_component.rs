@@ -72,6 +72,7 @@ impl App {
             .arg("--binary")
             .arg(self.repository.root.join("target/debug/vpnt"))
             .current_dir(&self.repository.root)
+            .env("VPNT_BUILD_PROFILE", "debug")
             .arg("--replace");
         if component {
             command.arg("--component-payload").arg(&self.payload);

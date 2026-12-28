@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from identifiers import BUILD_PROFILE
 from installation_package import COMPONENT, STAGING, audit, canonical_fingerprint, distribution, identifier, identity_team, inventory, require_distribution_identity, scripts
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,7 +18,7 @@ spec.loader.exec_module(preparer)
 
 
 def inspect(payload):
-    return preparer.inspect(ROOT / 'target/debug/vpnt-install', payload)
+    return preparer.inspect(ROOT / 'target' / BUILD_PROFILE / 'vpnt-install', payload)
 
 
 def require_developer_id_machos(directory, expected, team):
@@ -64,15 +65,10 @@ def build(payload, output, sign=None):
     summary = inspect(payload)
     output = output.absolute()
     canonical = output.resolve()
-    for source in [payload, ROOT / 'target/debug', ROOT / 'target/vpnt-runtime']:
+    for source in [payload, ROOT / 'target' / BUILD_PROFILE, ROOT / 'target/vpnt-runtime']:
         if canonical == source or source in canonical.parents or canonical in source.parents:
             raise RuntimeError('Package output overlaps an input')
-    if output.is_symlink():
-        raise RuntimeError('Package output cannot be linked')
-    output.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = output.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError('Package output must be private and owned by this user')
+    preparer.require_private_output(output)
     final = output / summary['id']
     package_name = f"vpnt-component-{summary['appVersion']}.pkg"
     if final.exists() or final.is_symlink():

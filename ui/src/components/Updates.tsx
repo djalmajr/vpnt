@@ -222,7 +222,7 @@ export function UpdateDialog({
   vpns,
   current,
   error,
-  clearError,
+  retireUpdateErrors,
   run,
   confirm,
   downloadManually,
@@ -235,8 +235,11 @@ export function UpdateDialog({
   vpns: VpnView[];
   /** The version that keeps working after a failure. */
   current: string;
+  /** An error of this dialog, or that the app does not answer. Any other one
+   * stays on the page behind and is there when the dialog closes. */
   error?: MessageKey;
-  clearError: () => void;
+  /** Retires only the errors of this dialog's own commands. */
+  retireUpdateErrors: () => void;
   run: Run;
   /** True when the list of VPNs is not the confirmed one any more. */
   confirm: (
@@ -304,8 +307,14 @@ export function UpdateDialog({
   // The region is in the page before its text: one that arrives with the text
   // may stay silent.
   useEffect(() => setSpoken(announcement), [announcement]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new step drops the message about the one before.
-  useEffect(clearError, [step, clearError]);
+  // A change of step retires only the errors of this dialog's own commands.
+  // Opening is not a change: an error of this dialog stays to be read.
+  const previousStep = useRef(step);
+  useEffect(() => {
+    if (previousStep.current === step) return;
+    previousStep.current = step;
+    retireUpdateErrors();
+  }, [step, retireUpdateErrors]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new step may take away the button that had the focus.
   useLayoutEffect(() => {
     // A dialog that opens gives the focus to its first control, which in a

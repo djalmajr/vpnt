@@ -46,6 +46,7 @@ impl Package {
                     .root
                     .join("scripts/macos/package-installation.py"),
             )
+            .env("VPNT_BUILD_PROFILE", "debug")
             .arg("--payload")
             .arg(&self.payload);
         command

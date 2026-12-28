@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, invokeQuit } from "./bridge";
-import { commandFlow } from "./commandFlow";
+import {
+  commandFlow,
+  type ErrorIdentity,
+  sameErrorIdentity,
+} from "./commandFlow";
 import type { T } from "./components/common";
 import { type MessageKey, resolveLocale, translate } from "./i18n";
 import {
@@ -55,6 +59,61 @@ export function reconcileComponentError(
     return undefined;
   }
   return error;
+}
+
+/** One page error. Errors stack: the newest shows, and closing it reveals
+ * the former one that nobody closed. `identity` is the command that caused
+ * it; only closing or retrying that same command for the same VPN retires
+ * it. Two errors with the same text but different identities are different
+ * errors. */
+export type PageError = {
+  seq: number;
+  key: MessageKey;
+  identity?: ErrorIdentity;
+};
+
+export function clearMatchingPageErrors(
+  errors: PageError[],
+  identity: ErrorIdentity,
+): PageError[] {
+  return errors.filter((entry) => !sameErrorIdentity(entry.identity, identity));
+}
+
+/** Commands about an update. A change of step retires only their errors. */
+export const UPDATE_COMMAND_TYPES = new Set([
+  "install_update",
+  "confirm_update",
+  "cancel_update",
+  "open_release",
+]);
+
+/** What the update dialog shows: the errors of its own commands, and that the
+ * app does not answer, or its steps would stop without a reason. Any other
+ * error waits on the page behind. */
+export function updateErrorFrom(errors: PageError[]): MessageKey | undefined {
+  return errors
+    .filter(
+      ({ identity }) =>
+        identity?.type === "get_snapshot" ||
+        UPDATE_COMMAND_TYPES.has(identity?.type ?? ""),
+    )
+    .at(-1)?.key;
+}
+
+/** The one way an error joins the stack: a read error replaces the read
+ * error it supersedes; other errors stack. `seq` is taken by the caller
+ * before the state updater runs. */
+export function appendPageError(
+  errors: PageError[],
+  key: MessageKey,
+  identity: ErrorIdentity | undefined,
+  seq: number,
+): PageError[] {
+  const kept =
+    identity?.type === "get_snapshot"
+      ? errors.filter((entry) => !sameErrorIdentity(entry.identity, identity))
+      : errors;
+  return [...kept, { seq, key, identity }];
 }
 
 export type InstallSource = "panel" | "onboarding" | "preferences";
@@ -130,7 +189,49 @@ export function useAppState() {
   >(undefined);
   const [preferencesPending, setPreferencesPending] = useState(false);
   const [route, navigate] = useState<Route>({ page: "panel" });
-  const [error, setError] = useState<MessageKey>();
+  const [pageErrors, setPageErrors] = useState<PageError[]>([]);
+  const errorSeq = useRef(0);
+  const error = pageErrors.at(-1)?.key;
+  /** Pushes an error on top of the stack. */
+  const reportPageError = useCallback(
+    (key: MessageKey, identity?: ErrorIdentity) => {
+      const seq = ++errorSeq.current;
+      setPageErrors((previous) =>
+        appendPageError(previous, key, identity, seq),
+      );
+    },
+    [],
+  );
+  const retirePageErrors = useCallback((identity: ErrorIdentity) => {
+    setPageErrors((previous) => clearMatchingPageErrors(previous, identity));
+  }, []);
+  /** Closes the error that the person saw, and not one that came since. */
+  const dismissError = useCallback((seq: number) => {
+    setPageErrors((previous) => previous.filter((entry) => entry.seq !== seq));
+  }, []);
+  /** Retires the errors of one command and adds the new one in their place. */
+  const replacePageError = useCallback(
+    (key: MessageKey, identity: ErrorIdentity) => {
+      const seq = ++errorSeq.current;
+      setPageErrors((previous) =>
+        appendPageError(
+          clearMatchingPageErrors(previous, identity),
+          key,
+          identity,
+          seq,
+        ),
+      );
+    },
+    [],
+  );
+  /** Retires only the errors of the update dialog's commands. */
+  const retireUpdateErrors = useCallback(() => {
+    setPageErrors((previous) =>
+      previous.filter(
+        (entry) => !UPDATE_COMMAND_TYPES.has(entry.identity?.type ?? ""),
+      ),
+    );
+  }, []);
   const [componentAction, setComponentAction] = useState<"remove">();
   const [componentPending, setComponentPending] = useState(false);
   const [installAttempt, setInstallAttempt] = useState<InstallAttempt>();
@@ -153,7 +254,11 @@ export function useAppState() {
       !snapshot.enrollment
     )
       setInstallFailure(undefined);
-    setError((previous) => reconcileComponentError(previous, snapshot));
+    setPageErrors((previous) =>
+      previous.filter(
+        (entry) => reconcileComponentError(entry.key, snapshot) !== undefined,
+      ),
+    );
     setSnapshot((previous) =>
       JSON.stringify(previous) === JSON.stringify(snapshot)
         ? previous
@@ -186,14 +291,23 @@ export function useAppState() {
       commandFlow(
         invoke,
         receive,
-        (code) => {
+        (code, identity) => {
           // The dialog that asked shows the new list and says it changed.
           if (code === "update_changed") return;
-          setError(code ? (actionErrorKeys[code] ?? "error") : undefined);
+          if (!code) {
+            // A command starting (or a read that worked) retires only the
+            // errors of the same command for the same VPN.
+            if (identity)
+              setPageErrors((previous) =>
+                clearMatchingPageErrors(previous, identity),
+              );
+            return;
+          }
+          reportPageError(actionErrorKeys[code] ?? "error", identity);
         },
         setComponentPending,
       ),
-    [receive],
+    [receive, reportPageError],
   );
   const installComponent = useCallback(
     async (source: InstallSource) => {
@@ -259,12 +373,10 @@ export function useAppState() {
           });
           // A write timeout/expiry is not "vpnt is unreachable": the panel is
           // reachable and the host may still apply it.
-          if (
-            !result.ok &&
-            !result.superseded &&
-            result.code === "backend_unavailable"
-          )
-            setError("preferencesNotConfirmed");
+          if (!result.ok && result.code === "backend_unavailable")
+            replacePageError("preferencesNotConfirmed", {
+              type: "set_preferences",
+            });
           return result;
         },
         refresh: () =>
@@ -274,7 +386,7 @@ export function useAppState() {
         onPendingChange: setPreferencesPending,
         canSend: canWritePreferences,
       }),
-    [flow, canWritePreferences],
+    [flow, canWritePreferences, replacePageError],
   );
   preferencesRef.current = preferences;
   const [updateModeBusy, setUpdateModeBusy] = useState(false);
@@ -284,15 +396,13 @@ export function useAppState() {
       const result = await flow.dispatch({ type: "set_update_mode", mode });
       if (!liveRef.current) return;
       // Like the other preferences: the host may still apply a late write.
-      if (
-        !result.ok &&
-        !result.superseded &&
-        result.code === "backend_unavailable"
-      )
-        setError("preferencesNotConfirmed");
+      if (!result.ok && result.code === "backend_unavailable")
+        replacePageError("preferencesNotConfirmed", {
+          type: "set_update_mode",
+        });
       setUpdateModeBusy(false);
     },
-    [flow],
+    [flow, replacePageError],
   );
   /** Sends the confirmation of an update. True when the list of VPNs is not the
    * confirmed one any more; the snapshot already has the new list then. */
@@ -322,11 +432,15 @@ export function useAppState() {
    * when a newer command took over the snapshot meanwhile. */
   const runInDialog = useCallback(
     async (command: Command): Promise<MessageKey | undefined> => {
-      const result = await flow.dispatch(command, () => {});
+      // The dialog shows the failure. Trying again still retires the error
+      // that the same command left on the page.
+      const result = await flow.dispatch(command, (code, identity) => {
+        if (!code && identity) retirePageErrors(identity);
+      });
       if (result.ok || result.code === undefined) return undefined;
       return actionErrorKeys[result.code] ?? "error";
     },
-    [flow],
+    [flow, retirePageErrors],
   );
   // Live only while the screen is mounted: the cleanup discards queued changes
   // and the setup revives the same instance (React StrictMode re-runs both).
@@ -508,7 +622,10 @@ export function useAppState() {
     route,
     navigate,
     error,
-    setError,
+    pageErrors,
+    dismissError,
+    reportPageError,
+    retireUpdateErrors,
     modal,
     setModal,
     selected,

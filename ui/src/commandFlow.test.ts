@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { commandFlow } from "./commandFlow";
+import {
+  commandFlow,
+  type ErrorIdentity,
+  sameErrorIdentity,
+} from "./commandFlow";
 import type { Command, Snapshot } from "./model";
 
 function scenario() {
@@ -9,7 +13,10 @@ function scenario() {
     reject(error: Error): void;
   }[] = [];
   let current: Snapshot | undefined;
-  let error: string | undefined;
+  // The page error stack, as `useAppState` keeps it: a report without a code
+  // retires only the errors of that command for that VPN, and a failure
+  // stacks on top of the errors already there.
+  const stack: { code: string; identity?: ErrorIdentity }[] = [];
   const flow = commandFlow(
     (command) =>
       new Promise((resolve, reject) => {
@@ -18,8 +25,15 @@ function scenario() {
     (snapshot) => {
       current = snapshot;
     },
-    (code) => {
-      error = code;
+    (code, identity) => {
+      if (!code) {
+        if (identity)
+          for (let i = stack.length - 1; i >= 0; i -= 1)
+            if (sameErrorIdentity(stack[i].identity, identity))
+              stack.splice(i, 1);
+        return;
+      }
+      stack.push({ code, identity });
     },
   );
   const snapshot = (version: string): Snapshot => ({
@@ -40,7 +54,9 @@ function scenario() {
     pending,
     snapshot,
     current: () => current,
-    error: () => error,
+    error: () => stack.at(-1)?.code,
+    errors: () => stack.map((entry) => entry.code),
+    dismiss: () => stack.pop(),
   };
 }
 
@@ -70,7 +86,10 @@ test("an earlier action cannot overwrite a newer action or authorize its navigat
     else s.pending[0].resolve(s.snapshot("previous"));
     expect(await first).toBe(false);
     expect(s.current()?.version).toBe("off");
-    expect(s.error()).toBeUndefined();
+    // The second command did not retire the first one's error: a failure
+    // that lands after a newer command still reports. A success reports
+    // nothing.
+    expect(s.error()).toBe(reject ? "invalid_name" : undefined);
   }
 });
 
@@ -130,7 +149,7 @@ test("VPT-127: a poll started earlier cannot overwrite a newer poll's snapshot",
   }
 });
 
-test("a rejected stale reply is superseded and cannot own the newer action's banner", async () => {
+test("a rejected stale reply still reports, on top of the newer action's error", async () => {
   const s = scenario();
   const stale = s.flow.dispatch({
     type: "set_preferences",
@@ -149,14 +168,16 @@ test("a rejected stale reply is superseded and cannot own the newer action's ban
     superseded: false,
   });
   expect(s.error()).toBe("invalid_name");
-  // The old preference command rejects late with a writable failure code.
+  // The old preference command rejects late with a writable failure code:
+  // it is a different error, so it stacks and the newer one stays beneath.
   s.pending[0].reject(new Error("backend_unavailable"));
   expect(await stale).toEqual({
     ok: false,
     code: "backend_unavailable",
     superseded: true,
   });
-  // The hook must not override the newer action's error for a stale reply.
+  expect(s.errors()).toEqual(["invalid_name", "backend_unavailable"]);
+  s.dismiss();
   expect(s.error()).toBe("invalid_name");
 });
 
@@ -208,6 +229,21 @@ test("component results survive unrelated preference commands", async () => {
   }
 });
 
+test("a read that works during a component operation retires the error of a read", async () => {
+  const s = scenario();
+  const failed = s.flow.poll(() => true);
+  s.pending[0].reject(new Error("gone"));
+  await failed;
+  expect(s.error()).toBe("backend_unavailable");
+  const operation = s.flow.run({ type: "install_helper" });
+  const progress = s.flow.pollComponent(() => true);
+  s.pending[2].resolve(s.snapshot("progress"));
+  await progress;
+  expect(s.error()).toBeUndefined();
+  s.pending[1].resolve(s.snapshot("done"));
+  expect(await operation).toBe(true);
+});
+
 test("component progress survives another action and keeps its final result", async () => {
   const s = scenario();
   const ordinaryPoll = s.flow.poll(() => true);
@@ -238,4 +274,109 @@ test("component progress survives another action and keeps its final result", as
   expect(await ordinaryPoll).toBe(false);
   expect(s.current()?.version).toBe("confirmed");
   expect(s.error()).toBeUndefined();
+});
+
+test("VPT-183 case 1: the first error survives a second command in either answer order", async () => {
+  // Second answers first and succeeds; the first fails late.
+  {
+    const s = scenario();
+    const first = s.flow.run({ type: "toggle", id: "one" });
+    const second = s.flow.run({ type: "disconnect_all" });
+    s.pending[1].resolve(s.snapshot("off"));
+    expect(await second).toBe(true);
+    expect(s.error()).toBeUndefined();
+    s.pending[0].reject(new Error("invalid_name"));
+    expect(await first).toBe(false);
+    expect(s.error()).toBe("invalid_name");
+    expect(s.current()?.version).toBe("off");
+  }
+  // First answers first and fails; the second succeeds after.
+  {
+    const s = scenario();
+    const first = s.flow.run({ type: "toggle", id: "one" });
+    const second = s.flow.run({ type: "disconnect_all" });
+    s.pending[0].reject(new Error("invalid_name"));
+    expect(await first).toBe(false);
+    expect(s.error()).toBe("invalid_name");
+    s.pending[1].resolve(s.snapshot("off"));
+    expect(await second).toBe(true);
+    // A different command succeeding does not retire the error.
+    expect(s.error()).toBe("invalid_name");
+    expect(s.current()?.version).toBe("off");
+  }
+});
+
+test("VPT-183 case 1: when both fail, both errors stack in arrival order", async () => {
+  const s = scenario();
+  const first = s.flow.run({ type: "toggle", id: "one" });
+  const second = s.flow.run({ type: "toggle", id: "two" });
+  s.pending[1].reject(new Error("invalid_name"));
+  expect(await second).toBe(false);
+  expect(s.errors()).toEqual(["invalid_name"]);
+  s.pending[0].reject(new Error("profile_busy"));
+  expect(await first).toBe(false);
+  expect(s.errors()).toEqual(["invalid_name", "profile_busy"]);
+  s.dismiss();
+  expect(s.error()).toBe("invalid_name");
+});
+
+test("VPT-183 AC4: an error stays for another VPN and leaves on the same retry", async () => {
+  const s = scenario();
+  const failed = s.flow.run({ type: "connect", id: "one" });
+  s.pending[0].reject(new Error("profile_busy"));
+  expect(await failed).toBe(false);
+  expect(s.error()).toBe("profile_busy");
+  // Another VPN, same command type: the error stays.
+  const otherVpn = s.flow.run({ type: "connect", id: "two" });
+  expect(s.error()).toBe("profile_busy");
+  // Same VPN, another command type: the error stays.
+  const otherCommand = s.flow.run({ type: "disconnect", id: "one" });
+  expect(s.error()).toBe("profile_busy");
+  // Same command for the same VPN: retrying retires it at once.
+  const retry = s.flow.run({ type: "connect", id: "one" });
+  expect(s.error()).toBeUndefined();
+  s.pending[1].resolve(s.snapshot("two"));
+  await otherVpn;
+  s.pending[2].resolve(s.snapshot("one-off"));
+  await otherCommand;
+  s.pending[3].resolve(s.snapshot("one-on"));
+  expect(await retry).toBe(true);
+  expect(s.current()?.version).toBe("one-on");
+});
+
+test("VPT-183: two errors with the same text are two errors", async () => {
+  const s = scenario();
+  const first = s.flow.run({ type: "toggle", id: "one" });
+  const second = s.flow.run({ type: "toggle", id: "two" });
+  s.pending[0].reject(new Error("invalid_name"));
+  expect(await first).toBe(false);
+  s.pending[1].reject(new Error("invalid_name"));
+  expect(await second).toBe(false);
+  expect(s.errors()).toEqual(["invalid_name", "invalid_name"]);
+  // Retrying the second VPN retires only its own error.
+  const retry = s.flow.run({ type: "toggle", id: "two" });
+  expect(s.errors()).toEqual(["invalid_name"]);
+  s.pending[2].resolve(s.snapshot("two"));
+  expect(await retry).toBe(true);
+  expect(s.error()).toBe("invalid_name");
+});
+
+test("VPT-183 decision 5: a read that works clears the error of a read", async () => {
+  const s = scenario();
+  const failedRead = s.flow.poll(() => true);
+  s.pending[0].reject(new Error("offline"));
+  expect(await failedRead).toBe(false);
+  expect(s.error()).toBe("backend_unavailable");
+  const goodRead = s.flow.poll(() => true);
+  s.pending[1].resolve(s.snapshot("fresh"));
+  expect(await goodRead).toBe(true);
+  expect(s.error()).toBeUndefined();
+  // A working read does not retire an error of a command.
+  const failed = s.flow.run({ type: "toggle", id: "one" });
+  s.pending[2].reject(new Error("profile_busy"));
+  expect(await failed).toBe(false);
+  const read = s.flow.poll(() => true);
+  s.pending[3].resolve(s.snapshot("fresh-again"));
+  expect(await read).toBe(true);
+  expect(s.error()).toBe("profile_busy");
 });
