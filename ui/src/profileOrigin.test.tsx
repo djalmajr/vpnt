@@ -995,7 +995,7 @@ test("erro de componente some quando polling confirma instalação, sem nova ins
   for (const error of ["componentExpired", "componentUnconfirmed"] as const) {
     await poll({ ...snapshot, helper: "outdated" });
     if (!appState) throw new Error("hook not mounted");
-    await act(async () => appState?.setError(error));
+    await act(async () => appState?.reportPageError(error));
     expect(document.querySelector("output")?.textContent).toBe(error);
     await poll({ ...snapshot, helper: "installed" });
     expect(document.querySelector("output")?.textContent).toBe("none");
