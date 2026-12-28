@@ -126,6 +126,10 @@ jobs:
           SELECTION: ${{ needs.release-scope.outputs.selection }}
         run: |
           echo "selection: $SELECTION"
+      - name: Check the planted defects still apply
+        run: |
+          python3 scripts/macos/tests/test_check_mutation_anchors.py
+          python3 scripts/macos/check_mutation_anchors.py
       - name: Install UI toolchain
         if: >-
           fromJSON(needs.release-scope.outputs.selection).ui ||
