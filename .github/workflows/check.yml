@@ -1,25 +1,24 @@
 name: Checks
 
-# Light focused checks on every pull request, plus a light macOS job when the
-# diff selects macOS-only Rust code. Pull requests from this repository into a
-# release/* branch (slice PRs) also run the heavy jobs, drafts included, so the
-# full suite runs in CI while the review happens. ready_for_review is
-# listened to here: on a slice PR (base release/*) it runs no job here,
-# because the draft run already tested the same head, and that noop run
-# sits in its own concurrency group (checks-<PR>-ready-noop) so it cannot
-# cancel the draft run still in progress; it only starts
-# check-ready-oracles.yml (the macOS oracles, draft false), also fired by a
-# synchronize after the PR is ready. On a release PR ready_for_review runs
-# every job here, as in the baseline. converted_to_draft is
-# absent for the same reason: converting changes neither head nor base, so a
-# rerun would only repeat the same head. A ready release PR from this
-# repository (base main, head release/*) runs every heavy job here and the
-# oracles in the ready workflow and stays the last gate: a push to main and a
-# tag push run no checks. Jobs that execute repository code or scripts check
-# out the pull request merge ref and fall back to the head sha when the merge
-# ref is unavailable or its parents are not the base and head shas of the
-# event (HEAD^1 == base sha and HEAD^2 == head sha), so the tested tree is
-# the merged tree whenever the merge ref is available.
+# The complete suite runs once per version, in the release PR (base main, head
+# release/*) that is ready for review: every job here, plus the macOS oracles
+# of check-ready-oracles.yml. It is the last gate: a push to main and a tag
+# push run no checks.
+#
+# A slice PR (base release/*) runs what its change affects: the light checks,
+# the light macOS job when the diff selects Rust code of macOS, and the Linux
+# jobs, which are the only ones that compile and lint the Linux desktop. The
+# heavy macOS jobs (macos, runtime-handoff, the oracles) do not run there.
+#
+# ready_for_review runs no job on a slice PR, because the draft run already
+# tested the same head, and that noop run sits in its own concurrency group
+# (checks-<PR>-ready-noop) so it cannot cancel the draft run in progress.
+# converted_to_draft is absent for the same reason: it changes neither head
+# nor base. Jobs that execute repository code or scripts check out the pull
+# request merge ref and fall back to the head sha when the merge ref is
+# unavailable or its parents are not the base and head shas of the event
+# (HEAD^1 == base sha and HEAD^2 == head sha), so the tested tree is the
+# merged tree whenever the merge ref is available.
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
@@ -126,6 +125,24 @@ jobs:
           SELECTION: ${{ needs.release-scope.outputs.selection }}
         run: |
           echo "selection: $SELECTION"
+      - name: Check the planted defects still apply
+        run: |
+          python3 scripts/macos/tests/test_check_mutation_anchors.py
+          python3 scripts/macos/check_mutation_anchors.py
+      - name: Test the scripts of the macOS package that also run on Linux
+        run: |
+          # The excluded ones refuse to run outside macOS or need its tools.
+          for test in scripts/macos/tests/test_*.py; do
+            case "$(basename "$test")" in
+              test_check_mutation_anchors.py) continue ;; # the step above
+              test_openvpn_runtime_oracle.py|test_payload_signing.py) continue ;;
+              test_runtime_configure_recovery.py|test_signed_package.py) continue ;;
+            esac
+            echo "$test"
+            python3 "$test"
+          done
+      - name: Test the signature of the Linux package
+        run: python3 packaging/arch/tests/test_sign_package.py
       - name: Install UI toolchain
         if: >-
           fromJSON(needs.release-scope.outputs.selection).ui ||
@@ -150,6 +167,13 @@ jobs:
           fromJSON(needs.release-scope.outputs.selection).lib_filter_check ||
           fromJSON(needs.release-scope.outputs.selection).shared_fallback
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
+      - name: Check design tokens and classes
+        if: >-
+          fromJSON(needs.release-scope.outputs.selection).ui ||
+          fromJSON(needs.release-scope.outputs.selection).shared_fallback
+        run: |
+          bun scripts/design/check-tokens.ts
+          bun scripts/design/check-classes.ts
       - name: 'UI checks: lint, typecheck and unit tests'
         if: fromJSON(needs.release-scope.outputs.selection).ui
         working-directory: ui
@@ -528,7 +552,7 @@ jobs:
 
   macos:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)
     runs-on: macos-15
     timeout-minutes: 180
     env:
@@ -578,6 +602,8 @@ jobs:
         run: python3 scripts/macos/tests/test_rust_build_inputs.py
       - name: Test build-runtime configure recovery without a build
         run: python3 scripts/macos/tests/test_runtime_configure_recovery.py
+      - name: Test the OpenVPN runtime check without a real client
+        run: python3 scripts/macos/tests/test_openvpn_runtime_oracle.py
       - name: Test source download retries without a network
         run: python3 scripts/macos/tests/test_source_download.py
       - name: Test macOS distribution signing contracts
@@ -656,7 +682,7 @@ jobs:
 
   runtime-handoff:
     if: >-
-      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && ((startsWith(github.base_ref, 'release/') && github.event.action != 'ready_for_review') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)))
+      !cancelled() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.draft == false)
     runs-on: macos-15
     timeout-minutes: 60
     steps:
