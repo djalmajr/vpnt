@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   ComponentDialog,
   ComponentDialogBody,
+  ComponentStatus,
 } from "./components/ComponentDialog";
 import type { T } from "./components/common";
 import { RemoveDialogBody } from "./components/RemoveDialog";
@@ -118,6 +119,32 @@ for (const locale of ["pt-BR", "en-US"] as const) {
           t(outdated ? "componentUpdateBlocked" : "componentInstallBlocked"),
         );
         expect(html).toMatch(/<button[^>]*class="primary"[^>]*disabled/);
+      }
+    });
+    test("the pending text names the window that macOS opens", () => {
+      const password = "componentUpdatePending";
+      const installer = "componentInstallPending";
+      for (const [componentOperation, installing, updating, expected] of [
+        // The request stays pending while the snapshot reports the operation.
+        ["updating", true, true, password],
+        ["updating", false, false, password],
+        ["installing", true, true, installer],
+        ["installing", true, false, installer],
+        // Before the first snapshot of the operation.
+        [undefined, true, true, password],
+        [undefined, true, false, installer],
+      ] as const) {
+        const html = renderToStaticMarkup(
+          createElement(ComponentStatus, {
+            snapshot: { ...snapshot, componentOperation },
+            installing,
+            updating,
+            t,
+          }),
+        );
+        const other = expected === password ? installer : password;
+        expect(html).toContain(t(expected));
+        expect(html).not.toContain(t(other));
       }
     });
     test("installed version and Remove share one administrator row", () => {

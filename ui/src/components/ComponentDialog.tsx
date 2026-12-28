@@ -6,11 +6,15 @@ import { Dialog, Icon, Notice, type T } from "./common";
 export function ComponentStatus({
   snapshot,
   installing,
+  updating = false,
   enrolling = false,
   t,
 }: {
   snapshot: Snapshot;
   installing: boolean;
+  /** The request changes a component that was already there. Only used until
+   *  the snapshot names the operation. */
+  updating?: boolean;
   enrolling?: boolean;
   t: T;
 }) {
@@ -26,9 +30,9 @@ export function ComponentStatus({
             ? "componentSettling"
             : pendingEnrollment
               ? "enrollPending"
-              : installing
-                ? "componentInstallPending"
-                : state === "installing"
+              : state === "updating" || (!state && updating)
+                ? "componentUpdatePending"
+                : state === "installing" || installing
                   ? "componentInstallPending"
                   : "componentRemovePending",
         )}

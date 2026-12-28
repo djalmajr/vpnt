@@ -56,6 +56,7 @@ impl Flow {
                 "settling"
             } else {
                 match p.kind {
+                    Kind::Install if p.client.updating() => "updating",
                     Kind::Install => "installing",
                     Kind::Remove => "removing",
                     Kind::Enroll => "enrolling",

@@ -264,6 +264,14 @@ remover o componente, usam `noWayOut` no `Dialog`, sem `aria-busy="true"`: um
 leitor de tela pode calar a região dentro dele.
 Um erro de comando aparece dentro do diálogo, não no painel atrás dele.
 
+A operação do componente usa `installing` só quando o Instalador do macOS abre.
+Quando o componente já está instalado e o caminho de senha é usado, o snapshot
+traz `updating`: o botão fica ocupado, a janela de senha do macOS é o passo a
+concluir e o aviso usa o texto de `componentUpdatePending`. Os dois valores
+bloqueiam a mesma forma (`!!snapshot.componentOperation`); o fim da operação
+volta ao estado anterior e a mensagem de falha de hoje, com o botão pronto
+para tentar de novo.
+
 ### Edição por teclado (menu Editar nativo)
 
 Os atalhos padrão de edição (⌘Z, ⇧⌘Z, ⌘X, ⌘C, ⌘V, ⌘A) vêm do menu Editar nativo
