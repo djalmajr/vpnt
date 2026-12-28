@@ -36,6 +36,10 @@ class FakePopen:
         self._fail_bin = getattr(FakePopen, 'fail_bin', None)
         if self.args[:2] == ['cargo', 'build'] and '--locked' not in self.args:
             self.returncode = 101
+        elif self.args[:2] != ['cargo', 'clean'] and (
+                self.env.get('VPNT_CHANNEL') != 'prd'
+                or len(self.env.get('VPNT_MACOS_DEVELOPER_ID_TEAM', '')) != 10):
+            self.returncode = 1
         elif self.args[:2] == ['cargo', 'build'] and '--bin' in self.args:
             name = self.args[self.args.index('--bin') + 1]
             if name == self._fail_bin:
@@ -176,6 +180,21 @@ class GitFixture(unittest.TestCase):
         with patch.object(guard, 'ROOT', root):
             self.assertEqual(guard.version_at('origin/main', guard.require_private_work(root / 'work')), '1.0.0')
 
+    def test_the_first_release_with_a_version_still_needs_a_valid_one(self):
+        root = self.repo({'README': 'no version here\n'})
+        (root / 'native').mkdir()
+        (root / 'native' / 'component-version').write_text('1.0\n')
+        self.commit(root, 'bad')
+        with patch.object(guard, 'ROOT', root):
+            with self.assertRaises(guard.CannotCompare):
+                guard.guard('HEAD~1', root / 'work')
+            (root / 'native' / 'component-version').write_text('1.0.0\n')
+            self.commit(root, 'good')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(guard.guard('HEAD~2', root / 'work'), 0)
+            self.assertIn('no guard needed', out.getvalue())
+
     def test_a_git_that_fails_is_not_an_absent_file(self):
         root = self.repo({'README': 'no version here\n'})
         with patch.object(guard, 'ROOT', root):
@@ -196,19 +215,23 @@ class GitFixture(unittest.TestCase):
         with patch.object(guard, 'ROOT', root), self.assertRaises(guard.CannotCompare):
             guard.version_at('HEAD', root / 'work')
 
-    def test_runtime_sources_follow_refs(self):
+    def test_compared_sources_follow_refs(self):
         root = self.repo({'scripts/macos/build-runtime.py': 'one',
                           'scripts/macos/runtime_sources.py': 'one',
+                          'scripts/macos/prepare-installation.py': 'one',
                           'native/identifier-channels.conf': 'dev=x',
                           'scripts/macos/patches/a.patch': 'patch-a',
                           'scripts/macos/patches/b.patch': 'patch-b',
                           'scripts/macos/patches/README.md': 'notes'})
         (root / 'scripts' / 'macos' / 'patches' / 'a.patch').write_text('patch-a-changed')
+        (root / 'scripts' / 'macos' / 'prepare-installation.py').write_text('two')
         self.commit(root, 'change patch')
         with patch.object(guard, 'ROOT', root):
-            before = guard.runtime_sources('HEAD~1')
-            after = guard.runtime_sources('HEAD')
+            before = guard.compared_sources('HEAD~1')
+            after = guard.compared_sources('HEAD')
         self.assertNotIn('scripts/macos/patches/README.md', after)
+        self.assertNotEqual(before['scripts/macos/prepare-installation.py'],
+                            after['scripts/macos/prepare-installation.py'])
         self.assertEqual(before['scripts/macos/build-runtime.py'],
                          hashlib.sha256(b'one').hexdigest())
         self.assertNotEqual(before['scripts/macos/patches/a.patch'],
@@ -243,7 +266,7 @@ class GuardFlow(unittest.TestCase):
                 patch.object(guard, 'extract_ref', extract), \
                 patch.object(guard, 'build_side', build), \
                 patch.object(guard, 'clean_release', clean), \
-                patch.object(guard, 'runtime_sources',
+                patch.object(guard, 'compared_sources',
                              side_effect=lambda ref: base_runtime if ref == 'base' else head_runtime):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -280,7 +303,7 @@ class GuardFlow(unittest.TestCase):
                 patch.object(guard, 'require_ref', lambda ref: None), \
                 patch.object(guard, 'extract_ref', lambda ref, dest: Path(dest).mkdir(parents=True)), \
                 patch.object(guard, 'build_side', side_effect=guard.CannotCompare('cargo boom')), \
-                patch.object(guard, 'runtime_sources', return_value={}):
+                patch.object(guard, 'compared_sources', return_value={}):
             with self.assertRaises(guard.CannotCompare):
                 guard.guard('base', Path(work))
 

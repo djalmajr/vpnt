@@ -6,7 +6,8 @@ number. If it went down, refuse. If it is unchanged, build the four Rust
 component programs and the askpass from the base and from HEAD, in the
 same extraction path with one package version for both and the same
 placeholder ui/dist, and compare their bytes; the runtime is too slow to
-build here, so its sources are compared instead. Any difference refuses
+build here, so its sources are compared instead, and so is the script
+that puts the payload together. Any difference refuses
 with the instruction to raise native/component-version. A build or git
 failure is exit 2, never "equal". This script never writes in the
 repository tree and never uses its target/.
@@ -29,8 +30,13 @@ from identifiers import component_version
 
 ROOT = Path(__file__).resolve().parents[2]
 BINS = ['vpnt-helper', 'vpnt-install', 'vpnt-pinentry', 'vpnt-pppd']
-RUNTIME_FILES = ['scripts/macos/build-runtime.py', 'scripts/macos/runtime_sources.py',
-                 'native/identifier-channels.conf']
+# prepare-installation.py decides what enters the payload. The package around
+# the payload is built again in every release, so its scripts always ship.
+SOURCE_FILES = ['scripts/macos/build-runtime.py', 'scripts/macos/runtime_sources.py',
+                'scripts/macos/prepare-installation.py', 'native/identifier-channels.conf']
+# What people have is the signed prd build. Any valid team does, as long as
+# both sides get the same one.
+RELEASE_ENVIRONMENT = {'VPNT_CHANNEL': 'prd', 'VPNT_MACOS_DEVELOPER_ID_TEAM': 'A000000000'}
 PATCHES_PREFIX = 'scripts/macos/patches/'
 PLACEHOLDER = b'placeholder\n'
 _CHILDREN = []
@@ -167,8 +173,7 @@ def build_side(tree, target, base_version):
     target = Path(target)
     normalize_package_version(tree, base_version)
     placeholder_ui(tree)
-    env = dict(os.environ)
-    env['CARGO_TARGET_DIR'] = str(target)
+    env = {**os.environ, **RELEASE_ENVIRONMENT, 'CARGO_TARGET_DIR': str(target)}
     hashes = {}
     for name in BINS:
         code, _, _ = _run_with_code(['cargo', 'build', '--release', '--locked', '--bin', name],
@@ -205,10 +210,10 @@ def clean_release(tree, target):
         raise CannotCompare('cargo clean failed')
 
 
-def runtime_sources(ref):
-    """path -> sha256 for the runtime inputs, or None for a missing file."""
+def compared_sources(ref):
+    """path -> sha256 for the sources that are not built here, or None for a missing file."""
     result = {}
-    for path in RUNTIME_FILES:
+    for path in SOURCE_FILES:
         raw = git_show(ref, path)
         result[path] = None if raw is None else hashlib.sha256(raw).hexdigest()
     listed = subprocess.run(['git', '-C', str(ROOT), 'ls-tree', '-r', '--name-only',
@@ -240,13 +245,13 @@ def guard(base, work):
     work = require_private_work(work)
     require_ref(base)
     require_ref('HEAD')
+    current = version_at('HEAD', work)
+    if current is None:
+        raise CannotCompare('native/component-version missing at HEAD')
     base_version = version_at(base, work)
     if base_version is None:
         print(f'component version not present in {base}: no guard needed')
         return 0
-    current = version_at('HEAD', work)
-    if current is None:
-        raise CannotCompare('native/component-version missing at HEAD')
     if version_key(current) > version_key(base_version):
         print(f'component version grew: {base_version} -> {current}')
         return 0
@@ -276,17 +281,17 @@ def guard(base, work):
     for name in sorted(set(base_hashes) | set(head_hashes)):
         if base_hashes.get(name) != head_hashes.get(name):
             differences.append(f'{name}: differs')
-    base_runtime = runtime_sources(base)
-    head_runtime = runtime_sources('HEAD')
-    for path in sorted(set(base_runtime) | set(head_runtime)):
-        if base_runtime.get(path) != head_runtime.get(path):
+    base_sources = compared_sources(base)
+    head_sources = compared_sources('HEAD')
+    for path in sorted(set(base_sources) | set(head_sources)):
+        if base_sources.get(path) != head_sources.get(path):
             differences.append(f'{path}: differs')
     if differences:
         for difference in differences:
             print(difference)
         print('raise native/component-version')
         return 1
-    print(f'component unchanged at {current}: binaries and runtime sources equal')
+    print(f'component unchanged at {current}: binaries and sources equal')
     return 0
 
 

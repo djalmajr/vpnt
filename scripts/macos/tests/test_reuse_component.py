@@ -66,6 +66,9 @@ class FakeRun:
         self.inspect_id_override = flags.get('inspect_id_override')
         self.expand_symlink = flags.get('expand_symlink', False)
         self.visudo_rc = flags.get('visudo_rc', 0)
+        self.visudo_error = flags.get('visudo_error')
+        self.published_inspect_rc = flags.get('published_inspect_rc', 0)
+        self.before_expand = flags.get('before_expand', lambda: None)
 
     def __call__(self, args, **kwargs):
         args = [str(arg) for arg in args]
@@ -102,15 +105,18 @@ class FakeRun:
         if tool == 'pkgutil' and '--check-signature' in args:
             return subprocess.CompletedProcess(args, self.signature_rc, self.signature, b'')
         if tool == 'pkgutil' and '--expand-full' in args:
+            self.before_expand()
             self._expand(Path(args[-1]))
             return subprocess.CompletedProcess(args, 0, b'', b'')
+        if tool == 'visudo' and self.visudo_error:
+            raise self.visudo_error
         if tool == 'visudo':
             return subprocess.CompletedProcess(args, self.visudo_rc, b'', b'')
         # vpnt-install inspect
         if len(args) >= 3 and args[1] == 'inspect':
-            if self.inspect_rc:
-                return subprocess.CompletedProcess(args, 1, b'', b'')
             payload = Path(args[2])
+            if self.inspect_rc or (self.published_inspect_rc and payload.name != 'Payload'):
+                return subprocess.CompletedProcess(args, 1, b'', b'')
             manifest = json.loads((payload / 'payload.json').read_bytes())
             summary = {'id': self.inspect_id_override or hashlib.sha256(
                 (payload / 'payload.json').read_bytes()).hexdigest(),
@@ -241,6 +247,22 @@ class Reuse(unittest.TestCase):
         self.assertEqual(os.stat(final / 'adapters' / 'helper').st_mode & 0o777, 0o555)
         self.assertEqual(os.stat(final / 'payload.json').st_mode & 0o777, 0o444)
         self.assertEqual(os.stat(final / 'runtime' / 'bin' / 'manifest.json').st_mode & 0o777, 0o444)
+
+    def test_a_failure_after_the_copy_leaves_nothing(self):
+        for flags in ({'published_inspect_rc': 1}, {'visudo_rc': 1},
+                      {'visudo_error': subprocess.TimeoutExpired('visudo', 10)}):
+            with self.subTest(flags=flags):
+                code, out, _ = self.run_reuse(self.fake(**flags))
+                self.assertEqual((code, out), (1, ''))
+                self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_a_package_changed_after_its_signature_check_is_refused(self):
+        def swap():
+            self.make_payload(teams={'helper': TEAM + '\n'})
+        code, out, err = self.run_reuse(self.fake(before_expand=swap))
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn('do not match payload.json', err)
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_version_mismatch_exits_3_naming_both_and_leaves_output_absent(self):
         self.make_app(version='0.6.0')

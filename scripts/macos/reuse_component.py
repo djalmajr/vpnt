@@ -225,15 +225,17 @@ def reuse(app, output, build_dir, team, fingerprint):
             if final.exists() or final.is_symlink():
                 raise RuntimeError('Output already carries this component id')
             publish_payload(payload, final, preparer)           # step 6
-            if preparer.inspect(binary, final) != summary:
+            try:
+                if preparer.inspect(binary, final) != summary:
+                    raise RuntimeError('Published payload failed native admission')
+                validation = subprocess.run(['/usr/sbin/visudo', '-c', '-s', '-f',
+                                             str(final / 'policy' / 'enroll')],
+                                            capture_output=True, timeout=10)
+                if validation.returncode != 0:
+                    raise RuntimeError('Published payload policy does not parse')
+            except BaseException:
                 shutil.rmtree(final, ignore_errors=True)
-                raise RuntimeError('Published payload failed native admission')
-            validation = subprocess.run(['/usr/sbin/visudo', '-c', '-s', '-f',
-                                         str(final / 'policy' / 'enroll')],
-                                        capture_output=True, timeout=10)
-            if validation.returncode != 0:
-                shutil.rmtree(final, ignore_errors=True)
-                raise RuntimeError('Published payload policy does not parse')
+                raise
             result = {**summary, 'payload': str(final),
                       'visudoParsed': True, 'installationPerformed': False,
                       'activationAvailable': True}
