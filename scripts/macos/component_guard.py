@@ -196,7 +196,11 @@ def build_side(tree, target, base_version):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1200)
     if code != 0:
         raise CannotCompare('askpass build failed')
+    # Trees from before VPNT_BUILD_PROFILE always write to debug. The tree is
+    # new, so only one of the two exists.
     askpass = tree / 'target' / 'release' / 'vpnt-askpass'
+    if not askpass.is_file():
+        askpass = tree / 'target' / 'debug' / 'vpnt-askpass'
     if not askpass.is_file():
         raise CannotCompare('askpass build produced no vpnt-askpass')
     hashes['vpnt-askpass'] = hashlib.sha256(askpass.read_bytes()).hexdigest()

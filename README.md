@@ -114,7 +114,8 @@ de outro canal, sem executá-los. Recompile também o runtime ao trocar o canal;
 um manifesto do outro canal é recusado. As saídas locais padrão continuam em
 `target/`; use `--output`/`--binary` no empacotador do app para conservar builds
 dos dois canais. `build-askpass.py` respeita `CARGO_TARGET_DIR`, e o preparador
-aceita `--build-dir CAMINHO/debug` para os adaptadores de um build isolado.
+aceita `--build-dir CAMINHO/PERFIL` para os adaptadores de um build isolado, com
+`PERFIL` igual a `release` numa versão publicada.
 
 **Limite de coexistência:** o estado privilegiado em
 `/Library/Application Support/vpnt` (perfis, locks, admissões, recibo e journal)

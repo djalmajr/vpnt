@@ -55,7 +55,8 @@ class FakePopen:
             if getattr(FakePopen, 'fail_clean', False):
                 self.returncode = 1
         elif self.args[-1].endswith('build-askpass.py'):
-            target = Path(self.env['CARGO_TARGET_DIR']) / self.env['VPNT_BUILD_PROFILE']
+            target = Path(self.env['CARGO_TARGET_DIR']) / (
+                getattr(FakePopen, 'askpass_folder', None) or self.env['VPNT_BUILD_PROFILE'])
             target.mkdir(parents=True, exist_ok=True)
             marker = (self.cwd / 'marker').read_bytes() if (self.cwd / 'marker').exists() else b''
             (target / 'vpnt-askpass').write_bytes(b'askpass:' + marker)
@@ -117,6 +118,16 @@ class Normalize(unittest.TestCase):
                 self.assertEqual(hashes[name], expected)
             self.assertEqual(hashes['vpnt-askpass'],
                              hashlib.sha256(b'askpass:one').hexdigest())
+
+    def test_a_base_that_does_not_know_the_profile_is_compared(self):
+        FakePopen.askpass_folder = 'debug'
+        try:
+            with tempfile.TemporaryDirectory() as temporary, patch.object(guard.subprocess, 'Popen', FakePopen):
+                tree = make_tree(Path(temporary) / 'tree', marker=b'old')
+                hashes = guard.build_side(tree, Path(temporary) / 'target', '0.6.0')
+        finally:
+            FakePopen.askpass_folder = None
+        self.assertEqual(hashes['vpnt-askpass'], hashlib.sha256(b'askpass:old').hexdigest())
 
     def test_build_side_failed_build_is_cannot_compare(self):
         FakePopen.fail_bin = 'vpnt-helper'

@@ -36,6 +36,7 @@ print(json.dumps({'base': BASE, 'channel': CHANNEL,
 def env(channel):
     result = dict(os.environ, PYTHONPATH=str(SCRIPTS))
     result.pop('VPNT_CHANNEL', None)
+    result.pop('VPNT_BUILD_PROFILE', None)
     if channel is not None:
         result['VPNT_CHANNEL'] = channel
     return result
@@ -107,6 +108,27 @@ with patch.object(prepare, 'require_binary_channel', first):
                                     env={**env('dev'), 'VPNT_BUILD_PROFILE': value},
                                     capture_output=True, text=True)
             self.assertEqual(result.stdout.splitlines(), [f'{value} vpnt-install', f'{value} vpnt-helper'], result.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O packaging is macOS only')
+    def test_the_password_window_and_the_app_use_the_folder_of_the_profile(self):
+        (ROOT / 'target').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='vpnt-profile-test-', dir=ROOT / 'target') as temporary:
+            directory = Path(temporary)
+            for value, other in (('debug', 'release'), ('release', 'debug')):
+                chosen = {**env('dev'), 'VPNT_BUILD_PROFILE': value,
+                          'CARGO_TARGET_DIR': str(directory / value / 'target')}
+                built = subprocess.run([sys.executable, str(SCRIPTS / 'build-askpass.py')],
+                                       env=chosen, capture_output=True, text=True)
+                self.assertEqual(built.returncode, 0, built.stderr)
+                folder = directory / value / 'target' / value
+                self.assertEqual([p.name for p in folder.iterdir()], ['vpnt-askpass'])
+                # The password window carries the marker that the app needs.
+                (folder / 'vpnt-askpass').rename(folder / 'vpnt')
+                for profile, expected in ((value, 0), (other, 2)):
+                    packaged = subprocess.run([sys.executable, str(SCRIPTS / 'package-app.py'), '--replace'],
+                                              cwd=directory / value, capture_output=True,
+                                              env={**chosen, 'VPNT_BUILD_PROFILE': profile})
+                    self.assertEqual(packaged.returncode, expected, packaged.stderr)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Apple PPP consumer is macOS only')
     def test_pinned_ppp_consumer_compiles_with_each_generated_channel_path(self):
