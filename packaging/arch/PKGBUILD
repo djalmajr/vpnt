@@ -5,7 +5,7 @@ pkgdesc='A menu bar app for configurable VPN connections'
 arch=('x86_64')
 url='https://github.com/djalmajr/vpnt'
 license=('MIT' 'GPL-3.0-or-later')
-depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'openvpn' 'libsecret' 'iproute2' 'systemd' 'curl' 'xdg-utils' 'strongswan' 'ppp' 'openssl' 'libssl.so' 'libcrypto.so')
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'openvpn' 'libsecret' 'iproute2' 'systemd' 'curl' 'xdg-utils' 'strongswan' 'ppp' 'openssl' 'libssl.so' 'libcrypto.so' 'polkit')
 makedepends=('cargo' 'bun' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'autoconf' 'automake' 'pkgconf' 'openssl')
 options=('!debug')
 install=vpnt.install
@@ -52,7 +52,7 @@ build() {
     cd "$srcdir/$pkgname-$pkgver" || return
     (cd ui && bun install --frozen-lockfile && bun run build) || return
     CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked \
-        --bin vpnt --bin vpnt-helper --bin vpnt-tunneld --bin vpnt-pinentry
+        --bin vpnt --bin vpnt-helper --bin vpnt-tunneld --bin vpnt-pinentry --bin vpnt-update
 }
 
 package() {
@@ -62,6 +62,8 @@ package() {
     install -Dm755 "$srcdir/target/release/vpnt-helper" "$pkgdir/usr/lib/vpnt/vpnt-helper"
     install -Dm755 "$srcdir/target/release/vpnt-tunneld" "$pkgdir/usr/lib/vpnt/vpnt-tunneld"
     install -Dm755 "$srcdir/target/release/vpnt-pinentry" "$pkgdir/usr/lib/vpnt/vpnt-pinentry"
+    install -Dm755 "$srcdir/target/release/vpnt-update" "$pkgdir/usr/lib/vpnt/vpnt-update"
+    install -Dm644 packaging/linux/dev.djalmajr.vpnt.update.policy "$pkgdir/usr/share/polkit-1/actions/dev.djalmajr.vpnt.update.policy"
     install -Dm755 "$srcdir/openfortivpn-$_openfortivpn_version/openfortivpn" "$pkgdir/usr/lib/vpnt/openfortivpn"
     install -d -m755 "$pkgdir/etc/vpnt"
     install -Dm644 packaging/linux/vpnt-helper.service "$pkgdir/usr/lib/systemd/system/vpnt-helper.service"

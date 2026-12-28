@@ -66,7 +66,7 @@ jobs:
           fi
           pacman "$sync" --noconfirm --needed git unzip namcap rust \
             webkit2gtk-4.1 gtk3 libayatana-appindicator autoconf automake pkgconf openssl \
-            openvpn libsecret iproute2 systemd curl xdg-utils strongswan ppp
+            openvpn libsecret iproute2 systemd curl xdg-utils strongswan ppp polkit libxml2
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -92,12 +92,16 @@ jobs:
             echo "the package must not install sudoers" >&2
             exit 1
           fi
-          for binary in vpnt-tunneld vpnt-pinentry openfortivpn; do
+          for binary in vpnt-tunneld vpnt-pinentry vpnt-update openfortivpn; do
             if ! grep -qE "usr/lib/vpnt/$binary\$" <<< "$files"; then
               echo "the package is missing usr/lib/vpnt/$binary" >&2
               exit 1
             fi
           done
+          if ! grep -qE 'usr/share/polkit-1/actions/dev\.djalmajr\.vpnt\.update\.policy$' <<< "$files"; then
+            echo "the package is missing the polkit action for vpnt-update" >&2
+            exit 1
+          fi
           depends=$(LC_ALL=C COLUMNS=4096 pacman -Qip "$pkg" | grep '^Depends On[[:space:]]*:')
           printf '%s\n' "$depends"
           for library in libssl libcrypto; do
@@ -109,6 +113,9 @@ jobs:
           extracted=$(mktemp -d)
           trap 'rm -rf -- "$extracted"' EXIT
           bsdtar -xf "$pkg" -C "$extracted"
+          # polkit ignores a malformed action, and then nobody is asked for a password.
+          xmllint --noout --dtdvalid /usr/share/polkit-1/policyconfig-1.dtd \
+            "$extracted/usr/share/polkit-1/actions/dev.djalmajr.vpnt.update.policy"
           for binary in "$extracted/usr/bin/vpnt" "$extracted"/usr/lib/vpnt/*; do
             if [[ "$binary" != "$extracted/usr/bin/vpnt" && ( ! -f "$binary" || ! -x "$binary" ) ]]; then
               continue

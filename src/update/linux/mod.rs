@@ -2,3 +2,4 @@
 //! package of it is read.
 
 pub mod manifest;
+pub mod program;
