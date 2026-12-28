@@ -1,7 +1,7 @@
 use super::{Error, Key, Route, TransportDefault};
 use crate::connection::macos::routing::Record;
 use crate::{
-    connection::routes::{Backend, NextHop, Owner, Presence},
+    connection::routes::{Backend, ClaimCheck, NextHop, Owner, Presence},
     model::valid_profile_id,
 };
 use std::{
@@ -13,6 +13,8 @@ static NEXT_BACKEND: AtomicU64 = AtomicU64::new(1);
 
 pub(super) trait Table {
     fn exact(&mut self, key: Key) -> Result<Option<Route>, Error>;
+    /// One reading of the whole table. A key has what `exact` would answer.
+    fn snapshot(&mut self) -> Result<BTreeMap<Key, Result<Route, Error>>, Error>;
     fn add_default(
         &mut self,
         route: TransportDefault,
@@ -291,6 +293,83 @@ impl<S: Scope, K: Table> Registry<S, K> {
             .filter(|entry| entry.serial == receipt.scope && entry.accepts_target(receipt.route))
             .ok_or(Error::Unavailable)
     }
+    /// The rules of one receipt, without reading the table and without
+    /// calling `scope.active()`. `receipt_state` and `validate_claim`
+    /// both decide from this, so the two paths cannot drift.
+    /// `OwnedIfActive` carries the primary whose scope still has to be
+    /// checked; the caller maps a failed check to `Unavailable`.
+    fn receipt_verdict(&self, receipt: &NativeReceipt, now: Option<Route>) -> ReceiptVerdict {
+        let Some(now) = now else {
+            return ReceiptVerdict::Presence(Presence::Absent);
+        };
+        if TransportDefault::try_from(receipt.route).is_ok() {
+            if now != receipt.route {
+                note_default_changed();
+                return ReceiptVerdict::Presence(Presence::Replaced);
+            }
+            let entry = match self.transport_entry(receipt) {
+                Ok(entry) => entry,
+                Err(error) => return ReceiptVerdict::Fail(error),
+            };
+            if !receipt.confirmed_add || receipt.delete_uncertain.get() {
+                return ReceiptVerdict::Fail(Error::Busy);
+            }
+            if entry.phase == Phase::Active && receipt.confirmation.is_ok() {
+                return ReceiptVerdict::OwnedIfActive(receipt.primary);
+            }
+            if entry.phase == Phase::Active {
+                // Rollback can still remove a confirmed ADD even if later
+                // postflight failed. Validation must not promote the receipt.
+                return ReceiptVerdict::Fail(Error::Busy);
+            }
+            return ReceiptVerdict::Owned;
+        }
+        if now.interface != receipt.route.interface {
+            let still_ours = self
+                .entries
+                .get(&receipt.primary)
+                .filter(|entry| entry.serial == receipt.scope)
+                .is_some_and(|entry| entry.scope.owns(now.interface));
+            return if still_ours {
+                ReceiptVerdict::Fail(Error::Busy)
+            } else {
+                ReceiptVerdict::Presence(Presence::Replaced)
+            };
+        }
+        // Even a different route on the same ifnet cannot be deleted safely.
+        if now != receipt.route {
+            return ReceiptVerdict::Fail(Error::Busy);
+        }
+        let Some(entry) = self
+            .entries
+            .get(&receipt.primary)
+            .filter(|entry| entry.serial == receipt.scope)
+        else {
+            return ReceiptVerdict::Fail(Error::Unavailable);
+        };
+        if entry.phase != Phase::Active || receipt.confirmation.is_err() {
+            return ReceiptVerdict::Fail(Error::Busy);
+        }
+        ReceiptVerdict::OwnedIfActive(receipt.primary)
+    }
+}
+
+enum ReceiptVerdict {
+    Owned,
+    OwnedIfActive(u16),
+    Presence(Presence),
+    Fail(Error),
+}
+
+fn snapshot_lookup(
+    table: &BTreeMap<Key, Result<Route, Error>>,
+    key: Key,
+) -> Result<Option<Route>, Error> {
+    match table.get(&key) {
+        None => Ok(None),
+        Some(Ok(route)) => Ok(Some(*route)),
+        Some(Err(_)) => Err(Error::Unavailable),
+    }
 }
 impl<S: Scope, K: Table> Backend for Registry<S, K> {
     type Receipt = NativeReceipt;
@@ -359,55 +438,77 @@ impl<S: Scope, K: Table> Backend for Registry<S, K> {
         if receipt.backend != self.id {
             return Err(Error::Invalid);
         }
-        let Some(now) = self.observed(receipt.route.key)? else {
-            return Ok(Presence::Absent);
-        };
-        if TransportDefault::try_from(receipt.route).is_ok() {
-            if now != receipt.route {
-                note_default_changed();
-                return Ok(Presence::Replaced);
-            }
-            let entry = self.transport_entry(receipt)?;
-            if !receipt.confirmed_add || receipt.delete_uncertain.get() {
-                return Err(Error::Busy);
-            }
-            if entry.phase == Phase::Active && receipt.confirmation.is_ok() {
+        let now = self.observed(receipt.route.key)?;
+        match self.receipt_verdict(receipt, now) {
+            ReceiptVerdict::Owned => Ok(Presence::Owned),
+            ReceiptVerdict::Presence(presence) => Ok(presence),
+            ReceiptVerdict::Fail(error) => Err(error),
+            ReceiptVerdict::OwnedIfActive(primary) => {
+                let entry = self
+                    .entries
+                    .get(&primary)
+                    .filter(|entry| entry.serial == receipt.scope)
+                    .ok_or(Error::Unavailable)?;
                 entry.scope.active().map_err(|_| Error::Unavailable)?;
-            } else if entry.phase == Phase::Active {
-                // Rollback can still remove a confirmed ADD even if later
-                // postflight failed. Validation must not promote the receipt.
-                return Err(Error::Busy);
+                // Owned here means a usable, retained target following a
+                // confirmed ADD. It is deliberately insufficient to remove
+                // an individual route.
+                Ok(Presence::Owned)
             }
-            return Ok(Presence::Owned);
         }
-        if now.interface != receipt.route.interface {
-            let still_ours = self
-                .entries
-                .get(&receipt.primary)
-                .filter(|entry| entry.serial == receipt.scope)
-                .is_some_and(|entry| entry.scope.owns(now.interface));
-            return if still_ours {
-                Err(Error::Busy)
-            } else {
-                Ok(Presence::Replaced)
-            };
+    }
+    fn validate_claim(&mut self, checks: &[ClaimCheck<'_, Self::Receipt>]) -> Result<(), Error> {
+        if checks.is_empty() {
+            return Ok(());
         }
-        // Even a different route on the same ifnet cannot be deleted safely.
-        if now != receipt.route {
-            return Err(Error::Busy);
+        // One reading for the whole pass, loaded lazily so a first key
+        // that fails without the table (a foreign receipt) keeps its
+        // error. Nothing is kept between passes.
+        let mut table: Option<BTreeMap<Key, Result<Route, Error>>> = None;
+        let mut active: BTreeMap<u16, Result<(), Error>> = BTreeMap::new();
+        for check in checks {
+            match check {
+                ClaimCheck::Receipt(receipt) => {
+                    if receipt.backend != self.id {
+                        return Err(Error::Invalid);
+                    }
+                    if table.is_none() {
+                        table = Some(self.table.snapshot().map_err(|_| Error::Unavailable)?);
+                    }
+                    let now =
+                        snapshot_lookup(table.as_ref().expect("just loaded"), receipt.route.key)?;
+                    match self.receipt_verdict(receipt, now) {
+                        ReceiptVerdict::Owned => {}
+                        ReceiptVerdict::Presence(_) => return Err(Error::Changed),
+                        ReceiptVerdict::Fail(error) => return Err(error),
+                        ReceiptVerdict::OwnedIfActive(primary) => match active.get(&primary) {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => return Err(*error),
+                            None => {
+                                let entry = self
+                                    .entries
+                                    .get(&primary)
+                                    .filter(|entry| entry.serial == receipt.scope)
+                                    .ok_or(Error::Unavailable)?;
+                                let result = entry.scope.active().map_err(|_| Error::Unavailable);
+                                active.insert(primary, result);
+                                result?;
+                            }
+                        },
+                    }
+                }
+                ClaimCheck::Borrowed { key, expected } => {
+                    if table.is_none() {
+                        table = Some(self.table.snapshot().map_err(|_| Error::Unavailable)?);
+                    }
+                    let now = snapshot_lookup(table.as_ref().expect("just loaded"), *key)?;
+                    if now != Some(*expected) {
+                        return Err(Error::Changed);
+                    }
+                }
+            }
         }
-        let entry = self
-            .entries
-            .get(&receipt.primary)
-            .filter(|entry| entry.serial == receipt.scope)
-            .ok_or(Error::Unavailable)?;
-        if entry.phase != Phase::Active || receipt.confirmation.is_err() {
-            return Err(Error::Busy);
-        }
-        entry.scope.active().map_err(|_| Error::Unavailable)?;
-        // Owned here means a usable, retained target following a confirmed ADD.
-        // It is deliberately insufficient to remove an individual route.
-        Ok(Presence::Owned)
+        Ok(())
     }
     fn remove(&mut self, receipt: &Self::Receipt) -> Result<(), Error> {
         if let Ok(default) = TransportDefault::try_from(receipt.route) {

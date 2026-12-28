@@ -43,6 +43,13 @@ impl Interfaces {
     }
 
     pub fn read() -> io::Result<Self> {
+        Self::read_resolving(|name| {
+            // SAFETY: the borrowed C string remains live with the list.
+            unsafe { libc::if_nametoindex(name.as_ptr()) }
+        })
+    }
+
+    fn read_resolving(mut resolve: impl FnMut(&CStr) -> u32) -> io::Result<Self> {
         let mut list = ptr::null_mut();
         // SAFETY: getifaddrs initializes a linked list owned until freeifaddrs.
         if unsafe { libc::getifaddrs(&mut list) } != 0 {
@@ -77,8 +84,12 @@ impl Interfaces {
             if text.is_empty() || text.len() >= libc::IFNAMSIZ {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
-            // SAFETY: the borrowed C string remains live with the list.
-            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            // One lookup per name, however many addresses carry it: each one is
+            // three system calls, and a VPN is checked every second.
+            let index = match result.entries.get(text) {
+                Some(known) => known.index,
+                None => resolve(name),
+            };
             if index == 0 {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
@@ -91,7 +102,7 @@ impl Interfaces {
                     flags: entry.ifa_flags,
                     addresses: BTreeSet::new(),
                 });
-            if interface.index != index || interface.flags != entry.ifa_flags {
+            if interface.flags != entry.ifa_flags {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
             // SAFETY: this entry and its native sockaddr belong to the live list.
@@ -137,5 +148,39 @@ pub(super) unsafe fn address(value: *const libc::sockaddr) -> Option<IpAddr> {
             Some(IpAddr::V6(Ipv6Addr::from(bytes)))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn read_resolves_each_name_once_and_indexes_match_the_kernel() {
+        let mut asked: Vec<String> = Vec::new();
+        let interfaces = Interfaces::read_resolving(|name| {
+            asked.push(name.to_str().unwrap().to_owned());
+            // SAFETY: the borrowed C string remains live with the list.
+            unsafe { libc::if_nametoindex(name.as_ptr()) }
+        })
+        .unwrap();
+        assert!(!interfaces.entries.is_empty());
+        // Asked once per distinct name, not once per address entry.
+        let mut sorted = asked.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), asked.len());
+        assert_eq!(sorted.len(), interfaces.entries.len());
+        let mut names: Vec<&str> = interfaces.entries.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(sorted, names);
+        for (name, interface) in &interfaces.entries {
+            let c_name = CString::new(name.as_str()).unwrap();
+            // SAFETY: a freshly built NUL-terminated name.
+            let expected = unsafe { libc::if_nametoindex(c_name.as_ptr()) };
+            assert_ne!(expected, 0);
+            assert_eq!(interface.index, expected, "index for {name}");
+        }
     }
 }

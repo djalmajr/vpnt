@@ -10,7 +10,7 @@ use super::{AddWriter, Error, Key, Record, Route, Snapshot, TransportDefault, Tu
 use crate::{
     connection::{
         macos::{ppp::OwnedPpp, ppp_attachment::PppAttachment, sink::OwnedSink},
-        routes::{Backend, Coordinator, NextHop, Owner, Presence},
+        routes::{Backend, ClaimCheck, Coordinator, NextHop, Owner, Presence},
     },
     helper::controller_lock::ControllerLock,
 };
@@ -20,6 +20,7 @@ pub use registry::{InterfaceToken, NativeReceipt};
 use retained::UtunQueue;
 use retirement::Guard;
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -157,6 +158,9 @@ impl Backend for NativeBackend<'_> {
     fn receipt_state(&mut self, receipt: &Self::Receipt) -> Result<Presence, Error> {
         self.registry.receipt_state(receipt)
     }
+    fn validate_claim(&mut self, checks: &[ClaimCheck<'_, Self::Receipt>]) -> Result<(), Error> {
+        self.registry.validate_claim(checks)
+    }
     fn remove(&mut self, receipt: &Self::Receipt) -> Result<(), Error> {
         self.registry.remove(receipt)
     }
@@ -271,6 +275,31 @@ impl Table for NativeTable<'_> {
             .exact(key)?
             .map(|record| record.route())
             .transpose()
+    }
+    fn snapshot(&mut self) -> Result<BTreeMap<Key, Result<Route, Error>>, Error> {
+        #[cfg(test)]
+        if let Some(fixture) = &self.fixture {
+            return Ok(fixture
+                .lock()
+                .unwrap()
+                .rows
+                .iter()
+                .map(|(&key, &route)| (key, Ok(route)))
+                .collect());
+        }
+        self.controller.validate().map_err(|_| Error::Unavailable)?;
+        let mut rows = BTreeMap::new();
+        for record in Snapshot::read()?.records {
+            match rows.entry(record.key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(record.route());
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let _ = slot.insert(Err(Error::Conflict));
+                }
+            }
+        }
+        Ok(rows)
     }
     fn add_default(
         &mut self,

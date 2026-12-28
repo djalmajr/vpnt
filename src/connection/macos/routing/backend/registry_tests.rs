@@ -1,5 +1,5 @@
 use super::*;
-use crate::connection::routes::{Coordinator, ppp_networks};
+use crate::connection::routes::{ClaimCheck, Coordinator, ppp_networks};
 use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicBool};
 
 #[derive(Default)]
@@ -17,6 +17,8 @@ struct Kernel {
     default_get: Option<Record>,
     route_actions: Vec<(&'static str, Key)>,
     reads: Vec<Key>,
+    snapshot_reads: usize,
+    active_calls: BTreeMap<u16, usize>,
     replace_on_read: Option<(usize, Route)>,
     replace_during_delete: bool,
 }
@@ -36,6 +38,18 @@ impl Table for FixtureTable {
             kernel.routes.insert(key, replacement);
         }
         Ok(kernel.routes.get(&key).copied())
+    }
+    fn snapshot(&mut self) -> Result<BTreeMap<Key, Result<Route, Error>>, Error> {
+        let mut kernel = self.0.borrow_mut();
+        if let Some(error) = kernel.read_error {
+            return Err(error);
+        }
+        kernel.snapshot_reads += 1;
+        Ok(kernel
+            .routes
+            .iter()
+            .map(|(&key, &route)| (key, Ok(route)))
+            .collect())
     }
     fn add_default(&mut self, route: TransportDefault, _: &AtomicBool) -> Result<Attempt, Error> {
         let route = route.route();
@@ -95,7 +109,9 @@ impl Scope for FixtureScope {
         self.default.map(|default| (default, &self.canceled))
     }
     fn active(&self) -> Result<(), Error> {
-        if self.kernel.borrow_mut().live[&self.primary] {
+        let mut kernel = self.kernel.borrow_mut();
+        *kernel.active_calls.entry(self.primary).or_default() += 1;
+        if kernel.live[&self.primary] {
             Ok(())
         } else {
             Err(Error::Changed)
@@ -743,4 +759,308 @@ fn transport_default_ambiguous_delete_does_not_retry_against_an_identical_replac
     assert_eq!(coordinator.retry_cleanup().absent, 1);
     coordinator.backend_mut().finish_cleanup(&token).unwrap();
     assert!(!coordinator.has_resources());
+}
+
+fn reset_counts(kernel: &Shared) {
+    let mut state = kernel.borrow_mut();
+    state.snapshot_reads = 0;
+    state.reads.clear();
+    state.active_calls.clear();
+}
+
+fn loop_result(
+    registry: &mut TestRegistry,
+    checks: &[ClaimCheck<'_, NativeReceipt>],
+) -> Result<(), Error> {
+    for check in checks {
+        match check {
+            ClaimCheck::Receipt(receipt) => {
+                if registry.receipt_state(receipt)? != Presence::Owned {
+                    return Err(Error::Changed);
+                }
+            }
+            ClaimCheck::Borrowed { key, expected } => {
+                if registry.existing(*key)? != Some(*expected) {
+                    return Err(Error::Changed);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_parity(registry: &mut TestRegistry, checks: &[ClaimCheck<'_, NativeReceipt>]) {
+    let expected = loop_result(registry, checks);
+    assert_eq!(registry.validate_claim(checks), expected);
+}
+
+fn two_receipts() -> (TestRegistry, Shared, Vec<NativeReceipt>) {
+    let (mut registry, kernel) = backend();
+    let plan = vec![route("10.20.0.0/16", 3), route("10.21.0.0/16", 3)];
+    register(&mut registry, &kernel, "one", 3, plan.clone());
+    let receipts = plan
+        .iter()
+        .map(|route| registry.create(*route).unwrap())
+        .collect();
+    (registry, kernel, receipts)
+}
+
+#[test]
+fn validate_claim_reads_table_once_and_scope_once_for_32_routes() {
+    let (mut registry, kernel) = backend();
+    let plan: Vec<Route> = (0..32)
+        .map(|index| route(&format!("10.{index}.0.0/16"), 3))
+        .collect();
+    register(&mut registry, &kernel, "one", 3, plan.clone());
+    let mut coordinator = Coordinator::new(registry).unwrap();
+    let lease = coordinator.acquire(owner("one", 1), &plan).unwrap();
+    reset_counts(&kernel);
+    coordinator.validate(&lease).unwrap();
+    let state = kernel.borrow();
+    assert_eq!(state.snapshot_reads, 1);
+    assert!(state.reads.is_empty());
+    assert_eq!(state.active_calls, BTreeMap::from([(3, 1)]));
+}
+
+#[test]
+fn validate_claim_checks_each_distinct_scope_once() {
+    let (mut registry, kernel) = backend();
+    let first = vec![route("10.20.0.0/16", 3), route("10.21.0.0/16", 3)];
+    let second = vec![route("10.30.0.0/16", 4)];
+    register(&mut registry, &kernel, "one", 3, first.clone());
+    register(&mut registry, &kernel, "two", 4, second.clone());
+    let mut receipts = first
+        .iter()
+        .map(|route| registry.create(*route).unwrap())
+        .collect::<Vec<_>>();
+    receipts.push(registry.create(second[0]).unwrap());
+    reset_counts(&kernel);
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    registry.validate_claim(&checks).unwrap();
+    let state = kernel.borrow();
+    assert_eq!(state.snapshot_reads, 1);
+    assert!(state.reads.is_empty());
+    assert_eq!(state.active_calls, BTreeMap::from([(3, 1), (4, 1)]));
+}
+
+#[test]
+fn batch_matches_loop_for_all_owned() {
+    let (mut registry, _kernel, receipts) = two_receipts();
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    assert_parity(&mut registry, &checks);
+}
+
+#[test]
+fn batch_matches_loop_first_bad_key_wins() {
+    // First key is Busy (same interface, different next hop), second
+    // is absent: the Busy of the first must win.
+    let (mut registry, kernel, receipts) = two_receipts();
+    let mut changed = receipts[0].route;
+    changed.next_hop = NextHop::Gateway(crate::connection::routes::Address::unscoped(
+        "192.0.2.1".parse().unwrap(),
+    ));
+    kernel.borrow_mut().routes.insert(changed.key, changed);
+    kernel.borrow_mut().routes.remove(&receipts[1].route.key);
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    assert_eq!(loop_result(&mut registry, &checks), Err(Error::Busy));
+    assert_parity(&mut registry, &checks);
+    // Reversed: the absent first key wins as Changed.
+    let (mut registry, kernel, receipts) = two_receipts();
+    kernel.borrow_mut().routes.remove(&receipts[0].route.key);
+    let mut changed = receipts[1].route;
+    changed.next_hop = NextHop::Gateway(crate::connection::routes::Address::unscoped(
+        "192.0.2.1".parse().unwrap(),
+    ));
+    kernel.borrow_mut().routes.insert(changed.key, changed);
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    assert_eq!(loop_result(&mut registry, &checks), Err(Error::Changed));
+    assert_parity(&mut registry, &checks);
+}
+
+#[test]
+fn batch_matches_loop_for_absent_replaced_and_owned_target() {
+    for case in ["absent", "replaced", "owned"] {
+        let (mut registry, kernel, receipts) = two_receipts();
+        match case {
+            "absent" => {
+                kernel.borrow_mut().routes.remove(&receipts[0].route.key);
+            }
+            "replaced" => {
+                let mut moved = receipts[0].route;
+                moved.interface = 9;
+                kernel.borrow_mut().routes.insert(moved.key, moved);
+            }
+            _ => {
+                // Alias target 4 is not owned by this scope in
+                // two_receipts, so register a plan owning both
+                // targets and move the route to the alias instead.
+                let (mut registry, kernel) = backend();
+                let plan = ppp_networks(&[], 3, true, false, Some(4)).unwrap();
+                register(&mut registry, &kernel, "one", 3, plan.clone());
+                let original = plan
+                    .iter()
+                    .find(|route| route.interface == 3)
+                    .copied()
+                    .unwrap();
+                let receipt = registry.create(original).unwrap();
+                let mut moved = original;
+                moved.interface = 4;
+                kernel.borrow_mut().routes.insert(moved.key, moved);
+                let checks = [ClaimCheck::Receipt(&receipt)];
+                assert_eq!(registry.receipt_state(&receipt), Err(Error::Busy));
+                assert_parity(&mut registry, &checks);
+                continue;
+            }
+        }
+        let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+            receipts.iter().map(ClaimCheck::Receipt).collect();
+        assert_parity(&mut registry, &checks);
+    }
+}
+
+#[test]
+fn batch_compares_every_key_not_only_the_first() {
+    let (mut registry, kernel, receipts) = two_receipts();
+    kernel.borrow_mut().routes.remove(&receipts[1].route.key);
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    assert_eq!(registry.validate_claim(&checks), Err(Error::Changed));
+}
+
+#[test]
+fn batch_matches_loop_for_borrowed_changed_and_absent() {
+    let (mut registry, kernel) = backend();
+    let plan = vec![route("10.20.0.0/16", 3)];
+    kernel.borrow_mut().routes.insert(plan[0].key, plan[0]);
+    register(&mut registry, &kernel, "one", 3, plan.clone());
+    let mut changed = plan[0];
+    changed.interface = 9;
+    kernel.borrow_mut().routes.insert(changed.key, changed);
+    let checks = [ClaimCheck::Borrowed {
+        key: plan[0].key,
+        expected: plan[0],
+    }];
+    assert_parity(&mut registry, &checks);
+    kernel.borrow_mut().routes.remove(&plan[0].key);
+    assert_parity(&mut registry, &checks);
+}
+
+#[test]
+fn coordinator_validate_sees_a_borrowed_route_change() {
+    let (mut registry, kernel) = backend();
+    let plan = vec![route("10.20.0.0/16", 3)];
+    kernel.borrow_mut().routes.insert(plan[0].key, plan[0]);
+    register(&mut registry, &kernel, "one", 3, plan.clone());
+    let mut coordinator = Coordinator::new(registry).unwrap();
+    let lease = coordinator.acquire(owner("one", 1), &plan).unwrap();
+    coordinator.validate(&lease).unwrap();
+    let mut changed = plan[0];
+    changed.interface = 9;
+    kernel.borrow_mut().routes.insert(changed.key, changed);
+    assert_eq!(coordinator.validate(&lease), Err(Error::Changed));
+}
+
+#[test]
+fn batch_matches_loop_for_a_receipt_of_another_backend() {
+    let (mut first, kernel) = backend();
+    let plan = vec![route("10.20.0.0/16", 3)];
+    register(&mut first, &kernel, "one", 3, plan.clone());
+    let receipt = first.create(plan[0]).unwrap();
+    let (mut second, _other) = backend();
+    let checks = [ClaimCheck::Receipt(&receipt)];
+    assert_eq!(second.receipt_state(&receipt), Err(Error::Invalid));
+    assert_eq!(second.validate_claim(&checks), Err(Error::Invalid));
+}
+
+#[test]
+fn batch_matches_loop_for_an_unconfirmed_add() {
+    let (mut registry, kernel) = backend();
+    kernel.borrow_mut().lose_ack = true;
+    let plan = vec![route("10.20.0.0/16", 3)];
+    register(&mut registry, &kernel, "one", 3, plan.clone());
+    let receipt = registry.create(plan[0]).unwrap();
+    assert!(receipt.confirmation.is_err());
+    let checks = [ClaimCheck::Receipt(&receipt)];
+    assert_parity(&mut registry, &checks);
+}
+
+#[test]
+fn batch_matches_loop_for_a_scope_that_is_no_longer_active() {
+    let (mut registry, kernel, receipts) = two_receipts();
+    kernel.borrow_mut().live.insert(3, false);
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    assert_parity(&mut registry, &checks);
+}
+
+#[test]
+fn batch_checks_the_scope_after_the_table() {
+    let (mut registry, kernel, receipts) = two_receipts();
+    kernel.borrow_mut().live.insert(3, false);
+    kernel.borrow_mut().routes.remove(&receipts[0].route.key);
+    reset_counts(&kernel);
+    let checks = [ClaimCheck::Receipt(&receipts[0])];
+    // Absent wins without any scope check, as in receipt_state.
+    assert_eq!(registry.validate_claim(&checks), Err(Error::Changed));
+    let state = kernel.borrow();
+    assert_eq!(state.snapshot_reads, 1);
+    assert!(state.active_calls.is_empty());
+}
+
+#[test]
+fn batch_matches_loop_for_a_transport_default_that_changed() {
+    let (mut registry, kernel) = backend();
+    let (plan, expected) = transport_plan(&[]);
+    register(&mut registry, &kernel, "one", 3, plan.clone());
+    let receipt = registry.create(expected).unwrap();
+    let mut changed = expected;
+    changed.next_hop = NextHop::Gateway(crate::connection::routes::Address::unscoped(
+        "192.0.2.2".parse().unwrap(),
+    ));
+    kernel.borrow_mut().routes.insert(changed.key, changed);
+    let checks = [ClaimCheck::Receipt(&receipt)];
+    assert_parity(&mut registry, &checks);
+}
+
+#[test]
+fn batch_matches_loop_when_the_table_cannot_be_read() {
+    let (mut registry, kernel, receipts) = two_receipts();
+    kernel.borrow_mut().read_error = Some(Error::Changed);
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    assert_parity(&mut registry, &checks);
+}
+
+#[test]
+fn batch_second_pass_reads_the_table_again() {
+    let (mut registry, kernel, receipts) = two_receipts();
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    reset_counts(&kernel);
+    registry.validate_claim(&checks).unwrap();
+    kernel.borrow_mut().routes.remove(&receipts[1].route.key);
+    assert_eq!(registry.validate_claim(&checks), Err(Error::Changed));
+    assert_eq!(kernel.borrow().snapshot_reads, 2);
+}
+
+#[test]
+fn receipt_state_and_remove_read_fresh_state_after_a_pass() {
+    let (mut registry, kernel) = backend();
+    let plan = vec![route("10.20.0.0/16", 3)];
+    register(&mut registry, &kernel, "one", 3, plan.clone());
+    let receipt = registry.create(plan[0]).unwrap();
+    let checks = [ClaimCheck::Receipt(&receipt)];
+    registry.validate_claim(&checks).unwrap();
+    let mut foreign = plan[0];
+    foreign.interface = 9;
+    kernel.borrow_mut().routes.insert(foreign.key, foreign);
+    assert_eq!(
+        registry.receipt_state(&receipt).unwrap(),
+        Presence::Replaced
+    );
+    assert_eq!(registry.remove(&receipt), Ok(()));
 }
