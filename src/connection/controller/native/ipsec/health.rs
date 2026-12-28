@@ -69,6 +69,27 @@ fn settle(
     }
 }
 
+/// One maintenance pass. It has its own time, and counts from when it ended.
+fn maintain(
+    verified: &mut Option<Instant>,
+    pass: impl FnOnce(Instant) -> Result<bool, Unverified>,
+) -> Result<(), Failure> {
+    let pass = pass(Instant::now() + PASS);
+    settle(pass, Instant::now(), verified)
+}
+
+/// Connecting reads the same selection, peer and routes as a pass, so it is
+/// the first one: the check right after it may be late too.
+pub(super) fn connected(
+    ready: Result<bool, Failure>,
+    verified: &mut Option<Instant>,
+) -> Result<bool, Failure> {
+    if matches!(ready, Ok(true)) {
+        *verified = Some(Instant::now());
+    }
+    ready
+}
+
 /// The plan and the transport decision are `Routes`, as they were inside
 /// `register_utun`; configuring the owned utun is `Tunnel`.
 fn prepare_owned_utun<T>(
@@ -220,9 +241,12 @@ impl NativeIpsecAttempt<'_> {
     pub(super) fn healthy_driver(&mut self) -> Result<(), Failure> {
         // Maintenance is outside the 60 s connection deadline. Use a fresh
         // short budget and the same real cancellation flag.
-        let expires = Instant::now() + PASS;
-        let pass = self.revalidate(expires, Step::Health);
-        settle(pass, Instant::now(), &mut self.verified)
+        let mut verified = self.verified;
+        let result = maintain(&mut verified, |expires| {
+            self.revalidate(expires, Step::Health)
+        });
+        self.verified = verified;
+        result
     }
 
     /// `step`: `Health` for maintenance; `Tunnel` if a ready poll repeats.
@@ -382,6 +406,36 @@ mod tests {
             assert_eq!(failure.error, ErrorCode::BackendFailure, "{name}");
             assert_eq!(failure.step, Step::Health, "{name}");
         }
+    }
+
+    /// A pass has two seconds, and the time it took is part of the limit.
+    #[test]
+    fn a_pass_has_two_seconds_and_counts_from_its_end() {
+        let mut verified = None;
+        let (mut given, mut ended) = (None, None);
+        let before = Instant::now();
+        maintain(&mut verified, |expires| {
+            given = Some(expires);
+            thread::sleep(Duration::from_millis(5));
+            ended = Some(Instant::now());
+            Ok(true)
+        })
+        .unwrap();
+        let budget = Duration::from_secs(2);
+        assert!(given >= Some(before + budget));
+        assert!(given <= ended.map(|at| at + budget));
+        assert!(verified >= ended);
+    }
+
+    /// The first check comes right after the connection, on the same machine.
+    #[test]
+    fn only_a_finished_connection_counts_as_a_pass() {
+        let mut verified = None;
+        assert!(matches!(connected(Ok(false), &mut verified), Ok(false)));
+        assert!(connected(Err(Failure::at(Step::Tunnel)), &mut verified).is_err());
+        assert_eq!(verified, None);
+        assert!(matches!(connected(Ok(true), &mut verified), Ok(true)));
+        maintain(&mut verified, |_| Err(Unverified::Late)).unwrap();
     }
 
     #[test]

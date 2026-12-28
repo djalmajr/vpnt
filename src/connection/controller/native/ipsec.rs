@@ -45,7 +45,7 @@ pub(super) struct NativeIpsecAttempt<'a> {
     pub(super) expires: Option<Instant>,
     pub(super) selected_vips: Vec<IpAddr>,
     pub(super) selected_networks: Vec<String>,
-    /// When the last maintenance pass verified the tunnel.
+    /// When the connection or the last maintenance pass verified the tunnel.
     pub(super) verified: Option<Instant>,
 }
 
@@ -88,7 +88,8 @@ impl Attempt for NativeIpsecAttempt<'_> {
         self.start_driver(canceled, expires)
     }
     fn ready(&mut self) -> Result<bool, Failure> {
-        self.ready_driver()
+        let ready = self.ready_driver();
+        health::connected(ready, &mut self.verified)
     }
     fn healthy(&mut self) -> Result<(), Failure> {
         self.healthy_driver()
