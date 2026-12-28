@@ -844,7 +844,7 @@ fn update_script_refuses_each_bad_input_with_its_code_and_leaves_no_folder() {
     write_fixture_tool(
         &bin,
         "stat",
-        "#!/usr/bin/python3\nimport os,sys\nsys.stdout.write(str(os.path.getsize(sys.argv[3]))+'\\n')\n",
+        "#!/usr/bin/python3\nimport os,pathlib,sys\nsize=str(os.path.getsize(sys.argv[3]))\npathlib.Path(os.environ['VPNT_TEST_INSTALLER_MARKER']+'.size').write_text(size)\nprint(size)\n",
     );
     write_fixture_tool(
         &bin,
@@ -873,7 +873,15 @@ else:
     write_fixture_tool(
         &bin,
         "installer",
-        "#!/usr/bin/env python3\nimport os,pathlib\npathlib.Path(os.environ['VPNT_TEST_INSTALLER_MARKER']).write_text('installed')\n",
+        r#"#!/usr/bin/env python3
+import os,pathlib,signal
+pathlib.Path(os.environ['VPNT_TEST_INSTALLER_MARKER']).write_text('called')
+mode=os.environ['VPNT_TEST_PKGUTIL']
+if mode=='installer-fail':
+    raise SystemExit(1)
+if mode=='signal':
+    os.kill(os.getppid(), signal.SIGTERM)
+"#,
     );
     // mktemp as the ordinary user cannot write /private/var/db; the fixture
     // makes the same kind of directory under a writable fixture root.
@@ -890,7 +898,7 @@ print(path)
 "#,
     );
     let run = |case: &str, hash_arg: &str, size_arg: u64, team: &str, mode: &str| {
-        let marker = bin.with_extension(format!("marker-{case}"));
+        let marker = bin.join(format!("marker-{case}"));
         let _ = fs::remove_file(&marker);
         let (_f, script) = update_script_copy(&bin);
         let pkg = _f.root.join("package");
@@ -915,6 +923,16 @@ print(path)
     // Good case: installer runs on the checked copy.
     let (code, called) = run("good", &hash, size as u64, "TESTTEAM01", "good");
     assert_eq!((code, called), (Some(0), true), "good case");
+    // A failed installation is never a success, not even over the same helper.
+    let (code, called) = run("failed", &hash, size as u64, "TESTTEAM01", "installer-fail");
+    assert_eq!((code, called), (Some(79), true), "failed installation");
+    let (code, called) = run("signal", &hash, size as u64, "TESTTEAM01", "signal");
+    assert_eq!((code, called), (Some(72), true), "stopped by a signal");
+    // Root copies one byte more than the declared size, never the whole input.
+    let (code, called) = run("long", &hash, 3, "TESTTEAM01", "good");
+    assert_eq!((code, called), (Some(74), false), "longer input");
+    let copied = bin.join("marker-long.size");
+    assert_eq!(fs::read_to_string(copied).unwrap(), "4");
     for (case, hash_arg, size_arg, team, mode, expected) in [
         (
             "bad-hash",

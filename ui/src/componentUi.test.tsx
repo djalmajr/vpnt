@@ -124,6 +124,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     test("the pending text names the window that macOS opens", () => {
       const password = "componentUpdatePending";
       const installer = "componentInstallPending";
+      const either = "componentUpdateStarting";
       for (const [componentOperation, installing, updating, expected] of [
         // The request stays pending while the snapshot reports the operation.
         ["updating", true, true, password],
@@ -131,7 +132,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         ["installing", true, true, installer],
         ["installing", true, false, installer],
         // Before the first snapshot of the operation.
-        [undefined, true, true, password],
+        [undefined, true, true, either],
         [undefined, true, false, installer],
       ] as const) {
         const html = renderToStaticMarkup(
@@ -142,9 +143,8 @@ for (const locale of ["pt-BR", "en-US"] as const) {
             t,
           }),
         );
-        const other = expected === password ? installer : password;
-        expect(html).toContain(t(expected));
-        expect(html).not.toContain(t(other));
+        for (const text of [password, installer, either] as const)
+          expect(html.includes(t(text))).toBe(text === expected);
       }
     });
     test("installed version and Remove share one administrator row", () => {

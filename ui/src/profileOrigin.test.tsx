@@ -542,7 +542,7 @@ test("aviso Update envia uma vez, permanece na tela e libera retry após falha",
   expect(button.querySelector("svg.spin")).not.toBeNull();
   expect(
     [...document.querySelectorAll('[role="status"]')].filter(
-      (item) => item.textContent === t("en-US", "componentUpdatePending"),
+      (item) => item.textContent === t("en-US", "componentUpdateStarting"),
     ),
   ).toHaveLength(1);
   await click(button);
@@ -617,7 +617,7 @@ test("instalação em voo bloqueia os outros pontos de entrada", async () => {
   expect(actions()).toEqual([{ type: "install_helper" }]);
   expect(
     [...document.querySelectorAll('[role="status"]')].filter(
-      (item) => item.textContent === t("en-US", "componentUpdatePending"),
+      (item) => item.textContent === t("en-US", "componentUpdateStarting"),
     ),
   ).toHaveLength(1);
   await act(async () => pendingInstall?.(true));
@@ -635,12 +635,11 @@ test("Update em voo conserva rótulo e aviso após snapshot missing", async () =
   await click(byLabel(t("en-US", "preferences")));
   await click(byLabel(t("en-US", "startAtLogin")));
   await click(byLabel(t("en-US", "back")));
-  // The next poll brings the operation: this account uses the Installer, so
-  // the first text, a guess about the password window, gives way.
+  // The next poll names the operation: this account uses the Installer.
   await act(async () => Bun.sleep(700));
   expect(document.body.textContent).toContain(t("en-US", "helperOutdated"));
   expect(document.body.textContent).not.toContain(
-    t("en-US", "componentUpdatePending"),
+    t("en-US", "componentUpdateStarting"),
   );
   const button = byText(t("en-US", "update"));
   expect(button.disabled).toBe(true);

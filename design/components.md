@@ -267,7 +267,9 @@ Um erro de comando aparece dentro do diálogo, não no painel atrás dele.
 A operação do componente usa `installing` só quando o Instalador do macOS abre.
 Quando o componente já está instalado e o caminho de senha é usado, o snapshot
 traz `updating`: o botão fica ocupado, a janela de senha do macOS é o passo a
-concluir e o aviso usa o texto de `componentUpdatePending`. Os dois valores
+concluir e o aviso usa o texto de `componentUpdatePending`. Entre o clique e o
+primeiro snapshot, o aviso é `componentUpdateStarting`, que não diz qual janela
+abre. Os dois valores
 bloqueiam a mesma forma (`!!snapshot.componentOperation`); o fim da operação
 volta ao estado anterior e a mensagem de falha de hoje, com o botão pronto
 para tentar de novo.

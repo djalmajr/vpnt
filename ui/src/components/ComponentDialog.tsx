@@ -12,8 +12,8 @@ export function ComponentStatus({
 }: {
   snapshot: Snapshot;
   installing: boolean;
-  /** The request changes a component that was already there. Only used until
-   *  the snapshot names the operation. */
+  /** The request changes a component that was already there. Until the snapshot
+   *  names the operation, nobody knows which window macOS opens. */
   updating?: boolean;
   enrolling?: boolean;
   t: T;
@@ -30,11 +30,13 @@ export function ComponentStatus({
             ? "componentSettling"
             : pendingEnrollment
               ? "enrollPending"
-              : state === "updating" || (!state && updating)
+              : state === "updating"
                 ? "componentUpdatePending"
-                : state === "installing" || installing
-                  ? "componentInstallPending"
-                  : "componentRemovePending",
+                : !state && updating
+                  ? "componentUpdateStarting"
+                  : state === "installing" || installing
+                    ? "componentInstallPending"
+                    : "componentRemovePending",
         )}
       </p>
     </Notice>
