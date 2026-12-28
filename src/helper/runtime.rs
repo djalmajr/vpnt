@@ -364,6 +364,10 @@ impl Runtime {
                 check_macho(&bytes, &self.manifest.files, executable)?;
             }
         }
+        #[cfg(test)]
+        if let Some(change) = AFTER_CONTENT.take() {
+            change();
+        }
         Ok(())
     }
 
@@ -492,6 +496,9 @@ fn read_file(
 #[cfg(test)]
 thread_local! {
     static FILE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs once, right after the content of every file was accepted.
+    static AFTER_CONTENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

@@ -326,22 +326,41 @@ fn racing_change_during_verification_is_not_remembered() {
         .join(format!(".vpnt-runtime-race-{}", std::process::id()));
     fs::write(&replacement, &bytes).unwrap();
     fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
-    // The replacement has identical content, so only the stamps before and
-    // after the full verification can tell that the state raced.
-    let passes = &fixture.0.hash_passes;
-    let result = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while passes.load(Ordering::Relaxed) == 0 {
-                std::hint::spin_loop();
-            }
-            fs::rename(&replacement, &path).unwrap();
-        });
-        fixture.0.verify_unchanged()
-    });
+    // The replacement has identical content and arrives after the content was
+    // accepted, so only the stamps before and after can tell.
+    AFTER_CONTENT.set(Some(Box::new(move || {
+        fs::rename(&replacement, &path).unwrap();
+    })));
+    let result = fixture.0.verify_unchanged();
     assert_eq!(result, Err(RuntimeError::Integrity));
     assert_eq!(fixture.passes(), 1);
     fixture.0.verify_unchanged().unwrap();
     assert_eq!(fixture.passes(), 2, "the race must not warm the cache");
+}
+
+#[test]
+fn a_parent_folder_is_checked_on_every_unchanged_call() {
+    struct Parent(PathBuf);
+    impl Drop for Parent {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let parent = Parent(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!(".vpnt-runtime-parent-{}", std::process::id())),
+    );
+    DirBuilder::new().mode(0o700).create(&parent.0).unwrap();
+    let mut fixture = Fixture::new();
+    let inside = parent.0.join("runtime");
+    fs::rename(&fixture.0.directory, &inside).unwrap();
+    fixture.0.directory = inside;
+    fixture.0.verify_unchanged().unwrap();
+    fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o722)).unwrap();
+    assert_eq!(fixture.0.verify_unchanged(), Err(RuntimeError::Untrusted));
+    fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.0.verify_unchanged().unwrap();
+    assert_eq!(fixture.passes(), 1, "no runtime entry changed");
 }
 
 #[test]

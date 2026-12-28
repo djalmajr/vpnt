@@ -385,5 +385,15 @@ mod tests {
             None
         );
         assert_eq!(unsafe { link_index(ptr::null()) }, None);
+        // The port of an IPv6 address sits where a link entry has its index.
+        // SAFETY: sockaddr_in6 has no invalid all-zero bit patterns.
+        let mut address: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        address.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+        address.sin6_family = libc::AF_INET6 as u8;
+        address.sin6_port = 9;
+        assert_eq!(
+            unsafe { link_index(&address as *const _ as *const libc::sockaddr) },
+            None
+        );
     }
 }
