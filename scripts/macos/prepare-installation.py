@@ -95,6 +95,17 @@ def verify_developer_id(binary, team):
     subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '--all-architectures', f'-R={requirement}', str(binary)], check=True, capture_output=True)
 
 
+def require_private_output(output):
+    """Create (if needed) and prove a private output directory owned by this user."""
+    if output.is_symlink():
+        raise RuntimeError('Output cannot be a symlink')
+    output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = output.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError('Output must be private and owned by this user')
+    return output
+
+
 def inspect(binary, directory):
     require_binary_channel(binary)
     result = subprocess.run([str(binary), 'inspect', str(directory)], capture_output=True, check=True)
@@ -116,12 +127,7 @@ def prepare(output, build_dir=None, app_identity=None):
         source = source.resolve()
         if canonical == source or source in canonical.parents or canonical in source.parents:
             raise RuntimeError('Output overlaps a build input')
-    if output.is_symlink():
-        raise RuntimeError('Output cannot be a symlink')
-    output.mkdir(parents=True, exist_ok=True, mode=0o700)
-    info = output.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError('Output must be private and owned by this user')
+    require_private_output(output)
     with tempfile.TemporaryDirectory(prefix='vpnt-install-payload-', dir=output) as temporary:
         payload = Path(temporary)
         for name, executable in ADAPTERS.items():

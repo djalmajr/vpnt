@@ -67,12 +67,7 @@ def build(payload, output, sign=None):
     for source in [payload, ROOT / 'target/debug', ROOT / 'target/vpnt-runtime']:
         if canonical == source or source in canonical.parents or canonical in source.parents:
             raise RuntimeError('Package output overlaps an input')
-    if output.is_symlink():
-        raise RuntimeError('Package output cannot be linked')
-    output.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = output.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError('Package output must be private and owned by this user')
+    preparer.require_private_output(output)
     final = output / summary['id']
     package_name = f"vpnt-component-{summary['appVersion']}.pkg"
     if final.exists() or final.is_symlink():
