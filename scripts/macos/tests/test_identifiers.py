@@ -154,5 +154,36 @@ class Channels(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
 
 
+class ComponentVersion(unittest.TestCase):
+    def call(self, content):
+        with tempfile.TemporaryDirectory(prefix='vpnt-component-version-') as temporary:
+            target = Path(temporary) / 'component-version'
+            if content is not None:
+                target.write_text(content)
+            result = subprocess.run([sys.executable, '-c',
+                'from identifiers import component_version; import sys; print(component_version(sys.argv[1]))',
+                str(target)], cwd=ROOT, env=env(None), capture_output=True, text=True)
+            return result
+
+    def test_valid_values(self):
+        for content, expected in [('1.0.0', '1.0.0\n'), ('1.0.0\n', '1.0.0\n'),
+                                  ('0.0.0\n', '0.0.0\n'), ('10.20.30\n', '10.20.30\n')]:
+            result = self.call(content)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected)
+
+    def test_refusals_name_the_file(self):
+        for content in [None, '', '\n', '1.0\n', '1.0.0.0\n', '01.0.0\n', '1.00.0\n',
+                        '1.0.0-rc.1\n', '1.0.0\n2.0.0\n', '1.0.0\n\n', ' 1.0.0\n', '1.0.0 \n']:
+            result = self.call(content)
+            self.assertNotEqual(result.returncode, 0, content)
+            self.assertIn('component-version', result.stderr, content)
+            self.assertIn('Traceback', result.stderr)
+
+    def test_single_source_matches_the_repository_file(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from identifiers import component_version
+        self.assertEqual(component_version(), (ROOT / 'native' / 'component-version').read_text().strip())
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

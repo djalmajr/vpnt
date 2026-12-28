@@ -13,6 +13,32 @@ if CHANNEL not in BASES:
 BASE = BASES[CHANNEL]
 
 
+def component_version(path=None):
+    """The component's own version from native/component-version.
+
+    The single Python reader of that file, mirroring the refusal rule in
+    build.rs: exactly one line of three dot-separated numbers without
+    leading zeros. A single final newline is allowed; a missing file, an
+    empty line, a second line, a wrong part count, a non-numeric part, a
+    leading zero or a suffix is refused with the file named.
+    """
+    target = Path(path) if path is not None else ROOT / 'native/component-version'
+    try:
+        raw = target.read_text()
+    except OSError as error:
+        raise RuntimeError(f'{target}: cannot read the component version file: {error}') from error
+    if raw == '':
+        raise RuntimeError(f'{target}: the file is empty')
+    line = raw[:-1] if raw.endswith('\n') else raw
+    if line == '':
+        raise RuntimeError(f'{target}: the file has an empty line')
+    if '\n' in line or '\r' in line:
+        raise RuntimeError(f'{target}: the file must have exactly one line')
+    if re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', line) is None:
+        raise RuntimeError(f'{target}: invalid component version: {line!r}')
+    return line
+
+
 def identifier(suffix):
     return f'{BASE}.{suffix}'
 

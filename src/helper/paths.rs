@@ -27,7 +27,7 @@ pub fn fence_directory(uid: u32) -> PathBuf {
 }
 
 pub fn runtime_directory() -> PathBuf {
-    PathBuf::from(env!("VPNT_RUNTIME_PATH")).join(env!("CARGO_PKG_VERSION"))
+    PathBuf::from(env!("VPNT_RUNTIME_PATH")).join(crate::identifiers::COMPONENT_VERSION)
 }
 
 pub fn user_directory(uid: u32) -> Option<PathBuf> {

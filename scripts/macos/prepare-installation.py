@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prepare and inspect a closed installation payload. Never install or elevate."""
-from identifiers import require_binary_channel, CHANNEL
+from identifiers import component_version, require_binary_channel, CHANNEL
 import argparse
 import hashlib
 import json
@@ -11,10 +11,10 @@ import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+# Component version (native/component-version) for payload.json appVersion.
+VERSION = component_version()
 ADAPTERS = {'helper': 'vpnt-helper', 'installer': 'vpnt-install', 'pinentry': 'vpnt-pinentry', 'pppd': 'vpnt-pppd', 'askpass': 'vpnt-askpass'}
 MACH_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca')
 

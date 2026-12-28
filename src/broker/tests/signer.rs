@@ -232,7 +232,7 @@ impl Wire {
         let snapshot = |id: String| Message::Snapshot {
             id,
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: None,
             connections: profiles
                 .iter()

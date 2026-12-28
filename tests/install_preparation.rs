@@ -3,6 +3,9 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 mod helper {
     pub use vpnt::helper::paths;
 }
+mod identifiers {
+    pub use vpnt::identifiers::COMPONENT_VERSION;
+}
 #[path = "installation/fixture.rs"]
 mod fixture;
 use fixture::Repository;

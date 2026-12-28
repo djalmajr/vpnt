@@ -53,7 +53,7 @@ def main():
     # installation channel; its socket fixture lives in the engine tests.
     enrollment = "install::engine::tests::channel::enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer"
     mutations = [
-        ("admin-readiness-omitted", server, lambda s: replace(s, "    send(\n        &mut stream,\n        &Message::AdminReady {\n            protocol_version: protocol::VERSION,\n            version: env!(\"CARGO_PKG_VERSION\").into(),\n        },\n    )?;\n", ""), tests + "admin_announces_readiness_before_receiving_an_operation"),
+        ("admin-readiness-omitted", server, lambda s: replace(s, "    send(\n        &mut stream,\n        &Message::AdminReady {\n            protocol_version: protocol::VERSION,\n            version: crate::identifiers::COMPONENT_VERSION.into(),\n        },\n    )?;\n", ""), tests + "admin_announces_readiness_before_receiving_an_operation"),
         ("extra-mode-arguments-accepted", server, lambda s: replace(replace(s, '[arg] if arg == "runtime"', '[arg, ..] if arg == "runtime"'), '[arg] if arg == "admin"', '[arg, ..] if arg == "admin"'), modes),
         ("extra-enroll-mode-arguments-accepted", server, lambda s: replace(s, '[arg] if arg == "enroll"', '[arg, ..] if arg == "enroll"'), tests + "enrollment_mode_requires_one_exact_argument"),
         # On Darwin, getpeereid also rejects datagrams. Omitting SO_TYPE alone

@@ -177,7 +177,7 @@ impl World {
                     .args(["-c", script, "sh"])
                     .arg(directory.join("end"));
             } else {
-                let version = env!("CARGO_PKG_VERSION");
+                let version = crate::identifiers::COMPONENT_VERSION;
                 let ready = format!(r#"{{"type":"ready","format":1,"version":"{version}"}}"#);
                 // SAFETY: it has no preconditions.
                 let uid = unsafe { libc::getuid() };
@@ -232,7 +232,7 @@ impl World {
                         version: if former {
                             "0.0.1"
                         } else {
-                            env!("CARGO_PKG_VERSION")
+                            crate::identifiers::COMPONENT_VERSION
                         }
                         .into(),
                         build: Some(BUILD.into()),

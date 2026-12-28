@@ -335,14 +335,17 @@ pub struct TunnelStatus {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Message {
+    // `version` holds the component version (native/component-version), not the app version.
     AdminReady {
         protocol_version: u32,
         version: String,
     },
+    // `version` holds the component version (native/component-version), not the app version.
     PreviousSessionFinishing {
         protocol_version: u32,
         version: String,
     },
+    // `version` holds the component version (native/component-version), not the app version.
     Snapshot {
         id: String,
         protocol_version: u32,

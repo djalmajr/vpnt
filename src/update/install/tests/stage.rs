@@ -507,7 +507,7 @@ impl Stage {
         self.tell(Message::Snapshot {
             id: id.into(),
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: self.build.clone(),
             profiles: vpns.iter().map(|vpn| profile(vpn.id, vpn.kind)).collect(),
             connections: connections.collect(),

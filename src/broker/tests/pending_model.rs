@@ -378,7 +378,7 @@ impl PendingFixture {
         let snapshot = Message::Snapshot {
             id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: None,
             profiles: PROFILES.into_iter().map(fixture_profile).collect(),
             connections: PROFILES

@@ -44,7 +44,7 @@ def main():
     integration = 'native_packaged_host_admits_only_its_audited_component_and_preserves_the_app_on_failed_replacement'
     mutants = [
         ('minimum-macos-unchecked', source, lambda s: replace(s, 'p.is_empty() || p.len() > 3 ||', 'p.len() > 3 ||'), ['--lib', schema], schema),
-        ('version-ignored', source, lambda s: replace(s, 'metadata.app_version != env!("CARGO_PKG_VERSION")', 'false'), ['--lib', schema], schema),
+        ('version-ignored', source, lambda s: replace(s, 'metadata.app_version != crate::identifiers::COMPONENT_VERSION', 'false'), ['--lib', schema], schema),
         ('unknown-fields-accepted', source, lambda s: replace(s, ', deny_unknown_fields', ''), ['--lib', schema], schema),
         ('digest-schema-unchecked', source, lambda s: replace(s, '.any(|h| !valid_hash(h))', '.any(|_| false)'), ['--lib', schema], schema),
         ('metadata-seal-ignored', source, lambda s: replace(s, 'if hash(&read(\n            &self.package.with_file_name("component.json"),\n            uid,\n            8192,\n        )?) != self.seal', 'if false'), ['--lib', changed], changed),

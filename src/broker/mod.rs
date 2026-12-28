@@ -541,7 +541,7 @@ impl<S: SecretStore> Broker<S> {
                     self.quit_needs_snapshot = true;
                     return Err(());
                 }
-                if version != env!("CARGO_PKG_VERSION") {
+                if version != crate::identifiers::COMPONENT_VERSION {
                     // Same evidence on an outdated helper: the quit proof stays
                     // missing, and the outdated-helper handling is unchanged.
                     self.quit_needs_snapshot = true;

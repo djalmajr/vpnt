@@ -19,7 +19,7 @@ fn reply(id: &str, generation: u64, state: State, failure: Option<FailureNote>) 
     Message::Snapshot {
         id: id.into(),
         protocol_version: protocol::VERSION,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::identifiers::COMPONENT_VERSION.into(),
         build: None,
         profiles: vec![profile()],
         connections: vec![TunnelStatus {

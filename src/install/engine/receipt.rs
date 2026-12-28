@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Receipt {
     pub format: u32,
+    // Holds the component version (native/component-version); the JSON field name is unchanged.
     pub app_version: String,
     pub build: String,
     pub files: BTreeMap<String, Stamp>,

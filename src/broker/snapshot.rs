@@ -114,7 +114,7 @@ impl<S: SecretStore> Broker<S> {
         } else {
             Some(self.admin_query(&id).ok_or(())?)
         };
-        if version != env!("CARGO_PKG_VERSION") {
+        if version != crate::identifiers::COMPONENT_VERSION {
             self.lost(true);
             return Ok(());
         }

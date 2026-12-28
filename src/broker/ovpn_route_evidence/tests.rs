@@ -60,7 +60,7 @@ fn reply(id: &str, profiles: &[Profile], statuses: &[(u64, State)]) -> Message {
     Message::Snapshot {
         id: id.into(),
         protocol_version: protocol::VERSION,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::identifiers::COMPONENT_VERSION.into(),
         build: None,
         profiles: profiles.to_vec(),
         connections: profiles

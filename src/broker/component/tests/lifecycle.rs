@@ -40,7 +40,7 @@ impl Harness {
             command
                 .arg(&script)
                 .arg(&directory)
-                .arg(env!("CARGO_PKG_VERSION"));
+                .arg(crate::identifiers::COMPONENT_VERSION);
             Operation::fixture(kind, command, id, locale, expires)
         });
         Self {

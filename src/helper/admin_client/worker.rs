@@ -100,7 +100,7 @@ fn transaction(
         Some(Message::AdminReady {
             protocol_version: _,
             version,
-        }) if version == env!("CARGO_PKG_VERSION") => {}
+        }) if version == crate::identifiers::COMPONENT_VERSION => {}
         Some(Message::AdminReady { .. }) => return Err(Error::Incompatible),
         Some(Message::Fatal { error }) => return Err(Error::Rejected(error)),
         _ => return Err(Error::InvalidReply),
