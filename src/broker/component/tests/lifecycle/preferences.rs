@@ -7,8 +7,8 @@ use crate::preferences::ProbeInterval;
 fn preferences_are_refused_while_a_component_operation_is_live() {
     let mut h = Harness::new("flow", HELD);
     // Guard only (see GUARD_SECS in lifecycle.rs): completion is the
-    // Verifying success event after the finished/enrolling barriers,
-    // not this deadline expiring during the enroll startup.
+    // Verifying success event after the finished barrier,
+    // not this deadline.
     h.begin(Command::InstallHelper {}, GUARD_SECS);
     wait(|| {
         h.broker.poll();
@@ -38,10 +38,6 @@ fn preferences_are_refused_while_a_component_operation_is_live() {
     wait(|| {
         h.broker.poll();
         h.root.join("finished").exists()
-    });
-    wait(|| {
-        h.broker.poll();
-        h.root.join("enrolling").exists()
     });
     let (_, done) = h.result();
     assert!(done.is_ok(), "component result: {done:?}");

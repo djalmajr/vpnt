@@ -355,14 +355,13 @@ fn installation_requires_a_fresh_installed_snapshot_even_if_old_session_was_inst
     });
     assert_eq!(broker.epoch, old_epoch);
     assert_eq!(broker.component.current.as_ref().unwrap().epoch, old_epoch);
-    // Inject the retained snapshot after enrollment's own controller handoff
-    // has finished. No new runtime has been admitted at this point.
+    // Inject the retained snapshot after the installer has finished. No new runtime has been admitted at this point.
     broker.helper = "installed";
     broker.ready = true;
     broker.poll_component();
     assert!(
         broker.take_component_result().is_none(),
-        "old installed snapshot must not confirm enrollment"
+        "old installed snapshot must not confirm the access"
     );
     let mut completion = None;
     wait_stage("fresh installer completion", || {

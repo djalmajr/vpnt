@@ -19,7 +19,10 @@ enum Phase {
     Admitting,
     Quiescing,
     Running,
+    /// The component is in place: does this account reach it?
     Verifying,
+    /// The new component refused this account, which has to be enrolled.
+    Refused,
 }
 struct Pending {
     token: u64,
@@ -84,10 +87,16 @@ impl Flow {
     }
     pub(super) fn probe_refused(&mut self) {
         self.enrollment_required = true;
+        if let Some(op) = &mut self.current
+            && op.kind == Kind::Install
+            && op.phase == Phase::Verifying
+        {
+            op.phase = Phase::Refused;
+        }
     }
     pub(super) fn runtime_failed(&mut self) {
         if let Some(op) = &mut self.current
-            && op.kind == Kind::Enroll
+            && matches!(op.kind, Kind::Install | Kind::Enroll)
             && op.phase == Phase::Verifying
         {
             op.verification_failed = true;
@@ -189,10 +198,36 @@ impl<S: SecretStore> Broker<S> {
         if op.result.is_none() {
             op.result = op.client.poll();
         }
+        // An update keeps the accounts that already had access, so the
+        // password is asked again only when the new component refused this one.
+        if op.phase == Phase::Refused
+            && !op.reported
+            && !self.component.closed
+            && Instant::now() < op.expires
+        {
+            match (self.component.connect)(
+                Kind::Enroll,
+                format!("enroll-{}", op.token),
+                op.locale,
+                op.expires,
+            ) {
+                Ok(client) => {
+                    op.kind = Kind::Enroll;
+                    op.client = client;
+                    op.phase = Phase::Admitting;
+                    op.result = None;
+                }
+                Err(error) => {
+                    self.component.completion =
+                        Some((op.token, Err(operation_error(Kind::Enroll, error))));
+                    return;
+                }
+            }
+        }
         if self.component.closed || Instant::now() >= op.expires || op.verification_failed {
             op.client.close();
             if !op.reported {
-                let code = if op.kind == Kind::Enroll && op.phase == Phase::Verifying {
+                let code = if op.phase == Phase::Verifying {
                     "enroll_unconfirmed"
                 } else if self.component.closed {
                     operation_error(op.kind, ComponentError::Canceled)
@@ -223,7 +258,8 @@ impl<S: SecretStore> Broker<S> {
         }
         if op.reported {
             if op.client.finished() {
-                if op.kind == Kind::Install && matches!(op.phase, Phase::Running | Phase::Verifying)
+                if op.kind == Kind::Install
+                    && matches!(op.phase, Phase::Running | Phase::Verifying | Phase::Refused)
                 {
                     self.component.disabled = false;
                     self.enable_runtime();
@@ -243,30 +279,9 @@ impl<S: SecretStore> Broker<S> {
             }
             if op.phase == Phase::Running && op.client.finished() {
                 match (&op.kind, &op.result) {
-                    (Kind::Install, Some(Ok(Receipt::Installed { .. }))) => {
+                    (Kind::Install, Some(Ok(Receipt::Installed { .. })))
+                    | (Kind::Enroll, Some(Ok(Receipt::Enrolled))) => {
                         self.component.disabled = false;
-                        self.component.enrollment_required = true;
-                        let result = (self.component.connect)(
-                            Kind::Enroll,
-                            format!("enroll-{}", op.token),
-                            op.locale,
-                            op.expires,
-                        );
-                        match result {
-                            Ok(client) => {
-                                op.kind = Kind::Enroll;
-                                op.client = client;
-                                op.phase = Phase::Admitting;
-                                op.result = None;
-                            }
-                            Err(error) => {
-                                self.component.completion =
-                                    Some((op.token, Err(operation_error(Kind::Enroll, error))));
-                                return;
-                            }
-                        }
-                    }
-                    (Kind::Enroll, Some(Ok(Receipt::Enrolled))) => {
                         self.enable_runtime();
                         op.epoch = self.epoch;
                         op.phase = Phase::Verifying;

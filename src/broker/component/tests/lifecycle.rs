@@ -70,6 +70,12 @@ impl Harness {
         });
         result.unwrap()
     }
+    fn next_client(&mut self) -> Client {
+        let mut next = Peer::new("flow");
+        let client = next.take();
+        self._next = next;
+        client
+    }
     fn release(&self) {
         fs::write(self.root.join("release"), b"").unwrap();
     }
@@ -237,10 +243,6 @@ fn an_incompatible_new_session_cannot_turn_installer_exit_into_installation_succ
         h.broker.poll();
         h.root.join("finished").exists()
     });
-    wait(|| {
-        h.broker.poll();
-        h.root.join("enrolling").exists()
-    });
     // The completion escape keeps a mutant that wrongly confirms (or an
     // early runtime failure) from hanging to the guard: `result` below
     // then fails the assertion instead of timing out.
@@ -253,8 +255,62 @@ fn an_incompatible_new_session_cannot_turn_installer_exit_into_installation_succ
     });
     let (_, result) = h.result();
     assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
+    // A password would not help here: this account was not refused.
+    assert!(!h.root.join("enrolling").exists());
     assert_ne!(h.broker.snapshot().helper, "installed");
     assert!(h.root.join("finished").exists());
+}
+
+#[test]
+fn an_update_that_kept_the_access_asks_for_no_enrollment() {
+    let mut h = Harness::new("flow", HELD);
+    let token = h.begin(Command::InstallHelper {}, GUARD_SECS);
+    h.release();
+    let (got, result) = h.result();
+    assert_eq!(got, token);
+    let snapshot = result.unwrap();
+    assert_eq!(snapshot.helper, "installed");
+    assert_eq!(snapshot.enrollment, None);
+    assert!(h.root.join("finished").exists());
+    assert!(!h.root.join("enrolling").exists());
+    assert_eq!(h.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn an_installation_that_refuses_the_account_enrolls_it_once() {
+    let mut h = Harness::new("flow", HELD);
+    let attempts = h.calls.clone();
+    let mut clients = [
+        crate::helper::client::tests::denied_runtime_probe(),
+        h.next_client(),
+    ]
+    .into_iter();
+    h.broker.retry = Some(retry::Retry::fixture(move || {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        clients.next().ok_or(Error::Unavailable)
+    }));
+    let token = h.begin(Command::InstallHelper {}, GUARD_SECS);
+    h.release();
+    let mut asked = false;
+    let mut result = None;
+    wait(|| {
+        h.broker.poll();
+        let view = h.broker.snapshot();
+        // Never a request to authorize by hand while this operation does it.
+        assert_ne!(view.enrollment, Some(Enrollment::Required));
+        asked |= view.enrollment == Some(Enrollment::Pending);
+        result = h.broker.take_component_result();
+        result.is_some()
+    });
+    let (got, done) = result.unwrap();
+    assert_eq!(got, token);
+    let snapshot = done.unwrap();
+    assert_eq!(snapshot.helper, "installed");
+    assert_eq!(snapshot.enrollment, None);
+    assert!(asked);
+    assert!(h.root.join("enrolling").exists());
+    // The refused probe and the runtime after the enrollment.
+    assert_eq!(h.calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -272,10 +328,6 @@ fn successful_installer_is_not_confirmed_if_reconnected_build_differs() {
     wait(|| {
         h.broker.poll();
         h.root.join("finished").exists()
-    });
-    wait(|| {
-        h.broker.poll();
-        h.root.join("enrolling").exists()
     });
     // Completion escape as in the incompatible-session test above: a
     // mutant that confirms the differing build completes here and fails
@@ -297,6 +349,7 @@ fn successful_installer_is_not_confirmed_if_reconnected_build_differs() {
     let (_, result) = h.result();
     assert_eq!(result.unwrap_err(), "enroll_unconfirmed");
     assert_eq!(h.broker.snapshot().helper, "outdated");
+    assert!(!h.root.join("enrolling").exists());
     assert!(h.root.join("finished").exists());
 }
 
