@@ -233,6 +233,10 @@ fn quick_path_leaves_on_each_listed_change() {
         "manifest_another_hard_link",
         "manifest_removed",
     ] {
+        // Only the `chmod` of macOS writes an ACL.
+        if cfg!(not(target_os = "macos")) && case.ends_with("added_acl") {
+            continue;
+        }
         let fixture = Fixture::new();
         fixture.0.verify_unchanged().unwrap();
         assert_eq!(fixture.passes(), 1, "{case}");
