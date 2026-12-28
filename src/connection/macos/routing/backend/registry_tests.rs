@@ -17,6 +17,8 @@ struct Kernel {
     default_get: Option<Record>,
     route_actions: Vec<(&'static str, Key)>,
     reads: Vec<Key>,
+    /// Keys that the kernel lists twice.
+    conflicts: BTreeSet<Key>,
     snapshot_reads: usize,
     active_calls: BTreeMap<u16, usize>,
     replace_on_read: Option<(usize, Route)>,
@@ -31,6 +33,9 @@ impl Table for FixtureTable {
             return Err(error);
         }
         kernel.reads.push(key);
+        if kernel.conflicts.contains(&key) {
+            return Err(Error::Conflict);
+        }
         if let Some((read, replacement)) = kernel.replace_on_read
             && kernel.reads.iter().filter(|&&seen| seen == key).count() == read
             && replacement.key == key
@@ -48,7 +53,17 @@ impl Table for FixtureTable {
         Ok(kernel
             .routes
             .iter()
-            .map(|(&key, &route)| (key, Ok(route)))
+            .map(|(&key, &route)| {
+                let conflict = kernel.conflicts.contains(&key);
+                (
+                    key,
+                    if conflict {
+                        Err(Error::Conflict)
+                    } else {
+                        Ok(route)
+                    },
+                )
+            })
             .collect())
     }
     fn add_default(&mut self, route: TransportDefault, _: &AtomicBool) -> Result<Attempt, Error> {
@@ -789,9 +804,15 @@ fn loop_result(
     Ok(())
 }
 
-fn assert_parity(registry: &mut TestRegistry, checks: &[ClaimCheck<'_, NativeReceipt>]) {
-    let expected = loop_result(registry, checks);
-    assert_eq!(registry.validate_claim(checks), expected);
+/// Both paths share the rules of a receipt, so the value is pinned too.
+#[track_caller]
+fn assert_parity(
+    registry: &mut TestRegistry,
+    checks: &[ClaimCheck<'_, NativeReceipt>],
+    expected: Result<(), Error>,
+) {
+    assert_eq!(loop_result(registry, checks), expected, "one by one");
+    assert_eq!(registry.validate_claim(checks), expected, "in one pass");
 }
 
 fn two_receipts() -> (TestRegistry, Shared, Vec<NativeReceipt>) {
@@ -849,7 +870,7 @@ fn batch_matches_loop_for_all_owned() {
     let (mut registry, _kernel, receipts) = two_receipts();
     let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
         receipts.iter().map(ClaimCheck::Receipt).collect();
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Ok(()));
 }
 
 #[test]
@@ -865,8 +886,7 @@ fn batch_matches_loop_first_bad_key_wins() {
     kernel.borrow_mut().routes.remove(&receipts[1].route.key);
     let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
         receipts.iter().map(ClaimCheck::Receipt).collect();
-    assert_eq!(loop_result(&mut registry, &checks), Err(Error::Busy));
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Busy));
     // Reversed: the absent first key wins as Changed.
     let (mut registry, kernel, receipts) = two_receipts();
     kernel.borrow_mut().routes.remove(&receipts[0].route.key);
@@ -877,8 +897,7 @@ fn batch_matches_loop_first_bad_key_wins() {
     kernel.borrow_mut().routes.insert(changed.key, changed);
     let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
         receipts.iter().map(ClaimCheck::Receipt).collect();
-    assert_eq!(loop_result(&mut registry, &checks), Err(Error::Changed));
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Changed));
 }
 
 #[test]
@@ -912,13 +931,13 @@ fn batch_matches_loop_for_absent_replaced_and_owned_target() {
                 kernel.borrow_mut().routes.insert(moved.key, moved);
                 let checks = [ClaimCheck::Receipt(&receipt)];
                 assert_eq!(registry.receipt_state(&receipt), Err(Error::Busy));
-                assert_parity(&mut registry, &checks);
+                assert_parity(&mut registry, &checks, Err(Error::Busy));
                 continue;
             }
         }
         let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
             receipts.iter().map(ClaimCheck::Receipt).collect();
-        assert_parity(&mut registry, &checks);
+        assert_parity(&mut registry, &checks, Err(Error::Changed));
     }
 }
 
@@ -944,9 +963,9 @@ fn batch_matches_loop_for_borrowed_changed_and_absent() {
         key: plan[0].key,
         expected: plan[0],
     }];
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Changed));
     kernel.borrow_mut().routes.remove(&plan[0].key);
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Changed));
 }
 
 #[test]
@@ -985,7 +1004,7 @@ fn batch_matches_loop_for_an_unconfirmed_add() {
     let receipt = registry.create(plan[0]).unwrap();
     assert!(receipt.confirmation.is_err());
     let checks = [ClaimCheck::Receipt(&receipt)];
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Busy));
 }
 
 #[test]
@@ -994,7 +1013,7 @@ fn batch_matches_loop_for_a_scope_that_is_no_longer_active() {
     kernel.borrow_mut().live.insert(3, false);
     let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
         receipts.iter().map(ClaimCheck::Receipt).collect();
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Unavailable));
 }
 
 #[test]
@@ -1023,7 +1042,51 @@ fn batch_matches_loop_for_a_transport_default_that_changed() {
     ));
     kernel.borrow_mut().routes.insert(changed.key, changed);
     let checks = [ClaimCheck::Receipt(&receipt)];
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Changed));
+}
+
+#[test]
+fn batch_matches_loop_for_a_transport_default_without_proof() {
+    type Spoil = fn(&mut NativeReceipt);
+    let cases: [(&str, Spoil); 3] = [
+        ("unconfirmed ADD", |receipt| receipt.confirmed_add = false),
+        ("uncertain DELETE", |receipt| {
+            receipt.delete_uncertain.set(true)
+        }),
+        ("failed postflight", |receipt| {
+            receipt.confirmation = Err(Error::Unavailable);
+        }),
+    ];
+    for (case, spoil) in cases {
+        let (mut registry, kernel) = backend();
+        let (plan, expected) = transport_plan(&[]);
+        register(&mut registry, &kernel, "one", 3, plan);
+        let mut receipt = registry.create(expected).unwrap();
+        assert_parity(&mut registry, &[ClaimCheck::Receipt(&receipt)], Ok(()));
+        spoil(&mut receipt);
+        println!("{case}");
+        assert_parity(
+            &mut registry,
+            &[ClaimCheck::Receipt(&receipt)],
+            Err(Error::Busy),
+        );
+    }
+}
+
+#[test]
+fn batch_matches_loop_for_a_key_that_the_table_lists_twice() {
+    // Unavailable keeps the receipts. Changed would throw them away.
+    let (mut registry, kernel, receipts) = two_receipts();
+    let key = receipts[1].route.key;
+    kernel.borrow_mut().conflicts.insert(key);
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    assert_parity(&mut registry, &checks, Err(Error::Unavailable));
+    let borrowed = [ClaimCheck::Borrowed {
+        key,
+        expected: receipts[1].route,
+    }];
+    assert_parity(&mut registry, &borrowed, Err(Error::Unavailable));
 }
 
 #[test]
@@ -1032,7 +1095,7 @@ fn batch_matches_loop_when_the_table_cannot_be_read() {
     kernel.borrow_mut().read_error = Some(Error::Changed);
     let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
         receipts.iter().map(ClaimCheck::Receipt).collect();
-    assert_parity(&mut registry, &checks);
+    assert_parity(&mut registry, &checks, Err(Error::Unavailable));
 }
 
 #[test]
