@@ -103,6 +103,13 @@ const SCREENS: {
     },
   },
   {
+    name: "panel, connecting",
+    reach: async (screen) => {
+      await setDemoState(screen, "Escritório", "connecting");
+      await expect(screen.getByRole("button", "Cancel")).toBeVisible();
+    },
+  },
+  {
     name: "panel, failure notice",
     reach: async (screen) => {
       await setDemoState(screen, "Escritório", "credentials_rejected");
@@ -517,6 +524,8 @@ describe("demo accessibility", () => {
       "panel | dark",
       "panel, connected | light",
       "panel, connected | dark",
+      "panel, connecting | light",
+      "panel, connecting | dark",
       "panel, failure notice | light",
       "panel, failure notice | dark",
       "panel, not responding | light",
