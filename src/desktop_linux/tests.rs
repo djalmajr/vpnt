@@ -902,6 +902,7 @@ fn tray_view(
 fn tray_snapshot(vpns: Vec<crate::model::VpnView>) -> crate::model::Snapshot {
     crate::model::Snapshot {
         version: "0.0.0-test",
+        component_version: crate::identifiers::COMPONENT_VERSION,
         demo: false,
         helper: "installed",
         component_operation: None,

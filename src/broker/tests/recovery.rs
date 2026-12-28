@@ -577,7 +577,7 @@ fn cleanup_verification_snapshot_tracks_correlation_failure_and_channel_loss() {
 }
 
 #[test]
-fn component_version_helper_is_accepted_and_app_version_helper_is_outdated() {
+fn component_version_helper_is_accepted_and_the_one_of_0_6_0_is_outdated() {
     // A helper carrying the component version (not the app version) is
     // admitted: ready, installed against the expected build, usable.
     let mut broker = Broker::new(None, Secrets::new());
@@ -594,25 +594,34 @@ fn component_version_helper_is_accepted_and_app_version_helper_is_outdated() {
         .unwrap();
     assert!(broker.ready);
     assert_eq!(broker.helper, "installed");
-    // The interface still receives the app version, not the component one.
-    assert_eq!(broker.snapshot().version, env!("CARGO_PKG_VERSION"));
-    assert_ne!(
-        broker.snapshot().version,
+    // The interface receives both, each in its own field.
+    let shown = broker.snapshot();
+    assert_eq!(shown.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        shown.component_version,
         crate::identifiers::COMPONENT_VERSION
     );
 
-    // A helper carrying the app version is outdated, with no profile usable,
-    // and the interface still receives the app version.
+    // The 0.6.0 component carried the version of its app. It is outdated, and
+    // the profile it offers is not usable.
+    let profile: crate::model::Profile = serde_json::from_value(serde_json::json!({"id":"one","name":"Fixture","kind":"ssl","gateway":"vpn.example.test","username":"fixture","networks":[],"port":443,"certificate":"","probeHost":"192.0.2.1","probePort":8443,"probeMethod":"tcp"})).unwrap();
     let mut broker = Broker::new(None, Secrets::new());
     broker.expected_build = Some("a".repeat(64));
     broker
         .receive(Message::Snapshot {
             id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: "0.6.0".into(),
             build: Some("a".repeat(64)),
-            profiles: vec![],
-            connections: vec![],
+            profiles: vec![profile],
+            connections: vec![protocol::TunnelStatus {
+                id: "one".into(),
+                generation: 0,
+                state: State::Off,
+                failures: 0,
+                cleaning: false,
+                failure: None,
+            }],
         })
         .unwrap();
     assert!(!broker.ready);

@@ -445,7 +445,7 @@ fn an_externally_signed_developer_id_app_proves_the_bundle_positive_when_supplie
 }
 
 #[test]
-fn component_version_is_admitted_and_app_version_is_incompatible() {
+fn component_version_is_admitted_and_the_one_of_0_6_0_is_incompatible() {
     // The default fixture carries the component version and is admitted.
     let admitted = Fixture::new();
     assert!(admitted.admit().is_ok());
@@ -454,10 +454,10 @@ fn component_version_is_admitted_and_app_version_is_incompatible() {
         crate::identifiers::COMPONENT_VERSION
     );
 
-    // A component.json carrying the app version (the pre-1.0.0 coupling) is
-    // refused as incompatible, before any install is offered.
+    // The component.json of 0.6.0 carried the version of its app. It is refused
+    // as incompatible, before any install is offered.
     let mut fixture = Fixture::new();
-    fixture.metadata.app_version = env!("CARGO_PKG_VERSION").into();
+    fixture.metadata.app_version = "0.6.0".into();
     fixture.write();
     assert!(matches!(fixture.admit(), Err(Error::Incompatible)));
 }

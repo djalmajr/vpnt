@@ -1008,6 +1008,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
     .unwrap();
     let snapshot = Snapshot {
         version: "0.0.0-test",
+        component_version: crate::identifiers::COMPONENT_VERSION,
         demo: false,
         helper: "installed",
         component_operation: None,

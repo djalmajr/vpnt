@@ -91,6 +91,7 @@ const withSnapshot = (
   extra: Partial<Snapshot> = {},
 ): Snapshot => ({
   version: "0.1.0",
+  componentVersion: "1.0.0",
   demo: false,
   helper: "installed",
   preferences: defaultPreferences,
