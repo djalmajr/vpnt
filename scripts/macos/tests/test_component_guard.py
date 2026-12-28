@@ -201,12 +201,14 @@ class GitFixture(unittest.TestCase):
                           'scripts/macos/runtime_sources.py': 'one',
                           'native/identifier-channels.conf': 'dev=x',
                           'scripts/macos/patches/a.patch': 'patch-a',
-                          'scripts/macos/patches/b.patch': 'patch-b'})
+                          'scripts/macos/patches/b.patch': 'patch-b',
+                          'scripts/macos/patches/README.md': 'notes'})
         (root / 'scripts' / 'macos' / 'patches' / 'a.patch').write_text('patch-a-changed')
         self.commit(root, 'change patch')
         with patch.object(guard, 'ROOT', root):
             before = guard.runtime_sources('HEAD~1')
             after = guard.runtime_sources('HEAD')
+        self.assertNotIn('scripts/macos/patches/README.md', after)
         self.assertEqual(before['scripts/macos/build-runtime.py'],
                          hashlib.sha256(b'one').hexdigest())
         self.assertNotEqual(before['scripts/macos/patches/a.patch'],

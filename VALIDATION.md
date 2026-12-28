@@ -149,6 +149,23 @@ redação de segredos em todo erro. A do disco cobre o staging, a assinatura e
 verificação, a recusa antes do staging (inclusive de app sem grampo), a limpeza
 em cada falha e o nome do volume.
 
+### Versão do componente e reaproveitamento (VPT-169)
+
+O componente tem número próprio, em `native/component-version`. Se ele não
+mudou, a versão nova leva o mesmo pacote assinado da anterior e a atualização
+não pede senha. Quem muda o componente sobe o número.
+
+```bash
+python3 scripts/macos/tests/test_identifiers.py
+python3 scripts/macos/tests/test_reuse_component.py
+python3 scripts/macos/tests/test_component_guard.py
+python3 scripts/macos/component_guard.py --base <commit da versão anterior> --work <pasta privada vazia>
+```
+
+A guarda compila o componente dos dois lados e compara os bytes. Sai com 0 se
+nada mudou ou se o número subiu, com 1 se o componente mudou com o mesmo número
+e com 2 se não conseguiu comparar. O job `macos` a executa no PR para o `main`.
+
 [NOT RUN, campanhas de mutação] As campanhas continuam sob
 `python3 scripts/macos/check-*.py`, uma por campanha, como no job
 `macos-oracles`; esta fatia de documentação não as reexecutou.

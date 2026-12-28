@@ -217,7 +217,7 @@ def runtime_sources(ref):
     if listed.returncode != 0:
         raise CannotCompare(f'git ls-tree failed for {PATCHES_PREFIX}')
     for path in listed.stdout.decode().splitlines():
-        if path:
+        if path.endswith('.patch'):  # not the README of the folder
             raw = git_show(ref, path)
             result[path] = None if raw is None else hashlib.sha256(raw).hexdigest()
     return result
