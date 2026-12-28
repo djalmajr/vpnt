@@ -9,6 +9,66 @@ use crate::connection::macos::{
 use crate::helper::protocol::AddressConflict;
 use std::net::IpAddr;
 
+/// One pass of the maintenance check. A pass asks charon, another process, so
+/// a full machine can make it late with the tunnel in order.
+const PASS: Duration = Duration::from_secs(2);
+/// How long a verified tunnel may go without a pass that finished. Ending one
+/// costs about the same time, and the traffic with it.
+const LATE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Why a pass did not verify the tunnel.
+#[derive(Debug)]
+enum Unverified {
+    /// The time ended first. It saw nothing wrong, and nothing right either.
+    Late,
+    Failed(Failure),
+}
+
+impl Unverified {
+    fn from(error: crate::connection::ipsec::Error, step: Step) -> Self {
+        match error {
+            crate::connection::ipsec::Error::Timeout => Self::Late,
+            _ => Self::Failed(Failure::at(step)),
+        }
+    }
+
+    /// For what only says that it did not finish: canceled goes first.
+    fn stopped(expires: Instant, canceled: &AtomicBool, step: Step) -> Self {
+        if !canceled.load(Ordering::Acquire) && Instant::now() >= expires {
+            Self::Late
+        } else {
+            Self::Failed(Failure::at(step))
+        }
+    }
+}
+
+/// A late pass leaves a verified tunnel as it was until `LATE_LIMIT`; anything
+/// that a pass saw ends the tunnel at once. The log tells the two apart:
+/// `health:unavailable` for the time, `health:backend_failure` for the rest.
+fn settle(
+    pass: Result<bool, Unverified>,
+    now: Instant,
+    verified: &mut Option<Instant>,
+) -> Result<(), Failure> {
+    match pass {
+        Ok(true) => {
+            *verified = Some(now);
+            Ok(())
+        }
+        Ok(false) => Err(Failure::at(Step::Health)),
+        Err(Unverified::Failed(failure)) => Err(failure),
+        Err(Unverified::Late)
+            if verified.is_some_and(|at| now.saturating_duration_since(at) < LATE_LIMIT) =>
+        {
+            Ok(())
+        }
+        Err(Unverified::Late) => Err(Failure {
+            error: ErrorCode::Unavailable,
+            ..Failure::at(Step::Health)
+        }),
+    }
+}
+
 /// The plan and the transport decision are `Routes`, as they were inside
 /// `register_utun`; configuring the owned utun is `Tunnel`.
 fn prepare_owned_utun<T>(
@@ -151,22 +211,26 @@ impl NativeIpsecAttempt<'_> {
             return Ok(true);
         }
         self.revalidate(expires, Step::Tunnel)
+            .map_err(|unverified| match unverified {
+                Unverified::Late => unavailable(),
+                Unverified::Failed(failure) => failure,
+            })
     }
 
     pub(super) fn healthy_driver(&mut self) -> Result<(), Failure> {
         // Maintenance is outside the 60 s connection deadline. Use a fresh
         // short budget and the same real cancellation flag.
-        let expires = Instant::now() + Duration::from_secs(2);
-        check(expires, &self.canceled, Step::Health)?;
-        if !self.revalidate(expires, Step::Health)? {
-            return Err(Failure::at(Step::Health));
-        }
-        Ok(())
+        let expires = Instant::now() + PASS;
+        let pass = self.revalidate(expires, Step::Health);
+        settle(pass, Instant::now(), &mut self.verified)
     }
 
     /// `step`: `Health` for maintenance; `Tunnel` if a ready poll repeats.
-    fn revalidate(&mut self, expires: Instant, step: Step) -> Result<bool, Failure> {
-        let unavailable = || Failure::at(step);
+    fn revalidate(&mut self, expires: Instant, step: Step) -> Result<bool, Unverified> {
+        let unavailable = || Unverified::Failed(Failure::at(step));
+        if self.canceled.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
         self.profile_use
             .as_ref()
             .ok_or_else(unavailable)?
@@ -178,7 +242,7 @@ impl NativeIpsecAttempt<'_> {
             .as_ref()
             .ok_or_else(unavailable)?
             .native_peer(expires, self.canceled.clone())
-            .map_err(|_| unavailable())?;
+            .map_err(|error| Unverified::from(error, step))?;
         let selected = {
             let control = self.control.as_mut().ok_or_else(unavailable)?;
             control.selected(expires, self.canceled.clone())
@@ -186,7 +250,7 @@ impl NativeIpsecAttempt<'_> {
         let (candidate, networks): (Candidate, Vec<String>) = match selected {
             Ok(selected) => selected,
             Err(crate::connection::ipsec::Error::Busy) => return Ok(false),
-            Err(_) => return Err(unavailable()),
+            Err(error) => return Err(Unverified::from(error, step)),
         };
         if !same_selection(
             &candidate,
@@ -197,8 +261,8 @@ impl NativeIpsecAttempt<'_> {
             return Err(unavailable());
         }
         let lease = self.lease.as_ref().ok_or_else(unavailable)?;
-        let mut routes =
-            lock_until(&self.routes, expires, &self.canceled).map_err(|()| unavailable())?;
+        let mut routes = lock_until(&self.routes, expires, &self.canceled)
+            .map_err(|()| Unverified::stopped(expires, &self.canceled, step))?;
         lease.validate(&mut routes).map_err(|_| unavailable())?;
         Ok(true)
     }
@@ -265,6 +329,95 @@ mod tests {
             let (flat, refusal) = configure_error(error);
             assert!(matches!(flat, Error::Unavailable), "{name}");
             assert_eq!(refusal, None, "{name} must not carry a conflict");
+        }
+    }
+
+    /// One late pass, or a few, leave a verified tunnel up.
+    #[test]
+    fn a_late_pass_leaves_a_verified_tunnel_until_the_limit() {
+        let start = Instant::now();
+        let mut verified = None;
+        settle(Ok(true), start, &mut verified).unwrap();
+        for late in [1, 4, 14] {
+            let now = start + Duration::from_secs(late);
+            settle(Err(Unverified::Late), now, &mut verified).unwrap();
+        }
+        let failure = settle(Err(Unverified::Late), start + LATE_LIMIT, &mut verified).unwrap_err();
+        assert_eq!(failure.step, Step::Health);
+        assert_eq!(failure.error, ErrorCode::Unavailable);
+        assert_eq!(failure.state, ConnectionState::Dropped);
+    }
+
+    /// The limit counts from the last pass that finished, and a late pass is
+    /// not one of them.
+    #[test]
+    fn only_a_finished_pass_starts_the_limit_again() {
+        let start = Instant::now();
+        let mut verified = None;
+        settle(Ok(true), start, &mut verified).unwrap();
+        let second = start + Duration::from_secs(10);
+        settle(Err(Unverified::Late), second, &mut verified).unwrap();
+        assert!(settle(Err(Unverified::Late), start + LATE_LIMIT, &mut verified).is_err());
+        settle(Ok(true), second, &mut verified).unwrap();
+        settle(Err(Unverified::Late), start + LATE_LIMIT, &mut verified).unwrap();
+        assert!(settle(Err(Unverified::Late), second + LATE_LIMIT, &mut verified).is_err());
+    }
+
+    #[test]
+    fn a_tunnel_that_no_pass_verified_ends_at_the_first_late_one() {
+        let failure = settle(Err(Unverified::Late), Instant::now(), &mut None).unwrap_err();
+        assert_eq!(failure.error, ErrorCode::Unavailable);
+    }
+
+    /// What a pass saw ends the tunnel at once, however fresh the last good one.
+    #[test]
+    fn a_failure_or_a_lost_selection_ends_a_verified_tunnel_at_once() {
+        let now = Instant::now();
+        for pass in [
+            Ok(false),
+            Err(Unverified::Failed(Failure::at(Step::Health))),
+        ] {
+            let name = format!("{pass:?}");
+            let failure = settle(pass, now, &mut Some(now)).unwrap_err();
+            assert_eq!(failure.error, ErrorCode::BackendFailure, "{name}");
+            assert_eq!(failure.step, Step::Health, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_time_makes_a_pass_late() {
+        use crate::connection::ipsec::Error;
+        assert!(matches!(
+            Unverified::from(Error::Timeout, Step::Health),
+            Unverified::Late
+        ));
+        for error in [
+            Error::Busy,
+            Error::Changed,
+            Error::Unavailable,
+            Error::Canceled,
+            Error::Invalid,
+            Error::Rejected,
+            Error::Incompatible,
+        ] {
+            let name = format!("{error:?}");
+            assert!(
+                matches!(Unverified::from(error, Step::Health), Unverified::Failed(_)),
+                "{name}"
+            );
+        }
+        let (past, future) = (Instant::now(), Instant::now() + Duration::from_secs(60));
+        for (expires, canceled, late) in [
+            (past, false, true),
+            (past, true, false),
+            (future, false, false),
+        ] {
+            let stopped = Unverified::stopped(expires, &AtomicBool::new(canceled), Step::Health);
+            assert_eq!(
+                matches!(stopped, Unverified::Late),
+                late,
+                "canceled {canceled}"
+            );
         }
     }
 

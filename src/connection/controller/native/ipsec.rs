@@ -45,6 +45,8 @@ pub(super) struct NativeIpsecAttempt<'a> {
     pub(super) expires: Option<Instant>,
     pub(super) selected_vips: Vec<IpAddr>,
     pub(super) selected_networks: Vec<String>,
+    /// When the last maintenance pass verified the tunnel.
+    pub(super) verified: Option<Instant>,
 }
 
 impl<'a> NativeIpsecAttempt<'a> {
@@ -76,6 +78,7 @@ impl<'a> NativeIpsecAttempt<'a> {
             expires: None,
             selected_vips: Vec::new(),
             selected_networks: Vec::new(),
+            verified: None,
         }
     }
 }
