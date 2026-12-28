@@ -586,6 +586,20 @@ jobs:
           python3 scripts/macos/tests/test_signed_package.py
           python3 scripts/macos/tests/test_build_dmg.py
           python3 scripts/macos/tests/test_notarization.py
+      - name: Test the component version and its reuse without a build
+        run: |
+          python3 scripts/macos/tests/test_identifiers.py
+          python3 scripts/macos/tests/test_reuse_component.py
+          python3 scripts/macos/tests/test_component_guard.py
+      # main only receives releases: its head is the component people have.
+      - name: Refuse a changed component that kept its version
+        if: github.base_ref == 'main'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          python3 scripts/macos/component_guard.py --base "$BASE_SHA" --work "$RUNNER_TEMP/component-guard"
       - name: Validate native code and demo API
         run: |
           cargo +1.99.0 fmt --check
