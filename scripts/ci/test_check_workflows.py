@@ -31,6 +31,8 @@ FALLBACK_IF = ("steps.co-merge.outcome != 'success' || "
 REPO = "djalmajr/vpnt"
 HEAVY_JOBS = ["linux-desktop", "linux-openfortivpn", "macos",
               "runtime-handoff", "core"]
+# Only the release PR runs these: a slice PR runs what its change affects.
+RELEASE_ONLY_JOBS = ["macos", "runtime-handoff"]
 
 
 def job_names(source):
@@ -195,12 +197,17 @@ class CheckWorkflowsTests(unittest.TestCase):
         self.assertEqual(draft_group, "checks-42")
         self.assertNotEqual(ready_group, draft_group)
 
-    def test_slice_draft_opened_runs_every_check_job(self):
-        # Control for the slice-ready noop: in draft, the same PR runs
-        # release-scope, the light jobs and every heavy job.
-        runs = self.check_jobs_run(
-            scenario("opened", "release/1.2.3", "feat-x", True))
-        self.assertEqual([j for j, ran in runs.items() if not ran], [])
+    def test_slice_runs_every_job_but_the_heavy_macos_ones(self):
+        # A push to a slice PR, draft or ready, runs release-scope, the light
+        # jobs and the Linux jobs. The heavy macOS jobs wait for the release.
+        for action in ("opened", "synchronize", "reopened"):
+            for draft in (True, False):
+                with self.subTest(action=action, draft=draft):
+                    runs = self.check_jobs_run(
+                        scenario(action, "release/1.2.3", "feat-x", draft))
+                    self.assertEqual(
+                        [j for j, ran in runs.items() if not ran],
+                        RELEASE_ONLY_JOBS)
 
     def test_release_ready_runs_every_check_job(self):
         # Release PR (release/* to main) marked ready: every job runs,
@@ -228,15 +235,32 @@ class CheckWorkflowsTests(unittest.TestCase):
         self.assertEqual(job_names(self.ready), ["macos-oracles"])
         self.assertNotIn("needs:", job_block(self.ready, "macos-oracles"))
 
+    def test_only_a_ready_release_runs_the_oracles(self):
+        condition = job_if(self.ready, "macos-oracles")
+        own = [(action, base, head, draft)
+               for action in trigger_types(self.ready)
+               for base, head in (("release/1.2.3", "feat-x"),
+                                  ("release/1.2.3", "release/1.2.4"),
+                                  ("main", "feat-x"),
+                                  ("main", "release/1.2.3"))
+               for draft in (True, False)]
+        ran = [case for case in own if eval_gha(condition, scenario(*case))]
+        self.assertEqual(ran, [
+            (action, "main", "release/1.2.3", False)
+            for action in trigger_types(self.ready)])
+        fork = dict(scenario("opened", "main", "release/1.2.3", False))
+        fork["github.event.pull_request.head.repo.full_name"] = "other/vpnt"
+        self.assertFalse(eval_gha(condition, fork))
+
     def test_oracles_condition_requires_non_draft_own_repo_release_paths(self):
         block = normalized(job_block(self.ready, "macos-oracles"))
         self.assertIn("github.event.pull_request.draft == false", block)
         self.assertIn(
             "github.event.pull_request.head.repo.full_name == github.repository",
             block)
-        self.assertIn("startsWith(github.base_ref, 'release/')", block)
+        self.assertNotIn("startsWith(github.base_ref", block)
         self.assertIn(
-            "(github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))",
+            "github.base_ref == 'main' && startsWith(github.head_ref, 'release/')",
             block)
         self.assertIn("group: [installation, control, network]", block)
 
