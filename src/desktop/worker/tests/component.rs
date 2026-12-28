@@ -43,7 +43,12 @@ fn component_reply_keeps_its_native_request_id_and_waits_without_blocking_snapsh
     fs::write(&script, "import pathlib,sys,time\np=pathlib.Path(sys.argv[1])\nassert (p/'peer.cleaned').exists()\n(p/'started').touch()\ndeadline=time.monotonic()+5\nwhile not (p/'release').exists() and time.monotonic()<deadline:time.sleep(0.005)\nassert (p/'release').exists()\n(p/'finished').touch()\n").unwrap();
     let directory = root.clone();
     let client = old.take();
-    let mut new = Some(next.take());
+    // The new component refuses this account once, so the operation enrolls it.
+    let mut clients = [
+        crate::helper::client::tests::denied_runtime_probe(),
+        next.take(),
+    ]
+    .into_iter();
     let (replies, receive) = mpsc::sync_channel(8);
     let worker = Worker::spawn(
         move || {
@@ -65,7 +70,11 @@ fn component_reply_keeps_its_native_request_id_and_waits_without_blocking_snapsh
                     command.arg(&script).arg(&directory);
                     Operation::fixture(kind, command, id, locale, expires)
                 },
-                move || new.take().ok_or(crate::helper::client::Error::Unavailable),
+                move || {
+                    clients
+                        .next()
+                        .ok_or(crate::helper::client::Error::Unavailable)
+                },
             );
             (None, Some(broker))
         },
