@@ -174,8 +174,8 @@ class AnchorTests(unittest.TestCase):
         root = self.make_fixture({"check-guard.py": text})
         result = self.run_script(root)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("the defect changes nothing: ('alpha = 1;', 'alpha = 1;')", result.stdout)
-        self.assertIn("anchor changed: 'missing = 2;'", result.stdout)
+        self.assertIn("check-guard.py: alpha-off: the defect changes nothing: ('alpha = 1;', 'alpha = 1;')", result.stdout)
+        self.assertIn("check-guard.py: beta-off: anchor changed: 'missing = 2;'", result.stdout)
         self.assertIn("check-guard.py: checked (1 defects)", result.stdout)
         self.assertNotIn("stopped at", result.stdout)
 

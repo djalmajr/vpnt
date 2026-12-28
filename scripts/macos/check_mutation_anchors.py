@@ -76,6 +76,7 @@ class CampaignState:
         self.sentinel = False
         self.stopped = False
         self.written = {}
+        self.unnamed = None
 
     def record(self, anchor, label=None):
         text = repr(anchor)
@@ -87,6 +88,14 @@ class CampaignState:
         line = f"{label}: {problem}" if label else problem
         if line not in self.problems:
             self.problems.append(line)
+        self.unnamed = None if label else line
+
+    def name(self, label):
+        """Name the last problem, found before the campaign said the defect."""
+        if label and self.unnamed in self.problems:
+            at = self.problems.index(self.unnamed)
+            self.problems[at] = f"{label}: {self.unnamed}"
+        self.unnamed = None
 
     def before_write(self, path):
         """Keep what a file of the copy had before its first change."""
@@ -225,10 +234,11 @@ def stub_functions(modules, copy_root, state):
     for func in list(stubbed.values()):
         def make_fake(original):
             def fake(*args, **kwargs):
+                label = label_of(original, args, kwargs)
                 if state.sentinel:
                     state.sentinel = False
+                    state.name(label)
                     return {}
-                label = label_of(original, args, kwargs)
                 if label and (label.startswith("baseline") or label.startswith("restored")):
                     return {}
                 if is_mutation_call(original, args, kwargs):
