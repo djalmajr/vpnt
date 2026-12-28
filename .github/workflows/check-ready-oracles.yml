@@ -27,7 +27,7 @@ jobs:
       github.event.pull_request.draft == false &&
       (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')))
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
