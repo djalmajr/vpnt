@@ -170,6 +170,7 @@ export function App() {
             <ComponentStatus
               snapshot={snapshot}
               installing={!!installAttempt}
+              updating={installAttempt?.updating}
               enrolling={installAttempt?.enrolling}
               t={t}
             />

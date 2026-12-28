@@ -19,6 +19,10 @@ const en = {
     "Current tunnels will disconnect and this account will lose tunnel access. Profiles and saved credentials are kept. Other registered accounts keep access.",
   componentInstallPending:
     "Complete or cancel in macOS Installer, then close its window. Waiting for the installed component to confirm it is ready.",
+  componentUpdateStarting:
+    "Updating the component. Follow the window that macOS opens.",
+  componentUpdatePending:
+    "Authorize or cancel in the macOS password dialog. Waiting for the component update to finish.",
   componentRemovePending:
     "Authorize or cancel in the macOS password dialog. Waiting for removal to finish.",
   enrollBanner:
@@ -413,6 +417,10 @@ const pt: Record<MessageKey, string> = {
     "Os túneis atuais serão desligados e esta conta perderá o acesso aos túneis. Perfis e credenciais salvas serão mantidos. Outras contas cadastradas continuam com acesso.",
   componentInstallPending:
     "Conclua ou cancele no Instalador do macOS e feche a janela dele. Aguardando o componente instalado confirmar que está pronto.",
+  componentUpdateStarting:
+    "Atualizando o componente. Siga a janela que o macOS abrir.",
+  componentUpdatePending:
+    "Autorize ou cancele na janela de senha do macOS. Aguardando a atualização do componente terminar.",
   componentRemovePending:
     "Autorize ou cancele no diálogo de senha do macOS. Aguardando o término da remoção.",
   enrollBanner:

@@ -90,6 +90,28 @@ fn packaged_component_is_bound_to_the_running_host_and_unchanged_bytes() {
 }
 
 #[test]
+fn open_package_uses_the_trusted_opener_and_local_mode_has_no_team() {
+    let f = Fixture::new();
+    let component = f.admit().unwrap();
+    assert_eq!(component.signed_team(), None);
+    let mut bytes = Vec::new();
+    component
+        .open_package()
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"fictional package bytes");
+    let other = f.root.join("other.pkg");
+    fs::write(&other, b"replaced").unwrap();
+    fs::remove_file(f.component.join("component.pkg")).unwrap();
+    std::os::unix::fs::symlink(&other, f.component.join("component.pkg")).unwrap();
+    assert!(matches!(
+        component.open_package(),
+        Err(Error::UntrustedPath)
+    ));
+}
+
+#[test]
 fn version_schema_and_digest_fields_cannot_select_another_component() {
     for case in [
         "uid",

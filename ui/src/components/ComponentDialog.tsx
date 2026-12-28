@@ -6,11 +6,15 @@ import { Dialog, Icon, Notice, type T } from "./common";
 export function ComponentStatus({
   snapshot,
   installing,
+  updating = false,
   enrolling = false,
   t,
 }: {
   snapshot: Snapshot;
   installing: boolean;
+  /** The request changes a component that was already there. Until the snapshot
+   *  names the operation, nobody knows which window macOS opens. */
+  updating?: boolean;
   enrolling?: boolean;
   t: T;
 }) {
@@ -26,11 +30,13 @@ export function ComponentStatus({
             ? "componentSettling"
             : pendingEnrollment
               ? "enrollPending"
-              : installing
-                ? "componentInstallPending"
-                : state === "installing"
-                  ? "componentInstallPending"
-                  : "componentRemovePending",
+              : state === "updating"
+                ? "componentUpdatePending"
+                : !state && updating
+                  ? "componentUpdateStarting"
+                  : state === "installing" || installing
+                    ? "componentInstallPending"
+                    : "componentRemovePending",
         )}
       </p>
     </Notice>

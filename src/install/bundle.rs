@@ -144,6 +144,15 @@ impl Component {
     pub fn package(&self) -> &Path {
         &self.package
     }
+    pub fn signed_team(&self) -> Option<&'static str> {
+        match &self.mode {
+            Mode::Signed(team) => Some(team),
+            Mode::Local { .. } => None,
+        }
+    }
+    pub fn open_package(&self) -> Result<fs::File, Error> {
+        open_trusted(&self.package, self.principal, 300 * 1024 * 1024)
+    }
     pub fn revalidate(&self) -> Result<(), Error> {
         let uid = self.principal;
         // Signed admission is re-checked here on every revalidate, including
