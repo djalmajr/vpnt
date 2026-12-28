@@ -50,12 +50,25 @@ fn current_backend() -> Result<LinuxBackend, Error> {
 /// The update service of the installed app. A binary outside `/usr/bin` has
 /// none, unless it was built with a test feed: a development run or a test
 /// must not call GitHub.
+fn is_installed(store: &LinuxBackend) -> bool {
+    store.exec.starts_with("/usr/bin/") || update::has_test_feed()
+}
+
+/// Whether this process is the installed app, as `updates` decides it.
+pub(super) fn is_installed_app() -> bool {
+    current_backend().is_ok_and(|store| is_installed(&store))
+}
+
 pub(super) fn updates() -> Option<Updates> {
     let store = current_backend().ok()?;
-    if !store.exec.starts_with("/usr/bin/") && !update::has_test_feed() {
+    if !is_installed(&store) {
         return None;
     }
-    Updates::start(Box::new(store), Curl::default(), update::open_page).ok()
+    let updates = Updates::start(Box::new(store), Curl::default(), update::open_page).ok()?;
+    Some(match update::Native::current() {
+        Some(kit) => updates.with_installer(kit),
+        None => updates,
+    })
 }
 
 fn config_base(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, Error> {

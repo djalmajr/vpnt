@@ -58,6 +58,7 @@ mod tray_menu;
 use crate::{
     assets::{CONTENT_SECURITY_POLICY, asset},
     bridge::{Command, Reply, Request, parse_request, trusted_origin},
+    diagnostic_sink::{BROKER, Sink},
     model::Snapshot,
 };
 use std::{
@@ -246,6 +247,8 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut visible = false;
     let mut menu_quit = tray_menu::MenuQuitTracker::default();
     let mut menu_request_seq: u64 = 0;
+    let mut restart = false;
+    let original_args: Vec<String> = std::env::args().collect();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         match event {
@@ -505,6 +508,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     send_reply(&webview, &reply);
                     if exit {
+                        restart = restart_decision(&reply);
                         placement::advance(&generation);
                         ctl::stop(&mut ctl_listener);
                         *control_flow = ControlFlow::Exit;
@@ -597,6 +601,9 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // A normal quit unlinks the control socket; a crash leaves a
                 // stale file that the next start's bind replaces.
                 ctl::stop(&mut ctl_listener);
+                if restart {
+                    restart_process(&original_args);
+                }
             }
             _ => {}
         }
@@ -622,6 +629,37 @@ fn show_decision(open: bool, visible: bool, current: bool, ready: bool) -> ShowD
     } else {
         ShowDecision::Show
     }
+}
+
+/// Only the exit the update thread generated reopens the app. Any other
+/// exit-authorized reply is a quit the person asked for.
+fn restart_decision(reply: &Reply) -> bool {
+    crate::bridge::exit_authorized(reply) && reply.id == crate::desktop_actor::UPDATE_EXIT
+}
+
+/// The arguments of the reopening process: the same ones, without `--show`.
+fn restart_command_args(original: &[String]) -> Vec<String> {
+    let mut args = vec!["/usr/bin/vpnt".to_owned()];
+    args.extend(
+        original
+            .iter()
+            .skip(1)
+            .filter(|arg| *arg != "--show")
+            .cloned(),
+    );
+    args
+}
+
+/// Replaces this process with the new app, same pid and environment.
+/// A failed `exec` only logs a line: the process exits as it would have.
+fn restart_process(original: &[String]) {
+    use std::os::unix::process::CommandExt;
+    let args = restart_command_args(original);
+    let mut command = std::process::Command::new("/usr/bin/vpnt");
+    command.args(&args[1..]);
+    // `exec` only returns on failure: reaching here means it failed.
+    let _ = command.exec();
+    (&BROKER).record("vpnt: update: restart=failed".to_owned());
 }
 
 /// Opens and focuses the panel (the menu's "Open panel" path): an already

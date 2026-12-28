@@ -1,24 +1,29 @@
 //! The new app after an update: the real broker, with a scripted helper and a
 //! scripted installation of the component.
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::desktop_actor::observe_request_for_test;
+#[cfg(target_os = "macos")]
+use crate::install::client::{Kind, Operation};
 use crate::{
-    desktop_actor::observe_request_for_test,
-    install::client::{Kind, Operation},
     localization::Locale,
+    secrets::SecretError,
     update::{Swap, Version},
 };
+#[cfg(target_os = "macos")]
+use std::{collections::BTreeSet, process::Command as Process};
 use std::{
-    collections::BTreeSet,
     path::PathBuf,
-    process::Command as Process,
     sync::{
-        Mutex,
-        atomic::AtomicBool,
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
 };
+#[cfg(target_os = "macos")]
 use tear_pbt::{gens, prop_assert, prop_assert_eq, property};
 
+#[cfg(target_os = "macos")]
 const MINUTE: Duration = Duration::from_secs(60);
 const BUILD: &str = "fixture";
 /// `bare` has no saved secret and `token` asks for an approval. `absent` is in
@@ -30,7 +35,38 @@ const PROFILES: [(&str, &str); 5] = [
     ("spare", "ssl"),
     ("token", "ovpn"),
 ];
+#[cfg(target_os = "macos")]
 const LISTABLE: [&str; 6] = ["bare", "office", "site", "spare", "token", "absent"];
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct Secrets {
+    loads: Arc<AtomicUsize>,
+}
+#[cfg(target_os = "linux")]
+impl Secrets {
+    fn failing(_fail: SecretError) -> Self {
+        Self {
+            loads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+impl SecretStore for Secrets {
+    fn contains(&self, _: &str, _: VpnKind) -> Result<bool, SecretError> {
+        Ok(true)
+    }
+    fn load(&self, _: &str, _: VpnKind) -> Result<Credentials, SecretError> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        Err(SecretError::Denied)
+    }
+    fn save(&self, _: &str, _: VpnKind, _: &Credentials) -> Result<(), SecretError> {
+        Ok(())
+    }
+    fn remove(&self, _: &str, _: VpnKind) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
 
 struct Store;
 impl SecretStore for Store {
@@ -55,6 +91,7 @@ impl SecretStore for Store {
 }
 
 /// What the app finds when it calls the component.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Component {
     Ready,
@@ -89,6 +126,7 @@ struct World {
     may_start: Arc<AtomicBool>,
     folder: PathBuf,
     log: Lines,
+    #[cfg(target_os = "macos")]
     now: Duration,
     /// The gateway of `office`, which the person may change.
     gateway: &'static str,
@@ -166,33 +204,37 @@ impl World {
         broker.test_arrival_now = Some(Duration::from_secs(1000));
         let log = Lines::default();
         broker.diagnostic_output = Box::new(log.clone());
-        let (seen, directory) = (shared.clone(), folder.clone());
-        broker.component.connect = Box::new(move |kind, id, locale, expires| {
-            let mut command = Process::new("/bin/sh");
-            if kind == Kind::Install {
-                seen.lock().unwrap().installations.push(locale);
-                let _ = std::fs::remove_file(directory.join("end"));
-                let script = "while [ ! -s \"$1\" ]; do sleep 0.005; done; exit $(cat \"$1\")";
-                command
-                    .args(["-c", script, "sh"])
-                    .arg(directory.join("end"));
-            } else {
-                let version = env!("CARGO_PKG_VERSION");
-                let ready = format!(r#"{{"type":"ready","format":1,"version":"{version}"}}"#);
-                // SAFETY: it has no preconditions.
-                let uid = unsafe { libc::getuid() };
-                let done = format!(r#"{{"type":"enrolled","id":"{id}","uid":{uid}}}"#);
-                let script = "echo \"$1\" >&0; cat >/dev/null; echo \"$2\" >&0";
-                command.args(["-c", script, "sh", &ready, &done]);
-            }
-            Operation::fixture(kind, command, id, locale, expires)
-        });
+        #[cfg(target_os = "macos")]
+        {
+            let (seen, directory) = (shared.clone(), folder.clone());
+            broker.component.connect = Box::new(move |kind, id, locale, expires| {
+                let mut command = Process::new("/bin/sh");
+                if kind == Kind::Install {
+                    seen.lock().unwrap().installations.push(locale);
+                    let _ = std::fs::remove_file(directory.join("end"));
+                    let script = "while [ ! -s \"$1\" ]; do sleep 0.005; done; exit $(cat \"$1\")";
+                    command
+                        .args(["-c", script, "sh"])
+                        .arg(directory.join("end"));
+                } else {
+                    let version = env!("CARGO_PKG_VERSION");
+                    let ready = format!(r#"{{"type":"ready","format":1,"version":"{version}"}}"#);
+                    // SAFETY: it has no preconditions.
+                    let uid = unsafe { libc::getuid() };
+                    let done = format!(r#"{{"type":"enrolled","id":"{id}","uid":{uid}}}"#);
+                    let script = "echo \"$1\" >&0; cat >/dev/null; echo \"$2\" >&0";
+                    command.args(["-c", script, "sh", &ready, &done]);
+                }
+                Operation::fixture(kind, command, id, locale, expires)
+            });
+        }
         Self {
             broker: broker.expecting_build(BUILD).arriving(swap),
             shared,
             may_start,
             folder,
             log,
+            #[cfg(target_os = "macos")]
             now: Duration::from_secs(1000),
             gateway: "vpn.example.test",
             connects: Vec::new(),
@@ -312,16 +354,19 @@ impl World {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn pass(&mut self, time: Duration) {
         self.now += time;
         self.broker.test_arrival_now = Some(self.now);
     }
 
+    #[cfg(target_os = "macos")]
     fn speak(&mut self) {
         self.broker.set_locale(Locale::PtBr);
     }
 
     /// A command of the person, by the calls of the actor.
+    #[cfg(target_os = "macos")]
     fn person(&mut self, kind: &str, id: &str) -> bool {
         let command = || match kind {
             "connect" => Command::Connect { id: id.into() },
@@ -341,14 +386,16 @@ impl World {
         };
         observe_request_for_test(&mut self.broker, &request);
         let expires = Instant::now() + Duration::from_secs(60);
+        #[cfg(target_os = "macos")]
         let done = if kind == "install_helper" {
-            let begun = self
-                .broker
-                .begin_component(command(), Locale::EnUs, expires);
-            begun.is_ok()
+            self.broker
+                .begin_component(command(), Locale::EnUs, expires)
+                .is_ok()
         } else {
             self.broker.dispatch(command(), expires).is_ok()
         };
+        #[cfg(target_os = "linux")]
+        let done = self.broker.dispatch(command(), expires).is_ok();
         self.serve();
         done
     }
@@ -358,6 +405,7 @@ impl World {
     }
 
     /// The installation under way ends, and with it the password question.
+    #[cfg(target_os = "macos")]
     fn end_installation(&mut self, installed: bool) {
         if installed {
             self.shared.lock().unwrap().component = Component::Ready;
@@ -393,6 +441,34 @@ impl World {
 }
 
 #[test]
+fn the_runtime_continue_arrival_turns_the_vpns_on() {
+    // Through the desktop actor's trait, not the broker method alone: the
+    // actor is what calls it on Linux.
+    use crate::desktop_actor::Runtime;
+    let mut world = World::new(Component::Ready, Some(record(&["site"], false)));
+    world.get_ready();
+    Runtime::continue_arrival(&mut world.broker);
+    world.serve();
+    assert_eq!(world.connects, ["site"]);
+}
+
+#[test]
+fn a_disconnect_before_the_return_takes_the_vpn_out_of_the_list() {
+    let mut world = World::new(Component::Ready, Some(record(&["office", "site"], false)));
+    world.get_ready();
+    world
+        .broker
+        .dispatch(
+            Command::Disconnect { id: "site".into() },
+            Instant::now() + Duration::from_secs(60),
+        )
+        .ok();
+    world.serve();
+    world.settle();
+    assert_eq!(world.connects, ["office"]);
+}
+
+#[test]
 fn an_update_without_another_component_turns_the_vpns_on_once() {
     let again = ["office", "site", "token", "bare", "absent"];
     let mut world = World::new(Component::Ready, Some(record(&again, false)));
@@ -406,6 +482,7 @@ fn an_update_without_another_component_turns_the_vpns_on_once() {
     assert_eq!(world.installations(), 0);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_component_that_changed_is_asked_for_once_and_then_the_vpns_turn_on() {
     for component in [Component::Former, Component::Missing] {
@@ -427,6 +504,7 @@ fn a_component_that_changed_is_asked_for_once_and_then_the_vpns_turn_on() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_component_is_asked_for_only_when_the_record_and_the_real_state_say_so() {
     // The record does not say so.
@@ -458,6 +536,7 @@ fn a_component_is_asked_for_only_when_the_record_and_the_real_state_say_so() {
     assert_eq!(world.installations(), 0);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_canceled_password_is_not_asked_for_again() {
     let mut world = World::new(Component::Former, Some(record(&["site"], true)));
@@ -478,6 +557,7 @@ fn a_canceled_password_is_not_asked_for_again() {
     assert_eq!(world.connects, ["site"]);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn the_password_is_not_asked_for_after_the_person_did_it() {
     let mut world = World::new(Component::Former, Some(record(&["site"], true)));
@@ -491,6 +571,7 @@ fn the_password_is_not_asked_for_after_the_person_did_it() {
     assert_eq!(world.installations(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn the_question_waits_ten_seconds_for_the_language() {
     let mut world = World::new(Component::Former, Some(record(&[], true)));
@@ -502,6 +583,7 @@ fn the_question_waits_ten_seconds_for_the_language() {
     assert_eq!(world.installations(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn nothing_is_turned_on_after_fifteen_minutes() {
     for (time, expected) in [
@@ -537,6 +619,7 @@ fn a_record_with_more_vpns_than_profiles_turns_nothing_on() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn what_the_person_does_to_a_vpn_takes_it_out_of_the_list() {
     for command in [
@@ -627,6 +710,7 @@ fn the_component_is_not_called_before_it_may() {
 
 /// Until then nobody knows whether the component is there. "missing" would open
 /// the screen of the first use, and its button would ask for the password.
+#[cfg(target_os = "macos")]
 #[test]
 fn the_component_is_not_called_missing_while_the_former_app_leaves() {
     let start = |hold: Option<Hold>| {
@@ -707,6 +791,7 @@ fn a_refused_keychain_does_not_count_as_turned_on() {
 
 /// Generated sequences: the component gets ready, fails or is canceled, the
 /// person acts, time passes and the app quits.
+#[cfg(target_os = "macos")]
 #[test]
 fn tear_the_new_app_turns_each_vpn_on_at_most_once_and_asks_at_most_once() {
     static TURNED_ON: AtomicUsize = AtomicUsize::new(0);

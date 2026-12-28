@@ -37,7 +37,10 @@ impl Backend {
 }
 
 fn real_broker() -> Broker<LinuxSecretService> {
-    let broker = Broker::runtime(LinuxSecretService::new());
+    let swap = super::preferences::is_installed_app()
+        .then(crate::update::take_swap)
+        .flatten();
+    let broker = Broker::runtime(LinuxSecretService::new()).arriving(swap);
     match super::preferences::current() {
         Ok(host) => broker.with_preferences_host(host),
         Err(Error::Storage) => {

@@ -143,6 +143,46 @@ impl Installer {
         }
     }
 
+    /// A test installer over fake tools, built inside this module so the
+    /// download `Source` never has to leave it.
+    #[cfg(test)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fake-tools installer mirrors the production fields"
+    )]
+    pub(in crate::update) fn for_test(
+        running: Version,
+        user: u32,
+        caches: PathBuf,
+        pacman: PathBuf,
+        bsdtar: PathBuf,
+        pkexec: PathBuf,
+        helper: PathBuf,
+        keys: Vec<[u8; 32]>,
+        curl: PathBuf,
+        address: Option<String>,
+        query_timeout: Duration,
+    ) -> Self {
+        Self::at(
+            running,
+            user,
+            caches,
+            Tools {
+                pacman,
+                bsdtar,
+                pkexec,
+                helper,
+                keys,
+                source: Source {
+                    program: curl,
+                    address,
+                    ..Source::default()
+                },
+                query_timeout,
+            },
+        )
+    }
+
     /// Brings the package of `package` and checks it. The installed app is
     /// not touched. `progress` gets only the bytes of the package; a package
     /// kept from a former attempt reports all of them at once. A version
@@ -230,6 +270,13 @@ impl Installer {
             .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(failed)?;
         Ok(folder)
+    }
+
+    /// The private folder, held open, without creating it. `None` when it
+    /// is not there yet.
+    pub(in crate::update) fn open_private_folder(&self) -> Option<Folder> {
+        let app = Folder::open(&self.caches.join(identifiers::APP)).ok()?;
+        app.folder(FOLDER).ok()
     }
 
     /// `/usr/bin/vpnt` must be installed by pacman itself.
@@ -556,9 +603,17 @@ pub(in crate::update) struct Folder {
     path: PathBuf,
 }
 
+/// The private folder of the downloads, held open, without creating it.
+/// `None` when there is no cache folder or the folder is not there yet.
+pub(in crate::update) fn open_private_folder() -> Option<Folder> {
+    let app = cache_home()?.join(identifiers::APP);
+    let app = Folder::open(&app).ok()?;
+    app.folder(FOLDER).ok()
+}
+
 impl Folder {
     /// A real folder, not a link to one.
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(in crate::update) fn open(path: &Path) -> io::Result<Self> {
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -567,7 +622,7 @@ impl Folder {
         Ok(Self { dir, path })
     }
 
-    fn folder(&self, name: &str) -> io::Result<Self> {
+    pub(in crate::update) fn folder(&self, name: &str) -> io::Result<Self> {
         Self::open(&self.join(name))
     }
 

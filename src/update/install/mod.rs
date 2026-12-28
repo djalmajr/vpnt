@@ -2,16 +2,23 @@
 //! its own brings the package, waits for the confirmation and for the proof
 //! that every VPN is off, and swaps the app. What it does to the system goes
 //! through [`Kit`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod arrival;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod native;
+mod record;
 mod state;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(target_os = "macos")]
-pub use arrival::{Former, take_swap};
+pub use arrival::Former;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use arrival::take_swap;
+#[cfg(target_os = "linux")]
+pub use linux::Native;
 #[cfg(all(test, target_os = "macos"))]
 pub(super) use native::failure;
 #[cfg(target_os = "macos")]

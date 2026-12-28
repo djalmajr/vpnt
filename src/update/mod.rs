@@ -26,6 +26,8 @@ pub(crate) use curl::has_test_feed;
 pub use install::{Former, HandOver, Native, take_swap};
 pub use install::{Kit, Opened, Swap, install_targets, returns};
 #[cfg(target_os = "linux")]
+pub use install::{Native, take_swap};
+#[cfg(target_os = "linux")]
 pub use linux::{Installed, Installer, Prepared, Reason};
 #[cfg(target_os = "macos")]
 pub use package::{Installed, Installer, Prepared, Reason};
