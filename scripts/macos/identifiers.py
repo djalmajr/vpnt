@@ -11,6 +11,11 @@ CHANNEL = os.environ.get('VPNT_CHANNEL', 'dev')
 if CHANNEL not in BASES:
     raise ValueError('VPNT_CHANNEL must be dev or prd')
 BASE = BASES[CHANNEL]
+# The folder of target/ that the scripts read. A release sets `release`; the
+# development builds stay with Cargo's own default.
+BUILD_PROFILE = os.environ.get('VPNT_BUILD_PROFILE', 'debug')
+if BUILD_PROFILE not in ('debug', 'release'):
+    raise ValueError('VPNT_BUILD_PROFILE must be debug or release')
 
 
 def component_version(path=None):

@@ -36,7 +36,8 @@ SOURCE_FILES = ['scripts/macos/build-runtime.py', 'scripts/macos/runtime_sources
                 'scripts/macos/prepare-installation.py', 'native/identifier-channels.conf']
 # What people have is the signed prd build. Any valid team does, as long as
 # both sides get the same one.
-RELEASE_ENVIRONMENT = {'VPNT_CHANNEL': 'prd', 'VPNT_MACOS_DEVELOPER_ID_TEAM': 'A000000000'}
+RELEASE_ENVIRONMENT = {'VPNT_CHANNEL': 'prd', 'VPNT_MACOS_DEVELOPER_ID_TEAM': 'A000000000',
+                       'VPNT_BUILD_PROFILE': 'release'}
 PATCHES_PREFIX = 'scripts/macos/patches/'
 PLACEHOLDER = b'placeholder\n'
 _CHILDREN = []
@@ -195,7 +196,7 @@ def build_side(tree, target, base_version):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1200)
     if code != 0:
         raise CannotCompare('askpass build failed')
-    askpass = tree / 'target' / 'debug' / 'vpnt-askpass'
+    askpass = tree / 'target' / 'release' / 'vpnt-askpass'
     if not askpass.is_file():
         raise CannotCompare('askpass build produced no vpnt-askpass')
     hashes['vpnt-askpass'] = hashlib.sha256(askpass.read_bytes()).hexdigest()

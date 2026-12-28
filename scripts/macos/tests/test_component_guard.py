@@ -55,7 +55,7 @@ class FakePopen:
             if getattr(FakePopen, 'fail_clean', False):
                 self.returncode = 1
         elif self.args[-1].endswith('build-askpass.py'):
-            target = Path(self.env['CARGO_TARGET_DIR']) / 'debug'
+            target = Path(self.env['CARGO_TARGET_DIR']) / self.env['VPNT_BUILD_PROFILE']
             target.mkdir(parents=True, exist_ok=True)
             marker = (self.cwd / 'marker').read_bytes() if (self.cwd / 'marker').exists() else b''
             (target / 'vpnt-askpass').write_bytes(b'askpass:' + marker)

@@ -100,12 +100,13 @@ anteriores.
 Para preparar produção futuramente, use a mesma seleção em toda a cadeia:
 
 ```bash
-VPNT_CHANNEL=prd cargo build --locked --bins
-VPNT_CHANNEL=prd python3 scripts/macos/build-askpass.py
-VPNT_CHANNEL=prd python3 scripts/macos/build-runtime.py
-VPNT_CHANNEL=prd python3 scripts/macos/prepare-installation.py
-VPNT_CHANNEL=prd python3 scripts/macos/package-installation.py --payload "target/vpnt-installation/ID_DO_PAYLOAD"
-VPNT_CHANNEL=prd python3 scripts/macos/package-app.py --output "target/prd/VPN Tray.app" --component-payload "target/vpnt-installation/ID_DO_PAYLOAD"
+export VPNT_CHANNEL=prd VPNT_BUILD_PROFILE=release
+cargo build --release --locked --bins
+python3 scripts/macos/build-askpass.py
+python3 scripts/macos/build-runtime.py
+python3 scripts/macos/prepare-installation.py
+python3 scripts/macos/package-installation.py --payload "target/vpnt-installation/ID_DO_PAYLOAD"
+python3 scripts/macos/package-app.py --output "target/prd/VPN Tray.app" --component-payload "target/vpnt-installation/ID_DO_PAYLOAD"
 ```
 
 Os empacotadores leem uma seção Mach-O gravada no build para recusar binários
@@ -317,8 +318,8 @@ o app. O `.pkg` usa a identidade Developer ID Installer e o SHA-256 do seu
 certificado folha. As opções abaixo recebem identificadores públicos.
 
 ```bash
-export VPNT_CHANNEL=prd VPNT_MACOS_DEVELOPER_ID_TEAM="$APP_TEAM"
-cargo build --locked --bins
+export VPNT_CHANNEL=prd VPNT_BUILD_PROFILE=release VPNT_MACOS_DEVELOPER_ID_TEAM="$APP_TEAM"
+cargo build --release --locked --bins
 python3 scripts/macos/build-askpass.py
 python3 scripts/macos/build-runtime.py --app-identity "$APP_IDENTITY"
 python3 scripts/macos/prepare-installation.py --app-identity "$APP_IDENTITY"

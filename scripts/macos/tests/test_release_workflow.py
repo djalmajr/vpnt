@@ -148,6 +148,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_secret_scoping(self):
         self.assertEqual(self.job["env"], {
             "VPNT_CHANNEL": "prd",
+            "VPNT_BUILD_PROFILE": "release",
             "VPNT_MACOS_DEVELOPER_ID_TEAM": variable("APPLE_TEAM_ID"),
             "APPLE_TEAM_ID": variable("APPLE_TEAM_ID"),
             "RELEASE_TAG": TAG,
@@ -247,7 +248,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ])
         self.assertEqual(self.run_lines("Build UI and binaries"), [
             "(cd ui && bun install --frozen-lockfile && bun run build)",
-            "cargo +1.99.0 build --locked --bins",
+            "cargo +1.99.0 build --release --locked --bins",
         ])
         self.assertEqual(self.run_lines("Build and sign the runtime"), [
             'python3 scripts/macos/build-runtime.py --jobs 2 --app-identity "$APP_IDENTITY"',

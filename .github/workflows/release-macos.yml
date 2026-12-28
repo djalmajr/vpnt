@@ -25,6 +25,7 @@ jobs:
       contents: write
     env:
       VPNT_CHANNEL: prd
+      VPNT_BUILD_PROFILE: release
       VPNT_MACOS_DEVELOPER_ID_TEAM: ${{ vars.APPLE_TEAM_ID }}
       APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -92,7 +93,7 @@ jobs:
       - name: Build UI and binaries
         run: |
           (cd ui && bun install --frozen-lockfile && bun run build)
-          cargo +1.99.0 build --locked --bins
+          cargo +1.99.0 build --release --locked --bins
       - name: Import signing identities
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
