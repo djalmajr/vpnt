@@ -107,6 +107,7 @@ objc2-user-notifications = { version = "0.3.2", optional = true, default-feature
 block2 = { version = "0.6.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ed25519-dalek = { version = "2", default-features = false }
 socket2 = { version = "=0.6.3", features = ["all"] }
 toml = { version = "0.8", optional = true }
 glib = { version = "0.18.5", optional = true }
