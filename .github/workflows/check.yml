@@ -131,7 +131,7 @@ jobs:
           python3 scripts/macos/check_mutation_anchors.py
       - name: Test the scripts of the macOS package that also run on Linux
         run: |
-          # The excluded ones need macOS and run in the macos job.
+          # The excluded ones refuse to run outside macOS or need its tools.
           for test in scripts/macos/tests/test_*.py; do
             case "$(basename "$test")" in
               test_check_mutation_anchors.py) continue ;; # the step above
@@ -602,6 +602,8 @@ jobs:
         run: python3 scripts/macos/tests/test_rust_build_inputs.py
       - name: Test build-runtime configure recovery without a build
         run: python3 scripts/macos/tests/test_runtime_configure_recovery.py
+      - name: Test the OpenVPN runtime check without a real client
+        run: python3 scripts/macos/tests/test_openvpn_runtime_oracle.py
       - name: Test source download retries without a network
         run: python3 scripts/macos/tests/test_source_download.py
       - name: Test macOS distribution signing contracts

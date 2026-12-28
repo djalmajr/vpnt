@@ -41,7 +41,8 @@ fechada. O texto do PR lista o que não rodou.
   metade a cada vez, até achar a fatia. Corrija e rode a completa de novo.
 - Uma parte cancelada por falta de máquina não é verde. `gh run rerun <id> --failed`
   repete todas as que faltaram, e as que passaram no mesmo conteúdo valem. Para
-  repetir uma só, use `gh run rerun <id> --job <id do job>`.
+  repetir uma só, use `gh run rerun <id> --job <databaseId>`; o número vem de
+  `gh run view <id> --json jobs`, e não do endereço da página.
 - Antes de repetir a completa numa junção, compare a árvore:
   `git merge-tree --write-tree <base> <head>`. Igual à testada, não repita.
 

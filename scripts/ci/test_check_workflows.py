@@ -223,13 +223,14 @@ class CheckWorkflowsTests(unittest.TestCase):
                 self.assertEqual(eval_gha(group, ctx), "checks-42")
 
     def test_no_heavy_job_runs_for_another_repository(self):
-        for base, head in (("main", "release/1.2.3"), ("release/1.2.3", "x")):
-            ctx = dict(scenario("opened", base, head, False))
-            ctx["github.event.pull_request.head.repo.full_name"] = "other/vpnt"
-            runs = self.check_jobs_run(ctx)
-            for job in HEAVY_JOBS:
-                with self.subTest(base=base, job=job):
-                    self.assertFalse(runs[job])
+        for action in trigger_types(self.check):
+            for base, head in (("main", "release/1.2.3"), ("release/1.2.3", "x")):
+                ctx = dict(scenario(action, base, head, False))
+                ctx["github.event.pull_request.head.repo.full_name"] = "other/vpnt"
+                runs = self.check_jobs_run(ctx)
+                for job in HEAVY_JOBS:
+                    with self.subTest(action=action, base=base, job=job):
+                        self.assertFalse(runs[job])
 
     def test_light_macos_runs_only_when_the_diff_selects_it(self):
         ctx = dict(scenario("opened", "release/1.2.3", "feat-x", True))
@@ -244,6 +245,9 @@ class CheckWorkflowsTests(unittest.TestCase):
         step = light.split("- name: Test the scripts of the macOS package that also run on Linux\n")[1].split("      - name:")[0]
         self.assertNotIn("if:", step)
         self.assertIn("for test in scripts/macos/tests/test_*.py; do\n", step)
+        self.assertTrue(step.endswith(
+            '            esac\n            echo "$test"\n'
+            '            python3 "$test"\n          done\n'), step)
         skipped = set(re.findall(r"test_\w+\.py", step))
         self.assertEqual(skipped, {
             "test_check_mutation_anchors.py", "test_openvpn_runtime_oracle.py",
