@@ -9,7 +9,11 @@
     "approvalStartTitle": "Waiting for approval",
     "approvalStartBody": "Approve the request for {profile} in your certificate app as soon as possible.",
     "approvalTerminalTitle": "Approval not received",
-    "approvalTerminalBody": "No approval was received for {profile}. Start another attempt in VPN Tray."
+    "approvalTerminalBody": "No approval was received for {profile}. Start another attempt in VPN Tray.",
+    "dropApprovalTitle": "VPN disconnected",
+    "dropApprovalBody": "{profile} went down. Connect it in VPN Tray and approve the request on your phone.",
+    "dropGaveUpTitle": "VPN is still down",
+    "dropGaveUpBody": "VPN Tray stopped trying to reconnect {profile}. Open the app to see why and connect again."
   },
   "pt-BR": {
     "authTitle": "VPN Tray — Acesso de administrador",
@@ -21,6 +25,10 @@
     "approvalStartTitle": "Aguardando aprovação",
     "approvalStartBody": "Aprove o pedido de {profile} no app do seu certificado assim que possível.",
     "approvalTerminalTitle": "Aprovação não recebida",
-    "approvalTerminalBody": "Nenhuma aprovação foi recebida para {profile}. Inicie outra tentativa no VPN Tray."
+    "approvalTerminalBody": "Nenhuma aprovação foi recebida para {profile}. Inicie outra tentativa no VPN Tray.",
+    "dropApprovalTitle": "VPN caiu",
+    "dropApprovalBody": "{profile} caiu. Conecte no VPN Tray e aprove o pedido no celular.",
+    "dropGaveUpTitle": "VPN continua desligada",
+    "dropGaveUpBody": "O VPN Tray parou de tentar reconectar {profile}. Abra o app para ver o motivo e conectar de novo."
   }
 }

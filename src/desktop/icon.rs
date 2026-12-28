@@ -192,6 +192,22 @@ impl Controller {
         self.apply(icon_for(snapshot, error, dismissed))
     }
 
+    /// Takes the status item out of the menu bar, or makes it again with the
+    /// same menu and the same reading.
+    pub(crate) fn set_visible(&mut self, visible: bool) -> Result<(), Error> {
+        self.tray
+            .set_visible(visible)
+            .map_err(|_| Error::NoStatusItem)?;
+        if !visible {
+            return Ok(());
+        }
+        let marker = MainThreadMarker::new().ok_or(Error::NotMainThread)?;
+        let item = self.tray.ns_status_item().ok_or(Error::NoStatusItem)?;
+        self.button = item.button(marker).ok_or(Error::NoButton)?;
+        let reading = self.applied.take().unwrap_or(Icon::Open);
+        self.apply(reading)
+    }
+
     fn apply(&mut self, next: Icon) -> Result<(), Error> {
         // An unchanged reading does no work: the image is already on the button.
         if self.applied == Some(next) {

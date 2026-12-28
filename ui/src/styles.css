@@ -5,7 +5,7 @@
   --menu: #ffffff;
   --separator: rgba(0, 0, 0, 0.1);
   --text: rgba(0, 0, 0, 0.85);
-  --secondary: rgba(0, 0, 0, 0.5);
+  --secondary: rgba(0, 0, 0, 0.55);
   --control: rgba(0, 0, 0, 0.06);
   --control-hover: rgba(0, 0, 0, 0.1);
   --menu-hover: rgba(0, 0, 0, 0.06);
@@ -265,6 +265,7 @@ textarea::placeholder {
 }
 .field-error {
   flex-basis: 100%;
+  color: var(--red-text);
 }
 /* The header stays at the top of the scroll surface on every host. Sticky
    keeps it in flow (no layout shift and no Tab-order change); the opaque
@@ -584,6 +585,22 @@ h2 {
 .actions.fill > button {
   flex: 1;
 }
+/* An info notice can offer a plain button, which keeps the text colour. */
+.notice.info > .actions {
+  color: var(--text);
+}
+/* The way to the release page reads as a line of text. */
+dialog > .link,
+.notice > .link {
+  align-self: flex-start;
+  min-height: 0;
+  padding: 0;
+}
+.progress-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
 .block {
   width: 100%;
 }
@@ -710,6 +727,10 @@ dialog p {
 }
 .empty p {
   color: var(--secondary);
+}
+/* A notice keeps the colour that reads on its own background. */
+dialog .notice p {
+  color: inherit;
 }
 .profile-row {
   display: flex;
@@ -840,6 +861,11 @@ dialog[open] {
   display: flex;
   flex-direction: column;
   gap: var(--space-md);
+}
+/* A step without a button keeps the focus here for a screen reader. The ring
+   belongs to controls. */
+dialog:focus-visible {
+  outline: none;
 }
 dialog::backdrop {
   background: var(--scrim);
@@ -1009,6 +1035,9 @@ button:has(> .spin) {
   .spin {
     animation: none;
   }
+}
+.progress-line > .spin {
+  color: var(--blue);
 }
 /* Pending spinners live inside their action button, before the label. */
 .primary > .spin,

@@ -8,6 +8,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[cfg(feature = "desktop")]
+mod arrival_model;
 mod automatic_interval;
 mod automatic_notifications;
 mod automatic_reconnect;
@@ -19,12 +21,17 @@ mod pending_model;
 #[cfg(any(feature = "desktop", target_os = "macos"))]
 mod reconnect_model;
 mod recovery;
+#[cfg(feature = "desktop")]
+mod update_return;
 #[derive(Clone)]
 struct Secrets {
     loads: Arc<AtomicUsize>,
     delay: Duration,
     /// When set, every `load` fails with this error instead of succeeding.
     fail: Option<SecretError>,
+    password: String,
+    /// What happens while the keychain asks the person.
+    meanwhile: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Secrets {
     fn new() -> Self {
@@ -32,6 +39,8 @@ impl Secrets {
             loads: Arc::new(AtomicUsize::new(0)),
             delay: Duration::ZERO,
             fail: None,
+            password: "fictional-client-secret".into(),
+            meanwhile: None,
         }
     }
     fn failing(fail: SecretError) -> Self {
@@ -48,11 +57,14 @@ impl SecretStore for Secrets {
     fn load(&self, _: &str, _: VpnKind) -> Result<Credentials, SecretError> {
         self.loads.fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(self.delay);
+        if let Some(meanwhile) = &self.meanwhile {
+            meanwhile();
+        }
         if let Some(fail) = self.fail {
             return Err(fail);
         }
         Ok(Credentials {
-            password: "fictional-client-secret".into(),
+            password: self.password.as_str().into(),
             psk: "".into(),
         })
     }

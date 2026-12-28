@@ -1,0 +1,638 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import type { Browser } from "@e2e-dev/web";
+import { afterEach, describe, test } from "@e2e-dev/web";
+import type { AxeResults, RunOptions } from "axe-core";
+import type { App, Screen } from "e2e";
+import { expect } from "e2e";
+
+// Accessibility of every screen the demo reaches, in both themes, and one
+// journey by keyboard alone. No model: no `agent` step anywhere, so the
+// committed replay cache is untouched. axe-core runs in headless Chromium
+// over the demo server; it says nothing about the native window, WebKit or a
+// screen reader. Every asserted string is a catalog entry of ui/src/i18n.ts;
+// "Cluster" (IPsec) and "Escritório" (SSL) are the demo profiles (src/app.rs).
+
+type Theme = "light" | "dark";
+const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+const AXE_SOURCE = readFileSync(
+  createRequire(import.meta.url).resolve("axe-core/axe.min.js"),
+  "utf8",
+);
+
+// The defects open today, exactly: a new one fails, and so does one that was
+// fixed and is still listed here. Each entry is the rule, the colours axe
+// measured and the number of elements.
+const KNOWN: Record<string, Record<string, number>> = {};
+
+/** Sets the state of a profile in the demo controls, closed until now. */
+async function setDemoState(screen: Screen, name: string, state: string) {
+  await screen.getByText("Demonstration state").tap();
+  await screen
+    .getByLabel(`${name}: Demonstration state`)
+    .selectOption({ value: state });
+}
+
+async function openNewProfile(screen: Screen, description: string) {
+  await screen.getByRole("button", "Preferences").tap();
+  await screen.getByRole("button", "Add VPN").tap();
+  await screen.getByRole("button").filter({ hasText: description }).tap();
+  await expect(screen.getByRole("heading", "New VPN")).toBeVisible();
+}
+
+/** Shows one step of an update. The page is the demo, but the test writes the
+ * `update` of each snapshot on its way: a step stays still while axe reads it,
+ * the administrator component (which the demo has not) shows too, and the
+ * shared server never learns of a version. demo-update.e2e.ts walks the real
+ * steps of the demo. */
+async function showUpdate(browser: Browser, install?: object) {
+  await browser.route("**/api/command", async (route) => {
+    const response = await route.fetch();
+    const reply = (await response.json()) as { snapshot?: object };
+    if (reply.snapshot)
+      reply.snapshot = {
+        ...reply.snapshot,
+        update: {
+          mode: "notify",
+          status: "available",
+          latest: "9.9.9",
+          notice: true,
+          installable: true,
+          ...(install && {
+            install: {
+              version: "9.9.9",
+              received: 6_000_000,
+              size: 15_000_000,
+              component: false,
+              ...install,
+            },
+          }),
+        },
+      };
+    await route.fulfill({
+      status: response.status,
+      contentType: "application/json",
+      body: JSON.stringify(reply),
+    });
+  });
+}
+
+const SCREENS: {
+  name: string;
+  reach: (screen: Screen, browser: Browser) => Promise<void>;
+}[] = [
+  {
+    name: "panel",
+    reach: async (screen) => {
+      await expect(screen.getByRole("heading", "VPNs")).toBeVisible();
+      await expect(
+        screen.getByRole("button", "Cluster: Disconnected"),
+      ).toBeVisible();
+      await expect(
+        screen.getByRole("button", "Escritório: Disconnected"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "panel, connected",
+    reach: async (screen) => {
+      await setDemoState(screen, "Escritório", "connected");
+      await expect(
+        screen.getByRole("button", "Escritório: Connected"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "panel, failure notice",
+    reach: async (screen) => {
+      await setDemoState(screen, "Escritório", "credentials_rejected");
+      await expect(
+        screen.getByText("The server rejected your username or password."),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "panel, not responding",
+    reach: async (screen) => {
+      await setDemoState(screen, "Escritório", "unresponsive");
+      await expect(
+        screen.getByText(
+          "The tunnel appears connected, but traffic is not getting through.",
+        ),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "options menu",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Options").tap();
+      await expect(screen.getByRole("menuitem", "View log")).toBeVisible();
+    },
+  },
+  {
+    name: "dialog",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Details for Escritório").tap();
+      await screen.getByRole("button", "Remove VPN").tap();
+      await expect(
+        screen.getByRole("dialog", "Remove Escritório?"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "password dialog",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Details for Cluster").tap();
+      await screen.getByRole("button", "Change").tap();
+      const dialog = screen.getByRole("dialog", "Secrets for Cluster");
+      await expect(dialog).toBeVisible();
+      // Both notices of the dialog: the warning about shell expressions, and
+      // the refusal of a key that has more than 4096 bytes in 4096 letters.
+      await dialog.getByLabel("User password").fill("$(pass vpn)");
+      await dialog.getByLabel("Gateway key (PSK)").fill("é".repeat(4096));
+      await expect(dialog.getByRole("status")).toHaveText(
+        "This looks like a shell expression. Secrets are used literally; check that this is the intended value.",
+      );
+      await dialog.getByRole("button", "Store").tap();
+      await expect(dialog.getByRole("alert")).toBeVisible();
+    },
+  },
+  {
+    name: "about",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Options").tap();
+      await screen.getByRole("menuitem", "About").tap();
+      await expect(screen.getByRole("heading", "About")).toBeVisible();
+    },
+  },
+  {
+    name: "preferences",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Preferences").tap();
+      await expect(screen.getByRole("heading", "Preferences")).toBeVisible();
+      await expect(screen.getByRole("switch", "Open at login")).toBeEnabled();
+    },
+  },
+  {
+    name: "form, IPsec",
+    reach: async (screen) => {
+      await openNewProfile(screen, "strongSwan");
+      await expect(screen.getByLabel("Type")).toHaveValue("ipsec");
+    },
+  },
+  {
+    name: "form, Fortinet SSL",
+    reach: async (screen) => {
+      await openNewProfile(screen, "openfortivpn");
+      await expect(screen.getByLabel("Certificate")).toBeVisible();
+    },
+  },
+  {
+    name: "form, OpenVPN",
+    reach: async (screen) => {
+      await openNewProfile(screen, "PKCS#11 token");
+      await expect(screen.getByLabel("PKCS#11 module")).toBeVisible();
+    },
+  },
+  {
+    name: "form, errors",
+    reach: async (screen) => {
+      await openNewProfile(screen, "strongSwan");
+      // A field speaks only after an edit: write, then clear the name.
+      await screen.getByLabel("Name").fill("Cluster");
+      await screen.getByLabel("Name").fill("");
+      await screen.getByLabel("Gateway").fill("not a host");
+      await screen.getByLabel("Port").fill("0");
+      await screen.getByLabel("Networks").fill("10.20.0.0");
+      await screen.getByLabel("TCP port").fill("22");
+      await expect(screen.getByRole("alert")).toHaveText([
+        "Enter a name.",
+        "Enter a valid gateway.",
+        "Enter a port from 1 to 65535.",
+        "Invalid network. Example: 10.20.0.0/24",
+        "Enter a TCP port from 1 to 65535, except 22.",
+      ]);
+    },
+  },
+  {
+    name: "log",
+    reach: async (screen) => {
+      // Only a real connection writes lines, and they stay in the shared server:
+      // use Escritório, because demo-agent.e2e.ts expects the Cluster log empty.
+      await screen.getByRole("button", "Escritório: Disconnected").tap();
+      await screen
+        .getByRole("button", "Escritório: Connected")
+        .waitFor({ timeout: 15_000 });
+      await screen.getByRole("button", "Options").tap();
+      await screen.getByRole("menuitem", "View log").tap();
+      await expect(screen.getByRole("heading", "Log")).toBeVisible();
+      await screen.getByRole("tab", "Escritório").tap();
+      await expect(
+        screen.getByRole("tab", "Escritório", { selected: true }),
+      ).toBeVisible();
+      await expect(screen.getByText("Last 60 lines")).toBeVisible();
+    },
+  },
+  {
+    name: "help balloon",
+    reach: async (screen) => {
+      const text =
+        "How often VPN Tray checks that each connected tunnel still carries traffic.";
+      await screen.getByRole("button", "Preferences").tap();
+      await screen.getByRole("img", text).hover();
+      await expect(screen.getByRole("tooltip")).toHaveText(text);
+    },
+  },
+  {
+    name: "update, notice",
+    reach: async (screen, browser) => {
+      await showUpdate(browser);
+      await expect(
+        screen.getByRole("button", "See what changed"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, downloading",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, { phase: "downloading" });
+      await expect(screen.getByText("Downloading: 6 of 15 MB")).toBeVisible();
+    },
+  },
+  {
+    name: "update, checking",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "checking" });
+      await expect(
+        browser.locator("dialog .progress-line").getByText("Verifying…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, confirmation",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, {
+        phase: "ready",
+        component: true,
+        targets: [
+          { id: "cluster", name: "Cluster", returns: true },
+          { id: "office", name: "Escritório", returns: false },
+        ],
+      });
+      await expect(
+        screen.getByRole("button", "Disconnect and update"),
+      ).toBeVisible();
+      await expect(browser.locator("dialog p:not(.sr-only)")).toHaveCount(4);
+    },
+  },
+  {
+    name: "update, disconnecting",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "disconnecting" });
+      await expect(
+        browser
+          .locator("dialog .progress-line")
+          .getByText("Disconnecting the VPNs…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, installing",
+    reach: async (_, browser) => {
+      await showUpdate(browser, { phase: "installing" });
+      await expect(
+        browser
+          .locator("dialog .progress-line")
+          .getByText("Installing. The app will reopen…"),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: "update, failure",
+    reach: async (screen, browser) => {
+      await showUpdate(browser, { phase: "failed", reason: "download" });
+      await expect(
+        screen.getByRole("dialog", "The update failed"),
+      ).toBeVisible();
+      await expect(screen.getByRole("button", "Try again")).toBeVisible();
+    },
+  },
+];
+const THEMES: Theme[] = ["light", "dark"];
+const CASES = SCREENS.flatMap(({ name, reach }) =>
+  THEMES.map((theme) => ({ name, theme, reach })),
+);
+
+/** Opens the panel with both VPNs off; the server is shared by the run. */
+async function openIdlePanel(app: App, screen: Screen) {
+  await app.open("/");
+  await screen.getByText("Demonstration state").tap();
+  for (const name of ["Cluster", "Escritório"]) {
+    await screen
+      .getByLabel(`${name}: Demonstration state`)
+      .selectOption({ value: "off" });
+    await screen.getByRole("button", `${name}: Disconnected`).waitFor();
+  }
+}
+
+/** Sets the theme in Preferences and goes back to the panel, which mounts
+ * again with the demo controls closed. */
+async function setTheme(screen: Screen, browser: Browser, theme: Theme) {
+  await screen.getByRole("button", "Preferences").tap();
+  await screen.getByLabel("Theme").selectOption({ value: theme });
+  await expect
+    .poll(() =>
+      browser.evaluate(() =>
+        document.documentElement.classList.contains("dark"),
+      ),
+    )
+    .toBe(theme === "dark");
+  await screen.getByRole("button", "Back").tap();
+  await screen.getByRole("heading", "VPNs").waitFor();
+}
+
+/** Runs axe on the whole document: every rule of the tags, no exclusion.
+ * Returns how many elements fail, by rule and measured colours, and what axe
+ * could not decide. */
+async function scan(browser: Browser) {
+  // axe skips the contrast of text scrolled out of view, so the panel grows to
+  // its full height first.
+  await browser.evaluate(() => {
+    const panel = document.querySelector("main");
+    if (!panel) throw new Error("the page has no main element");
+    panel.style.maxHeight = "none";
+    return true;
+  });
+  await browser.evaluate(`(() => { ${AXE_SOURCE}\n; return true; })()`);
+  return browser.evaluate(async (tags: string[]) => {
+    const { axe } = window as unknown as {
+      axe: { run: (options: RunOptions) => Promise<AxeResults> };
+    };
+    const results = await axe.run({
+      runOnly: { type: "tag", values: tags },
+    });
+    const failures: Record<string, number> = {};
+    const details: string[] = [];
+    for (const { id, nodes } of results.violations)
+      for (const { any, target, failureSummary } of nodes) {
+        const colors = any.find((check) => check.id === "color-contrast")?.data;
+        const failure = colors
+          ? `${id} ${colors.fgColor} on ${colors.bgColor}`
+          : id;
+        failures[failure] = (failures[failure] ?? 0) + 1;
+        details.push(`${id} ${target.join(" ")}: ${failureSummary ?? ""}`);
+      }
+    const undecided = results.incomplete.flatMap(({ id, nodes }) =>
+      nodes.map(({ target }) => `${id} ${target.join(" ")}`),
+    );
+    return { failures, undecided, details };
+  }, TAGS);
+}
+
+describe("demo accessibility", () => {
+  // Leave the shared demo server idle, whatever the test reached.
+  afterEach(async ({ request }) => {
+    for (const id of ["cluster", "office"]) {
+      const response = await request.post("/api/command", {
+        json: {
+          id: `accessibility-reset-${id}`,
+          command: { type: "set_demo_state", id, state: "off" },
+        },
+      });
+      expect(response).toBeOK();
+      const reply = (await response.json()) as { error?: string };
+      expect(reply.error).toBeUndefined();
+    }
+  });
+
+  test("covers every screen in both themes", () => {
+    const covered = CASES.map(({ name, theme }) => `${name} | ${theme}`);
+
+    expect(covered).toEqual([
+      "panel | light",
+      "panel | dark",
+      "panel, connected | light",
+      "panel, connected | dark",
+      "panel, failure notice | light",
+      "panel, failure notice | dark",
+      "panel, not responding | light",
+      "panel, not responding | dark",
+      "options menu | light",
+      "options menu | dark",
+      "dialog | light",
+      "dialog | dark",
+      "password dialog | light",
+      "password dialog | dark",
+      "about | light",
+      "about | dark",
+      "preferences | light",
+      "preferences | dark",
+      "form, IPsec | light",
+      "form, IPsec | dark",
+      "form, Fortinet SSL | light",
+      "form, Fortinet SSL | dark",
+      "form, OpenVPN | light",
+      "form, OpenVPN | dark",
+      "form, errors | light",
+      "form, errors | dark",
+      "log | light",
+      "log | dark",
+      "help balloon | light",
+      "help balloon | dark",
+      "update, notice | light",
+      "update, notice | dark",
+      "update, downloading | light",
+      "update, downloading | dark",
+      "update, checking | light",
+      "update, checking | dark",
+      "update, confirmation | light",
+      "update, confirmation | dark",
+      "update, disconnecting | light",
+      "update, disconnecting | dark",
+      "update, installing | light",
+      "update, installing | dark",
+      "update, failure | light",
+      "update, failure | dark",
+    ]);
+    // A known defect of a screen nobody scans would never be compared.
+    for (const known of Object.keys(KNOWN)) expect(covered).toContain(known);
+  });
+
+  test.each(CASES)(
+    "$name in the $theme theme",
+    async ({ name, theme, reach }, { app, screen, browser }) => {
+      await openIdlePanel(app, screen);
+      await setTheme(screen, browser, theme);
+      await reach(screen, browser);
+
+      const { failures, undecided, details } = await scan(browser);
+
+      const context = `${name}, ${theme} theme\n${details.join("\n")}`;
+      expect(failures, context).toEqual(KNOWN[`${name} | ${theme}`] ?? {});
+      expect(undecided, context).toEqual([]);
+    },
+  );
+
+  test("reports a control that lost its accessible name", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    // The dark panel has no known violation, so the result is this one alone.
+    await openIdlePanel(app, screen);
+    await setTheme(screen, browser, "dark");
+    await browser.evaluate(() => {
+      document
+        .querySelector('button[aria-label="Preferences"]')
+        ?.removeAttribute("aria-label");
+      return true;
+    });
+    await screen
+      .getByRole("button", "Preferences")
+      .waitFor({ state: "hidden" });
+
+    const { failures } = await scan(browser);
+
+    expect(failures).toEqual({ "button-name": 1 });
+  });
+
+  test("reports unreadable text scrolled out of view", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    // The longest form: its end is below the visible part of the panel.
+    await openIdlePanel(app, screen);
+    await setTheme(screen, browser, "dark");
+    await openNewProfile(screen, "openfortivpn");
+    const hidden = await browser.evaluate(() => {
+      const panel = document.querySelector("main");
+      const hint = document.createElement("p");
+      hint.textContent = "Unreadable hint";
+      hint.style.color = "#333333";
+      document.querySelector("form")?.append(hint);
+      if (!panel) throw new Error("the page has no main element");
+      return (
+        hint.getBoundingClientRect().top > panel.getBoundingClientRect().bottom
+      );
+    });
+    expect(hidden).toBe(true);
+
+    const { failures } = await scan(browser);
+
+    expect(Object.keys(failures)).toHaveLength(1);
+    expect(Object.keys(failures)[0]).toMatch(/^color-contrast #333333 on /);
+  });
+
+  test("reports text whose contrast axe cannot decide", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    await openIdlePanel(app, screen);
+    await setTheme(screen, browser, "dark");
+    await browser.evaluate(() => {
+      const title = document.querySelector<HTMLElement>("h1");
+      if (!title) throw new Error("the panel has no title");
+      title.style.background = "linear-gradient(#111111, #222222)";
+      return true;
+    });
+
+    const { failures, undecided } = await scan(browser);
+
+    expect(failures).toEqual({});
+    expect(undecided).toHaveLength(1);
+    expect(undecided[0]).toMatch(/^color-contrast /);
+  });
+
+  test("walks the panel, Preferences and Options by keyboard alone", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const { keyboard } = browser;
+    const preferences = screen.getByRole("button", "Preferences");
+    const options = screen.getByRole("button", "Options");
+    const focused = (role: "button" | "menuitem", name: string) =>
+      expect(screen.getByRole(role, name)).toBeFocused();
+    // Known defects: at these steps the focused control is unmounted or
+    // disabled and the focus falls to the document. Once one is fixed, its
+    // step fails here and must assert the control that keeps the focus.
+    const focusLost = () =>
+      expect
+        .poll(() =>
+          browser.evaluate(() => document.activeElement === document.body),
+        )
+        .toBe(true);
+
+    await openIdlePanel(app, screen);
+    // A fresh page: no pointer or focus left over from the arrangement.
+    await app.open("/");
+    await screen.getByRole("button", "Escritório: Disconnected").waitFor();
+
+    // Reach the second VPN switch and turn it on.
+    await keyboard.press("Tab");
+    await focused("button", "Preferences");
+    await keyboard.press("Tab");
+    await focused("button", "Cluster: Disconnected");
+    await keyboard.press("Tab");
+    await focused("button", "Details for Cluster");
+    await keyboard.press("Tab");
+    await focused("button", "Escritório: Disconnected");
+    await keyboard.press("Space");
+    await expect(
+      screen.getByRole("button", "Escritório: Connected"),
+    ).toBeVisible({ timeout: 15_000 });
+    await expect(
+      screen.getByRole("button", "Cluster: Disconnected"),
+    ).toBeVisible();
+    // Defect: the switch is disabled while connecting and drops the focus.
+    await focusLost();
+
+    // Back to Preferences, open it and return.
+    await keyboard.press("Shift+Tab");
+    await focused("button", "Details for Cluster");
+    await keyboard.press("Shift+Tab");
+    await focused("button", "Cluster: Disconnected");
+    await keyboard.press("Shift+Tab");
+    await focused("button", "Preferences");
+    await keyboard.press("Enter");
+    await expect(screen.getByRole("heading", "Preferences")).toBeVisible();
+    // Defect: the new screen takes no focus.
+    await focusLost();
+    await keyboard.press("Tab");
+    await focused("button", "Back");
+    await keyboard.press("Enter");
+    await expect(screen.getByRole("heading", "VPNs")).toBeVisible();
+    // Defect: the focus does not return to the Preferences button.
+    await expect(preferences).toBeVisible();
+    await focusLost();
+
+    // Cross the whole panel to Options, move in it and close it.
+    for (const name of [
+      "Preferences",
+      "Cluster: Disconnected",
+      "Details for Cluster",
+      "Escritório: Connected",
+      "Details for Escritório",
+    ]) {
+      await keyboard.press("Tab");
+      await focused("button", name);
+    }
+    await keyboard.press("Tab");
+    await expect(screen.getByText("Demonstration state")).toBeFocused();
+    await keyboard.press("Tab");
+    await focused("button", "Options");
+    await keyboard.press("Enter");
+    await focused("menuitem", "Disconnect all");
+    await keyboard.press("ArrowDown");
+    await focused("menuitem", "Test now");
+    await keyboard.press("ArrowDown");
+    await focused("menuitem", "View log");
+    await keyboard.press("ArrowUp");
+    await focused("menuitem", "Test now");
+    await keyboard.press("Escape");
+    await expect(screen.getByRole("menu")).toHaveCount(0);
+    await expect(options).toBeFocused();
+  });
+});

@@ -71,6 +71,9 @@ export type VpnView = {
   cleaning: boolean;
   cleanupVerifying: boolean;
   profile: Profile;
+  /** Number of the profile's current connection attempt. The app always
+   * sends it; no screen reads it. */
+  attempt?: number;
   state: ConnectionState;
   failure?: FailureView;
   noticeDismissed?: boolean;
@@ -103,6 +106,54 @@ export type OvpnRouteDiagnostic = {
     | "applied"
     | "withdrawn";
 };
+/** What the app knows about a new version. The host decides everything here,
+ * `notice` included: the UI only shows it. */
+export type UpdateMode = "notify" | "off";
+export type UpdateView = {
+  mode: UpdateMode;
+  status: "idle" | "checking" | "current" | "available" | "failed";
+  /** Only a version newer than this app; kept during a new check and after a
+   * failure. */
+  latest?: string;
+  /** Unix seconds of the last check that got an answer. */
+  checkedAt?: number;
+  notice: boolean;
+  /** This app can bring and install `latest` by itself; otherwise the way is
+   * the page of the release. */
+  installable?: boolean;
+  /** The installation under way or the one that failed. */
+  install?: InstallView;
+};
+export type InstallFailure =
+  | "download"
+  | "damaged"
+  | "untrusted"
+  | "system"
+  | "location"
+  | "space"
+  | "install"
+  | "vpn"
+  | "restart";
+export type InstallView = {
+  version: string;
+  phase:
+    | "downloading"
+    | "checking"
+    | "ready"
+    | "disconnecting"
+    | "installing"
+    | "failed";
+  received: number;
+  size: number;
+  /** macOS will ask for the password after the app opens again, and no VPN
+   * connects before that. */
+  component: boolean;
+  /** With `ready`: the VPNs that the installation turns off, now. `returns`
+   * says which of them the app turns on again. */
+  targets?: { id: string; name: string; returns: boolean }[];
+  /** With `failed`, and only then. */
+  reason?: InstallFailure;
+};
 export type Snapshot = {
   version: string;
   demo: boolean;
@@ -119,6 +170,8 @@ export type Snapshot = {
   // Absent means unavailable.
   ovpnRouteDiagnosticsAvailable?: boolean;
   ovpnRouteDiagnostic?: OvpnRouteDiagnostic;
+  // Absent when the app runs without the update service.
+  update?: UpdateView;
 };
 export type QuitTarget = {
   id: string;
@@ -138,6 +191,9 @@ export type Command =
         | "remove_helper"
         | "hide"
         | "open_project"
+        | "check_update"
+        | "open_release"
+        | "cancel_update"
         | "quit";
     }
   // The typed quit contract, mirroring the backend: without `confirmed_ids` the
@@ -161,6 +217,13 @@ export type Command =
   | { type: "list_certificates"; module: string }
   | { type: "save_secrets"; id: string; password: string; psk: string }
   | { type: "set_preferences"; preferences: NativePreferences }
+  // Accepted only for the snapshot's present `latest`.
+  | { type: "snooze_update"; version: string }
+  | { type: "install_update"; version: string }
+  // `confirmed_ids` is exactly the list of `targets`; otherwise the answer is
+  // `update_changed` and the snapshot has the new list.
+  | { type: "confirm_update"; version: string; confirmed_ids: string[] }
+  | { type: "set_update_mode"; mode: UpdateMode }
   | { type: "set_demo_state"; id: string; state: ConnectionState }
   | { type: "resize"; height: number }
   | {

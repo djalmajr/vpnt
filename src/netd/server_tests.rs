@@ -645,11 +645,14 @@ fn per_uid_quota_leaves_slots_for_other_uids() {
 
 #[test]
 fn idle_timeout_applies_only_without_tuns_and_rearms_on_last_close() {
-    let idle = Duration::from_millis(150);
+    // Long enough for a busy machine to send the next request in time.
+    let idle = Duration::from_millis(600);
     let f = Fixture::with_timeouts(HELLO_TIMEOUT, idle, FRAME_TIMEOUT);
     let (mut waiting, worker) = f.connection(1000);
-    hello(&mut waiting);
+    // The server counts from the request, so the test does too: this thread
+    // can stop for long after it reads the answer.
     let start = Instant::now();
+    hello(&mut waiting);
     assert!(read_line(&mut waiting).unwrap().is_empty());
     assert!(start.elapsed() >= idle / 2);
     worker.unwrap().join().unwrap();
@@ -662,11 +665,11 @@ fn idle_timeout_applies_only_without_tuns_and_rearms_on_last_close() {
         exchange(&mut live, &configure("vpnt0")),
         Response::Ok
     ));
+    let start = Instant::now();
     assert!(matches!(
         exchange(&mut live, "{\"op\":\"close_tun\",\"ifname\":\"vpnt0\"}\n"),
         Response::Ok
     ));
-    let start = Instant::now();
     assert!(read_line(&mut live).unwrap().is_empty());
     assert!(start.elapsed() >= idle / 2);
     worker.unwrap().join().unwrap();
@@ -682,8 +685,8 @@ fn partial_frames_expire_during_hello_and_when_tun_is_open() {
             hello(&mut wire);
             open(&mut wire, "vpnt0");
         }
-        wire.get_mut().write_all(b"{").unwrap();
         let start = Instant::now();
+        wire.get_mut().write_all(b"{").unwrap();
         assert!(read_line(&mut wire).unwrap().is_empty());
         assert!(start.elapsed() >= frame / 2);
         worker.unwrap().join().unwrap();
@@ -3028,3 +3031,6 @@ fn a_channel_can_confirm_all_of_its_outstanding_delegated_closes() {
     drop(wire);
     worker.unwrap().join().unwrap();
 }
+
+#[path = "server_model_tests.rs"]
+mod model_tests;

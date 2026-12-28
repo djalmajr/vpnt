@@ -88,7 +88,8 @@ enum UserEvent {
     /// The WebView is navigating (initial load, reload, or a new URL): the
     /// page state — including any quit confirmation (VPT-88) — is gone.
     Navigated,
-    Reply(Reply),
+    /// Boxed: a snapshot is much larger than any other event.
+    Reply(Box<Reply>),
     Theme(omarchy::Theme),
     Show {
         generation: u64,
@@ -224,7 +225,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         .build_gtk(window.default_vbox().expect("default GTK box"))?;
     let reply_proxy = event_loop.create_proxy();
     let backend = backend::Backend::new(demo, move |reply| {
-        let _ = reply_proxy.send_event(UserEvent::Reply(reply));
+        let _ = reply_proxy.send_event(UserEvent::Reply(Box::new(reply)));
     })?;
     // The local control socket lives as long as the event loop: bound after the
     // actor exists and unlinked on the way out. A bind failure never stops the
@@ -478,7 +479,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 // handling, unchanged and in the same order; an
                 // exit-authorized ctl reply reports `true` after delivery
                 // and runs the same exit steps below.
-                let ctl_exit = ctl_router.deliver(reply, |mut reply| {
+                let ctl_exit = ctl_router.deliver(*reply, |mut reply| {
                     // The reply is dispatched first; only the typed exit mark,
                     // with no error, authorizes the close. The pending placement
                     // generation is invalidated before the loop exits.
@@ -1016,6 +1017,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
             cleaning: false,
             cleanup_verifying: false,
             profile,
+            attempt: 0,
             state: Dropped,
             failure: None,
             notice_dismissed: false,
@@ -1029,6 +1031,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
         }],
         ovpn_route_diagnostics_available: None,
         ovpn_route_diagnostic: None,
+        update: None,
     };
     let mut routes = TrayRoutes::default();
     let mut reply = Reply {

@@ -65,6 +65,9 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       },
       settings,
       nativePreferencesBusy: busy,
+      updateModeBusy: false,
+      setUpdateMode: () => {},
+      run: async () => true,
       update: () => {},
       navigate: () => {},
       removeComponent,
@@ -238,6 +241,9 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         },
         settings,
         nativePreferencesBusy: false,
+        updateModeBusy: false,
+        setUpdateMode: () => {},
+        run: async () => true,
         update: () => {},
         navigate: (route) => routes.push(route),
         removeComponent: () => {},
@@ -329,7 +335,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       expect(html).toContain(t("componentRemoveTitle"));
       expect(html).toContain(t("componentRemoveHint"));
       expect(html).toContain('class="danger-fill"');
-      expect(html).toContain('aria-busy="false"');
+      expect(html).not.toContain('aria-busy="true"');
       expect(commands).toBe(0);
     });
   });

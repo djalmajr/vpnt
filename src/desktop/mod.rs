@@ -7,6 +7,7 @@ mod ctl;
 mod dismissed;
 mod edit_menu;
 mod external_quit;
+mod hand_over;
 mod icon;
 mod login_item;
 mod notifications;
@@ -52,6 +53,8 @@ enum UserEvent {
     Ipc(Zeroizing<String>, std::time::Instant),
     /// One `vpnt ctl` request, handed over by the control listener.
     Ctl(crate::ctl::Pending),
+    /// The new version is about to be opened, or did not open.
+    HandOver(hand_over::Request),
     /// A reply that may carry the authoritative snapshot.
     Reply(Reply),
     /// A reply to a metadata request: the webview receives it, the tray keeps
@@ -167,16 +170,25 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     let reply_proxy = event_loop.create_proxy();
     let pending_metadata = Arc::new(Mutex::new(HashSet::new()));
     let reply_metadata = pending_metadata.clone();
-    let application = worker::Worker::new(demo, move |reply| {
+    let passage_proxy = event_loop.create_proxy();
+    let host = hand_over::MainLoop(move |request| {
+        let event = UserEvent::HandOver(request);
+        passage_proxy.send_event(event).is_ok()
+    });
+    let application = worker::Worker::new(demo, host, move |reply| {
         let _ = reply_proxy.send_event(reply_event(reply, &reply_metadata));
     })?;
     // The local control socket lives as long as the event loop: bound after the
     // actor exists and unlinked on the way out. A bind failure never stops the
     // app, so a second instance or an unwritable home only prints one line.
     let ctl_proxy = event_loop.create_proxy();
-    let mut ctl_listener = ctl::start(move |pending| {
-        let _ = ctl_proxy.send_event(UserEvent::Ctl(pending));
-    });
+    let listen = move || {
+        let proxy = ctl_proxy.clone();
+        ctl::start(move |pending| {
+            let _ = proxy.send_event(UserEvent::Ctl(pending));
+        })
+    };
+    let mut ctl_listener = listen();
     let mut ctl_router = ctl::Router::new();
     let mut icons = None;
     let mut native_edit = None;
@@ -473,6 +485,26 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     },
                 );
             }
+            // The new app is in the place of this one: this one goes out of
+            // sight before it opens. Nothing here waits.
+            Event::UserEvent(UserEvent::HandOver(hand_over::Request::GiveWay(answer))) => {
+                open = false;
+                window.set_visible(false);
+                show_tray(&mut icons, false);
+                if let Err(std::sync::mpsc::SendError(listener)) = answer.send(ctl_listener.take())
+                {
+                    // Too late: nothing will be opened.
+                    ctl_listener = listener;
+                    show_tray(&mut icons, true);
+                }
+            }
+            Event::UserEvent(UserEvent::HandOver(hand_over::Request::ComeBack(answer))) => {
+                if ctl_listener.is_none() {
+                    ctl_listener = listen();
+                }
+                show_tray(&mut icons, true);
+                let _ = answer.send(());
+            }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // The external quit's answer never reaches the webview, the
                 // tray or the ctl sockets: the shared pending state answers
@@ -626,6 +658,13 @@ fn create_tray(
     let tray = builder.build().map_err(|error| error.to_string())?;
     *icons = Some(icon::Controller::new(tray).map_err(|error| error.to_string())?);
     Ok(())
+}
+
+/// Takes the status item out of the menu bar or puts it back.
+fn show_tray(icons: &mut Option<icon::Controller>, visible: bool) {
+    if let Some(Err(error)) = icons.as_mut().map(|icons| icons.set_visible(visible)) {
+        eprintln!("Could not update tray icon: {error}");
+    }
 }
 
 /// Applies the reply's icon, reporting a symbol AppKit cannot resolve instead of

@@ -31,6 +31,51 @@ Windows e no Linux, com a mesma interface nos três.
 - **Segredos só no chaveiro do sistema**, nunca em arquivo nem em argumento de
   linha de comando.
 
+## Servidor MCP para agentes
+
+`vpnt mcp` é um servidor [MCP](https://modelcontextprotocol.io) por stdio, no
+Linux e no macOS. Com ele, um agente vê o estado das VPNs e liga, religa ou
+desliga uma delas. O VPN Tray precisa estar aberto: cada ferramenta executa o
+comando equivalente do `vpnt ctl` e devolve o JSON dele. Há duas diferenças de
+forma: o histórico do `vpn_log` vem dentro de `log`, e o `app_quit` aceito
+devolve um objeto vazio, porque o `vpnt ctl quit` não imprime nada.
+
+Para registrar o servidor num cliente MCP, use:
+
+```json
+{"command": "vpnt", "args": ["mcp"]}
+```
+
+| Ferramenta | Argumentos | O que faz |
+|---|---|---|
+| `vpn_status` | nenhum | Mostra os perfis, com o estado, a sessão e o histórico de cada um |
+| `vpn_log` | `profile` | Mostra o histórico de estados de um perfil |
+| `vpn_connect` | `profile`, `wait_seconds` | Liga um perfil e espera o túnel |
+| `vpn_reconnect` | `profile`, `wait_seconds` | Derruba o túnel, liga de novo e espera |
+| `vpn_disconnect` | `profile` | Pede ao app para desligar um perfil, sem esperar o túnel cair |
+| `vpn_probe` | `profile` | Pede ao app um teste de tráfego agora |
+| `app_quit` | `disconnect` | Fecha o app. Com VPN ligada, recusa e devolve os perfis ligados; com `disconnect: true`, desliga todas as VPNs ligadas antes de fechar |
+
+`profile` aceita o id ou o nome exato do perfil. `wait_seconds` vai de 1 a 600;
+sem ele, a espera é de 45 segundos. Depois que o app recebe o pedido, cancelar a
+chamada ou deixar o prazo acabar não interrompe a tentativa: ela continua no app,
+e `vpn_disconnect` a encerra. O servidor executa até 8 chamadas ao mesmo tempo.
+Quando um comando falha, o resultado traz `error`, com o código do `vpnt ctl` em
+`code` e o código de saída dele em `exitCode`.
+
+Ficam de fora do servidor: senha, PSK, PIN e aprovação; criar, mudar ou remover
+perfil; preferências; certificados; o componente privilegiado; atualizar o app; e
+desligar todas as VPNs sem fechar o app. Essas ações ficam no app, e parte delas também no
+`vpnt ctl`.
+
+### Skill para agentes
+
+`skills/vpnt/SKILL.md` ensina a um agente o que as ferramentas não dizem: quando
+religar uma VPN, quando parar e chamar uma pessoa e como não derrubar a VPN de
+outra sessão. Ela serve com o servidor MCP ou só com o `vpnt ctl`. Para usar,
+copie a pasta `skills/vpnt` para a pasta de skills do seu agente. No Claude Code:
+`~/.claude/skills/vpnt`.
+
 ## Desenvolvimento no macOS
 
 O canal é fixado no build por `VPNT_CHANNEL`: sem a variável, Cargo e todos
@@ -398,6 +443,13 @@ tráfego por geração, limitada a três. A política preparada pode notificar u
 vez por episódio e, se habilitada, tentar reconectar após três falhas, sem
 repetir uma tentativa recusada na mesma geração. Uma ação manual enfileirada
 interrompe a reconexão automática antes do envio após a leitura de segredos.
+Com a mesma preferência, uma VPN que funcionava e caiu volta sozinha: espera
+15 s, 30 s, 1 min, 2 min e depois 5 min entre as tentativas, até dez. Para antes
+quando repetir não resolve, como numa senha recusada, e avisa. No IPsec, a senha
+recusada chega sem código próprio: três falhas que possam ser isso encerram as
+tentativas. Depois que cai, a VPN que pede aprovação no celular não é religada
+pelo app, que só avisa. Numa falha curta, o próprio OpenVPN pode retomar a sessão
+e pedir outra aprovação.
 Notificações usam o catálogo bilíngue e um token revogável. O modo demo mantém
 apenas simulação em memória e não constrói esses adaptadores nativos.
 
@@ -652,6 +704,38 @@ usuário não depende dele. Nenhum teste atual prova túnel conectado, tráfego,
 cleanup real ou coexistência com uma VPN existente. Os checks reproduzíveis e
 os estados PASS/NOT RUN estão em `VALIDATION.md`.
 
+
+## `vpnt ctl update`
+
+O app pergunta ao GitHub, a cada hora, se há uma versão nova. Por si só ele apenas
+avisa: nada é baixado nem instalado sem um pedido seu. No macOS, o app assinado
+que está numa pasta onde pode ser trocado também instala a versão nova. Com o app
+aberto:
+
+- `vpnt ctl update check [--json]` pergunta agora e espera a resposta por até
+  40 s. O texto é `available`, a versão e a página dela, ou `current` e a versão
+  do app. O JSON traz `version`, `status`, `latest`, `url` e `mode`; sem versão
+  nova, `latest` e `url` são `null`. A saída é 0 com resposta, 1 se a consulta
+  falhou e 5 se o prazo acabou.
+- `vpnt ctl update mode [notify|off] [--json]` mostra ou muda o modo. Com `off`
+  o app não pergunta sozinho; `update check` continua funcionando.
+- `vpnt ctl update install [--json]` baixa, confere e instala a versão nova, e
+  espera até 90 s, depois da confirmação, que ela abra e responda. Não desliga
+  nenhuma VPN: com alguma ligada, o comando é recusado com `profile_busy`. As
+  fases saem no stderr. O texto final é `installed`, a versão anterior e a nova;
+  o JSON traz `status`, `from`, `to` e `component`. Sem versão nova, a saída é
+  `current` e o código é 0. O código é 1 se a instalação falhou e 5 se o prazo
+  acabou. Ctrl-C não cancela o que o app já está fazendo.
+
+Na troca, o app atual sai da barra de menus, abre o novo e só termina quando o
+novo responde. Se em 20 s ele não responder, é encerrado e a versão anterior
+volta. O app novo religa sozinho, uma vez, as VPNs que a atualização desligou,
+menos as OpenVPN. Quando o componente de administrador também muda, o macOS pede
+a senha antes disso.
+
+O pedido é feito pelo `/usr/bin/curl` e não leva dado do usuário. No modo de
+demonstração nenhum pedido é feito, e `check` e a troca de modo são recusados
+com `demo_mode`.
 
 ## Proposta visual
 

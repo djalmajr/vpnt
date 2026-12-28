@@ -131,6 +131,7 @@ mod tests {
             cleaning: false,
             cleanup_verifying: false,
             profile: profile(id),
+            attempt: 0,
             state,
             failure: None,
             notice_dismissed: false,
@@ -158,6 +159,7 @@ mod tests {
             vpns,
             ovpn_route_diagnostics_available: None,
             ovpn_route_diagnostic: None,
+            update: None,
         }
     }
 

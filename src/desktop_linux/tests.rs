@@ -882,6 +882,7 @@ fn tray_view(
         cleaning: false,
         cleanup_verifying: false,
         profile: tray_profile(id, kind),
+        attempt: 0,
         state,
         failure: None,
         notice_dismissed: false,
@@ -909,6 +910,7 @@ fn tray_snapshot(vpns: Vec<crate::model::VpnView>) -> crate::model::Snapshot {
         vpns,
         ovpn_route_diagnostics_available: None,
         ovpn_route_diagnostic: None,
+        update: None,
     }
 }
 

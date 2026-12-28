@@ -1,11 +1,15 @@
 use crate::helper::client::{Client, Error};
 use std::time::{Duration, Instant};
 
+/// Says when the first attempt may be made.
+pub type Hold = Box<dyn FnMut() -> bool + Send>;
+
 pub(super) struct Retry {
     connect: Box<dyn FnMut() -> Result<Client, Error> + Send>,
     next: Instant,
     delay: Duration,
     minimum: Duration,
+    hold: Option<Hold>,
 }
 impl Retry {
     pub(super) fn runtime() -> Self {
@@ -20,7 +24,15 @@ impl Retry {
             next: Instant::now(),
             delay: minimum,
             minimum,
+            hold: None,
         }
+    }
+    pub(super) fn held(self, hold: Option<Hold>) -> Self {
+        Self { hold, ..self }
+    }
+    /// The first attempt still waits for its moment.
+    pub(super) fn is_held(&self) -> bool {
+        self.hold.is_some()
     }
     #[cfg(test)]
     pub(super) fn fixture(connect: impl FnMut() -> Result<Client, Error> + Send + 'static) -> Self {
@@ -30,6 +42,10 @@ impl Retry {
         if Instant::now() < self.next || previous.is_some_and(|c| !c.finished()) {
             return None;
         }
+        if self.hold.as_mut().is_some_and(|may_start| !may_start()) {
+            return None;
+        }
+        self.hold = None;
         let result = (self.connect)();
         if result.is_err() {
             self.defer();

@@ -6,10 +6,19 @@
 //! for listener-level refusals. The bridge request validator stays the single
 //! command gate; this module only adds framing, the socket rule and routing.
 
+mod agent_view;
 pub mod client;
 pub mod listener;
+mod update;
+#[cfg(test)]
+mod wait_tests;
 
+pub use agent_view::AttemptOptions;
+pub(crate) use agent_view::MAX_WAIT_SECONDS;
 pub use listener::{Listener, Pending};
+pub use update::UpdateAction;
+
+use agent_view::{Verb, run_command};
 
 use serde::Deserialize;
 use std::{
@@ -60,9 +69,11 @@ pub enum Action {
     },
     Connect {
         profile: String,
+        options: AttemptOptions,
     },
     Disconnect {
         profile: String,
+        json: bool,
     },
     ProfileGet {
         profile: String,
@@ -107,9 +118,11 @@ pub enum Action {
     },
     Reconnect {
         profile: String,
+        options: AttemptOptions,
     },
     Probe {
         profile: String,
+        json: bool,
     },
     Log {
         profile: String,
@@ -121,6 +134,7 @@ pub enum Action {
     PrefsSet {
         patch: PrefsPatch,
     },
+    Update(UpdateAction),
     Quit {
         disconnect: bool,
     },
@@ -148,23 +162,27 @@ impl Invocation {
                 [flag] if flag == "--json" => Action::Status { json: true },
                 _ => return Err("Expected vpnt ctl status [--json]."),
             },
-            "connect" => Action::Connect {
-                profile: selector(rest)?,
-            },
-            "disconnect" => Action::Disconnect {
-                profile: selector(rest)?,
-            },
+            "connect" => {
+                let (profile, options) = parse_attempt(rest)?;
+                Action::Connect { profile, options }
+            }
+            "disconnect" => {
+                let (profile, json) = parse_report(rest)?;
+                Action::Disconnect { profile, json }
+            }
             "disconnect-all" => match rest {
                 [] => Action::DisconnectAll { json: false },
                 [flag] if flag == "--json" => Action::DisconnectAll { json: true },
                 _ => return Err("Expected vpnt ctl disconnect-all [--json]."),
             },
-            "reconnect" => Action::Reconnect {
-                profile: selector(rest)?,
-            },
-            "probe" => Action::Probe {
-                profile: selector(rest)?,
-            },
+            "reconnect" => {
+                let (profile, options) = parse_attempt(rest)?;
+                Action::Reconnect { profile, options }
+            }
+            "probe" => {
+                let (profile, json) = parse_report(rest)?;
+                Action::Probe { profile, json }
+            }
             "log" => parse_log(rest)?,
             "dismiss" => Action::Dismiss {
                 profile: selector(rest)?,
@@ -173,6 +191,7 @@ impl Invocation {
             "certificates" => parse_certificates(rest)?,
             "ovpn" => parse_ovpn(rest)?,
             "prefs" => parse_prefs(rest)?,
+            "update" => Action::Update(UpdateAction::parse(rest)?),
             "profile" => {
                 let Some((subcommand, rest)) = rest.split_first() else {
                     return Err(
@@ -219,7 +238,7 @@ impl Invocation {
 }
 
 /// Exactly one non-empty profile selector.
-fn selector(args: &[String]) -> Result<String, &'static str> {
+pub(crate) fn selector(args: &[String]) -> Result<String, &'static str> {
     let [selector] = args else {
         return Err("Provide exactly one profile selector.");
     };
@@ -227,6 +246,21 @@ fn selector(args: &[String]) -> Result<String, &'static str> {
         return Err("Provide a non-empty profile selector.");
     }
     Ok(selector.clone())
+}
+
+/// `<profile> [--wait <seconds>] [--json]`, shared by `connect` and
+/// `reconnect`: the options follow the profile, in any order, each once.
+fn parse_attempt(rest: &[String]) -> Result<(String, AttemptOptions), &'static str> {
+    let profile = selector(&rest[..rest.len().min(1)])?;
+    Ok((profile, AttemptOptions::parse(&rest[1..])?))
+}
+
+/// `<profile> [--json]`, shared by `disconnect` and `probe`.
+fn parse_report(rest: &[String]) -> Result<(String, bool), &'static str> {
+    match rest {
+        [profile, flag] if flag == "--json" => Ok((selector(std::slice::from_ref(profile))?, true)),
+        _ => Ok((selector(rest)?, false)),
+    }
 }
 
 /// `vpnt ctl profile save --file <path|-> [--ovpn-file <path>]`: each flag
@@ -861,7 +895,16 @@ pub fn run(invocation: Invocation) -> i32 {
     let exchange = |line: &str, timeout: Duration| client::exchange(&path, line, timeout);
     match execute(invocation.action, &exchange).and_then(|output| write_stdout(&output)) {
         Ok(()) => 0,
-        Err(failure) => report(failure),
+        Err(failure) => {
+            // The report of an attempt that did not connect still goes to
+            // stdout; the exit code carries the outcome.
+            if let Failure::Attempt { output, .. } = &failure
+                && let Err(error) = write_stdout(output)
+            {
+                return report(error);
+            }
+            report(failure)
+        }
     }
 }
 
@@ -878,18 +921,19 @@ fn report(failure: Failure) -> i32 {
     exit_code(&failure)
 }
 
-fn exit_code(failure: &Failure) -> i32 {
+pub(crate) fn exit_code(failure: &Failure) -> i32 {
     match failure {
         Failure::Usage(_) => 2,
         Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
         Failure::NotRunning => 3,
         Failure::Io(_) => 4,
+        Failure::Attempt { exit, .. } => *exit,
     }
 }
 
 /// The one error shape every subcommand reports through.
 #[derive(Debug)]
-enum Failure {
+pub(crate) enum Failure {
     /// The app or the listener answered this code; the path rule may also
     /// produce one (`no_runtime_dir`, `socket_path_too_long`).
     Code(String),
@@ -907,16 +951,28 @@ enum Failure {
         code: &'static str,
         targets: Vec<QuitTarget>,
     },
+    /// A `connect`/`reconnect` whose `--wait` ended without the tunnel: the
+    /// exit code of that outcome, its code for stderr, and the `--json`
+    /// report for stdout (empty in the text form).
+    Attempt {
+        exit: i32,
+        code: String,
+        output: String,
+    },
 }
 
 impl Failure {
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
-            Self::Code(code) => code.clone(),
+            Self::Code(code) | Self::Attempt { code, .. } => code.clone(),
             Self::QuitConfirmation { code, targets } => {
                 let mut message = (*code).to_owned();
                 for target in targets {
-                    message.push_str(&format!("\n{}\t{}", target.id, target.name));
+                    message.push_str(&format!(
+                        "\n{}\t{}",
+                        escape_field(&target.id),
+                        escape_field(&target.name)
+                    ));
                 }
                 message
             }
@@ -934,7 +990,7 @@ impl Failure {
         }
     }
 
-    fn invalid_response() -> Self {
+    pub(crate) fn invalid_response() -> Self {
         Self::Io("invalid_response".to_owned())
     }
 
@@ -960,6 +1016,7 @@ struct Inputs<'a> {
     read_path: PathRead<'a>,
     read_stdin: StdinRead<'a>,
     stdin_is_tty: bool,
+    clock: &'a dyn agent_view::Clock,
 }
 
 impl Inputs<'_> {
@@ -968,6 +1025,7 @@ impl Inputs<'_> {
             read_path: Box::new(read_path_bytes),
             read_stdin: Box::new(read_stdin_bytes),
             stdin_is_tty: io::stdin().is_terminal(),
+            clock: &agent_view::SystemClock,
         }
     }
 }
@@ -1025,7 +1083,7 @@ fn read_capped<R: Read>(reader: &mut R, cap: usize) -> Result<Zeroizing<Vec<u8>>
 
 /// Runs one action against the injected exchange so the whole subcommand
 /// contract is testable without a socket.
-fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
+pub(crate) fn execute(action: Action, exchange: &Exchange<'_>) -> Result<String, Failure> {
     let inputs = Inputs::real();
     execute_with(action, exchange, &inputs)
 }
@@ -1037,8 +1095,9 @@ fn execute_with(
 ) -> Result<String, Failure> {
     match action {
         Action::Status { json } => {
-            let snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;
+            let mut snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;
             if json {
+                agent_view::add_sessions(&mut snapshot, inputs.clock)?;
                 return Ok(format!(
                     "{}\n",
                     serde_json::to_string(&snapshot).map_err(|_| Failure::invalid_response())?
@@ -1054,30 +1113,20 @@ fn execute_with(
                 let profile = vpn.summary()?;
                 output.push_str(&format!(
                     "{}\t{}\t{}\t{}\n",
-                    profile.id, profile.name, profile.kind, vpn.state
+                    escape_field(&profile.id),
+                    escape_field(&profile.name),
+                    escape_field(&profile.kind),
+                    escape_field(&vpn.state)
                 ));
             }
             Ok(output)
         }
-        Action::Connect { profile } => {
-            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
-            if view.demo {
-                return Err(Failure::code("demo_mode"));
-            }
-            let id = select(&view.vpns, &profile)?;
-            let reply = call(exchange, &connect_line(&id), LONG_TIMEOUT)?;
-            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
-            state_line(snapshot, &id)
+        Action::Connect { profile, options } => {
+            run_command(exchange, inputs.clock, &profile, Verb::Connect, options)
         }
-        Action::Disconnect { profile } => {
-            let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
-            if view.demo {
-                return Err(Failure::code("demo_mode"));
-            }
-            let id = select(&view.vpns, &profile)?;
-            let reply = call(exchange, &disconnect_line(&id), LONG_TIMEOUT)?;
-            let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
-            state_line(snapshot, &id)
+        Action::Disconnect { profile, json } => {
+            let options = AttemptOptions { wait: None, json };
+            run_command(exchange, inputs.clock, &profile, Verb::Disconnect, options)
         }
         Action::DisconnectAll { json } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
@@ -1096,12 +1145,21 @@ fn execute_with(
             let mut output = String::new();
             for vpn in &view.vpns {
                 let profile = vpn.summary()?;
-                output.push_str(&format!("{}\t{}\n", profile.id, vpn.state));
+                output.push_str(&format!(
+                    "{}\t{}\n",
+                    escape_field(&profile.id),
+                    escape_field(&vpn.state)
+                ));
             }
             Ok(output)
         }
-        Action::Reconnect { profile } => send_profile_command(exchange, &profile, reconnect_line),
-        Action::Probe { profile } => send_profile_command(exchange, &profile, probe_line),
+        Action::Reconnect { profile, options } => {
+            run_command(exchange, inputs.clock, &profile, Verb::Reconnect, options)
+        }
+        Action::Probe { profile, json } => {
+            let options = AttemptOptions { wait: None, json };
+            run_command(exchange, inputs.clock, &profile, Verb::Probe, options)
+        }
         Action::ProfileRemove { profile } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
             if view.demo {
@@ -1113,7 +1171,7 @@ fn execute_with(
             // The reply snapshot no longer carries the profile; validate its
             // shape, then report the removal by the resolved id.
             let _ = SnapshotView::from_value(snapshot)?;
-            Ok(format!("{id}\tremoved\n"))
+            Ok(format!("{}\tremoved\n", escape_field(&id)))
         }
         Action::Log { profile, json } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
@@ -1138,9 +1196,13 @@ fn execute_with(
                 match &entry.failure {
                     Some(failure) => output.push_str(&format!(
                         "{timestamp}\t{}\t{}:{}\n",
-                        entry.state, failure.step, failure.code
+                        escape_field(&entry.state),
+                        escape_field(&failure.step),
+                        escape_field(&failure.code)
                     )),
-                    None => output.push_str(&format!("{timestamp}\t{}\n", entry.state)),
+                    None => {
+                        output.push_str(&format!("{timestamp}\t{}\n", escape_field(&entry.state)))
+                    }
                 }
             }
             Ok(output)
@@ -1189,6 +1251,7 @@ fn execute_with(
             let preferences = view.preferences.ok_or_else(Failure::invalid_response)?;
             Ok(format_prefs(&preferences))
         }
+        Action::Update(action) => update::run(exchange, inputs.clock, action),
         Action::ProfileGet { profile } => {
             let view = SnapshotView::from_value(snapshot_value(exchange, SHORT_TIMEOUT)?)?;
             let id = select(&view.vpns, &profile)?;
@@ -1215,7 +1278,11 @@ fn execute_with(
             let vpn = find_vpn(&saved, &id)?;
             let read_back: crate::model::Profile = serde_json::from_value(vpn.profile.clone())
                 .map_err(|_| Failure::invalid_response())?;
-            Ok(format!("{id}\tnetworks={}\n", read_back.networks.join(",")))
+            Ok(format!(
+                "{}\tnetworks={}\n",
+                escape_field(&id),
+                escape_field(&read_back.networks.join(","))
+            ))
         }
         Action::ProfileSave { file, ovpn_file } => {
             // The documents are read and the encoded request sized before
@@ -1260,7 +1327,11 @@ fn execute_with(
             let saved = SnapshotView::from_value(snapshot)?;
             let vpn = find_vpn(&saved, &id)?;
             let summary = vpn.summary()?;
-            Ok(format!("{}\t{}\n", summary.id, summary.name))
+            Ok(format!(
+                "{}\t{}\n",
+                escape_field(&summary.id),
+                escape_field(&summary.name)
+            ))
         }
         Action::ProfileSetSecrets { profile } => {
             // Secrets arrive as JSON on stdin only, never argv: a terminal
@@ -1295,7 +1366,7 @@ fn execute_with(
             if !vpn.has_password && !vpn.has_psk {
                 return Err(Failure::code("no_secret_stored"));
             }
-            Ok(format!("{id}\tstored\n"))
+            Ok(format!("{}\tstored\n", escape_field(&id)))
         }
         Action::Dismiss { profile } => {
             // The identity is built from the same snapshot that resolved
@@ -1321,7 +1392,8 @@ fn execute_with(
             {
                 return Err(Failure::code("notice_changed"));
             }
-            Ok(format!("{id}\t{state}\n"))
+            // `state` is one of the dismissible names by now.
+            Ok(format!("{}\t{state}\n", escape_field(&id)))
         }
         Action::HelperInstall => {
             let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
@@ -1489,8 +1561,8 @@ fn execute_with(
                 serde_json::from_value(ovpn).map_err(|_| Failure::invalid_response())?;
             Ok(format!(
                 "{}\t{}\t{}\n",
-                view.name.as_deref().unwrap_or_default(),
-                view.gateway,
+                escape_field(view.name.as_deref().unwrap_or_default()),
+                escape_field(&view.gateway),
                 view.port
             ))
         }
@@ -1538,9 +1610,9 @@ enum QuitOutcome {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct QuitTarget {
-    id: String,
-    name: String,
+pub(crate) struct QuitTarget {
+    pub(crate) id: String,
+    pub(crate) name: String,
 }
 
 fn snapshot_value(
@@ -1641,6 +1713,8 @@ struct ReplyEnvelope {
     error: Option<String>,
 }
 
+/// An error code comes back escaped: it is printed as the one stderr line of
+/// whatever command asked, so no caller has to escape it again.
 fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
     let envelope: ReplyEnvelope =
         serde_json::from_str(raw).map_err(|_| Failure::invalid_response())?;
@@ -1648,7 +1722,7 @@ fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
         return Err(Failure::invalid_response());
     }
     if let Some(error) = envelope.error {
-        return Err(Failure::Code(error));
+        return Err(Failure::Code(escape_field(&error)));
     }
     let reply = envelope.reply.ok_or_else(Failure::invalid_response)?;
     if let Some(error) = reply.error {
@@ -1658,9 +1732,9 @@ fn parse_reply(raw: &str) -> Result<ReplyBody, Failure> {
         // code keeps its bare form, as before.
         return Err(match (error.as_str(), &reply.detail) {
             ("invalid_ovpn", Some(detail)) if !detail.is_empty() => {
-                Failure::Code(format!("invalid_ovpn: {detail}"))
+                Failure::Code(format!("invalid_ovpn: {}", escape_field(detail)))
             }
-            _ => Failure::Code(error),
+            _ => Failure::Code(escape_field(&error)),
         });
     }
     Ok(reply)
@@ -1697,6 +1771,13 @@ struct VpnEntry {
     has_password: bool,
     #[serde(default, rename = "hasPsk")]
     has_psk: bool,
+    /// The number of the profile's current attempt. Kept as received, so an
+    /// app without it still answers every command that does not wait.
+    #[serde(default)]
+    attempt: serde_json::Value,
+    /// The app's note for the current state, kept as received.
+    #[serde(default)]
+    failure: serde_json::Value,
     /// Kept as received so `log --json` prints the app's own array; the text
     /// form parses it into [`LogEntryView`]s.
     #[serde(default)]
@@ -1763,24 +1844,6 @@ fn find_vpn<'a>(view: &'a SnapshotView, id: &str) -> Result<&'a VpnEntry, Failur
         }
     }
     Err(Failure::invalid_response())
-}
-
-/// The shared shape of `reconnect`/`probe`: resolve the selector against a
-/// snapshot (refusing demo mode there), send the one-profile command and
-/// print its state from the reply snapshot.
-fn send_profile_command(
-    exchange: &Exchange<'_>,
-    profile: &str,
-    line: fn(&str) -> String,
-) -> Result<String, Failure> {
-    let view = SnapshotView::from_value(snapshot_value(exchange, LONG_TIMEOUT)?)?;
-    if view.demo {
-        return Err(Failure::code("demo_mode"));
-    }
-    let id = select(&view.vpns, profile)?;
-    let reply = call(exchange, &line(&id), LONG_TIMEOUT)?;
-    let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
-    state_line(snapshot, &id)
 }
 
 /// One text field, escaped so a tab, newline or other control character
@@ -1984,12 +2047,6 @@ fn format_iso8601(
     )
 }
 
-fn state_line(snapshot: serde_json::Value, id: &str) -> Result<String, Failure> {
-    let view = SnapshotView::from_value(snapshot)?;
-    let vpn = find_vpn(&view, id)?;
-    Ok(format!("{id}\t{}\n", vpn.state))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2121,11 +2178,12 @@ mod tests {
             parse(&["status", "--json"]).unwrap().action,
             Action::Status { json: true }
         ));
-        let Action::Connect { profile } = parse(&["connect", "Alpha"]).unwrap().action else {
+        let Action::Connect { profile, .. } = parse(&["connect", "Alpha"]).unwrap().action else {
             panic!("expected connect");
         };
         assert_eq!(profile, "Alpha");
-        let Action::Disconnect { profile } = parse(&["disconnect", "fixture-a"]).unwrap().action
+        let Action::Disconnect { profile, .. } =
+            parse(&["disconnect", "fixture-a"]).unwrap().action
         else {
             panic!("expected disconnect");
         };
@@ -2194,11 +2252,12 @@ mod tests {
             parse(&["disconnect-all", "--json"]).unwrap().action,
             Action::DisconnectAll { json: true }
         ));
-        let Action::Reconnect { profile } = parse(&["reconnect", "Beta"]).unwrap().action else {
+        let Action::Reconnect { profile, .. } = parse(&["reconnect", "Beta"]).unwrap().action
+        else {
             panic!("expected reconnect");
         };
         assert_eq!(profile, "Beta");
-        let Action::Probe { profile } = parse(&["probe", "fixture-a"]).unwrap().action else {
+        let Action::Probe { profile, .. } = parse(&["probe", "fixture-a"]).unwrap().action else {
             panic!("expected probe");
         };
         assert_eq!(profile, "fixture-a");
@@ -2314,6 +2373,7 @@ mod tests {
         let output = script
             .run(Action::Reconnect {
                 profile: "Beta".to_owned(),
+                options: AttemptOptions::default(),
             })
             .unwrap();
         assert_eq!(output, "fixture-b\tconnecting\n");
@@ -2328,6 +2388,7 @@ mod tests {
         let output = script
             .run(Action::Probe {
                 profile: "Alpha".to_owned(),
+                json: false,
             })
             .unwrap();
         assert_eq!(output, "fixture-a\tconnected\n");
@@ -2628,8 +2689,8 @@ mod tests {
                 "helper": "idle",
                 "preferences": {"interval": 10, "notify": true, "reconnect": false, "startup": false},
                 "vpns": [
-                    {"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": "off"},
-                    {"profile": {"id": "fixture-b", "name": "Beta", "kind": "ovpn"}, "state": "connected"},
+                    {"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": "off", "session": {"connectedSince": null, "connectedSeconds": null, "lastDrop": null, "needsPerson": null}},
+                    {"profile": {"id": "fixture-b", "name": "Beta", "kind": "ovpn"}, "state": "connected", "session": {"connectedSince": null, "connectedSeconds": null, "lastDrop": null, "needsPerson": null}},
                 ],
             })
         );
@@ -2644,6 +2705,7 @@ mod tests {
         let output = script
             .run(Action::Connect {
                 profile: "Beta".to_owned(),
+                options: AttemptOptions::default(),
             })
             .unwrap();
         assert_eq!(output, "fixture-b\tconnecting\n");
@@ -2668,6 +2730,7 @@ mod tests {
         let output = script
             .run(Action::Disconnect {
                 profile: "fixture-a".to_owned(),
+                json: false,
             })
             .unwrap();
         assert_eq!(output, "fixture-a\tdisconnecting\n");
@@ -2683,9 +2746,11 @@ mod tests {
         for action in [
             Action::Connect {
                 profile: "Alpha".to_owned(),
+                options: AttemptOptions::default(),
             },
             Action::Disconnect {
                 profile: "Alpha".to_owned(),
+                json: false,
             },
             Action::ProfileSetNetworks {
                 profile: "Alpha".to_owned(),
@@ -2694,9 +2759,11 @@ mod tests {
             Action::DisconnectAll { json: false },
             Action::Reconnect {
                 profile: "Alpha".to_owned(),
+                options: AttemptOptions::default(),
             },
             Action::Probe {
                 profile: "Alpha".to_owned(),
+                json: false,
             },
             Action::ProfileRemove {
                 profile: "Alpha".to_owned(),
@@ -3236,6 +3303,7 @@ mod tests {
             }),
             read_stdin: Box::new(move |_cap: usize| Ok(Zeroizing::new(stdin.to_vec()))),
             stdin_is_tty,
+            clock: &agent_view::SystemClock,
         }
     }
 
@@ -4590,6 +4658,7 @@ mod tests {
                 ))
             }),
             stdin_is_tty: false,
+            clock: &agent_view::SystemClock,
         };
         let script = Scripted::new(vec![Ok(demo_snapshot())]);
         let failure = script
@@ -4898,7 +4967,10 @@ mod tests {
         let profile = format!(r#"{{"id":"{huge_id}","name":"Huge","kind":"ipsec"}}"#);
         let script = Scripted::new(vec![Ok(snapshot(&vpn(&profile, "off"), false))]);
         let failure = script
-            .run(Action::Connect { profile: huge_id })
+            .run(Action::Connect {
+                profile: huge_id,
+                options: AttemptOptions::default(),
+            })
             .unwrap_err();
         assert!(
             matches!(&failure, Failure::Code(code) if code == "too_large"),

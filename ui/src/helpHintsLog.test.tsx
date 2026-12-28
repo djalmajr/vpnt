@@ -46,6 +46,9 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         const html = renderToStaticMarkup(
           createElement(Preferences, {
             nativePreferencesBusy: false,
+            updateModeBusy: false,
+            setUpdateMode: () => {},
+            run: async () => true,
             snapshot: { ...snapshot, helper },
             settings: {
               ...defaultPreferences,
@@ -95,6 +98,19 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         ))
           expect(hint[0]).not.toContain('title="');
       }
+    });
+    test("a dica de reconexão fala dos testes, da queda e da aprovação", () => {
+      const expected = {
+        "pt-BR": [
+          "Reconecta depois de 3 testes seguidos com falha ou quando a VPN cai. A VPN que pede aprovação no celular só avisa.",
+          "Depois de 3 testes sem resposta ou de uma queda",
+        ],
+        "en-US": [
+          "Reconnects after 3 failed checks in a row or when the VPN goes down. A VPN that asks for approval on your phone only notifies you.",
+          "After 3 failed checks or a drop",
+        ],
+      }[locale];
+      expect([t("autoReconnectHelp"), t("afterThree")]).toEqual(expected);
     });
     test("Help expõe a dica inteira como nome e não usa title", () => {
       const text = t("componentHelp");

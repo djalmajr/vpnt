@@ -7,7 +7,7 @@ use crate::{
 type Connector =
     Box<dyn FnMut(Kind, String, Locale, Instant) -> Result<Operation, ComponentError> + Send>;
 pub(super) struct Flow {
-    connect: Connector,
+    pub(super) connect: Connector,
     current: Option<Pending>,
     completion: Option<(u64, Result<(), &'static str>)>,
     disabled: bool,
@@ -303,6 +303,11 @@ impl<S: SecretStore> Broker<S> {
             }
         }
         self.component.current = Some(op);
+    }
+    /// The next attempt to reach the helper does not wait.
+    #[cfg(all(test, feature = "desktop"))]
+    pub(super) fn wake_for_test(&mut self) {
+        self.wake_runtime();
     }
     fn enable_runtime(&mut self) {
         if self.component.closed {

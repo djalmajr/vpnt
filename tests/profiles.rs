@@ -148,3 +148,181 @@ fn dns_domains_round_trip_validation_and_ipsec_rejection() {
         Err("invalid_profile")
     );
 }
+
+/// The kind and field pairs the form edits. `tests/fixtures/profile-cases.json`
+/// has cases for these and no others; `ui/src/profileCases.test.tsx` holds the
+/// same list.
+const CASE_PAIRS: [(&str, &str); 15] = [
+    ("ipsec", "gateway"),
+    ("ipsec", "port"),
+    ("ipsec", "networks"),
+    ("ipsec", "probeHost"),
+    ("ipsec", "probePort"),
+    ("ssl", "gateway"),
+    ("ssl", "port"),
+    ("ssl", "networks"),
+    ("ssl", "dnsDomains"),
+    ("ssl", "probeHost"),
+    ("ssl", "probePort"),
+    ("ovpn", "networks"),
+    ("ovpn", "dnsDomains"),
+    ("ovpn", "probeHost"),
+    ("ovpn", "probePort"),
+];
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    id: String,
+    kind: String,
+    field: String,
+    value: serde_json::Value,
+    accepted: Option<bool>,
+    difference: Option<Difference>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Difference {
+    form: bool,
+    core: bool,
+    reason: String,
+}
+
+fn shared_cases() -> Vec<Case> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/profile-cases.json"
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect(path)).expect(path)
+}
+
+/// What makes the list unfit to compare the two sides; empty when it is fit.
+fn case_list_problems(cases: &[Case]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for case in cases {
+        let id = &case.id;
+        if !ids.insert(id) {
+            problems.push(format!("duplicate id: {id}"));
+        }
+        if !CASE_PAIRS.contains(&(&case.kind, &case.field)) {
+            problems.push(format!("unknown pair: {id}"));
+        }
+        let one_result = match (&case.accepted, &case.difference) {
+            (Some(_), None) => true,
+            (None, Some(sides)) => sides.form != sides.core && !sides.reason.trim().is_empty(),
+            _ => false,
+        };
+        if !one_result {
+            problems.push(format!("unclear result: {id}"));
+        }
+    }
+    for (kind, field) in CASE_PAIRS {
+        for accepted in [true, false] {
+            if !cases.iter().any(|case| {
+                case.kind == kind && case.field == field && case.accepted == Some(accepted)
+            }) {
+                problems.push(format!("no accepted={accepted} case: {kind} {field}"));
+            }
+        }
+    }
+    problems
+}
+
+fn base_profile(kind: &str) -> serde_json::Value {
+    let mut profile = serde_json::json!({
+        "id": "profile-cases", "name": "Example", "kind": kind,
+        "gateway": "vpn.example.test", "username": "", "networks": ["10.0.0.0/8"],
+        "port": 443, "certificate": "", "probeHost": "192.0.2.1",
+        "probePort": 8443, "probeMethod": "tcp"
+    });
+    if kind == "ovpn" {
+        profile["ovpn"] = serde_json::json!({
+            "module": "/example/libtoken.so", "certificateId": "00af"
+        });
+    }
+    profile
+}
+
+fn core_accepts(profile: serde_json::Value) -> bool {
+    serde_json::from_value::<Profile>(profile).is_ok_and(|profile| profile.validate().is_ok())
+}
+
+#[test]
+fn shared_profile_cases_match_the_core() {
+    let cases = shared_cases();
+    assert_eq!(case_list_problems(&cases), Vec::<String>::new());
+    for kind in ["ipsec", "ssl", "ovpn"] {
+        assert!(core_accepts(base_profile(kind)), "base profile: {kind}");
+    }
+    let mut wrong = Vec::new();
+    for case in cases {
+        let expected = case
+            .difference
+            .map_or(case.accepted, |sides| Some(sides.core));
+        let mut profile = base_profile(&case.kind);
+        profile[&case.field] = case.value;
+        let accepted = core_accepts(profile);
+        if Some(accepted) != expected {
+            wrong.push(format!("{}: accepted={accepted}", case.id));
+        }
+    }
+    assert!(wrong.is_empty(), "the core disagrees with: {wrong:#?}");
+}
+
+#[test]
+fn shared_profile_case_list_is_refused_when_incomplete() {
+    let cases = shared_cases();
+    assert_eq!(case_list_problems(&[]).len(), 2 * CASE_PAIRS.len());
+    for (kind, field) in CASE_PAIRS {
+        for accepted in [true, false] {
+            let mut partial = cases.clone();
+            partial.retain(|case| {
+                case.kind != kind || case.field != field || case.accepted != Some(accepted)
+            });
+            assert_eq!(
+                case_list_problems(&partial),
+                [format!("no accepted={accepted} case: {kind} {field}")]
+            );
+        }
+    }
+    let first = cases[0].clone();
+    let with = |extra: Case| case_list_problems(&[cases.clone(), vec![extra]].concat());
+    assert_eq!(with(first.clone()), [format!("duplicate id: {}", first.id)]);
+    for (kind, field) in [
+        ("other", "gateway"),
+        ("ipsec", "other"),
+        ("ipsec", "dnsDomains"),
+    ] {
+        let extra = Case {
+            id: "extra".into(),
+            kind: kind.into(),
+            field: field.into(),
+            ..first.clone()
+        };
+        assert_eq!(with(extra), ["unknown pair: extra"]);
+    }
+    let sides = |form, core, reason: &str| {
+        Some(Difference {
+            form,
+            core,
+            reason: reason.into(),
+        })
+    };
+    for (accepted, difference, clear) in [
+        (None, sides(true, false, "example"), true),
+        (None, None, false),
+        (Some(true), sides(true, false, "example"), false),
+        (None, sides(true, true, "example"), false),
+        (None, sides(true, false, " "), false),
+    ] {
+        let extra = Case {
+            id: "extra".into(),
+            accepted,
+            difference,
+            ..first.clone()
+        };
+        assert_eq!(with(extra).is_empty(), clear);
+    }
+}

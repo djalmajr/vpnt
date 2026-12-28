@@ -13,6 +13,8 @@
 )]
 mod admin;
 mod approval_notice;
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+mod arrival;
 mod automatic;
 mod behavior;
 mod commands;
@@ -28,8 +30,11 @@ mod ovpn_route_evidence;
 use linux::component;
 mod quit;
 mod retry;
+pub use retry::Hold;
 mod signer;
 mod snapshot;
+#[cfg(feature = "desktop")]
+mod update;
 use crate::{
     bridge::Command,
     diagnostic_sink::{self, Sink},
@@ -58,9 +63,11 @@ thread_local! {
 
 pub use quit::{PendingQuit, QuitProgress, QuitTarget};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "desktop")]
+pub(crate) use update::UpdateStop;
 
 struct Pending {
     id: String,
@@ -68,6 +75,10 @@ struct Pending {
     /// Generation, state and note restored if the helper rejects the request.
     previous: (u64, State, Option<FailureView>),
     accepted: bool,
+    /// The app sent it to bring a VPN back after an update: nobody waits for
+    /// the answer.
+    #[cfg(feature = "desktop")]
+    is_return: bool,
 }
 struct CleanupVerify {
     request: String,
@@ -84,6 +95,9 @@ struct Connection {
     /// answers record it so a later transition (a reconnect at the same
     /// generation included) invalidates them without reading the state name.
     transitions: u64,
+    /// The app itself wrote why this VPN stays off. The helper knows only that
+    /// it is off.
+    is_note_local: bool,
 }
 
 fn needs_credentials(kind: VpnKind) -> bool {
@@ -146,14 +160,37 @@ pub struct Broker<S: SecretStore> {
     /// required before `begin_quit` may use the normal guards again. Never
     /// cleared on loss or reconnect; only the accepted initial snapshot clears it.
     quit_needs_snapshot: bool,
+    /// The VPNs an update turned off that have to come back, each once.
+    returning: BTreeSet<String>,
+    /// What the former version of the app left to do.
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    arrival: Option<arrival::Arrival>,
     preferences_host: Box<dyn crate::preferences::host::Host>,
+    /// Tests move the clock of the waits after a drop without sleeping.
+    #[cfg(test)]
+    test_now: Option<Instant>,
+    /// The same for the time since an update, which also counts the sleep.
+    #[cfg(all(test, target_os = "macos", feature = "desktop"))]
+    test_arrival_now: Option<Duration>,
 }
 impl<S: SecretStore> Broker<S> {
+    /// The clock of the waits after a drop.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn fixture(client: Client, secrets: S) -> Self {
         Self::new(Some(client), secrets)
     }
     pub fn runtime(secrets: S) -> Self {
+        Self::runtime_when(secrets, None)
+    }
+    /// [`Self::runtime`], but the helper is not called before `may_start`.
+    pub fn runtime_when(secrets: S, may_start: Option<Hold>) -> Self {
         #[cfg(test)]
         let startup = TEST_STARTUP.with(|startup| startup.borrow_mut().take());
         #[cfg(test)]
@@ -197,7 +234,14 @@ impl<S: SecretStore> Broker<S> {
             .unwrap_or_else(retry::Retry::runtime);
         #[cfg(not(test))]
         let retry = retry::Retry::runtime();
-        Self::reconnecting(retry, secrets)
+        let mut broker = Self::reconnecting(retry.held(may_start), secrets);
+        // Nobody asked for the component yet, so it is not missing: the former
+        // app still ends its session there. "missing" would open the screen of
+        // the first use, with a button that asks for the password.
+        if broker.retry.as_ref().is_some_and(retry::Retry::is_held) {
+            broker.helper = "previous_session_finishing";
+        }
+        broker
     }
     /// Linux: open `app.log` for the BROKER sink, eagerly and before
     /// `prepare`, so a refusal also settles before the retry path. A sink
@@ -290,7 +334,14 @@ impl<S: SecretStore> Broker<S> {
             #[cfg(target_os = "linux")]
             route_evidence: None,
             quit_needs_snapshot: false,
+            returning: BTreeSet::new(),
+            #[cfg(all(target_os = "macos", feature = "desktop"))]
+            arrival: None,
             preferences_host: Box::new(crate::preferences::host::Coordinator::memory()),
+            #[cfg(test)]
+            test_now: None,
+            #[cfg(all(test, target_os = "macos", feature = "desktop"))]
+            test_arrival_now: None,
         };
         result.begin();
         result
@@ -347,6 +398,8 @@ impl<S: SecretStore> Broker<S> {
         }
         #[cfg(target_os = "macos")]
         self.component.runtime_failed();
+        #[cfg(all(target_os = "macos", feature = "desktop"))]
+        self.observe_arrival_failure(error);
         self.lost(error == Error::Incompatible);
     }
     fn lost(&mut self, outdated: bool) {
@@ -401,6 +454,9 @@ impl<S: SecretStore> Broker<S> {
             connection.pending = None;
             set_state(connection, State::HelperMissing);
         }
+        // The loss ends the waits after a drop. Follow it now: the next
+        // initial snapshot replaces these connections.
+        self.refresh_actions();
     }
     pub fn starting(&self) -> bool {
         !self.component.busy()
@@ -611,11 +667,16 @@ impl<S: SecretStore> Broker<S> {
                     return Ok(());
                 }
                 let mut rejected = false;
+                let mut announcing = false;
+                #[cfg(feature = "desktop")]
+                let mut not_returned = None;
+                let now = self.now();
                 for (profile, c) in &mut self.connections {
                     if c.pending.as_ref().is_some_and(|p| p.id == id) {
                         let pending = c.pending.take().unwrap();
                         let generation = c.generation;
                         let mut restored = false;
+                        let connect = pending.diagnostic_command == Some("connect");
                         if !pending.accepted {
                             let (state, failure) = (pending.previous.1, pending.previous.2.clone());
                             // Connect advances the generation and sets Connecting or
@@ -635,8 +696,21 @@ impl<S: SecretStore> Broker<S> {
                                 == (pending.previous.1, pending.previous.2.clone());
                             c.generation = pending.previous.0;
                             transition(c, state, failure);
+                            c.policy.redial.restored(
+                                c.generation,
+                                state,
+                                connect.then_some(error),
+                                now,
+                            );
                             rejected = true;
+                            #[cfg(feature = "desktop")]
+                            if pending.is_return {
+                                not_returned = Some(profile.clone());
+                            }
+                        } else if connect {
+                            c.policy.redial.failed(generation, error);
                         }
+                        announcing |= c.policy.redial.announcing();
                         if let Some(command) = pending.diagnostic_command {
                             self.diagnostic_output.record(format!(
                                 "vpnt: broker: command={command} event=failed id={profile} generation={generation} error={error:?} restored={restored}"
@@ -644,8 +718,16 @@ impl<S: SecretStore> Broker<S> {
                         }
                     }
                 }
+                if announcing {
+                    self.refresh_actions();
+                }
                 if rejected && error == protocol::ErrorCode::ProfileBusy && self.cleanup_capable {
                     self.request_cleanup_snapshot();
+                }
+                #[cfg(feature = "desktop")]
+                if let Some(id) = not_returned {
+                    let reason = (error, protocol::Step::Runtime);
+                    self.did_not_return(&id, &format!("{error:?}"), Some(reason));
                 }
             }
             #[cfg(unix)]
@@ -733,12 +815,14 @@ impl<S: SecretStore> Broker<S> {
                 .values()
                 .map(|c| {
                     let mut view = c.view.clone();
+                    view.attempt = c.generation;
                     view.cleanup_verifying = verifying == Some(view.profile.id.as_str());
                     view
                 })
                 .collect(),
             ovpn_route_diagnostics_available,
             ovpn_route_diagnostic,
+            update: None,
         }
     }
 }
@@ -763,6 +847,7 @@ fn set_state(c: &mut Connection, state: State) {
 /// `failure` is the helper's note for `state`; it replaces the card's note and
 /// goes into the log entry when the state changes.
 fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
+    c.is_note_local = false;
     c.view.cleaning = false;
     c.view.failure = failure.clone();
     c.policy.state(c.generation, state);
@@ -811,6 +896,9 @@ mod pending_model;
 mod reconnect_model;
 // The rest of the broker suite builds only on macOS; the app signer also runs
 // on Linux, so its tests run there with a minimal secret store.
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+#[path = "tests/attempt_number.rs"]
+mod attempt_number;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/linux_signer.rs"]
 mod linux_signer_tests;

@@ -10,8 +10,9 @@ import {
   type T,
   Toggle,
 } from "../components/common";
-import type { NativePreferences, Snapshot } from "../model";
-import type { Navigate } from "../navigation";
+import { UpdateGroup } from "../components/Updates";
+import type { NativePreferences, Snapshot, UpdateMode } from "../model";
+import type { Navigate, Run } from "../navigation";
 import type { Settings } from "../settings";
 
 export function Preferences({
@@ -19,6 +20,9 @@ export function Preferences({
   settings,
   nativePreferencesBusy,
   update,
+  updateModeBusy,
+  setUpdateMode,
+  run,
   navigate,
   removeComponent,
   install,
@@ -33,6 +37,9 @@ export function Preferences({
   settings: Settings & { preferencesPending: boolean };
   nativePreferencesBusy: boolean;
   update: (settings: Settings) => void;
+  updateModeBusy: boolean;
+  setUpdateMode: (mode: UpdateMode) => void;
+  run: Run;
   navigate: Navigate;
   removeComponent: () => void;
   install: () => void;
@@ -43,7 +50,10 @@ export function Preferences({
   installFailed: boolean;
   t: T;
 }) {
-  const pending = settings.preferencesPending || nativePreferencesBusy;
+  // One save at a time: a newer command would drop the answer of the first, and
+  // with it the message of a refusal.
+  const saving =
+    settings.preferencesPending || nativePreferencesBusy || updateModeBusy;
   const enrollment = snapshot.demo ? undefined : snapshot.enrollment;
   const installed =
     snapshot.helper === "installed" && !installPending && !enrollment;
@@ -63,7 +73,7 @@ export function Preferences({
           <Toggle
             label={t("startAtLogin")}
             checked={settings.startup}
-            busy={pending}
+            busy={saving}
             onChange={(value) => set("startup", value)}
           />
         </Row>
@@ -94,13 +104,23 @@ export function Preferences({
           </Select>
         </Row>
       </Group>
+      {snapshot.update && (
+        <UpdateGroup
+          update={snapshot.update}
+          version={snapshot.version}
+          busy={saving}
+          setMode={setUpdateMode}
+          run={run}
+          t={t}
+        />
+      )}
       <h2 className="section-title">{t("tunnelTest")}</h2>
       <Group>
         <Row label={t("testEvery")} help={t("testEveryHelp")}>
           <Select
             aria-label={t("testEvery")}
             value={settings.interval}
-            busy={pending}
+            busy={saving}
             onChange={(event) =>
               set(
                 "interval",
@@ -119,7 +139,7 @@ export function Preferences({
           <Toggle
             label={t("notifyStale")}
             checked={settings.notify}
-            busy={pending}
+            busy={saving}
             onChange={(value) => set("notify", value)}
           />
         </Row>
@@ -131,7 +151,7 @@ export function Preferences({
           <Toggle
             label={t("autoReconnect")}
             checked={settings.reconnect}
-            busy={pending}
+            busy={saving}
             onChange={(value) => set("reconnect", value)}
           />
         </Row>

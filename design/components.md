@@ -49,6 +49,14 @@ um único botão no cabeçalho: Trocar quando algum segredo aplicável existe,
 Informar quando nenhum existe. O mesmo diálogo atende IPsec (PSK e senha) e
 SSL (senha).
 
+Nesse diálogo, Cancelar e Escape fecham na hora, também enquanto ele guarda. A
+resposta que chega depois não conecta nem fecha outro diálogo; o que já estava a
+caminho fica guardado, e uma conexão já pedida segue. Com o diálogo aberto, o
+erro do comando dele aparece dentro dele, num `Notice` `error` acima das ações,
+com `role="alert"`, e não na página atrás; sai quando a pessoa digita ou tenta
+de novo, e o que foi digitado fica. Se o diálogo já fechou, o erro aparece na
+página. Um `Notice` conserva a cor do próprio tom dentro de qualquer diálogo.
+
 Por correção do Djalma em 2026-12-18 (VPT-131), o formulário do perfil cobra
 campo a campo o que o host cobra em `Profile::validate`, nunca mais estrito:
 nome em branco, porta fora de 1–65535, rede que não é CIDR canônico (no
@@ -57,7 +65,7 @@ certificado SSL que não é vazio nem 64 dígitos hexadecimais e domínios
 internos inválidos, em número maior que 8 ou repetidos. O aviso sai sob o
 campo só depois que ele é editado — um formulário novo, intocado, não é
 cobrado — com `aria-invalid="true"` e `aria-describedby` ligando o controle ao
-texto `field-error danger-text`, e Salvar fica indisponível enquanto qualquer
+texto `field-error`, e Salvar fica indisponível enquanto qualquer
 campo estiver inválido. Gateway e endereço do teste seguem aceitando nome de
 host e avisam no campo quando o host recusaria o valor. Cada tipo de VPN guarda
 a própria porta: um tipo ainda não aberto começa na porta padrão dele, e voltar
@@ -179,6 +187,81 @@ para check e o nome traduzido informa que foi copiado. Sem linhas de log, não
 há ação de cópia. O rodapé conserva apenas o texto das últimas 60 linhas.
 Reutiliza o alvo de clique dos ícones de cabeçalho (`control-height`), sem novos
 tokens, e mantém o fluxo atual de cópia e de seleção das abas.
+
+### Aviso de versão nova e grupo Atualizações
+
+O aviso (VPT-154) é um `Notice` `info` logo abaixo do cabeçalho do painel,
+antes de qualquer outro aviso e dos cartões, só quando o host manda
+`update.notice`. Tem o título em 600. Com `update.installable`, vêm o link “Ver
+o que mudou”, que abre a página, e as ações “Atualizar” (primária,
+`install_update`) e “Depois”, que esconde aquela versão. Sem `installable`, são
+duas ações, nesta ordem: “Ver a versão” (primária), que abre a página, e
+“Depois”. Num
+`Notice` `info`, a ação sem destaque usa a cor `text`, não a cor do aviso; nos
+tons `warn` e `error`, continua herdando a do aviso. Se o aviso sai da página
+com o foco dentro dele, o foco vai ao primeiro controle do painel. O anúncio
+vem de uma região `role="status"` visualmente oculta, montada em todas as
+telas: trocar de tela não repete o anúncio, e o aviso não toma o foco.
+
+Em Preferências, o grupo “Atualizações” fica entre “Geral” e “Teste do túnel” e
+só existe quando o snapshot traz `update`. A primeira linha escolhe o modo num
+`Select`, com `busy` enquanto salva. A segunda mostra a versão do app, o estado
+como dica e um botão só: com versão nova, a mesma ação do aviso (“Atualizar” ou
+“Ver a versão”); nos demais estados, “Verificar agora”. Durante a verificação, e
+enquanto uma preferência é salva, o botão usa `aria-disabled`, que conserva o
+foco do teclado, e mantém rótulo e lugar. Enquanto o modo é salvo, os outros
+controles que gravam no app também ficam `busy`: um comando mais novo descartaria
+a resposta do primeiro e, com ela, a mensagem de uma recusa. A idade da última
+conferência usa uma unidade só (s, min, h ou d) e avança sozinha.
+
+### Diálogo da atualização
+
+Um `Dialog` só, em qualquer tela, enquanto o snapshot traz `update.install`. O
+passo vem sempre do snapshot; a interface não guarda o passo.
+
+| `phase` | Título | Corpo | Ações |
+|---|---|---|---|
+| `downloading` | Atualizando para a X | Icon loader e “Baixando: 6 de 15 MB” | Cancelar |
+| `checking` | Atualizando para a X | Icon loader e “Conferindo…” | Cancelar |
+| `ready` | Atualizar para a X? | um parágrafo por consequência ou, sem nenhuma, “O app vai fechar e reabrir.” | Cancelar; “Desligar e atualizar” ou, sem VPN a desligar, “Atualizar” |
+| `disconnecting`, `installing` | Atualizando para a X | Icon loader e o passo | nenhuma |
+| `failed`, nova tentativa ajuda | A atualização falhou | motivo, a versão que continua funcionando e o link “Baixar à mão” | Fechar; “Tentar de novo” |
+| `failed`, nos outros casos | A atualização falhou | motivo e a versão que continua funcionando | Fechar; “Baixar à mão” |
+
+Os números são em MB (milhão de bytes), arredondados, e não recuam no mesmo
+download; sem tamanho, o texto é “Baixando…”. A linha de andamento usa
+`progress-line`: o loader em `blue` e o texto em `secondary`.
+
+A pergunta diz por que uma VPN fica desligada só quando ela é OpenVPN (nova
+aprovação no celular); as outras têm uma frase própria, sem motivo. Com
+`component`, “As VPNs só ligam depois disso.” aparece sempre. Nas falhas `vpn`,
+`install` e `restart`, um segundo parágrafo diz que as VPNs desligadas voltam
+sozinhas, menos a que precisa de aprovação no celular ou de uma senha.
+
+A ação principal (a da direita na pergunta e na falha) só aceita clique ou tecla
+depois de 600 ms com o mesmo passo, a mesma versão e a mesma lista de VPNs na
+tela; na falha, também o mesmo motivo. Até lá usa `aria-disabled`, sem mudar de
+lugar nem perder o foco. Um aperto que começou em outra tela ou durante a espera
+não vale, por mais que dure; o que não virou clique não afeta o clique seguinte.
+A ordem das VPNs na lista não conta como mudança. Fechar e abrir o painel
+recomeça a espera. Cancelar, Fechar e Escape nunca esperam.
+
+“Baixar à mão” abre a página e, se ela foi aceita, sai da falha; recusada, o
+diálogo fica com a mensagem. Na falha, a ação principal é a da direita.
+
+Escape equivale a Cancelar e, na falha, a Fechar (`cancel_update`); em
+`disconnecting` e `installing` não faz nada. Ao abrir, o foco vai à primeira
+ação; se um passo tira o botão focado, vai à primeira ação do passo novo ou, sem
+ações, ao diálogo, que não desenha o anel de foco: o anel é dos controles. Ao
+fechar, volta para onde estava ou, se aquele controle saiu
+da página, ao primeiro controle do painel. Uma região `role="status"` oculta,
+dentro do diálogo, anuncia cada passo uma vez, sem os bytes. Se a lista de VPNs
+mudou, sozinha ou na resposta `update_changed`, o diálogo fica, com a lista nova
+e um `role="alert"`, que sai no próximo clique aceito.
+Os passos sem botão, e a espera dos diálogos de sair, de remover uma VPN e de
+remover o componente, usam `noWayOut` no `Dialog`, sem `aria-busy="true"`: um
+leitor de tela pode calar a região dentro dele.
+Um erro de comando aparece dentro do diálogo, não no painel atrás dele.
 
 ### Edição por teclado (menu Editar nativo)
 

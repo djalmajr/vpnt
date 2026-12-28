@@ -256,7 +256,7 @@ export function Row({
   children,
 }: {
   label: string;
-  hint?: string;
+  hint?: ReactNode;
   help?: string;
   children?: ReactNode;
 }) {
@@ -308,16 +308,26 @@ export function Dialog({
   title,
   children,
   close,
-  busy = false,
+  noWayOut = false,
+  focusFallback,
+  showsClose = false,
   t,
 }: {
   title: string;
   children: ReactNode;
   close: () => void;
-  busy?: boolean;
+  /** Nothing closes it. Not `aria-busy`, which may silence the status region
+   * inside it. */
+  noWayOut?: boolean;
+  /** Takes the focus when the control that had it left the page meanwhile. */
+  focusFallback?: () => void;
+  /** The content has its own Close, so the one for a screen reader goes. */
+  showsClose?: boolean;
   t: T;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const fallback = useRef(focusFallback);
+  fallback.current = focusFallback;
   useLayoutEffect(() => {
     const dialog = ref.current;
     const previous = document.activeElement;
@@ -326,27 +336,41 @@ export function Dialog({
       dialog?.close();
       if (previous instanceof HTMLElement && previous.isConnected)
         previous.focus({ preventScroll: true });
+      else fallback.current?.();
     };
   }, []);
   useLayoutEffect(() => {
-    if (busy) ref.current?.focus({ preventScroll: true });
-  }, [busy]);
+    if (noWayOut) ref.current?.focus({ preventScroll: true });
+  }, [noWayOut]);
   return (
     <dialog
       ref={ref}
       tabIndex={-1}
+      onKeyDown={(event) => {
+        // Chromium closes a modal dialog on a second Escape without asking
+        // `cancel` again; the key itself can always be refused.
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        if (!noWayOut) close();
+      }}
       onCancel={(event) => {
         event.preventDefault();
-        if (!busy) close();
+        if (!noWayOut) close();
       }}
       aria-label={title}
-      aria-busy={busy}
     >
       <h2>{title}</h2>
       {children}
-      <button type="button" className="sr-only" onClick={close} disabled={busy}>
-        {t("close")}
-      </button>
+      {!showsClose && (
+        <button
+          type="button"
+          className="sr-only"
+          onClick={close}
+          disabled={noWayOut}
+        >
+          {t("close")}
+        </button>
+      )}
     </dialog>
   );
 }

@@ -165,17 +165,22 @@ fn allowed(command: &Command) -> bool {
             | Command::InstallHelper {}
             | Command::RemoveHelper {}
             | Command::RequestQuit { .. }
-    ) || {
-        // The route-inspect variant exists only on Linux, like its broker arm.
-        #[cfg(target_os = "linux")]
-        {
-            matches!(command, Command::InspectOvpnRoute { .. })
+            | Command::CheckUpdate {}
+            | Command::SetUpdateMode { .. }
+            | Command::InstallUpdate { .. }
+            | Command::CancelUpdate {}
+    ) || crate::ctl::listener::confirms_without_vpns(command)
+        || {
+            // The route-inspect variant exists only on Linux, like its broker arm.
+            #[cfg(target_os = "linux")]
+            {
+                matches!(command, Command::InspectOvpnRoute { .. })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
-    }
 }
 
 fn answer(sender: SyncSender<String>, reply: &Reply) {
@@ -382,6 +387,9 @@ mod tests {
             // The closed-dialog report is a WebView-to-host signal (VPT-88):
             // the ctl must not fake it, so it stays off the allowlist.
             serde_json::json!({"type": "quit_dialog_closed"}),
+            serde_json::json!({"type": "open_release"}),
+            serde_json::json!({"type": "snooze_update", "version": "0.6.1"}),
+            serde_json::json!({"type": "confirm_update", "version": "0.6.1", "confirmed_ids": ["fixture-a"]}),
         ] {
             let (pending, replies) = request("ctl-test-7", command.clone());
             let sends = Arc::new(AtomicUsize::new(0));
@@ -422,6 +430,11 @@ mod tests {
             serde_json::json!({"type": "install_helper"}),
             serde_json::json!({"type": "remove_helper"}),
             serde_json::json!({"type": "set_preferences", "preferences": {"interval": 30, "notify": false, "reconnect": true, "startup": false}}),
+            serde_json::json!({"type": "check_update"}),
+            serde_json::json!({"type": "set_update_mode", "mode": "off"}),
+            serde_json::json!({"type": "install_update", "version": "0.6.1"}),
+            serde_json::json!({"type": "cancel_update"}),
+            serde_json::json!({"type": "confirm_update", "version": "0.6.1", "confirmed_ids": []}),
         ] {
             let mut router = Router::new();
             let (pending, replies) = request("ctl-test-new", command.clone());
