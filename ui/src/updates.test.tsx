@@ -1904,8 +1904,14 @@ describe("one save at a time in Preferences", () => {
     expect(mode().getAttribute("aria-busy")).toBeNull();
   });
 
-  test("an expired save of the mode keeps the message of a newer command", async () => {
+  test("an expired save of the mode shows, and the message of a newer command waits behind it", async () => {
     await overtaken("backend_unavailable");
+    expect(errors()).toEqual([
+      "The change was not confirmed. It may still be applied.",
+    ]);
+    const close = document.querySelector<HTMLButtonElement>(".notice-dismiss");
+    if (!close) throw new Error("no error to close");
+    await click(close);
     expect(errors()).toEqual(["Could not complete the action."]);
   });
 

@@ -31,7 +31,7 @@ import { Log } from "./screens/Log";
 import { Onboarding } from "./screens/Onboarding";
 import { Preferences } from "./screens/Preferences";
 import { Profile } from "./screens/Profile";
-import { componentBlocked, useAppState } from "./useAppState";
+import { componentBlocked, updateErrorFrom, useAppState } from "./useAppState";
 
 export function App() {
   const {
@@ -42,8 +42,10 @@ export function App() {
     snapshot,
     route,
     navigate: commitNavigation,
-    error,
-    setError,
+    pageErrors,
+    dismissError,
+    reportPageError,
+    retireUpdateErrors,
     modal,
     setModal,
     selected,
@@ -74,7 +76,7 @@ export function App() {
   }, []);
   const newVersion = noticedVersion(snapshot);
   const install = snapshot?.update?.install;
-  const clearError = useCallback(() => setError(undefined), [setError]);
+  const shownError = pageErrors.at(-1);
   const quitCancelRef = useRef<HTMLButtonElement>(null);
   const quitCloseRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -148,16 +150,20 @@ export function App() {
           </aside>
         )}
         {/* Behind the update dialog nobody could read it: that dialog shows it. */}
-        {error && !install && (
+        {shownError && !install && (
           <Notice
             tone="error"
             t={t}
             onDismiss={() => {
-              setError(undefined);
+              dismissError(shownError.seq);
               focusFirstControl();
             }}
           >
-            <p role="alert">{t(error)}</p>
+            {/* Two errors may have the same text. A new alert says each one,
+                and the button keeps the focus. */}
+            <p key={shownError.seq} role="alert">
+              {t(shownError.key)}
+            </p>
           </Notice>
         )}
         {!snapshot ? (
@@ -506,8 +512,7 @@ export function App() {
                     vpn={modalVpn}
                     connect={!!modal.connect}
                     run={runInDialog}
-                    pageError={error}
-                    setPageError={setError}
+                    reportPageError={reportPageError}
                     close={() => setModal(undefined)}
                     t={t}
                   />
@@ -515,7 +520,8 @@ export function App() {
               ) : (
                 <RemoveDialog
                   vpn={modalVpn}
-                  run={run}
+                  run={runInDialog}
+                  reportPageError={reportPageError}
                   demo={snapshot.demo}
                   close={() => setModal(undefined)}
                   removed={() => {
@@ -531,7 +537,10 @@ export function App() {
               ))}
             {componentAction && (
               <ComponentDialog
-                run={run}
+                run={runInDialog}
+                reportPageError={(key) =>
+                  reportPageError(key, { type: "remove_helper" })
+                }
                 close={() => setComponentAction(undefined)}
                 t={t}
               />
@@ -541,8 +550,8 @@ export function App() {
                 install={install}
                 vpns={snapshot.vpns}
                 current={snapshot.version}
-                error={error}
-                clearError={clearError}
+                error={updateErrorFrom(pageErrors)}
+                retireUpdateErrors={retireUpdateErrors}
                 run={run}
                 confirm={confirmUpdate}
                 downloadManually={downloadManually}

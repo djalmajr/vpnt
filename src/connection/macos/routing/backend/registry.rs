@@ -297,7 +297,7 @@ impl<S: Scope, K: Table> Registry<S, K> {
     /// calling `scope.active()`. `receipt_state` and `validate_claim`
     /// both decide from this, so the two paths cannot drift.
     /// `OwnedIfActive` carries the primary whose scope still has to be
-    /// checked; the caller maps a failed check to `Unavailable`.
+    /// checked; the caller maps a failed check with `unproved`.
     fn receipt_verdict(&self, receipt: &NativeReceipt, now: Option<Route>) -> ReceiptVerdict {
         let Some(now) = now else {
             return ReceiptVerdict::Presence(Presence::Absent);
@@ -359,6 +359,15 @@ enum ReceiptVerdict {
     OwnedIfActive(u16),
     Presence(Presence),
     Fail(Error),
+}
+
+/// A scope that did not prove itself. The end of the time stays apart: nobody
+/// saw anything wrong.
+fn unproved(error: Error) -> Error {
+    match error {
+        Error::TimedOut => error,
+        _ => Error::Unavailable,
+    }
 }
 
 fn snapshot_lookup(
@@ -449,7 +458,7 @@ impl<S: Scope, K: Table> Backend for Registry<S, K> {
                     .get(&primary)
                     .filter(|entry| entry.serial == receipt.scope)
                     .ok_or(Error::Unavailable)?;
-                entry.scope.active().map_err(|_| Error::Unavailable)?;
+                entry.scope.active().map_err(unproved)?;
                 // Owned here means a usable, retained target following a
                 // confirmed ADD. It is deliberately insufficient to remove
                 // an individual route.
@@ -490,7 +499,7 @@ impl<S: Scope, K: Table> Backend for Registry<S, K> {
                                     .get(&primary)
                                     .filter(|entry| entry.serial == receipt.scope)
                                     .ok_or(Error::Unavailable)?;
-                                let result = entry.scope.active().map_err(|_| Error::Unavailable);
+                                let result = entry.scope.active().map_err(unproved);
                                 active.insert(primary, result);
                                 result?;
                             }

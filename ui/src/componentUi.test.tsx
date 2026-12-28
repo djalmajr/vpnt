@@ -356,7 +356,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
           t,
           run: async () => {
             commands++;
-            return true;
+            return undefined;
           },
           close: () => {},
         }),

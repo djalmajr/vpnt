@@ -21,6 +21,8 @@ struct Kernel {
     conflicts: BTreeSet<Key>,
     snapshot_reads: usize,
     active_calls: BTreeMap<u16, usize>,
+    /// Every scope answers after its time.
+    late: bool,
     replace_on_read: Option<(usize, Route)>,
     replace_during_delete: bool,
 }
@@ -126,7 +128,9 @@ impl Scope for FixtureScope {
     fn active(&self) -> Result<(), Error> {
         let mut kernel = self.kernel.borrow_mut();
         *kernel.active_calls.entry(self.primary).or_default() += 1;
-        if kernel.live[&self.primary] {
+        if kernel.late {
+            Err(Error::TimedOut)
+        } else if kernel.live[&self.primary] {
             Ok(())
         } else {
             Err(Error::Changed)
@@ -1014,6 +1018,18 @@ fn batch_matches_loop_for_a_scope_that_is_no_longer_active() {
     let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
         receipts.iter().map(ClaimCheck::Receipt).collect();
     assert_parity(&mut registry, &checks, Err(Error::Unavailable));
+}
+
+/// The end of the time is not a scope that was lost, and a later pass is good.
+#[test]
+fn a_scope_that_answers_late_is_told_apart_in_both_paths() {
+    let (mut registry, kernel, receipts) = two_receipts();
+    let checks: Vec<ClaimCheck<'_, NativeReceipt>> =
+        receipts.iter().map(ClaimCheck::Receipt).collect();
+    kernel.borrow_mut().late = true;
+    assert_parity(&mut registry, &checks, Err(Error::TimedOut));
+    kernel.borrow_mut().late = false;
+    assert_parity(&mut registry, &checks, Ok(()));
 }
 
 #[test]
