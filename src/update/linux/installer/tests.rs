@@ -692,6 +692,10 @@ fn install_signal_after_pacman_is_installed_and_without_it_is_install() {
     expect_reason(prepared.install(), Reason::Install);
 }
 
+/// What the shell of the fake `pkexec` adds by itself: `dash` only the first,
+/// `bash` the three.
+const SHELL_NAMES: [&str; 3] = ["PWD", "SHLVL", "_"];
+
 #[test]
 fn pkexec_gets_fixed_arguments_an_empty_environment_and_root() {
     let scenario = Scenario::new();
@@ -708,9 +712,11 @@ fn pkexec_gets_fixed_arguments_an_empty_environment_and_root() {
         ]
     );
     let env_text = fs::read_to_string(scenario.bin.join("pkexec.env")).unwrap();
-    let mut names: Vec<_> = env_text.lines().collect();
-    names.sort_unstable();
-    assert_eq!(names, ["PWD", "SHLVL", "_"]);
+    let names: Vec<_> = env_text
+        .lines()
+        .filter(|name| !SHELL_NAMES.contains(name))
+        .collect();
+    assert!(names.is_empty(), "{names:?}");
     assert_eq!(
         fs::read_to_string(scenario.bin.join("pkexec.cwd")).unwrap(),
         "/\n"

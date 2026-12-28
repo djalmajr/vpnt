@@ -644,15 +644,14 @@ fn children_of_a_hostile_caller() {
         let mut lines = seen.lines();
         assert_eq!(lines.next(), Some("0022"), "{tool}: {seen}");
         assert_eq!(lines.next(), Some("/"), "{tool}: {seen}");
-        // The shell of the fixture adds the last three. Only names are kept: a
-        // failure must not print a value of the machine.
-        let mut names: Vec<_> = lines.collect();
+        // The shell of the fixture adds these: `dash` only the first, `bash`
+        // the three. Only names are kept: a failure must not print a value of
+        // the machine.
+        let mut names: Vec<_> = lines
+            .filter(|name| !["PWD", "SHLVL", "_"].contains(name))
+            .collect();
         names.sort_unstable();
-        assert_eq!(
-            names,
-            ["LC_ALL=C", "PATH=/usr/bin", "PWD", "SHLVL", "_"],
-            "{tool}"
-        );
+        assert_eq!(names, ["LC_ALL=C", "PATH=/usr/bin"], "{tool}");
     }
 }
 
