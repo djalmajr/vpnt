@@ -4,8 +4,8 @@
 It runs no campaign for real. For each campaign it makes a temporary copy
 of the tracked files, loads the campaign from the copy, replaces the
 functions that execute programs, and lets ``main()`` apply its defects.
-A defect that applies is counted only when its mutation function ran
-and the stubbed run that follows it was a mutation run.
+A defect is counted only when a run that expects a failure finds a file
+of the copy changed. A defect that changes nothing is a failure.
 
 The only program executed is ``git``. A campaign that tries to execute
 another program is a failure, not a silent skip.
@@ -42,18 +42,24 @@ NOT_CHECKED = {
     "check-transport-consumer.py": "needs Homebrew OpenSSL and the openfortivpn archive download",
 }
 
+# Defects of check-utun-handoff.py whose text the patch does not have.
+UTUN_IN_ARCHIVE = ("send-before-up", "mtu-up-failure-ignored-up", "mtu-up-failure-ignored-mtu")
+
 # Campaigns whose defects live in a mutation module. The module is
 # applied against the patched source reconstructed from its patch file
 # instead of running the campaign, which needs the pinned archive and
-# a prepared config. Value: (module file, patch file).
+# a prepared config. Value: (module file, patch file, defects whose text is
+# in the archive and not in the patch, which only the campaign can check).
 MODULE_CAMPAIGNS = {
     "check-protected-udp.py": (
         "protected_udp_mutations.py",
         "scripts/macos/patches/strongswan-protected-udp.patch",
+        (),
     ),
     "check-utun-handoff.py": (
         "utun_handoff_mutations.py",
         "scripts/macos/patches/strongswan-retain-utun.patch",
+        UTUN_IN_ARCHIVE,
     ),
 }
 
@@ -67,15 +73,31 @@ class CampaignState:
         self.campaign = campaign
         self.applied = 0
         self.problems = []
-        self._seen_problems = set()
         self.sentinel = False
+        self.stopped = False
+        self.written = {}
 
     def record(self, anchor, label=None):
-        key = (self.campaign, label or "", repr(anchor)[:400])
-        if key in self._seen_problems:
-            return
-        self._seen_problems.add(key)
-        self.problems.append((label, anchor))
+        text = repr(anchor)
+        if len(text) > 240:
+            text = text[:237] + "..."
+        self.add(f"anchor changed: {text}", label)
+
+    def add(self, problem, label=None):
+        line = f"{label}: {problem}" if label else problem
+        if line not in self.problems:
+            self.problems.append(line)
+
+    def before_write(self, path):
+        """Keep what a file of the copy had before its first change."""
+        if path not in self.written and path.is_file():
+            self.written[path] = path.read_bytes()
+
+    def changed(self):
+        return any(
+            not path.is_file() or path.read_bytes() != original
+            for path, original in self.written.items()
+        )
 
 
 def tracked_files(root):
@@ -210,7 +232,10 @@ def stub_functions(modules, copy_root, state):
                 if label and (label.startswith("baseline") or label.startswith("restored")):
                     return {}
                 if is_mutation_call(original, args, kwargs):
-                    state.applied += 1
+                    if state.changed():
+                        state.applied += 1
+                    else:
+                        state.add("the defect changes nothing", label)
                 return {}
             return fake
         fake = make_fake(func)
@@ -244,6 +269,10 @@ def wrap_anchor_functions(modules, state):
                             state.sentinel = True
                             source = args[0] if args else ""
                             return (source + "\n" + SENTINEL + "\n") if isinstance(source, str) else SENTINEL
+                        if args and result == args[0]:
+                            state.add(f"the defect changes nothing: {args[1:]!r}"[:240])
+                            state.sentinel = True
+                            return args[0] + "\n" + SENTINEL + "\n"
                         state.sentinel = False
                         return result
                     return wrapped
@@ -282,50 +311,47 @@ def wrap_anchor_functions(modules, state):
                         setattr(mod, bound_name, new)
 
 
-class Guard:
-    def __init__(self):
-        self._subprocess = (
-            subprocess.run, subprocess.Popen, subprocess.check_call,
-            subprocess.check_output, subprocess.call,
-        )
-        self._platform = sys.platform
-        self._path_stat = Path.stat
+guarded = False
 
-    def __enter__(self):
-        def guard(*args, **kwargs):
-            command = args[0] if args else kwargs.get("args")
-            if isinstance(command, (list, tuple)) and command and Path(str(command[0])).name == "git":
-                return self._subprocess[0](*args, **kwargs)
-            raise RealProgramError(f"program executed: {command!r}")
 
-        def popen_guard(*args, **kwargs):
-            command = args[0] if args else kwargs.get("args")
-            if isinstance(command, (list, tuple)) and command and Path(str(command[0])).name == "git":
-                return self._subprocess[1](*args, **kwargs)
-            raise RealProgramError(f"program executed: {command!r}")
+def refuse_programs(event, arguments):
+    """Audit hook: while a campaign runs, only git may start."""
+    if not guarded or event not in (
+        "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.fork", "os.forkpty",
+    ):
+        return
+    command = arguments[1] if event == "subprocess.Popen" else (arguments or [event])[0]
+    program = command[0] if isinstance(command, (list, tuple)) and command else command
+    if event in ("subprocess.Popen", "os.posix_spawn") and Path(os.fsdecode(program)).name == "git":
+        return
+    raise RealProgramError(f"program executed: {command!r}")
 
-        subprocess.run = guard
-        subprocess.Popen = popen_guard
-        subprocess.check_call = guard
-        subprocess.check_output = guard
-        subprocess.call = guard
-        sys.platform = "darwin"
 
-        orig_stat = self._path_stat
+@contextlib.contextmanager
+def guard(state):
+    """No program but git, macOS as the system, and every write noted."""
+    global guarded
+    saved = sys.platform, Path.stat, Path.write_text, Path.write_bytes
 
-        def fake_stat(path, *args, **kwargs):
-            if str(path) == "/Applications":
-                return os.stat_result((0o40775, 1, 80, 1, 0, 80, 1, 0, 0, 0))
-            return orig_stat(path, *args, **kwargs)
-        Path.stat = fake_stat
-        return self
+    def stat(path, *args, **kwargs):
+        if str(path) == "/Applications":
+            return os.stat_result((0o40775, 1, 80, 1, 0, 80, 1, 0, 0, 0))
+        return saved[1](path, *args, **kwargs)
 
-    def __exit__(self, *exc):
-        (subprocess.run, subprocess.Popen, subprocess.check_call,
-         subprocess.check_output, subprocess.call) = self._subprocess
-        sys.platform = self._platform
-        Path.stat = self._path_stat
-        return False
+    def noting(write):
+        def noted(path, *args, **kwargs):
+            state.before_write(path)
+            return write(path, *args, **kwargs)
+        return noted
+
+    guarded = True
+    sys.platform, Path.stat = "darwin", stat
+    Path.write_text, Path.write_bytes = noting(saved[2]), noting(saved[3])
+    try:
+        yield
+    finally:
+        sys.platform, Path.stat, Path.write_text, Path.write_bytes = saved
+        guarded = False
 
 
 def run_campaign(campaign_path, copy_root, state):
@@ -335,7 +361,7 @@ def run_campaign(campaign_path, copy_root, state):
     saved_argv = sys.argv
     sys.argv = [str(campaign_path)]
     try:
-        with Guard():
+        with guard(state):
             module = load_module(campaign_path.stem.replace("-", "_"), campaign_path)
             modules = collect_modules(module, copy_root)
             stub_functions(modules, copy_root, state)
@@ -344,48 +370,42 @@ def run_campaign(campaign_path, copy_root, state):
                 module.main()
     except BaseException as exc:  # SystemExit, RuntimeError, RealProgramError, ...
         state.record(str(exc))
+        state.stopped = True
     finally:
         sys.argv = saved_argv
         if str(folder) in sys.path:
             sys.path.remove(str(folder))
+        # The next campaign loads its own copy of a module that both use.
+        for name, module in list(sys.modules.items()):
+            if str(getattr(module, "__file__", None) or "").startswith(str(copy_root)):
+                del sys.modules[name]
 
 
-def check_mutation_module(campaign, module_name, patch_rel, copy_root, state):
+def check_mutation_module(module_name, patch_rel, in_archive, copy_root, state):
     module = load_module(module_name.replace(".py", "").replace("-", "_"), copy_root / "scripts" / "macos" / module_name)
     document_lines = []
     for line in (copy_root / patch_rel).read_text(encoding="utf-8").splitlines():
         if line.startswith(("+", " ")):
             document_lines.append(line[1:])
     document = "\n".join(document_lines) + "\n"
-    # The utun patch context shows the `!this->tun->up` line of the
-    # set_mtu/up guard, but not the set_mtu line itself. That upstream
-    # line is the first line of the guard the patch context attests.
-    if "set_mtu" not in document and "\t\t!this->tun->up(this->tun))" in document:
-        document = document.replace(
-            "\t\t!this->tun->up(this->tun))",
-            "\tif (!this->tun->set_mtu(this->tun, TUN_DEFAULT_MTU) ||\n\t\t!this->tun->up(this->tun))",
-            1,
-        )
+    labels = [label for label, _test, _replacements, _expected in module.MUTATIONS]
+    for label in in_archive:
+        if label not in labels:
+            state.add("named as a defect of the archive, and the campaign has no such defect", label)
     for label, _test, replacements, _expected in module.MUTATIONS:
+        if label in in_archive:
+            continue
         mutated = document
-        failed = False
         for before, after in replacements:
             if mutated.count(before) != 1:
                 state.record(before, label=label)
-                failed = True
                 break
             mutated = mutated.replace(before, after, 1)
-        if not failed:
-            state.applied += 1
-
-
-def problem_line(campaign, label, anchor):
-    text = repr(anchor)
-    if len(text) > 240:
-        text = text[:237] + "..."
-    if label:
-        return f"{campaign}: {label}: anchor changed: {text}"
-    return f"{campaign}: anchor changed: {text}"
+        else:
+            if mutated == document:
+                state.add("the defect changes nothing", label)
+            else:
+                state.applied += 1
 
 
 def main(argv=None):
@@ -415,32 +435,35 @@ def main(argv=None):
             try:
                 state = CampaignState(name)
                 if name in MODULE_CAMPAIGNS:
-                    module_name, patch_rel = MODULE_CAMPAIGNS[name]
+                    module_name, patch_rel, in_archive = MODULE_CAMPAIGNS[name]
                     try:
-                        check_mutation_module(name, module_name, patch_rel, copy_root, state)
+                        check_mutation_module(module_name, patch_rel, in_archive, copy_root, state)
                     except BaseException as exc:
                         state.record(str(exc))
                 else:
                     run_campaign(copy_root / "scripts" / "macos" / name, copy_root, state)
-                for label, anchor in state.problems:
-                    print(problem_line(name, label, anchor))
-                    failed = True
+                for problem in state.problems:
+                    print(f"{name}: {problem}")
                 if state.applied == 0 and not state.problems:
                     print(f"{name}: no defects applied")
-                    failed = True
                 if state.problems or state.applied == 0:
                     failed = True
                 checked += 1
                 defects += state.applied
                 print(f"{name}: checked ({state.applied} defects)")
+                if state.stopped:
+                    print(f"{name}: stopped at its last problem; the defects after it were not checked")
+                if name in MODULE_CAMPAIGNS and in_archive:
+                    print(f"{name}: not checked, their text is in the archive: {', '.join(in_archive)}")
             finally:
                 shutil.rmtree(copy_root, ignore_errors=True)
     finally:
-        if not parent_existed and not parent.exists() or (not parent_existed and not any(parent.iterdir())):
+        if not parent_existed and not any(parent.iterdir()):
             parent.rmdir()
     print(f"checked {checked} campaigns, {defects} defects; not checked {len(not_checked)}: {', '.join(not_checked)}")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
+    sys.addaudithook(refuse_programs)
     raise SystemExit(main())

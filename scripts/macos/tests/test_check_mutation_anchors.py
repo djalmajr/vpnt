@@ -76,7 +76,9 @@ class AnchorTests(unittest.TestCase):
         (root / "src").mkdir(parents=True)
         (root / "src" / "app.rs").write_text(source)
         for name, text in campaigns.items():
-            (root / "scripts" / "macos" / name).write_text(text)
+            path = root / "scripts" / "macos" / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
         env = {
             "PATH": "/usr/bin:/bin:/usr/local/bin",
             "HOME": str(root),
@@ -134,6 +136,123 @@ class AnchorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("check-real.py", result.stdout)
         self.assertIn("program executed", result.stdout)
+
+    def test_a_program_started_without_subprocess_is_a_failure(self):
+        text = campaign_source(
+            [mutation("alpha-off", "alpha = 1;", "alpha = 2;")],
+            extra='        import os; os.system("touch " + str(ROOT / "marker"))',
+        )
+        root = self.make_fixture({"check-real.py": text})
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("check-real.py: anchor changed: \"program executed", result.stdout)
+
+    def test_a_defect_that_changes_nothing_is_a_failure(self):
+        text = campaign_source([
+            mutation("alpha-off", "alpha = 1;", "alpha = 2;"),
+            '        ("gamma-off", "src/app.rs", lambda s: s.replace("gamma = 3;", "x"), "some-test"),',
+        ])
+        root = self.make_fixture({"check-same.py": text})
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("check-same.py: gamma-off: the defect changes nothing", result.stdout)
+        self.assertIn("check-same.py: checked (1 defects)", result.stdout)
+
+    def test_a_campaign_goes_on_after_a_defect_that_changes_nothing(self):
+        """Also when the campaign itself would stop there."""
+        text = campaign_source([
+            mutation("alpha-off", "alpha = 1;", "alpha = 1;"),
+            mutation("beta-off", "missing = 2;", "x"),
+            mutation("beta-on", "beta = 2;", "beta = 3;"),
+        ]).replace(
+            "                path.write_text(mutate(original))\n",
+            "                mutated = mutate(original)\n"
+            "                if mutated == original:\n"
+            "                    raise RuntimeError('unchanged mutation')\n"
+            "                path.write_text(mutated)\n",
+        )
+        root = self.make_fixture({"check-guard.py": text})
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("the defect changes nothing: ('alpha = 1;', 'alpha = 1;')", result.stdout)
+        self.assertIn("anchor changed: 'missing = 2;'", result.stdout)
+        self.assertIn("check-guard.py: checked (1 defects)", result.stdout)
+        self.assertNotIn("stopped at", result.stdout)
+
+    def test_a_campaign_that_stops_says_so(self):
+        text = campaign_source([
+            mutation("alpha-off", "alpha = 1;", "x"),
+            '        ("odd", "src/app.rs", lambda s: 1 / 0, "some-test"),',
+            mutation("beta-off", "beta = 2;", "x"),
+        ])
+        root = self.make_fixture({"check-stop.py": text})
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("check-stop.py: checked (1 defects)", result.stdout)
+        self.assertIn("check-stop.py: stopped at its last problem", result.stdout)
+
+    def test_two_campaigns_do_not_share_a_module(self):
+        shared = (
+            "import subprocess\n"
+            "def replace(source, before, after):\n"
+            "    if source.count(before) != 1:\n"
+            "        raise RuntimeError(f\"Changed mutation anchor: {before!r}\")\n"
+            "    return source.replace(before, after)\n"
+            "def run(copy, label, expected=None):\n"
+            "    subprocess.run([\"cargo\", \"test\"], cwd=copy)\n"
+            "    return {}\n"
+        )
+        def campaign(*mutations):
+            text = campaign_source(list(mutations)).replace(
+                "ROOT = ", "sys.path.insert(0, str(Path(__file__).parent))\nimport shared\nROOT = ", 1)
+            return text.replace(": replace(s", ": shared.replace(s").replace("                run(copy", "                shared.run(copy")
+        root = self.make_fixture({
+            "shared.py": shared,
+            "check-first.py": campaign(
+                mutation("alpha-off", "alpha = 1;", "x"), mutation("beta-off", "beta = 2;", "y")),
+            "check-second.py": campaign(mutation("alpha-off", "alpha = 1;", "x")),
+        })
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("check-first.py: checked (2 defects)", result.stdout)
+        self.assertIn("check-second.py: checked (1 defects)", result.stdout)
+
+    def module_fixture(self, *labels):
+        """The utun campaign, with a patch that has only `alpha = 1;`."""
+        defects = "".join(
+            f"    ({label!r}, 't', [({before!r}, {after!r})], 'x'),\n" for label, before, after in labels)
+        root = self.make_fixture({
+            "check-utun-handoff.py": "",
+            "utun_handoff_mutations.py": f"MUTATIONS = [\n{defects}]\n",
+            "patches/strongswan-retain-utun.patch": "+alpha = 1;\n",
+        })
+        return self.run_script(root)
+
+    IN_ARCHIVE = [
+        (label, "only in the archive", "x")
+        for label in ("send-before-up", "mtu-up-failure-ignored-up", "mtu-up-failure-ignored-mtu")
+    ]
+
+    def test_a_defect_of_the_archive_is_named_and_not_counted(self):
+        result = self.module_fixture(("alpha-off", "alpha = 1;", "alpha = 2;"), *self.IN_ARCHIVE)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("check-utun-handoff.py: checked (1 defects)", result.stdout)
+        self.assertIn("their text is in the archive: send-before-up", result.stdout)
+
+    def test_a_module_defect_that_does_not_apply_or_changes_nothing_is_a_failure(self):
+        for before, after, problem in (
+            ("gamma = 3;", "x", "alpha-off: anchor changed: 'gamma = 3;'"),
+            ("alpha = 1;", "alpha = 1;", "alpha-off: the defect changes nothing"),
+        ):
+            with self.subTest(problem):
+                result = self.module_fixture(("alpha-off", before, after), *self.IN_ARCHIVE)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(problem, result.stdout)
+
+    def test_an_old_name_in_the_list_of_the_archive_is_a_failure(self):
+        result = self.module_fixture(("alpha-off", "alpha = 1;", "x"), *self.IN_ARCHIVE[1:])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("send-before-up: named as a defect of the archive", result.stdout)
 
     def test_campaign_not_named_is_a_failure(self):
         text = campaign_source([]).replace(
