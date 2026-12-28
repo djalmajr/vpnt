@@ -1,7 +1,7 @@
 use super::{
     Route, TrayRoutes, backend::Backend, dispatch_reply_to_tray, icon, navigation_decision,
     note_ipc_quit_dialog_closed, note_navigation_for_menu, note_reply_for_menu, placement,
-    restart_command_args, restart_decision, tray_menu,
+    replace_process, restart_command_args, restart_decision, tray_menu,
 };
 use crate::bridge::{Command, QuitResult, Reply, Request};
 use std::{
@@ -106,6 +106,33 @@ fn only_the_update_exit_reopens_the_app() {
         quit: Some(QuitResult::Confirm { targets: vec![] }),
         ..Reply::default()
     }));
+}
+
+/// The change is of the whole process, so it happens in one of its own.
+#[test]
+fn the_reopening_process_gets_no_open_file() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--ignored", "--nocapture"])
+        .arg("desktop::tests::replaced_with_a_file_left_open")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("new process: closed"), "{text}");
+}
+
+#[test]
+#[ignore = "run by the_reopening_process_gets_no_open_file"]
+fn replaced_with_a_file_left_open() {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open("/dev/null").unwrap();
+    // SAFETY: a copy of a live descriptor, without the mark that closes it.
+    let left = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+    assert!(left >= 100);
+    let script = format!(
+        "if [ -e /proc/$$/fd/{left} ]; then echo new process: open; else echo new process: closed; fi"
+    );
+    let error = replace_process("/bin/sh", &["-c".to_owned(), script]);
+    panic!("{error}");
 }
 
 #[test]

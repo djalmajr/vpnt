@@ -653,13 +653,20 @@ fn restart_command_args(original: &[String]) -> Vec<String> {
 /// Replaces this process with the new app, same pid and environment.
 /// A failed `exec` only logs a line: the process exits as it would have.
 fn restart_process(original: &[String]) {
-    use std::os::unix::process::CommandExt;
     let args = restart_command_args(original);
-    let mut command = std::process::Command::new("/usr/bin/vpnt");
-    command.args(&args[1..]);
-    // `exec` only returns on failure: reaching here means it failed.
-    let _ = command.exec();
+    let _ = replace_process(&args[0], &args[1..]);
     (&BROKER).record("vpnt: update: restart=failed".to_owned());
+}
+
+/// Returns only when it fails.
+fn replace_process(program: &str, args: &[String]) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    // The graphics libraries leave descriptors open for whoever comes next, and
+    // each update would add its own.
+    let flags = libc::CLOSE_RANGE_CLOEXEC as libc::c_int;
+    // SAFETY: it only marks the descriptors to close when `exec` succeeds.
+    unsafe { libc::close_range(3, libc::c_uint::MAX, flags) };
+    std::process::Command::new(program).args(args).exec()
 }
 
 /// Opens and focuses the panel (the menu's "Open panel" path): an already
