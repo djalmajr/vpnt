@@ -617,6 +617,21 @@ impl ArrivalDesk {
                         .send(Message::Accepted { id: request.id })
                         .unwrap();
                 }
+                protocol::Command::Disconnect { id, generation, .. } => {
+                    let vpn = self.vpns.iter_mut().find(|vpn| vpn.id == id).unwrap();
+                    vpn.state = State::Off;
+                    let accepted = Message::Accepted { id: request.id };
+                    self.helper.send(accepted).unwrap();
+                    let off = Message::Changed {
+                        profile_id: id,
+                        generation,
+                        state: State::Off,
+                        failures: 0,
+                        cleaning: false,
+                        failure: None,
+                    };
+                    self.helper.send(off).unwrap();
+                }
                 _ => {}
             }
         }
@@ -635,6 +650,20 @@ impl ArrivalDesk {
         self.broker.poll();
         self.pump();
         self.broker.continue_arrival();
+        self.pump();
+    }
+
+    /// By the calls of the actor.
+    fn person_disconnects(&mut self, id: &str) {
+        let request = Request {
+            id: "ui".into(),
+            command: Command::Disconnect { id: id.into() },
+            locale: None,
+        };
+        crate::desktop_actor::observe_request_for_test(&mut self.broker, &request);
+        let _ = self
+            .broker
+            .dispatch(request.command, Instant::now() + Duration::from_secs(60));
         self.pump();
     }
 }
@@ -784,14 +813,7 @@ fn a_disconnect_before_the_return_keeps_the_vpn_off_in_the_new_app() {
         serde_json::from_slice(&fs::read(scenario.record_file()).unwrap()).unwrap();
     let mut desk = ArrivalDesk::new(swap);
     desk.get_ready();
-    desk.broker
-        .dispatch(
-            Command::Disconnect {
-                id: "fortinet".into(),
-            },
-            Instant::now() + Duration::from_secs(60),
-        )
-        .ok();
+    desk.person_disconnects("fortinet");
     for _ in 0..20 {
         desk.turn();
     }

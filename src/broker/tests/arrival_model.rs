@@ -1,7 +1,6 @@
 //! The new app after an update: the real broker, with a scripted helper and a
 //! scripted installation of the component.
 use super::*;
-#[cfg(target_os = "macos")]
 use crate::desktop_actor::observe_request_for_test;
 #[cfg(target_os = "macos")]
 use crate::install::client::{Kind, Operation};
@@ -366,7 +365,6 @@ impl World {
     }
 
     /// A command of the person, by the calls of the actor.
-    #[cfg(target_os = "macos")]
     fn person(&mut self, kind: &str, id: &str) -> bool {
         let command = || match kind {
             "connect" => Command::Connect { id: id.into() },
@@ -452,20 +450,43 @@ fn the_runtime_continue_arrival_turns_the_vpns_on() {
     assert_eq!(world.connects, ["site"]);
 }
 
+/// The helper turns `site` off at the end, so only the list tells whether it
+/// is still to return.
 #[test]
-fn a_disconnect_before_the_return_takes_the_vpn_out_of_the_list() {
-    let mut world = World::new(Component::Ready, Some(record(&["office", "site"], false)));
+fn what_the_person_does_before_the_return_is_theirs() {
+    for (command, by_the_person) in [
+        ("disconnect", 0),
+        ("connect", 1),
+        ("toggle", 1),
+        ("reconnect", 1),
+        ("disconnect_all", 0),
+    ] {
+        let mut world = World::new(Component::Ready, Some(record(&["office", "site"], false)));
+        world.get_ready();
+        world.person(command, "site");
+        world.broker.poll();
+        let connection = world.broker.connections.get_mut("site").unwrap();
+        connection.view.state = State::Off;
+        connection.pending = None;
+        world.settle();
+        let count = |id: &str| world.connects.iter().filter(|other| *other == id).count();
+        assert_eq!(count("site"), by_the_person, "{command}");
+        let others = if command == "disconnect_all" { 0 } else { 1 };
+        assert_eq!(count("office"), others, "{command}");
+    }
+}
+
+/// It goes off before the next turn of the list.
+#[test]
+fn a_vpn_that_goes_off_at_once_is_not_turned_on_again() {
+    let mut world = World::new(Component::Ready, Some(record(&["site"], false)));
     world.get_ready();
-    world
-        .broker
-        .dispatch(
-            Command::Disconnect { id: "site".into() },
-            Instant::now() + Duration::from_secs(60),
-        )
-        .ok();
+    world.broker.continue_arrival();
     world.serve();
+    assert_eq!(world.connects, ["site"]);
+    world.changed("site", State::Off);
     world.settle();
-    assert_eq!(world.connects, ["office"]);
+    assert_eq!(world.connects, ["site"]);
 }
 
 #[test]
