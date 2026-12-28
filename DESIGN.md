@@ -239,7 +239,11 @@ separadores usam 10% da cor oposta. `control` é o fundo padrão de botões e
 seletores; `control-hover` é o realce de qualquer controle clicável; `menu-hover`
 é o realce de linha de menu e de linha clicável dentro de cartão. Não há filtro
 global de brilho no hover: cada controle declara o próprio preenchimento, e
-linhas desabilitadas não realçam.
+linhas desabilitadas não realçam. No realce, o texto secundário vira `text`
+(`--secondary: var(--text)` na regra de hover e nos controles com realce
+próprio), para manter 4,5:1 sobre o fundo realçado; controles desligados usam
+o token `--disabled` (fora do Omarchy, `var(--secondary)`), que o Omarchy
+separa do `foreground` por uma mistura de 55% de `text` sobre `surface`.
 
 Azul indica ação; verde só indica túnel verificado; laranja indica atenção ou
 tráfego sem resposta; vermelho indica falha. Ícones e texto acompanham o estado,

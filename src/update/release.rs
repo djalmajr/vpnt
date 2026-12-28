@@ -28,9 +28,17 @@ impl Package {
         &self.sha256
     }
 
-    /// The name of the image, always built from the numbers.
+    /// The name of the package, always built from the numbers. On Linux the
+    /// build number is always 1.
     pub(super) fn file_name(version: Version) -> String {
-        format!("VPN-Tray-v{version}.dmg")
+        #[cfg(target_os = "linux")]
+        {
+            format!("vpnt-{version}-1-x86_64.pkg.tar.zst")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            format!("VPN-Tray-v{version}.dmg")
+        }
     }
 }
 
@@ -91,15 +99,33 @@ pub(super) fn parse_release(body: &[u8]) -> Result<Release, Failed> {
 }
 
 /// The one asset with the name of this version. One malformed asset refuses the
-/// whole list.
+/// whole list. On Linux the manifest and its signature must also be there,
+/// once each; without them the version is announced without a package.
 fn parse_package(body: &[u8], version: Version) -> Option<Package> {
     let expected = Package::file_name(version);
     let mut found = None;
+    let mut manifest = 0;
+    let mut signature = 0;
     for asset in object::<Assets>(body)?.assets {
         let asset: Asset = object(asset.get().as_bytes())?;
-        if asset.name == expected && found.replace(asset).is_some() {
-            return None;
+        if asset.name == expected {
+            if found.replace(asset).is_some() {
+                return None;
+            }
+        } else if cfg!(target_os = "linux") && asset.name == format!("{expected}.manifest") {
+            manifest += 1;
+            if manifest > 1 {
+                return None;
+            }
+        } else if cfg!(target_os = "linux") && asset.name == format!("{expected}.manifest.sig") {
+            signature += 1;
+            if signature > 1 {
+                return None;
+            }
         }
+    }
+    if cfg!(target_os = "linux") && (manifest != 1 || signature != 1) {
+        return None;
     }
     let asset = found?;
     (1..=PACKAGE_LIMIT).contains(&asset.size).then_some(())?;

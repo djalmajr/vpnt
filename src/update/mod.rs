@@ -8,6 +8,8 @@
 
 mod curl;
 mod install;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 mod package;
 mod record;
@@ -23,6 +25,10 @@ pub(crate) use curl::has_test_feed;
 #[cfg(target_os = "macos")]
 pub use install::{Former, HandOver, Native, take_swap};
 pub use install::{Kit, Opened, Swap, install_targets, returns};
+#[cfg(target_os = "linux")]
+pub use install::{Native, take_swap};
+#[cfg(target_os = "linux")]
+pub use linux::{Installed, Installer, Prepared, Reason};
 #[cfg(target_os = "macos")]
 pub use package::{Installed, Installer, Prepared, Reason};
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
@@ -123,6 +129,14 @@ pub enum InstallFailure {
     Vpn,
     /// The new version did not open.
     Restart,
+    /// The person canceled the password prompt.
+    Canceled,
+    /// The password was refused.
+    Denied,
+    /// A dependency of the new version is missing.
+    Dependency,
+    /// Another update is already running.
+    Busy,
 }
 
 /// `InstallView` in `ui/src/model.ts`.
@@ -136,6 +150,10 @@ pub struct InstallView {
     /// The new version also brings another administrator component: macOS will
     /// ask for the password, and no VPN connects before that.
     pub component: bool,
+    /// The system asks for the administrator password to install. Linux
+    /// asks; macOS does not, so the field is absent there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub password: bool,
     /// With `ready`: the VPNs that the installation turns off, now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<InstallTarget>,

@@ -10,14 +10,17 @@ use crate::{
 /// After this long nothing is asked and nothing is turned on.
 const LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How long the password question waits for the language of the window.
+#[cfg(target_os = "macos")]
 const LANGUAGE_LIMIT: Duration = Duration::from_secs(10);
 /// As the ones that the person asks for.
+#[cfg(target_os = "macos")]
 const COMPONENT_LIMIT: Duration = Duration::from_secs(599);
 
 pub(super) struct Arrival {
     /// The component still has to be asked for.
     component: bool,
     /// The helper said that it cannot serve this app as it is.
+    #[cfg(target_os = "macos")]
     unusable: bool,
     language_known: bool,
     /// How many identifiers the record has.
@@ -60,7 +63,10 @@ impl<S: SecretStore> Broker<S> {
     /// Goes on from where the former app stopped, by the record it left.
     pub fn arriving(mut self, swap: Option<Swap>) -> Self {
         self.arrival = swap.map(|swap| Arrival {
-            component: swap.component,
+            // On Linux there is no component to ask for: the record's flag
+            // is ignored, as the package restart takes care of the helper.
+            component: swap.component && cfg!(target_os = "macos"),
+            #[cfg(target_os = "macos")]
             unusable: false,
             language_known: false,
             listed: swap.again.len(),
@@ -72,7 +78,7 @@ impl<S: SecretStore> Broker<S> {
         self
     }
 
-    pub(super) fn is_arriving(&self, id: &str) -> bool {
+    pub(crate) fn is_arriving(&self, id: &str) -> bool {
         let arrival = self.arrival.as_ref();
         arrival.is_some_and(|arrival| arrival.again.contains_key(id))
     }
@@ -81,12 +87,23 @@ impl<S: SecretStore> Broker<S> {
         self.arrival = None;
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn take_component_result(
+        &mut self,
+    ) -> Option<(u64, Result<crate::model::Snapshot, &'static str>)> {
+        None
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn wake_for_test(&mut self) {}
+
     pub(super) fn observe_arrival_language(&mut self) {
         if let Some(arrival) = &mut self.arrival {
             arrival.language_known = true;
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn observe_arrival_failure(&mut self, error: Error) {
         if let Some(arrival) = &mut self.arrival {
             // The other errors pass by themselves.
@@ -136,6 +153,7 @@ impl<S: SecretStore> Broker<S> {
         if self.component.busy() || self.administration.busy() {
             return;
         }
+        #[cfg(target_os = "macos")]
         self.ask_for_component(now);
         self.turn_on_next();
     }
@@ -146,6 +164,7 @@ impl<S: SecretStore> Broker<S> {
     }
 
     /// Asks for the installation once, as the button of the screen does.
+    #[cfg(target_os = "macos")]
     fn ask_for_component(&mut self, now: Duration) {
         let is_ready = self.is_component_ready();
         let Some(arrival) = self.arrival.as_mut().filter(|arrival| arrival.component) else {
@@ -170,11 +189,21 @@ impl<S: SecretStore> Broker<S> {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    fn enrollment_clear(&self) -> bool {
+        self.component.enrollment().is_none()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enrollment_clear(&self) -> bool {
+        true
+    }
+
     fn is_component_ready(&self) -> bool {
         self.ready
             && self.helper == "installed"
             && !self.component.busy()
-            && self.component.enrollment().is_none()
+            && self.enrollment_clear()
     }
 
     /// Turns on one VPN by the command of the person. It leaves the list before

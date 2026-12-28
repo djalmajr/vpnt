@@ -711,8 +711,9 @@ os estados PASS/NOT RUN estão em `VALIDATION.md`.
 
 O app pergunta ao GitHub, a cada hora, se há uma versão nova. Por si só ele apenas
 avisa: nada é baixado nem instalado sem um pedido seu. No macOS, o app assinado
-que está numa pasta onde pode ser trocado também instala a versão nova. Com o app
-aberto:
+que está numa pasta onde pode ser trocado também instala a versão nova. No
+Linux, o app instalado pelo pacote também instala a versão nova: o sistema pede
+a senha de administrador uma vez e o `pacman` faz a troca. Com o app aberto:
 
 - `vpnt ctl update check [--json]` pergunta agora e espera a resposta por até
   40 s. O texto é `available`, a versão e a página dela, ou `current` e a versão
@@ -722,18 +723,28 @@ aberto:
 - `vpnt ctl update mode [notify|off] [--json]` mostra ou muda o modo. Com `off`
   o app não pergunta sozinho; `update check` continua funcionando.
 - `vpnt ctl update install [--json]` baixa, confere e instala a versão nova, e
-  espera até 90 s, depois da confirmação, que ela abra e responda. Não desliga
-  nenhuma VPN: com alguma ligada, o comando é recusado com `profile_busy`. As
-  fases saem no stderr. O texto final é `installed`, a versão anterior e a nova;
-  o JSON traz `status`, `from`, `to` e `component`. Sem versão nova, a saída é
-  `current` e o código é 0. O código é 1 se a instalação falhou e 5 se o prazo
-  acabou. Ctrl-C não cancela o que o app já está fazendo.
+  espera até 90 s, depois da confirmação, que ela abra e responda. No Linux,
+  enquanto o app espera a senha do sistema, os 90 s não correm: contam a partir
+  da última resposta assim, e a espera pela senha tem teto de 10 min. Não
+  desliga nenhuma VPN: com alguma ligada, o comando é recusado com `profile_busy`.
+  As fases saem no stderr. O texto final é `installed`, a versão anterior e a
+  nova; o JSON traz `status`, `from`, `to` e `component`, e `password` quando o
+  sistema pediu a senha. Sem versão nova, a saída é `current` e o código é 0. O
+  código é 1 se a instalação falhou e 5 se o prazo acabou. Ctrl-C não cancela o
+  que o app já está fazendo.
 
-Na troca, o app atual sai da barra de menus, abre o novo e só termina quando o
-novo responde. Se em 20 s ele não responder, é encerrado e a versão anterior
-volta. O app novo religa sozinho, uma vez, as VPNs que a atualização desligou,
-menos as OpenVPN. Quando o componente de administrador também muda, o macOS pede
-a senha antes disso.
+No macOS, na troca, o app atual sai da barra de menus, abre o novo e só termina
+quando o novo responde. Se em 20 s ele não responder, é encerrado e a versão
+anterior volta. No Linux, o app fecha e reabre no mesmo lugar, e não há volta
+automática à versão anterior. O app novo religa sozinho, uma vez, as VPNs que a
+atualização desligou, menos as OpenVPN. Quando o componente de administrador
+também muda, o macOS pede a senha antes disso.
+
+No Linux, os motivos `canceled`, `denied`, `dependency` e `busy` dizem, na
+ordem, que a senha não foi informada, que o sistema não autorizou a troca, que
+um pacote que a versão nova exige falta no sistema e que outra instalação está
+em andamento. Neles as VPNs que desligaram voltam no mesmo app e dá para tentar
+de novo.
 
 O pedido é feito pelo `/usr/bin/curl` e não leva dado do usuário. No modo de
 demonstração nenhum pedido é feito, e `check` e a troca de modo são recusados

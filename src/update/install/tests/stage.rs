@@ -211,6 +211,10 @@ impl Kit for Stand {
         !self.0.lock().same_component
     }
 
+    fn asks_password(&self) -> bool {
+        false
+    }
+
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed> {
         if self.0.lock().cannot_write {
             return Err(Failed);

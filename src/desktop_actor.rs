@@ -33,7 +33,7 @@ const UPDATE_PROOF_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// The answer that makes the app leave after an update. Nobody asked for it, so
 /// no request has this identifier.
-const UPDATE_EXIT: &str = "update-exit";
+pub(crate) const UPDATE_EXIT: &str = "update-exit";
 
 /// Refuses a listing request that needs no provider, before the caller takes
 /// the single listing slot: a malformed module path is not a busy token.
@@ -302,7 +302,7 @@ fn confirm_update<B: Runtime>(
     }
 }
 
-trait Runtime {
+pub(crate) trait Runtime {
     fn poll(&mut self);
     fn take_admin_result(&mut self) -> Option<(u64, ResultSnapshot)>;
     fn take_component_result(&mut self) -> Option<(u64, ResultSnapshot)>;
@@ -516,12 +516,12 @@ impl<S: SecretStore> Runtime for Broker<S> {
         Broker::connect_returning(self);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn continue_arrival(&mut self) {
         Broker::continue_arrival(self);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn drop_arrival(&mut self) {
         Broker::drop_arrival(self);
     }

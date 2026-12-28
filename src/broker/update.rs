@@ -85,11 +85,6 @@ impl<S: SecretStore> Broker<S> {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn is_arriving(&self, _: &str) -> bool {
-        false
-    }
-
     /// Whether every VPN is off now.
     pub(crate) fn poll_update(
         &mut self,

@@ -224,8 +224,8 @@ passo vem sempre do snapshot; a interface não guarda o passo.
 |---|---|---|---|
 | `downloading` | Atualizando para a X | Icon loader e “Baixando: 6 de 15 MB” | Cancelar |
 | `checking` | Atualizando para a X | Icon loader e “Conferindo…” | Cancelar |
-| `ready` | Atualizar para a X? | um parágrafo por consequência ou, sem nenhuma, “O app vai fechar e reabrir.” | Cancelar; “Desligar e atualizar” ou, sem VPN a desligar, “Atualizar” |
-| `disconnecting`, `installing` | Atualizando para a X | Icon loader e o passo | nenhuma |
+| `ready` | Atualizar para a X? | um parágrafo por consequência ou, sem nenhuma, “O app vai fechar e reabrir.” Com `password`, um parágrafo a mais depois dos das VPNs diz que o sistema vai pedir a senha de administrador, e “O app vai fechar e reabrir.” não aparece | Cancelar; “Desligar e atualizar” ou, sem VPN a desligar, “Atualizar” |
+| `disconnecting`, `installing` | Atualizando para a X | Icon loader e o passo. Com `password`, em `installing` o passo diz para autorizar na janela do sistema | nenhuma |
 | `failed`, nova tentativa ajuda | A atualização falhou | motivo, a versão que continua funcionando e o link “Baixar à mão” | Fechar; “Tentar de novo” |
 | `failed`, nos outros casos | A atualização falhou | motivo e a versão que continua funcionando | Fechar; “Baixar à mão” |
 
@@ -236,8 +236,11 @@ download; sem tamanho, o texto é “Baixando…”. A linha de andamento usa
 A pergunta diz por que uma VPN fica desligada só quando ela é OpenVPN (nova
 aprovação no celular); as outras têm uma frase própria, sem motivo. Com
 `component`, “As VPNs só ligam depois disso.” aparece sempre. Nas falhas `vpn`,
-`install` e `restart`, um segundo parágrafo diz que as VPNs desligadas voltam
-sozinhas, menos a que precisa de aprovação no celular ou de uma senha.
+`install`, `restart`, `canceled`, `denied`, `dependency` e `busy`, um segundo
+parágrafo diz que as VPNs desligadas voltam sozinhas, menos a que precisa de
+aprovação no celular ou de uma senha. As quatro últimas têm “Tentar de novo”:
+senha não informada, sistema que não autorizou, pacote que falta no sistema e
+outra instalação em andamento.
 
 A ação principal (a da direita na pergunta e na falha) só aceita clique ou tecla
 depois de 600 ms com o mesmo passo, a mesma versão e a mesma lista de VPNs na

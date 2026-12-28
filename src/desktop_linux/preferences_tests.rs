@@ -316,6 +316,16 @@ fn an_invalid_update_record_loads_as_none_and_only_a_plain_file_is_replaced() {
 }
 
 #[test]
+fn only_an_installed_binary_is_installed_app() {
+    let fixture = Fixture::new();
+    assert!(is_installed(&fixture.backend("/usr/bin/vpnt")));
+    if !crate::update::has_test_feed() {
+        assert!(!is_installed(&fixture.backend("/home/example/vpnt")));
+        assert!(!is_installed(&fixture.backend("vpnt")));
+    }
+}
+
+#[test]
 fn a_binary_outside_usr_bin_has_no_update_service() {
     // The test binary runs from the build folder. A build with a test feed is
     // the one exception, and it never calls GitHub.

@@ -274,7 +274,16 @@ impl Installer {
         let partial = folder.join(name + PARTIAL);
         let fetched = discard(&partial)
             .map_err(|_| Reason::Download)
-            .and_then(|()| self.source.fetch(package, &partial, progress, stop))
+            .and_then(|()| {
+                self.source.fetch(
+                    package.version(),
+                    &Package::file_name(package.version()),
+                    package.size(),
+                    &partial,
+                    progress,
+                    stop,
+                )
+            })
             .and_then(|()| self.check_image(&partial, package, stop))
             .and_then(|()| fs::rename(&partial, &file).map_err(|_| Reason::Download));
         if let Err(reason) = fetched {

@@ -6,6 +6,7 @@
   --separator: rgba(0, 0, 0, 0.1);
   --text: rgba(0, 0, 0, 0.85);
   --secondary: rgba(0, 0, 0, 0.55);
+  --disabled: var(--secondary);
   --control: rgba(0, 0, 0, 0.06);
   --control-hover: rgba(0, 0, 0, 0.1);
   --menu-hover: rgba(0, 0, 0, 0.06);
@@ -84,6 +85,7 @@
   --separator: rgba(255, 255, 255, 0.1);
   --text: rgba(255, 255, 255, 0.85);
   --secondary: rgba(255, 255, 255, 0.55);
+  --disabled: var(--secondary);
   --control: rgba(255, 255, 255, 0.08);
   --control-hover: rgba(255, 255, 255, 0.14);
   --menu-hover: rgba(255, 255, 255, 0.1);
@@ -163,6 +165,8 @@ button,
 button:not(:disabled):not([aria-disabled="true"]):hover,
 a.button:hover {
   background: var(--button-hover);
+  --secondary: var(--text);
+  --link: var(--text);
 }
 /* A link has no native button box: center its label in the control height. */
 a.button {
@@ -173,7 +177,7 @@ a.button {
 button:disabled,
 button[aria-disabled="true"] {
   cursor: default;
-  color: var(--secondary);
+  color: var(--disabled);
 }
 :focus-visible {
   outline: var(--focus-width) solid var(--blue);
@@ -211,6 +215,10 @@ select {
 }
 select:not(:disabled):hover {
   background: var(--control-hover);
+  /* `color: inherit` resolves at the parent, so --secondary alone would
+     not recolour a select under a secondary-coloured wrapper. */
+  color: var(--text);
+  --secondary: var(--text);
 }
 input {
   border: var(--border-width) solid var(--separator);
@@ -334,7 +342,7 @@ h2 {
   pointer-events: none;
 }
 .select-control > select:disabled {
-  color: var(--secondary);
+  color: var(--disabled);
 }
 .icon-button {
   display: inline-flex;
@@ -504,7 +512,7 @@ h2 {
 .primary:disabled,
 .primary[aria-disabled="true"] {
   background: var(--control);
-  color: var(--secondary);
+  color: var(--disabled);
 }
 .danger {
   color: var(--red-text);
@@ -708,6 +716,7 @@ dialog > .link,
 }
 .card-cancel:hover {
   background: var(--menu-hover);
+  --secondary: var(--text);
 }
 .empty {
   background: var(--card);
@@ -899,6 +908,7 @@ summary::-webkit-details-marker {
 .options-trigger:hover,
 .options-trigger[data-state="open"] {
   background: var(--control-hover);
+  --secondary: var(--text);
 }
 .options-trigger .icon {
   width: var(--icon-inline);
@@ -951,6 +961,7 @@ summary::-webkit-details-marker {
    reference-gray fill covers both paths; the global focus ring stays visible. */
 .menu-item[data-highlighted] {
   background: var(--menu-hover);
+  --secondary: var(--text);
 }
 .menu-item[data-disabled] {
   color: var(--text);
@@ -993,6 +1004,10 @@ hr {
 }
 .demo-controls summary:hover {
   background: var(--menu-hover);
+  /* `color: inherit` resolves at .demo-controls, so --secondary alone
+     would not recolour the summary text. */
+  color: var(--text);
+  --secondary: var(--text);
 }
 .demo-controls .field,
 .demo-controls .hint {

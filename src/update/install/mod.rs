@@ -2,16 +2,23 @@
 //! its own brings the package, waits for the confirmation and for the proof
 //! that every VPN is off, and swaps the app. What it does to the system goes
 //! through [`Kit`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod arrival;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod native;
+mod record;
 mod state;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(target_os = "macos")]
-pub use arrival::{Former, take_swap};
+pub use arrival::Former;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use arrival::take_swap;
+#[cfg(target_os = "linux")]
+pub use linux::Native;
 #[cfg(all(test, target_os = "macos"))]
 pub(super) use native::failure;
 #[cfg(target_os = "macos")]
@@ -76,6 +83,8 @@ pub trait Kit: Send + 'static {
         stop: &AtomicBool,
     ) -> Result<Self::Prepared, Option<InstallFailure>>;
     fn changes_component(&mut self, prepared: &Self::Prepared) -> bool;
+    /// The system asks for the administrator password to install.
+    fn asks_password(&self) -> bool;
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed>;
     fn remove_record(&mut self);
     fn install(
@@ -135,6 +144,10 @@ impl InstallFailure {
             Self::Install => "install",
             Self::Vpn => "vpn",
             Self::Restart => "restart",
+            Self::Canceled => "canceled",
+            Self::Denied => "denied",
+            Self::Dependency => "dependency",
+            Self::Busy => "busy",
         }
     }
 }
@@ -190,8 +203,9 @@ fn work<K: Kit>(shared: &Shared, kit: &mut K, job: Job) {
         Err(reason) => return fail(reason, ""),
     };
     let component = kit.changes_component(&prepared);
+    let password = kit.asks_password();
     let mut inner = shared.lock();
-    inner.install.prepared(ticket, component);
+    inner.install.prepared(ticket, component, password);
     let (again, component) = loop {
         let decision = match shared.is_ending() {
             true => Decision::Discard,

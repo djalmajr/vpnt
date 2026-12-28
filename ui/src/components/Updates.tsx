@@ -135,6 +135,14 @@ const FAILURES: Record<InstallFailure, Failure> = {
   install: { text: "updateFailure.install", retry: true, vpnsReturn: true },
   vpn: { text: "updateFailure.vpn", retry: true, vpnsReturn: true },
   restart: { text: "updateFailure.restart", retry: false, vpnsReturn: true },
+  canceled: { text: "updateFailure.canceled", retry: true, vpnsReturn: true },
+  denied: { text: "updateFailure.denied", retry: true, vpnsReturn: true },
+  dependency: {
+    text: "updateFailure.dependency",
+    retry: true,
+    vpnsReturn: true,
+  },
+  busy: { text: "updateFailure.busy", retry: true, vpnsReturn: true },
 };
 const UNKNOWN_FAILURE: Failure = { text: "updateFailure.other", retry: false };
 
@@ -180,6 +188,7 @@ function consequences(
     texts.push(say(other, "updateStayOtherOne", "updateStayOtherMany"));
   if (install.component)
     texts.push(t("updateComponent"), t("updateComponentFirst"));
+  if (install.password) texts.push(t("updatePassword"));
   return texts.length ? texts : [t("updateReopens")];
 }
 
@@ -288,7 +297,10 @@ export function UpdateDialog({
   }
   const [spoken, setSpoken] = useState("");
   const final = phase === "disconnecting" || phase === "installing";
-  const waiting = WAITING[phase];
+  const waiting =
+    phase === "installing" && install.password
+      ? "updateInstallingPassword"
+      : WAITING[phase];
   const failed = phase === "failed" ? failure(install.reason) : undefined;
   const title = failed
     ? t("updateInstallFailed")

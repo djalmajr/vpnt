@@ -15,6 +15,7 @@ struct Current {
     phase: InstallPhase,
     received: u64,
     component: bool,
+    password: bool,
     reason: Option<InstallFailure>,
     /// The VPNs to turn on again after this installation.
     again: Vec<String>,
@@ -84,6 +85,7 @@ impl Installation {
             received: current.received,
             size: current.package.size(),
             component: current.component,
+            password: current.password,
             // The application adds them: they change with the VPNs.
             targets: Vec::new(),
             reason: current.reason,
@@ -134,6 +136,7 @@ impl Installation {
             phase: InstallPhase::Downloading,
             received: 0,
             component: false,
+            password: false,
             reason: None,
             again: Vec::new(),
             stop: Arc::default(),
@@ -290,10 +293,11 @@ impl Installation {
         }
     }
 
-    pub(super) fn prepared(&mut self, ticket: u64, component: bool) {
+    pub(super) fn prepared(&mut self, ticket: u64, component: bool, password: bool) {
         if let Some(current) = self.of(ticket) {
             current.received = current.package.size();
             current.component = component;
+            current.password = password;
             self.enter(InstallPhase::Ready);
         }
     }

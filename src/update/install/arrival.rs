@@ -1,29 +1,32 @@
 //! The other side of the swap: the new app reads the record that the former
 //! one left. Another process of the user can write that file, so it is used
 //! only when every rule holds.
-use super::{Swap, Version, native::RECORD, unix_seconds};
-use crate::{
-    diagnostic_sink::{BROKER, Sink},
-    identifiers,
-};
+use super::{Swap, Version, record::RECORD, unix_seconds};
+use crate::diagnostic_sink::{BROKER, Sink};
+#[cfg(target_os = "macos")]
+use crate::identifiers;
+#[cfg(target_os = "macos")]
+use std::time::{Duration, Instant};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
+    path::Path,
 };
 
 const SIZE_LIMIT: u64 = 64 * 1024;
 /// In seconds.
 const AGE_LIMIT: u64 = 10 * 60;
 /// By then the former app left, or already ended this one.
+#[cfg(target_os = "macos")]
 const FORMER_LIMIT: Duration = Duration::from_secs(30);
 /// What the helper of the former app has to end its session.
+#[cfg(target_os = "macos")]
 const SESSION_END: Duration = Duration::from_secs(1);
 
 /// The private folder of the downloads in `home`.
-pub(super) fn folder(home: &Path) -> PathBuf {
+#[cfg(target_os = "macos")]
+pub(super) fn folder(home: &Path) -> std::path::PathBuf {
     home.join("Library/Caches")
         .join(identifiers::APP)
         .join("update")
@@ -32,10 +35,30 @@ pub(super) fn folder(home: &Path) -> PathBuf {
 /// The record of the swap that brought this app, if there is one to use. It is
 /// gone from the disk when this returns.
 pub fn take_swap() -> Option<Swap> {
+    #[cfg(target_os = "macos")]
+    return take_swap_from_home();
+    #[cfg(target_os = "linux")]
+    return take_swap_from(&crate::update::linux::installer::cache_home_path()?);
+}
+
+/// The record, from the private folder of `home` on macOS.
+#[cfg(target_os = "macos")]
+fn take_swap_from_home() -> Option<Swap> {
     let folder = folder(&std::env::home_dir()?);
+    take_swap_in(&folder)
+}
+
+/// The record, from the private folder of the downloads under `caches`.
+#[cfg(target_os = "linux")]
+pub(super) fn take_swap_from(caches: &Path) -> Option<Swap> {
+    let held = crate::update::linux::installer::open_private_folder_in(caches)?;
+    take_swap_in(held.path())
+}
+
+fn take_swap_in(path: &Path) -> Option<Swap> {
     // SAFETY: it has no preconditions.
     let user = unsafe { libc::geteuid() };
-    let taken = take(&folder, user, Version::current(), unix_seconds())?;
+    let taken = take(path, user, Version::current(), unix_seconds())?;
     let outcome = match &taken {
         Ok(_) => "used".to_owned(),
         Err(reason) => format!("refused reason={reason}"),
@@ -104,12 +127,14 @@ fn check(bytes: &[u8], running: Version, now: u64) -> Result<Swap, &'static str>
 
 /// The app that made the swap. Until it leaves, this one does not call the
 /// administrator component: the former one still has its session there.
+#[cfg(target_os = "macos")]
 pub struct Former {
     process: u32,
     until: Instant,
     gone: Option<Instant>,
 }
 
+#[cfg(target_os = "macos")]
 impl Former {
     pub fn new(process: u32) -> Self {
         Self {
@@ -128,6 +153,7 @@ impl Former {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn is_running(process: u32) -> bool {
     // Zero is a group, and this app is not the former one.
     let Some(process) = i32::try_from(process).ok().filter(|process| *process > 0) else {
@@ -141,7 +167,7 @@ fn is_running(process: u32) -> bool {
     found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 impl Former {
     pub fn ending_in(process: u32, limit: Duration) -> Self {
         Self {
