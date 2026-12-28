@@ -249,6 +249,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(self.run_lines("Build UI and binaries"), [
             "(cd ui && bun install --frozen-lockfile && bun run build)",
             "cargo +1.99.0 build --release --locked --bins",
+            "python3 scripts/macos/build-askpass.py",
         ])
         self.assertEqual(self.run_lines("Build and sign the runtime"), [
             'python3 scripts/macos/build-runtime.py --jobs 2 --app-identity "$APP_IDENTITY"',

@@ -94,6 +94,7 @@ jobs:
         run: |
           (cd ui && bun install --frozen-lockfile && bun run build)
           cargo +1.99.0 build --release --locked --bins
+          python3 scripts/macos/build-askpass.py
       - name: Import signing identities
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
