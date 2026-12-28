@@ -31,12 +31,17 @@ fechada. O texto do PR lista o que não rodou.
   pelos caminhos alterados, inclusive as do macOS. Rust fora do mapa roda a suíte
   portátil. As etapas do Linux rodam sempre, porque só elas compilam e analisam o
   app do Linux; levam uns 15 min.
+- No macOS, o PR de fatia roda só `fmt`, clippy e os testes da biblioteca, e só
+  quando a mudança tem Rust que compila lá. Se ela mexe em `scripts/macos`, no
+  empacotamento, na janela de senha ou no cliente SSL, rode o `check-*.py` ou o
+  teste afetado no Mac, pela fila, e diga no PR.
 - Completa: os workflows `check.yml` e `check-ready-oracles.yml` no PR de release.
   Não há comando único local, porque parte dela exige macOS e parte exige Linux.
 - Se a completa cair, rode só o teste que falhou nas junções da release, pela
   metade a cada vez, até achar a fatia. Corrija e rode a completa de novo.
-- Uma parte cancelada por falta de máquina não é verde: repita só ela, com
-  `gh run rerun <id> --failed`. As que passaram no mesmo conteúdo valem.
+- Uma parte cancelada por falta de máquina não é verde. `gh run rerun <id> --failed`
+  repete todas as que faltaram, e as que passaram no mesmo conteúdo valem. Para
+  repetir uma só, use `gh run rerun <id> --job <id do job>`.
 - Antes de repetir a completa numa junção, compare a árvore:
   `git merge-tree --write-tree <base> <head>`. Igual à testada, não repita.
 

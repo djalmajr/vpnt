@@ -129,6 +129,18 @@ jobs:
         run: |
           python3 scripts/macos/tests/test_check_mutation_anchors.py
           python3 scripts/macos/check_mutation_anchors.py
+      - name: Test the scripts of the macOS package that also run on Linux
+        run: |
+          # The excluded ones need macOS and run in the macos job.
+          for test in scripts/macos/tests/test_*.py; do
+            case "$(basename "$test")" in
+              test_check_mutation_anchors.py) continue ;; # the step above
+              test_openvpn_runtime_oracle.py|test_payload_signing.py) continue ;;
+              test_runtime_configure_recovery.py|test_signed_package.py) continue ;;
+            esac
+            echo "$test"
+            python3 "$test"
+          done
       - name: Test the signature of the Linux package
         run: python3 packaging/arch/tests/test_sign_package.py
       - name: Install UI toolchain
@@ -155,6 +167,13 @@ jobs:
           fromJSON(needs.release-scope.outputs.selection).lib_filter_check ||
           fromJSON(needs.release-scope.outputs.selection).shared_fallback
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
+      - name: Check design tokens and classes
+        if: >-
+          fromJSON(needs.release-scope.outputs.selection).ui ||
+          fromJSON(needs.release-scope.outputs.selection).shared_fallback
+        run: |
+          bun scripts/design/check-tokens.ts
+          bun scripts/design/check-classes.ts
       - name: 'UI checks: lint, typecheck and unit tests'
         if: fromJSON(needs.release-scope.outputs.selection).ui
         working-directory: ui

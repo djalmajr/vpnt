@@ -210,15 +210,57 @@ class CheckWorkflowsTests(unittest.TestCase):
                         RELEASE_ONLY_JOBS)
 
     def test_release_ready_runs_every_check_job(self):
-        # Release PR (release/* to main) marked ready: every job runs,
-        # heavy ones included, as in the baseline.
-        ctx = scenario("ready_for_review", "main", "release/1.2.3", False)
-        runs = self.check_jobs_run(ctx)
-        self.assertEqual([j for j, ran in runs.items() if not ran], [])
-        for job in HEAVY_JOBS:
-            self.assertTrue(runs[job], job)
+        # Release PR (release/* to main) that is ready: every job runs, heavy
+        # ones included, also on a push after ready.
         group, _ = concurrency(self.check)
-        self.assertEqual(eval_gha(group, ctx), "checks-42")
+        for action in trigger_types(self.check):
+            with self.subTest(action=action):
+                ctx = scenario(action, "main", "release/1.2.3", False)
+                runs = self.check_jobs_run(ctx)
+                self.assertEqual([j for j, ran in runs.items() if not ran], [])
+                for job in HEAVY_JOBS:
+                    self.assertTrue(runs[job], job)
+                self.assertEqual(eval_gha(group, ctx), "checks-42")
+
+    def test_no_heavy_job_runs_for_another_repository(self):
+        for base, head in (("main", "release/1.2.3"), ("release/1.2.3", "x")):
+            ctx = dict(scenario("opened", base, head, False))
+            ctx["github.event.pull_request.head.repo.full_name"] = "other/vpnt"
+            runs = self.check_jobs_run(ctx)
+            for job in HEAVY_JOBS:
+                with self.subTest(base=base, job=job):
+                    self.assertFalse(runs[job])
+
+    def test_light_macos_runs_only_when_the_diff_selects_it(self):
+        ctx = dict(scenario("opened", "release/1.2.3", "feat-x", True))
+        self.assertTrue(self.check_jobs_run(ctx)["light-macos"])
+        ctx["needs.release-scope.outputs.selection"] = {"macos": False}
+        self.assertFalse(self.check_jobs_run(ctx)["light-macos"])
+
+    def test_a_slice_runs_the_portable_checks_of_the_macos_job(self):
+        # The macos job waits for the release. What it has that also runs on
+        # Linux runs in every slice; only the named scripts need macOS.
+        light = job_block(self.check, "light-checks")
+        step = light.split("- name: Test the scripts of the macOS package that also run on Linux\n")[1].split("      - name:")[0]
+        self.assertNotIn("if:", step)
+        self.assertIn("for test in scripts/macos/tests/test_*.py; do\n", step)
+        skipped = set(re.findall(r"test_\w+\.py", step))
+        self.assertEqual(skipped, {
+            "test_check_mutation_anchors.py", "test_openvpn_runtime_oracle.py",
+            "test_payload_signing.py", "test_runtime_configure_recovery.py",
+            "test_signed_package.py"})
+        for name in skipped:
+            self.assertTrue((ROOT / "scripts/macos/tests" / name).is_file(), name)
+        design = light.split("- name: Check design tokens and classes\n")[1].split("      - name:")[0]
+        commands = ("bun scripts/design/check-tokens.ts",
+                    "bun scripts/design/check-classes.ts")
+        for command in commands:
+            self.assertIn(command, design)
+        condition = design.split("if: >-\n")[1].split("        run:")[0]
+        for selected in ("ui", "shared_fallback"):
+            from_diff = {"ui": False, "shared_fallback": False, selected: True}
+            self.assertTrue(eval_gha(" ".join(condition.split()), {
+                "needs.release-scope.outputs.selection": from_diff}), selected)
 
     def test_release_draft_opened_skips_only_the_heavy_jobs(self):
         # Control for the release-ready case: opened as a draft, the
