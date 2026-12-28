@@ -438,6 +438,7 @@ fn take_swap_reads_the_record_from_the_cache_folder_once() {
     );
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn only_a_kit_attached_by_with_installer_makes_the_service_installable() {
     let scenario = Scenario::new();
@@ -470,6 +471,7 @@ fn only_a_kit_attached_by_with_installer_makes_the_service_installable() {
     );
 }
 
+#[cfg(feature = "desktop")]
 fn updates_for_kit(_scenario: &Scenario) -> Updates {
     Updates::start(
         Box::new(MemoryStore(Arc::new(Mutex::new(None)))),
