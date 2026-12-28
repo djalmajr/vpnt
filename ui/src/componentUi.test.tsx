@@ -33,6 +33,7 @@ function expectSpinnerOnlyInPrimary(html: string, cls: string, label: string) {
 
 const snapshot: Snapshot = {
   version: "0.1.0",
+  componentVersion: "1.0.0",
   demo: false,
   helper: "installed",
   preferences: defaultPreferences,
@@ -126,7 +127,8 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       expect(lastGroup).toContain('class="setting-row component-row"');
       expect(lastGroup).toContain(t("helperInstalled"));
       expect(lastGroup).toContain(t("installedHint"));
-      expect(lastGroup).toContain(snapshot.version);
+      expect(lastGroup).toContain(snapshot.componentVersion);
+      expect(lastGroup).not.toContain(snapshot.version);
       expect(lastGroup).toContain(`aria-label="${t("remove")}"`);
       expect(lastGroup).toContain(`title="${t("remove")}"`);
       expect(lastGroup).toContain('class="icon-button component-remove"');

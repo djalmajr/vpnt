@@ -316,7 +316,11 @@ pub struct LogEntry {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    /// The version of the app.
     pub version: &'static str,
+    /// The version of the component this app carries, and so the installed one
+    /// whenever `helper` is `installed`.
+    pub component_version: &'static str,
     pub demo: bool,
     pub helper: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]

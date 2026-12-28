@@ -117,6 +117,7 @@ async function mount(options: { delaySnapshot?: boolean } = {}) {
   commands = [];
   snapshot = {
     version: "0.1.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: "installed",
     preferences: defaultPreferences,

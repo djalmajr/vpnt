@@ -69,6 +69,7 @@ const snapshotOf = (
   enrollment: Snapshot["enrollment"],
 ): Snapshot => ({
   version: "v1",
+  componentVersion: "1.0.0",
   demo,
   helper,
   ...(enrollment === undefined ? {} : { enrollment }),

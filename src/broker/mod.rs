@@ -796,6 +796,7 @@ impl<S: SecretStore> Broker<S> {
         let (ovpn_route_diagnostics_available, ovpn_route_diagnostic) = self.route_diagnostics();
         Snapshot {
             version: env!("CARGO_PKG_VERSION"),
+            component_version: crate::identifiers::COMPONENT_VERSION,
             demo: false,
             #[cfg(target_os = "macos")]
             helper: self.helper,

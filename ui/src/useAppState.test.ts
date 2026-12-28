@@ -52,6 +52,7 @@ test("origem de perfil resolve Home, Preferências e fallback do host", () => {
 
 const snapshot = (overrides: Partial<Snapshot> = {}): Snapshot => ({
   version: "0.1.0",
+  componentVersion: "1.0.0",
   demo: false,
   helper: "installed",
   preferences: { interval: 10, notify: true, reconnect: false, startup: false },

@@ -197,7 +197,7 @@ impl QuitWait {
 /// What the pending quit check determined this iteration.
 #[derive(Debug)]
 enum QuitCheck {
-    Exit(String, Snapshot),
+    Exit(String, Box<Snapshot>),
     Error(String, &'static str),
 }
 
@@ -695,7 +695,7 @@ impl Actor {
                                 match normal.poll_quit(pending, expires) {
                                     Ok(true) => {
                                         let snapshot = normal.finalize_quit();
-                                        concluded = Some(QuitCheck::Exit(id, snapshot));
+                                        concluded = Some(QuitCheck::Exit(id, Box::new(snapshot)));
                                     }
                                     Ok(false) => {}
                                     Err(code) => concluded = Some(QuitCheck::Error(id, code)),
@@ -706,7 +706,7 @@ impl Actor {
                                 match demo.poll_quit(pending, Instant::now(), expires) {
                                     Ok(true) => {
                                         let snapshot = demo.snapshot_at(Instant::now());
-                                        concluded = Some(QuitCheck::Exit(id, snapshot));
+                                        concluded = Some(QuitCheck::Exit(id, Box::new(snapshot)));
                                     }
                                     Ok(false) => {}
                                     Err(code) => concluded = Some(QuitCheck::Error(id, code)),
@@ -717,7 +717,7 @@ impl Actor {
                     match concluded {
                         Some(QuitCheck::Exit(id, snapshot)) => {
                             quit = None;
-                            reply(Reply::exit_quit(id, snapshot));
+                            reply(Reply::exit_quit(id, *snapshot));
                         }
                         Some(QuitCheck::Error(id, code)) => {
                             quit = None;

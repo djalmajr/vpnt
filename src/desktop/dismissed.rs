@@ -151,6 +151,7 @@ mod tests {
     fn snapshot(vpns: Vec<VpnView>) -> Snapshot {
         Snapshot {
             version: "0.1.0",
+            component_version: crate::identifiers::COMPONENT_VERSION,
             demo: false,
             helper: "installed",
             component_operation: None,

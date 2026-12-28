@@ -95,7 +95,11 @@ mod tests {
     fn component_version_comes_from_the_single_source_file() {
         let file = include_str!("../native/component-version");
         assert_eq!(COMPONENT_VERSION, file.strip_suffix('\n').unwrap_or(file));
-        assert_ne!(COMPONENT_VERSION, env!("CARGO_PKG_VERSION"));
+        assert_ne!(
+            COMPONENT_VERSION,
+            env!("CARGO_PKG_VERSION"),
+            "with equal numbers, no test sees one used in place of the other"
+        );
         let parts: Vec<&str> = COMPONENT_VERSION.split('.').collect();
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|part| {
