@@ -115,6 +115,20 @@ fn invalid_key_bytes_do_not_block_the_others() {
     );
 }
 
+/// With the identity point as the key, `R = B` and `S = 1` satisfy the plain
+/// verification of any text. Only the strict one refuses it.
+#[test]
+fn small_order_key_opens_nothing() {
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    let mut forged = [0; SIGNATURE_SIZE];
+    forged[0] = 0x58;
+    forged[1..32].fill(0x66);
+    forged[32] = 1;
+    let text = manifest_text("0.7.0-1", 4_799_332, &SHA);
+    assert_eq!(open(&text, &forged, &[identity]), Err(Refusal::Signature));
+}
+
 #[test]
 fn bad_signatures_are_signature_refusals() {
     let key = fresh();
