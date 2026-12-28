@@ -315,7 +315,8 @@ fn install(
         view = View::from_reply(call(exchange, &request_line(command), SHORT_TIMEOUT)?.snapshot)?;
     }
     // While the app says that the system waits for the password, the 90 s start
-    // over at each answer, up to a limit. Silence is the app that closed.
+    // over at each answer, up to a limit. Silence is the app that closed: it has
+    // the whole 90 s, also right before the limit.
     let mut deadline = confirmed + RESTART_LIMIT;
     let mut password_deadline: Option<Instant> = None;
     loop {
@@ -334,7 +335,10 @@ fn install(
                 follow("The system asks for the administrator password.");
                 now + PASSWORD_LIMIT
             });
-            deadline = limit.min(now + RESTART_LIMIT);
+            if now >= limit {
+                return Err(document.ended(5, "wait_timeout", json));
+            }
+            deadline = now + RESTART_LIMIT;
         }
         if install.phase == InstallPhase::Failed {
             return Err(failed(&document, install, json));
@@ -644,6 +648,7 @@ mod tests {
     ) -> (Result<String, Failure>, Duration, Vec<String>) {
         follow_json(
             move |elapsed, command| {
+                assert!(elapsed < 12 * MINUTE, "it never gives up");
                 let back = password_for
                     .map(|for_| Duration::from_secs(10) + for_)
                     .unwrap_or(Duration::MAX);
@@ -693,6 +698,24 @@ mod tests {
             elapsed,
             Duration::from_secs(10) + Duration::from_millis(500) + 10 * MINUTE
         );
+    }
+
+    #[test]
+    fn a_password_right_before_the_limit_leaves_90_seconds_to_the_new_app() {
+        let closed = Duration::from_secs(10) + 10 * MINUTE;
+        let opened = closed + Duration::from_secs(80);
+        let (outcome, elapsed, _) = follow(move |elapsed, command| match command {
+            "confirm_update" => app("0.5.0", Some("disconnecting")),
+            "install_update" => app("0.5.0", Some("downloading")),
+            _ if elapsed.is_zero() => app("0.5.0", None),
+            _ if elapsed < Duration::from_secs(10) => app("0.5.0", Some("downloading")),
+            _ if elapsed == Duration::from_secs(10) => app("0.5.0", Some("ready")),
+            _ if elapsed < closed => app_password("0.5.0", Some("installing"), true),
+            _ if elapsed < opened => None,
+            _ => app("0.6.1", None),
+        });
+        assert_eq!(outcome.unwrap(), "installed\t0.5.0\t0.6.1\n");
+        assert_eq!(elapsed, opened);
     }
 
     #[test]
