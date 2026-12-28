@@ -72,6 +72,15 @@ fn verify<S>(
     }
 }
 
+/// The routes ask charon too, with their own time.
+fn leased(routes: Result<(), crate::connection::routes::Error>) -> Result<bool, ()> {
+    match routes {
+        Ok(()) => Ok(true),
+        Err(crate::connection::routes::Error::TimedOut) => Err(()),
+        Err(_) => Ok(false),
+    }
+}
+
 /// A late pass leaves a verified tunnel as it was until `LATE_LIMIT`; anything
 /// that a pass saw ends the tunnel at once. The log tells the two apart:
 /// `health:unavailable` for the time, `health:backend_failure` for the rest.
@@ -310,7 +319,7 @@ impl NativeIpsecAttempt<'_> {
             },
             || {
                 let mut routes = lock_until(&self.routes, expires, &self.canceled)?;
-                Ok(lease.validate(&mut routes).is_ok())
+                leased(lease.validate(&mut routes))
             },
         )
     }
@@ -535,6 +544,23 @@ mod tests {
                 Err(Unverified::Failed(_)) => "failed",
             };
             assert_eq!(got, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn routes_that_did_not_answer_are_not_routes_that_were_lost() {
+        assert_eq!(leased(Ok(())), Ok(true));
+        assert_eq!(leased(Err(Error::TimedOut)), Err(()));
+        for error in [
+            Error::Busy,
+            Error::Canceled,
+            Error::Changed,
+            Error::Conflict,
+            Error::Invalid,
+            Error::Limit,
+            Error::Unavailable,
+        ] {
+            assert_eq!(leased(Err(error)), Ok(false), "{error:?}");
         }
     }
 
