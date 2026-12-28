@@ -10,11 +10,15 @@ use crate::{
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::CString,
     fs::{self, File},
     io::{Read, Write},
-    os::unix::{fs::PermissionsExt as _, io::FromRawFd as _},
+    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _, io::FromRawFd as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -409,6 +413,19 @@ fn manifest_with_a_byte_changed_is_untrusted_without_package_download() {
     );
 }
 
+/// Everything else matches: only the signature tells that it is not ours.
+#[test]
+fn manifest_signed_by_another_key_is_untrusted_without_package_download() {
+    let scenario = Scenario::new();
+    let stranger = Scenario::new();
+    let (text, signature) = stranger.manifest_for(&scenario.package, NEW_PKGVER);
+    assert_eq!(text, fs::read(scenario.bin.join("manifest.txt")).unwrap());
+    fs::write(scenario.bin.join("sig.bin"), signature).unwrap();
+    let package = package_of(NEW, &scenario.package);
+    expect_reason(prepare(&scenario, &package), Reason::Untrusted);
+    assert_eq!(package_downloads(&scenario), 0);
+}
+
 #[test]
 fn manifest_for_another_version_is_untrusted_without_package_download() {
     let scenario = Scenario::new();
@@ -485,6 +502,40 @@ fn stored_package_with_wrong_digest_is_downloaded_again() {
     .unwrap();
     drop(prepare_ok(&scenario, &package));
     assert_eq!(package_downloads(&scenario), 2);
+}
+
+/// Another program of the person put something else in its place.
+#[test]
+fn stored_package_that_is_a_link_or_a_pipe_is_downloaded_again() {
+    for is_pipe in [false, true] {
+        let scenario = Scenario::new();
+        let package = package_of(NEW, &scenario.package);
+        drop(prepare_ok(&scenario, &package));
+        let stored = scenario
+            .folder()
+            .join(format!("vpnt-{NEW}-1-x86_64.pkg.tar.zst"));
+        let elsewhere = scenario.root.join("elsewhere");
+        fs::rename(&stored, &elsewhere).unwrap();
+        if is_pipe {
+            let path = CString::new(stored.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the path is a live string that ends in zero.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        } else {
+            std::os::unix::fs::symlink(&elsewhere, &stored).unwrap();
+        }
+        // Opening a pipe may wait forever for its other end.
+        let installer = scenario.installer();
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let found = installer.prepare(&package, &mut |_| {}, &AtomicBool::new(false));
+            let _ = send.send(found.map(drop));
+        });
+        let found = receive.recv_timeout(Duration::from_secs(20));
+        assert_eq!(found, Ok(Ok(())), "pipe: {is_pipe}");
+        assert_eq!(package_downloads(&scenario), 2, "pipe: {is_pipe}");
+        assert!(fs::symlink_metadata(&stored).unwrap().is_file());
+        assert_eq!(fs::read(&elsewhere).unwrap(), scenario.package);
+    }
 }
 
 #[test]
