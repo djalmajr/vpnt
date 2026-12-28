@@ -39,8 +39,9 @@ já junto com a base, e só ela aprova o merge.
   afetado em cada sistema. Verde no Linux não vale para o macOS.
 - A tela entra no binário (`ui/dist`): mudar `ui` também compila o Rust.
 
-**Etapa cara:** os `macos-oracles`, medidos no PR #244 em 28/12/2026: `control`
-153 min, `network` 111 min e `installation` 97 min. Rodam com o PR pronto.
+**Etapa cara:** os `macos-oracles`, medidos nos PRs #244 e #245 em 28/12/2026:
+`control` 153 a 174 min, `network` 111 min e `installation` 97 min. Rodam com o
+PR pronto.
 `scripts/macos/check_mutation_anchors.py` confere em segundos, a cada PR, se os
 defeitos plantados ainda se aplicam.
 
@@ -50,13 +51,18 @@ defeitos plantados ainda se aplicam.
 - A janela de senha do sistema e a troca do componente.
 - A atualização de uma versão publicada para a seguinte.
 - Assinatura, notarização e o consumo do app parado e conectado.
+- No Arch: a janela de senha do `pkexec`, a troca pelo `pacman`, o app que
+  reabre e as VPNs que voltam. Os testes usam programas falsos no lugar do
+  `pkexec`, do `pacman` e do `systemd-run`.
 
 **Sensíveis a porta ou concorrência,** que rodam de novo na release:
 
 - Porta local: `src/update/tests.rs`, `src/update/package/tests/fixture.rs`,
   `src/helper/server/tests.rs`, `tests/preview.rs`, `tests/ovpn_session/` e
   `scripts/linux/check-openfortivpn-*.sh`.
-- Concorrência: os testes `tear_*`. A falha imprime a semente; guarde-a.
+- Concorrência: os testes `tear_*`. A falha imprime a semente; guarde-a. No
+  Linux, também `src/update/linux/program/tests.rs`, com duas atualizações ao
+  mesmo tempo, e `src/netd/server_tests.rs`, com o prazo de ociosidade.
 
 **Ainda fora da regra:** o PR de release repete a completa mesmo com a árvore
 igual à do último PR de fatia, e o PR de fatia em rascunho roda os jobs comuns a
