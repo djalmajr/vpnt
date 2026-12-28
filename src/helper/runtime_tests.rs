@@ -202,6 +202,149 @@ fn inspect_rejects_openvpn_identity_and_binary_mutations() {
 }
 
 #[test]
+fn second_unchanged_call_opens_no_file() {
+    let fixture = Fixture::new();
+    reset_file_opens();
+    fixture.0.verify_unchanged().unwrap();
+    let first_opens = file_opens();
+    assert!(first_opens > 0, "the first call must open files");
+    assert_eq!(fixture.passes(), 1);
+    reset_file_opens();
+    fixture.0.verify_unchanged().unwrap();
+    assert_eq!(file_opens(), 0, "the quick path must open no file");
+    assert_eq!(fixture.passes(), 1);
+}
+
+#[test]
+fn quick_path_leaves_on_each_listed_change() {
+    for case in [
+        "same_size_content_mtime_restored",
+        "chmod",
+        "added_acl",
+        "another_hard_link",
+        "replaced_same_content",
+        "file_added",
+        "file_removed",
+        "folder_added",
+        "symlink_in_place_of_file",
+        // The manifest names every other file but not itself.
+        "manifest_chmod",
+        "manifest_added_acl",
+        "manifest_another_hard_link",
+        "manifest_removed",
+    ] {
+        let fixture = Fixture::new();
+        fixture.0.verify_unchanged().unwrap();
+        assert_eq!(fixture.passes(), 1, "{case}");
+        let (path, change) = match case.strip_prefix("manifest_") {
+            Some("removed") => (fixture.0.directory.join("manifest.json"), "file_removed"),
+            Some(change) => (fixture.0.directory.join("manifest.json"), change),
+            None => (fixture.0.directory.join("certs/ca-bundle.pem"), case),
+        };
+        let expected = match change {
+            "same_size_content_mtime_restored" => {
+                let original = fs::metadata(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::write(&path, vec![b'X'; original.len() as usize]).unwrap();
+                fs::set_times(
+                    &path,
+                    FileTimes::new().set_modified(original.modified().unwrap()),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+                Err(RuntimeError::Integrity)
+            }
+            "chmod" => {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+                Err(RuntimeError::Untrusted)
+            }
+            "added_acl" => {
+                let output = std::process::Command::new("chmod")
+                    .arg("+a")
+                    .arg("everyone allow write")
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "chmod +a failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Err(RuntimeError::Untrusted)
+            }
+            "another_hard_link" => {
+                let link = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                    ".vpnt-runtime-hardlink-{}-{case}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_file(&link);
+                fs::hard_link(&path, &link).unwrap();
+                let result = fixture.0.verify_unchanged();
+                fs::remove_file(&link).unwrap();
+                assert_eq!(result, Err(RuntimeError::Untrusted), "{case}");
+                assert_eq!(fixture.passes(), 2, "{case}");
+                continue;
+            }
+            "replaced_same_content" => {
+                let bytes = fs::read(&path).unwrap();
+                let replacement = fixture.0.directory.join("replacement");
+                fs::write(&replacement, bytes).unwrap();
+                fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+                Ok(())
+            }
+            "file_added" => {
+                fs::write(fixture.0.directory.join("extra"), b"unknown").unwrap();
+                Err(RuntimeError::Untrusted)
+            }
+            "file_removed" => {
+                fs::remove_file(&path).unwrap();
+                Err(RuntimeError::Integrity)
+            }
+            "folder_added" => {
+                fs::create_dir(fixture.0.directory.join("newdir")).unwrap();
+                Ok(())
+            }
+            "symlink_in_place_of_file" => {
+                fs::remove_file(&path).unwrap();
+                symlink("../bin/charon", &path).unwrap();
+                Err(RuntimeError::Untrusted)
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(fixture.0.verify_unchanged(), expected, "{case}");
+        assert_eq!(fixture.passes(), 2, "{case}: full verification must run");
+    }
+}
+
+#[test]
+fn racing_change_during_verification_is_not_remembered() {
+    let fixture = Fixture::new();
+    let path = fixture.0.directory.join("certs/ca-bundle.pem");
+    let bytes = fs::read(&path).unwrap();
+    let replacement = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".vpnt-runtime-race-{}", std::process::id()));
+    fs::write(&replacement, &bytes).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+    // The replacement has identical content, so only the stamps before and
+    // after the full verification can tell that the state raced.
+    let passes = &fixture.0.hash_passes;
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while passes.load(Ordering::Relaxed) == 0 {
+                std::hint::spin_loop();
+            }
+            fs::rename(&replacement, &path).unwrap();
+        });
+        fixture.0.verify_unchanged()
+    });
+    assert_eq!(result, Err(RuntimeError::Integrity));
+    assert_eq!(fixture.passes(), 1);
+    fixture.0.verify_unchanged().unwrap();
+    assert_eq!(fixture.passes(), 2, "the race must not warm the cache");
+}
+
+#[test]
 fn openvpn_program_uses_the_verified_fixed_path() {
     let fixture = Fixture::new();
     assert_eq!(
