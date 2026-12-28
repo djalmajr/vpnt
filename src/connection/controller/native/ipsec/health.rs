@@ -40,6 +40,36 @@ impl Unverified {
             Self::Failed(Failure::at(step))
         }
     }
+
+    /// While connecting, the end of the time is a failure of that step.
+    fn failure(self, step: Step) -> Failure {
+        match self {
+            Self::Late => Failure::at(step),
+            Self::Failed(failure) => failure,
+        }
+    }
+}
+
+/// What a pass asks outside this process, in order. `Ok(false)`: charon has no
+/// active selection. `leased` fails without a reason when it did not finish.
+fn verify<S>(
+    (expires, canceled, step): (Instant, &AtomicBool, Step),
+    peer: impl FnOnce() -> Result<(), crate::connection::ipsec::Error>,
+    selected: impl FnOnce() -> Result<S, crate::connection::ipsec::Error>,
+    same: impl FnOnce(&S) -> bool,
+    leased: impl FnOnce() -> Result<bool, ()>,
+) -> Result<bool, Unverified> {
+    peer().map_err(|error| Unverified::from(error, step))?;
+    let selected = match selected() {
+        Ok(selected) => selected,
+        Err(crate::connection::ipsec::Error::Busy) => return Ok(false),
+        Err(error) => return Err(Unverified::from(error, step)),
+    };
+    if same(&selected) && leased().map_err(|()| Unverified::stopped(expires, canceled, step))? {
+        Ok(true)
+    } else {
+        Err(Unverified::Failed(Failure::at(step)))
+    }
 }
 
 /// A late pass leaves a verified tunnel as it was until `LATE_LIMIT`; anything
@@ -232,10 +262,7 @@ impl NativeIpsecAttempt<'_> {
             return Ok(true);
         }
         self.revalidate(expires, Step::Tunnel)
-            .map_err(|unverified| match unverified {
-                Unverified::Late => unavailable(),
-                Unverified::Failed(failure) => failure,
-            })
+            .map_err(|unverified| unverified.failure(Step::Tunnel))
     }
 
     pub(super) fn healthy_driver(&mut self) -> Result<(), Failure> {
@@ -262,33 +289,30 @@ impl NativeIpsecAttempt<'_> {
             .map_err(|_| unavailable())?;
         let configured = self.configured.as_ref().ok_or_else(unavailable)?;
         configured.validate().map_err(|_| unavailable())?;
-        self.admission
-            .as_ref()
-            .ok_or_else(unavailable)?
-            .native_peer(expires, self.canceled.clone())
-            .map_err(|error| Unverified::from(error, step))?;
-        let selected = {
-            let control = self.control.as_mut().ok_or_else(unavailable)?;
-            control.selected(expires, self.canceled.clone())
-        };
-        let (candidate, networks): (Candidate, Vec<String>) = match selected {
-            Ok(selected) => selected,
-            Err(crate::connection::ipsec::Error::Busy) => return Ok(false),
-            Err(error) => return Err(Unverified::from(error, step)),
-        };
-        if !same_selection(
-            &candidate,
-            &networks,
-            &self.selected_vips,
-            &self.selected_networks,
-        ) {
-            return Err(unavailable());
-        }
+        let admission = self.admission.as_ref().ok_or_else(unavailable)?;
+        let control = self.control.as_mut().ok_or_else(unavailable)?;
         let lease = self.lease.as_ref().ok_or_else(unavailable)?;
-        let mut routes = lock_until(&self.routes, expires, &self.canceled)
-            .map_err(|()| Unverified::stopped(expires, &self.canceled, step))?;
-        lease.validate(&mut routes).map_err(|_| unavailable())?;
-        Ok(true)
+        verify(
+            (expires, &self.canceled, step),
+            || {
+                admission
+                    .native_peer(expires, self.canceled.clone())
+                    .map(drop)
+            },
+            || control.selected(expires, self.canceled.clone()),
+            |(candidate, networks)| {
+                same_selection(
+                    candidate,
+                    networks,
+                    &self.selected_vips,
+                    &self.selected_networks,
+                )
+            },
+            || {
+                let mut routes = lock_until(&self.routes, expires, &self.canceled)?;
+                Ok(lease.validate(&mut routes).is_ok())
+            },
+        )
     }
 
     /// A periodic probe failure is `Health`; the worker marks the initial
@@ -473,6 +497,54 @@ mod tests {
                 "canceled {canceled}"
             );
         }
+    }
+
+    /// Every answer that a pass can get, in the order that it asks.
+    #[test]
+    fn a_pass_tells_the_end_of_the_time_from_what_it_saw() {
+        use crate::connection::ipsec::Error;
+        let future = Instant::now() + Duration::from_secs(60);
+        let past = Instant::now();
+        for (expires, peer, selected, leased, expected) in [
+            (future, Ok(()), Ok(1), Ok(true), "verified"),
+            (future, Err(Error::Timeout), Ok(1), Ok(true), "late"),
+            (future, Err(Error::Changed), Ok(1), Ok(true), "failed"),
+            (future, Ok(()), Err(Error::Timeout), Ok(true), "late"),
+            (future, Ok(()), Err(Error::Busy), Ok(true), "lost"),
+            (future, Ok(()), Err(Error::Changed), Ok(true), "failed"),
+            (future, Ok(()), Ok(2), Ok(true), "failed"),
+            // The routes: still in use at the end of the time, or no lock.
+            (past, Ok(()), Ok(1), Err(()), "late"),
+            (future, Ok(()), Ok(1), Err(()), "failed"),
+            // What was seen counts, even if the time ended then.
+            (past, Ok(()), Ok(1), Ok(false), "failed"),
+            (past, Ok(()), Ok(2), Err(()), "failed"),
+        ] {
+            let name = format!("{peer:?} {selected:?} {leased:?}");
+            let pass = verify(
+                (expires, &AtomicBool::new(false), Step::Health),
+                || peer,
+                || selected,
+                |selected| *selected == 1,
+                || leased,
+            );
+            let got = match pass {
+                Ok(true) => "verified",
+                Ok(false) => "lost",
+                Err(Unverified::Late) => "late",
+                Err(Unverified::Failed(_)) => "failed",
+            };
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_runs_out_of_time_fails_at_its_step() {
+        let failure = Unverified::Late.failure(Step::Tunnel);
+        assert_eq!(failure.step, Step::Tunnel);
+        assert_eq!(failure.error, ErrorCode::BackendFailure);
+        let kept = Unverified::Failed(Failure::at(Step::Routes)).failure(Step::Tunnel);
+        assert_eq!(kept.step, Step::Routes);
     }
 
     fn transport_default() -> TransportDefault {
