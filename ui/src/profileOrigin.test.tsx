@@ -115,6 +115,7 @@ async function mount(locale: Locale, missing = false) {
   commands = [];
   snapshot = {
     version: "0.1.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: missing ? "missing" : "installed",
     preferences: defaultPreferences,
@@ -324,6 +325,7 @@ function componentSnapshot(
 ): Snapshot {
   return {
     version: "0.1.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper,
     preferences: defaultPreferences,
@@ -863,6 +865,7 @@ test("bridge dá dez minutos só ao componente em HTTP e IPC", async () => {
   const { invoke } = (await import(modulePath)) as typeof import("./bridge");
   const data: Snapshot = {
     version: "0.1.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: "installed",
     preferences: defaultPreferences,
@@ -948,6 +951,7 @@ test("erro de componente some quando polling confirma instalação, sem nova ins
   commands = [];
   snapshot = {
     version: "0.1.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: "outdated",
     preferences: defaultPreferences,
@@ -1008,6 +1012,7 @@ test("Log segmentado troca a aba e mantém navegação por teclado", async () =>
   };
   const data: Snapshot = {
     version: "0.1.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: "installed",
     preferences: defaultPreferences,

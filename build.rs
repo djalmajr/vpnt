@@ -4,8 +4,12 @@
 //! private fixed-primitive ABI; no SDK struct reaches Rust. Other targets do
 //! not compile or call any C SDK code, but still receive the selected identity.
 
+#[path = "native/component_version.rs"]
+mod component_version;
+
 fn main() {
     identifiers();
+    export_component_version();
     println!("cargo:rerun-if-changed=native/utun_socket.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -18,6 +22,20 @@ fn main() {
         .flag("-Werror")
         .flag("-fvisibility=hidden")
         .compile("vpnt_utun_socket");
+}
+
+/// The component's own version, read from `native/component-version`.
+/// This is the single source shared with the Python packagers through
+/// `scripts/macos/identifiers.py::component_version`.
+fn export_component_version() {
+    println!("cargo:rerun-if-changed=native/component-version");
+    println!("cargo:rerun-if-changed=native/component_version.rs");
+    let raw = std::fs::read_to_string("native/component-version")
+        .expect("native/component-version: cannot read the component version file");
+    match component_version::parse(&raw) {
+        Ok(version) => println!("cargo:rustc-env=VPNT_COMPONENT_VERSION={version}"),
+        Err(reason) => panic!("native/component-version: invalid component version: {reason}"),
+    }
 }
 
 fn identifiers() {

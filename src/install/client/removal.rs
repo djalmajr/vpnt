@@ -15,7 +15,7 @@ pub(super) fn exchange(
     let mut input = Vec::new();
     match read(stream, &mut input, expires, state)? {
         Some(Reply::Ready { format, version })
-            if format == protocol::FORMAT && version == env!("CARGO_PKG_VERSION") => {}
+            if format == protocol::FORMAT && version == crate::identifiers::COMPONENT_VERSION => {}
         Some(Reply::Ready { .. }) => return Err(Error::Incompatible),
         Some(Reply::Failed { error, .. }) => return Err(Error::Rejected(error)),
         _ => return Err(Error::InvalidReply),

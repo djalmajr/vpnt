@@ -40,7 +40,7 @@ def main():
     actor = 'desktop::worker::tests::administration::administrative_reply_waits_for_commit_while_native_commands_and_the_keychain_keep_working'
     mutants = [
         ('document-before-readiness', worker, lambda s: replace(s, '    let mut input = Vec::new();', '    channel.write_all(bytes).unwrap();\n    let mut input = Vec::new();'), owned, False),
-        ('application-version-ignored', worker, lambda s: replace(s, 'if version == env!("CARGO_PKG_VERSION")', 'if true'), denied, False),
+        ('application-version-ignored', worker, lambda s: replace(s, 'if version == crate::identifiers::COMPONENT_VERSION', 'if true'), denied, False),
         ('reply-id-ignored', worker, lambda s: s.replace('if got == id', 'if true'), invalid, False),
         ('reply-eof-and-duplicates-ignored', worker, without_eof, invalid, False),
         ('document-eof-omitted', worker, lambda s: replace(s, '    channel\n        .shutdown(Shutdown::Write)\n        .map_err(|_| Error::Unavailable)?;', ''), owned, False),

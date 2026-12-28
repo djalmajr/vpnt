@@ -16,6 +16,7 @@ pub const ADAPTERS: [&str; 5] = ["helper", "installer", "pinentry", "pppd", "ask
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
     pub id: String,
+    // Holds the component version (native/component-version); the JSON field name is unchanged.
     pub app_version: String,
     #[serde(rename = "minimumMacOS")]
     pub minimum_macos: String,
@@ -33,7 +34,7 @@ impl Payload {
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidManifest)?;
         if manifest.format != 1
-            || manifest.app_version != env!("CARGO_PKG_VERSION")
+            || manifest.app_version != crate::identifiers::COMPONENT_VERSION
             || manifest.files.len() > 72
             || manifest.files.values().any(|h| !valid_hash(h))
         {

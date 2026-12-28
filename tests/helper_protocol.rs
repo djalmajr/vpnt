@@ -124,7 +124,7 @@ fn administrative_readiness_requires_the_current_protocol_before_any_document() 
         &mut bytes,
         &Message::AdminReady {
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: vpnt::identifiers::COMPONENT_VERSION.into(),
         },
     )
     .unwrap();

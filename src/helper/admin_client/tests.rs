@@ -33,7 +33,7 @@ impl Peer {
             .arg(crate::helper::paths::ASKPASS)
             // The admin worker scrubs the child environment, so the fixture
             // learns the current version from a harness-controlled argument.
-            .arg(env!("CARGO_PKG_VERSION"))
+            .arg(crate::identifiers::COMPONENT_VERSION)
             .env("VPNT_MUST_NOT_REACH_HELPER", "fictional");
         let admin =
             Admin::fixture(command, request(), Locale::PtBr, Instant::now() + deadline).unwrap();

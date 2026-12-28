@@ -730,7 +730,7 @@ fn saved_snapshot(id: String, vpns: &[(&str, &str)]) -> Message {
     Message::Snapshot {
         id,
         protocol_version: protocol::VERSION,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::identifiers::COMPONENT_VERSION.into(),
         build: None,
         profiles: vpns
             .iter()

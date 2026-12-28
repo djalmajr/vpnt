@@ -408,7 +408,7 @@ impl Stage {
         self.tell(Message::Snapshot {
             id: id.into(),
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: None,
             profiles: self
                 .vpns
@@ -597,7 +597,7 @@ impl ArrivalDesk {
                         .send(Message::Snapshot {
                             id: id.into(),
                             protocol_version: protocol::VERSION,
-                            version: env!("CARGO_PKG_VERSION").into(),
+                            version: crate::identifiers::COMPONENT_VERSION.into(),
                             build: Some("fixture".into()),
                             profiles: self
                                 .vpns

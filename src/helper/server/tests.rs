@@ -435,7 +435,7 @@ fn runtime_attaches_admitted_build_to_controller_snapshots() {
                 .send(Message::Snapshot {
                     id: request.id,
                     protocol_version: protocol::VERSION,
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: crate::identifiers::COMPONENT_VERSION.into(),
                     build: Some("b".repeat(64)),
                     profiles: vec![],
                     connections: vec![],

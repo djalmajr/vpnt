@@ -57,6 +57,7 @@ const vpn = (id: string, name: string): VpnView => ({
 
 const snapshot = (vpns: VpnView[]): Snapshot => ({
   version: "0.1.0",
+  componentVersion: "1.0.0",
   demo: false,
   helper: "installed",
   preferences: defaultPreferences,

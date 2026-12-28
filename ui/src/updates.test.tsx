@@ -123,6 +123,7 @@ async function mount(
   host = async () => undefined;
   snapshot = {
     version: "0.6.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: "installed",
     preferences: defaultPreferences,

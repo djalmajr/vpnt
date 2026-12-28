@@ -549,7 +549,7 @@ impl<S: SecretStore> Broker<S> {
                     self.quit_needs_snapshot = true;
                     return Err(());
                 }
-                if version != env!("CARGO_PKG_VERSION") {
+                if version != crate::identifiers::COMPONENT_VERSION {
                     // Same evidence on an outdated helper: the quit proof stays
                     // missing, and the outdated-helper handling is unchanged.
                     self.quit_needs_snapshot = true;
@@ -804,6 +804,7 @@ impl<S: SecretStore> Broker<S> {
         let (ovpn_route_diagnostics_available, ovpn_route_diagnostic) = self.route_diagnostics();
         Snapshot {
             version: env!("CARGO_PKG_VERSION"),
+            component_version: crate::identifiers::COMPONENT_VERSION,
             demo: false,
             #[cfg(target_os = "macos")]
             helper: self.helper,

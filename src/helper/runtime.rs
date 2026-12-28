@@ -37,6 +37,7 @@ pub enum Program {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Manifest {
     format: u32,
+    // Holds the component version (native/component-version); the JSON field name is unchanged.
     app_version: String,
     prefix: String,
     #[serde(rename = "minimumMacOS")]
@@ -199,7 +200,7 @@ impl Runtime {
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| RuntimeError::InvalidManifest)?;
         if manifest.format != 1
-            || manifest.app_version != env!("CARGO_PKG_VERSION")
+            || manifest.app_version != crate::identifiers::COMPONENT_VERSION
             || Path::new(&manifest.prefix) != paths::runtime_directory()
             || Path::new(&manifest.strongswan.pid_directory)
                 != paths::runtime_directory().join("run")

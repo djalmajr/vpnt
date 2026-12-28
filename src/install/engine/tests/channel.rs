@@ -151,7 +151,7 @@ fn removal_channel_refuses_a_sudo_uid_that_is_not_the_kernel_peer() {
             assert!(matches!(
                 serde_json::from_str::<protocol::Reply>(&line).unwrap(),
                 protocol::Reply::Ready { format: protocol::FORMAT, version }
-                    if version == env!("CARGO_PKG_VERSION")
+                    if version == crate::identifiers::COMPONENT_VERSION
             ));
             client.write_all(b"{\"id\":\"remove-1\"}\n").unwrap();
             client.shutdown(Shutdown::Write).unwrap();
@@ -256,7 +256,7 @@ fn enrollment_channel_binds_reply_and_receipt_to_the_kernel_peer() {
             assert!(matches!(
                 serde_json::from_str::<protocol::Reply>(&line).unwrap(),
                 protocol::Reply::Ready { format: protocol::FORMAT, version }
-                    if version == env!("CARGO_PKG_VERSION")
+                    if version == crate::identifiers::COMPONENT_VERSION
             ));
             client.write_all(document.as_bytes()).unwrap();
             if case != "no-eof" {

@@ -514,7 +514,7 @@ while not (root/'refusal-release').exists() and time.monotonic()<deadline:
 "#,
                 ])
                 .arg(&peer_root)
-                .arg(env!("CARGO_PKG_VERSION"));
+                .arg(crate::identifiers::COMPONENT_VERSION);
             return Operation::fixture(kind, command, id, locale, expires);
         }
         assert_eq!(enroll_calls, 2, "at most two explicit attempts");

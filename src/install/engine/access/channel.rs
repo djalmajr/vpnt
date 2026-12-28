@@ -23,7 +23,7 @@ pub(in crate::install::engine) fn serve(
         &mut caller.stream,
         &Reply::Ready {
             format: FORMAT,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
         },
         deadline,
     )?;

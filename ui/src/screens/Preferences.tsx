@@ -226,7 +226,9 @@ export function Preferences({
                 unreachable too. */}
             {finishing ? null : installed ? (
               <>
-                <small className="component-version">{snapshot.version}</small>
+                <small className="component-version">
+                  {snapshot.componentVersion}
+                </small>
                 {snapshot.demo ? null : (
                   <button
                     type="button"

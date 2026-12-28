@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prepare a private VPN runtime in target/, without installing or connecting."""
-from identifiers import tool, CHANNEL
+from identifiers import component_version, tool, CHANNEL
 import argparse
 import hashlib
 import json
@@ -12,13 +12,13 @@ import ssl
 import subprocess
 import tarfile
 import tempfile
-import tomllib
 from source_download import download
 from runtime_sources import build_fortinet, FORTI_VERSION, FORTI_URL, FORTI_SHA
 from runtime_sources import build_openvpn, OVPN_VERSION, OVPN_URL, OVPN_SHA
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+# Component version (native/component-version) for the runtime prefix and manifest appVersion.
+VERSION = component_version()
 PREFIX = Path(tool("runtime")) / VERSION
 SWAN_VERSION = "6.1.0"
 SWAN_URL = f"https://download.strongswan.org/strongswan-{SWAN_VERSION}.tar.bz2"
@@ -242,7 +242,7 @@ def verify_runtime(root, run_probes=True, team=None):
         raise RuntimeError("Runtime directory must not be a symlink")
     manifest = json.loads((root / "manifest.json").read_text())
     if manifest["format"] != 1 or manifest["appVersion"] != VERSION or manifest["prefix"] != str(PREFIX):
-        raise RuntimeError("Runtime manifest does not match this app")
+        raise RuntimeError("Runtime manifest does not match the component version")
     if manifest["strongswan"].get("backend") != SWAN_BACKEND:
         raise RuntimeError("Runtime manifest does not declare the kernel-libipsec backend")
     if manifest["strongswan"]["patches"] != expected_swan_patches():

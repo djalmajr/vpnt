@@ -206,7 +206,7 @@ fn removing_the_last_user_removes_empty_runtime_directories_and_keeps_state() {
     let result = f.activate().unwrap();
     assert_eq!(result.files, 11);
     let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
-    let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
+    let version_dir = runtime_root.join(crate::identifiers::COMPONENT_VERSION);
     assert!(version_dir.join("bin/charon").exists());
     assert!(version_dir.join("certs/ca-bundle.pem").exists());
 
@@ -243,7 +243,7 @@ fn removing_one_user_with_another_active_leaves_the_runtime_tree_untouched() {
     let mut f = Fixture::new();
     f.activate().unwrap();
     let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
-    let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
+    let version_dir = runtime_root.join(crate::identifiers::COMPONENT_VERSION);
     f.seed_users(&[601, 602]);
     assert_eq!(f.activate().unwrap().users, vec![601, 602]);
     assert!(version_dir.join("bin/charon").exists());
@@ -266,7 +266,7 @@ fn removing_the_last_user_preserves_foreign_content_and_non_empty_branches() {
     let mut f = Fixture::new();
     f.activate().unwrap();
     let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
-    let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
+    let version_dir = runtime_root.join(crate::identifiers::COMPONENT_VERSION);
     let bin = version_dir.join("bin");
     let stray = bin.join("stray.txt");
     fs::write(&stray, b"foreign fixture content").unwrap();
@@ -489,7 +489,10 @@ fn activating_an_update_sweeps_retired_staging_and_keeps_the_active_payload() {
     let older = stage_payload(&staging, &staged_manifest("0.0.1"));
     // A complete same-version copy that no receipt names may still be a
     // payload a concurrent PackageKit transaction is about to activate.
-    let unknown = stage_payload(&staging, &staged_manifest(env!("CARGO_PKG_VERSION")));
+    let unknown = stage_payload(
+        &staging,
+        &staged_manifest(crate::identifiers::COMPONENT_VERSION),
+    );
     // Another channel keeps a sibling staging root and is never enumerated.
     let foreign_channel = f.executor.tree.tools.join("other.staging");
     fs::create_dir_all(foreign_channel.join(&build_a)).unwrap();
@@ -580,14 +583,17 @@ fn removing_the_last_user_sweeps_staging_and_preserves_unknown_and_runtime_conte
     // concurrent PackageKit transaction may still be uploading.
     let staged_build = stage_copy(&staging, &f.source.root, &payload_json);
     let older = stage_payload(&staging, &staged_manifest("0.0.1"));
-    let unknown = stage_payload(&staging, &staged_manifest(env!("CARGO_PKG_VERSION")));
+    let unknown = stage_payload(
+        &staging,
+        &staged_manifest(crate::identifiers::COMPONENT_VERSION),
+    );
     // A non-empty runtime branch must be preserved by the same removal.
     let runtime_bin = f
         .executor
         .tree
         .tools
         .join(crate::identifiers::RUNTIME)
-        .join(env!("CARGO_PKG_VERSION"))
+        .join(crate::identifiers::COMPONENT_VERSION)
         .join("bin");
     fs::write(runtime_bin.join("stray.txt"), b"foreign fixture content").unwrap();
 
@@ -661,7 +667,10 @@ fn unsafe_malformed_and_foreign_staging_entries_are_preserved_without_a_pendenci
     fs::set_permissions(&no_manifest, fs::Permissions::from_mode(0o755)).unwrap();
     let digest_mismatch = stage_payload(&staging, &staged_manifest("0.0.2"));
     fs::write(digest_mismatch.join("payload.json"), b"torn payload.json").unwrap();
-    let same_version = stage_payload(&staging, &staged_manifest(env!("CARGO_PKG_VERSION")));
+    let same_version = stage_payload(
+        &staging,
+        &staged_manifest(crate::identifiers::COMPONENT_VERSION),
+    );
     let non_hash = staging.join("not-a-build-digest");
     fs::create_dir(&non_hash).unwrap();
     fs::set_permissions(&non_hash, fs::Permissions::from_mode(0o755)).unwrap();
@@ -905,7 +914,7 @@ fn empty_lib_ossl_modules_and_run_branches_are_removed_after_the_last_removal() 
         .tree
         .tools
         .join(crate::identifiers::RUNTIME)
-        .join(env!("CARGO_PKG_VERSION"));
+        .join(crate::identifiers::COMPONENT_VERSION);
     fs::create_dir_all(version_dir.join("lib/ossl-modules")).unwrap();
     fs::create_dir(version_dir.join("run")).unwrap();
     assert!(version_dir.join("lib/ossl-modules").exists());
@@ -942,11 +951,13 @@ fn empty_lib_ossl_modules_and_run_branches_are_removed_after_the_last_removal() 
 #[test]
 fn upgrade_and_removal_clear_the_receipt_owned_old_runtime_directories() {
     let mut f = Fixture::new();
-    let current = env!("CARGO_PKG_VERSION").to_owned();
-    let legacy = "0.0.1";
+    let current = crate::identifiers::COMPONENT_VERSION.to_owned();
+    // The 0.6.0 component carried the app version: its receipt and its
+    // runtime/0.6.0 branch must stay readable and retire on upgrade.
+    let legacy = "0.6.0";
     assert_ne!(
         legacy, current,
-        "the fixture needs a version older than the running crate"
+        "the fixture needs a version older than the running component"
     );
     f.activate().unwrap();
     f.seed_users(&[601]);

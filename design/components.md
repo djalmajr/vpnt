@@ -165,7 +165,8 @@ cantos da primeira e da última linha. O foco visível continua visível.
 Por correção do Djalma em 2026-11-16, o acesso de administrador instalado
 usa três colunas: título e versão na primeira linha, explicação na segunda,
 e lixeira à direita centralizada verticalmente nas duas linhas; as demais
-`Row` continuam como estão. O botão reutiliza `icon-button` com cor neutra do
+`Row` continuam como estão. A versão é a
+do componente, que tem número próprio, e não a do app. O botão reutiliza `icon-button` com cor neutra do
 tema e nome acessível e `title` traduzidos de Remover. O clique abre a
 mesma confirmação de remoção; não há rótulo separado de remoção.
 Por indicação do Djalma em 2026-11-16, Instalar e Atualizar agem em um clique

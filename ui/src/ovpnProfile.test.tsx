@@ -101,6 +101,7 @@ async function mount(vpns: VpnView[] = [], locale = "en-US") {
   };
   snapshot = {
     version: "0.1.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: "installed",
     preferences: defaultPreferences,

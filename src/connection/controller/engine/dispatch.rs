@@ -363,7 +363,7 @@ fn snapshot<F: Factory>(
     Message::Snapshot {
         id,
         protocol_version: VERSION,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: crate::identifiers::COMPONENT_VERSION.into(),
         build: None,
         profiles: slots.values().map(|slot| slot.profile.clone()).collect(),
         connections: slots
