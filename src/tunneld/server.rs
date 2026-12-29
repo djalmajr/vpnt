@@ -711,7 +711,9 @@ fn next_proof_due(
 /// The one session-ended line the v2 dialogue writes, once per session, on
 /// a teardown the service itself decides. It carries only the reason tag
 /// and the counters that decided it: no address, profile name, user or
-/// generation. A stop requested by the app writes nothing.
+/// generation. A stop requested by the app, or an app that went away, writes
+/// nothing. `observer` includes a round that could not start on an event,
+/// and `binding` is a tunnel that no longer matches what was approved.
 fn session_ended_line(reason: &str, counts: (u32, u32, u64)) -> String {
     format!(
         "vpnt-tunneld: session ended: reason={reason} failed={} stale={} since_valid={}",
@@ -721,6 +723,18 @@ fn session_ended_line(reason: &str, counts: (u32, u32, u64)) -> String {
 
 fn log_session_ended(session: &dyn Running, reason: &str, now: Instant) {
     eprintln!("{}", session_ended_line(reason, session.proof_counts(now)));
+}
+
+/// Whether the backend ended before a command could be answered. It logs the
+/// ending, because the caller tears the session down on `true` and on an error.
+fn backend_gone(session: &dyn Running, deadline: Instant) -> io::Result<bool> {
+    let ended = probe_session_ended(session, deadline)
+        .inspect_err(|_| log_session_ended(session, "poll", Instant::now()))?;
+    let gone = ended || session.state() != State::NetworkReady;
+    if gone {
+        log_session_ended(session, "backend_ended", Instant::now());
+    }
+    Ok(gone)
 }
 
 /// The reason for a completion teardown: the negative cap when it was
@@ -982,7 +996,10 @@ fn dialogue_v2_with_budget(
             let idle_left = idle_deadline.saturating_duration_since(now);
             let fallback_left = fallback_due.saturating_duration_since(now);
             let timeout = poll_timeout(session.proof_pending(), idle_left, fallback_left);
-            let result = poll_session(Some(stream), &*session, timeout, None)?;
+            let result =
+                poll_session(Some(stream), &*session, timeout, None).inspect_err(|_| {
+                    log_session_ended(&*session, "poll", Instant::now());
+                })?;
             // A backend end ends the session immediately, with any queued
             // command discarded as before.
             if result.ended {
@@ -1010,9 +1027,7 @@ fn dialogue_v2_with_budget(
                         let remaining =
                             Duration::from_millis(expires_ms.saturating_sub(monotonic_ms()?));
                         let confirm_by = now + remaining.min(MAX_CONFIRMATION);
-                        if probe_session_ended(&*session, deadline)?
-                            || session.state() != State::NetworkReady
-                        {
+                        if backend_gone(&*session, deadline)? {
                             return decoder
                                 .reply_status(State::Stopping, Instant::now() + FRAME_TIMEOUT);
                         }
@@ -1022,7 +1037,7 @@ fn dialogue_v2_with_budget(
                             session.probe_binding(confirm_by)
                         };
                         let write_by = Instant::now() + FRAME_TIMEOUT;
-                        if probe_session_ended(&*session, write_by)? {
+                        if backend_gone(&*session, write_by)? {
                             return decoder.reply_status(State::Stopping, write_by);
                         }
                         match binding {
@@ -1036,7 +1051,10 @@ fn dialogue_v2_with_budget(
                             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                                 decoder.reply_unconfirmed(write_by)?;
                             }
-                            _ => return decoder.reject(ErrorCode::Backend, write_by),
+                            _ => {
+                                log_session_ended(&*session, "binding", Instant::now());
+                                return decoder.reject(ErrorCode::Backend, write_by);
+                            }
                         }
                     }
                     Command::Status if session.state() == State::NetworkReady => {
@@ -1045,11 +1063,12 @@ fn dialogue_v2_with_budget(
                         let binding = match session.probe_binding(deadline) {
                             Ok(binding) if binding.generation() == record.generation() => binding,
                             _ => {
+                                log_session_ended(&*session, "binding", Instant::now());
                                 let _ = decoder.reject(ErrorCode::Backend, deadline);
                                 return Ok(());
                             }
                         };
-                        if probe_session_ended(&*session, deadline)? {
+                        if backend_gone(&*session, deadline)? {
                             return decoder.reply_status(State::Stopping, deadline);
                         }
                         decoder.reply_ready(binding, deadline)?;
@@ -4452,9 +4471,20 @@ mod cadence_fixture_tests {
         let window_expired = Arc::new(AtomicBool::new(scenario == "proof_window"));
         thread::scope(|scope| {
             let record_ref = &record;
+            let other = Generation::parse("0".repeat(32)).unwrap();
+            let generation = if scenario.ends_with("_binding") {
+                &other
+            } else {
+                record_ref.generation()
+            };
+            let state = if scenario == "confirm_gone" {
+                State::Stopping
+            } else {
+                State::NetworkReady
+            };
             let mut session = DialogueFake::new(
-                State::NetworkReady,
-                Some(v2_binding(record_ref.generation())),
+                state,
+                Some(v2_binding(generation)),
                 watch,
                 completion,
                 proof_pending.clone(),
@@ -4485,6 +4515,14 @@ mod cadence_fixture_tests {
                     .expect("watch write")
                     .write_all(b"x")
                     .unwrap(),
+                "status_binding" => {
+                    write_control(&mut client, &Request::Status {}).unwrap();
+                }
+                "confirm_binding" | "confirm_gone" => {
+                    let expires_ms = monotonic_ms().unwrap() + 5_000;
+                    write_control(&mut client, &Request::Confirm { expires_ms }).unwrap();
+                }
+                "closed" => client.shutdown(Shutdown::Both).unwrap(),
                 "stop" => {
                     write_control(&mut client, &Request::Stop {}).unwrap();
                     assert!(matches!(
@@ -4497,9 +4535,10 @@ mod cadence_fixture_tests {
                 _ => {}
             }
             let done = done_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
-            assert!(
+            assert_eq!(
                 done.is_ok(),
-                "scenario {scenario} dialogue failed: {done:?}"
+                scenario != "closed",
+                "scenario {scenario} dialogue result: {done:?}"
             );
             drop(client);
             worker.join().unwrap();
@@ -4539,6 +4578,21 @@ mod cadence_fixture_tests {
                     "vpnt-tunneld: session ended: reason=proof_launch failed=0 stale=0 since_valid=0",
                 ),
             ),
+            (
+                "status_binding",
+                Some("vpnt-tunneld: session ended: reason=binding failed=0 stale=0 since_valid=0"),
+            ),
+            (
+                "confirm_binding",
+                Some("vpnt-tunneld: session ended: reason=binding failed=0 stale=0 since_valid=0"),
+            ),
+            (
+                "confirm_gone",
+                Some(
+                    "vpnt-tunneld: session ended: reason=backend_ended failed=0 stale=0 since_valid=0",
+                ),
+            ),
+            ("closed", None),
             ("stop", None),
         ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
