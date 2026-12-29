@@ -2495,3 +2495,81 @@ fn disconnect_reports_a_refused_request_and_never_acts_on_the_demo() {
     assert_eq!(stderr, "error: demo_mode\n");
     assert_eq!(commands, [serde_json::json!({"type": "get_snapshot"})]);
 }
+
+/// VPT-168 E6: `--json` output escapes U+007F and U+0080..=U+009F as
+/// `\u00xx`, keeps accents and emoji raw, and parses back to the same
+/// values. Every JSON verb goes through the same escape.
+#[test]
+fn json_output_escapes_c1_controls_and_keeps_text_intact() {
+    let name = "A\u{7f}B\u{80}C\u{9b} ç 🔑";
+    let fixture = Fixture::new("json-c1-controls");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = {
+        let recorded = Arc::clone(&recorded);
+        let snapshot = serde_json::json!({
+            "demo": false,
+            "vpns": [{
+                "profile": {"id": "fixture-a", "name": name, "kind": "ssl"},
+                "state": "off",
+                "attempt": 0,
+                "log": [{
+                    "timestamp": 7,
+                    "state": "off",
+                    "failure": {"code": "x\u{7f}y\u{9b}", "step": "tunnel"}
+                }]
+            }]
+        });
+        Listener::spawn(&fixture.socket(), move |pending: Pending| {
+            recorded.lock().unwrap().push((*pending.body).clone());
+            let reply = format!(
+                r#"{{"id":"{}","snapshot":{}}}"#,
+                pending.id,
+                serde_json::to_string(&snapshot).unwrap()
+            );
+            let _ = pending.reply.send(reply);
+        })
+        .unwrap()
+    };
+    for args in [
+        &["status", "--json"][..],
+        &["log", "fixture-a", "--json"][..],
+        &["connect", "fixture-a", "--json"][..],
+        &["reconnect", "fixture-a", "--json"][..],
+        &["disconnect", "fixture-a", "--json"][..],
+        &["probe", "fixture-a", "--json"][..],
+    ] {
+        let output = fixture.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?} {}",
+            stderr(&output)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        for control in ['\u{7f}', '\u{80}', '\u{9b}'] {
+            assert!(
+                !stdout.contains(control),
+                "{args:?} prints raw U+{:04X}: {stdout}",
+                control as u32
+            );
+        }
+        let is_log = args.first() == Some(&"log");
+        if !is_log {
+            assert!(stdout.contains("\\u0080"), "{args:?}: {stdout}");
+            assert!(stdout.contains('ç'), "{args:?}: {stdout}");
+            assert!(stdout.contains("🔑"), "{args:?}: {stdout}");
+        }
+        assert!(stdout.contains("\\u007f"), "{args:?}: {stdout}");
+        assert!(stdout.contains("\\u009b"), "{args:?}: {stdout}");
+        // The parsed value is the one the app sent.
+        let printed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        if args.first() == Some(&"status") {
+            assert_eq!(printed["vpns"][0]["profile"]["name"], name);
+        } else if args.first() == Some(&"log") {
+            assert_eq!(printed[0]["failure"]["code"], "x\u{7f}y\u{9b}");
+        } else {
+            assert_eq!(printed["name"], name);
+        }
+    }
+    drop(listener);
+}

@@ -75,6 +75,12 @@ struct Pending {
     /// Generation, state and note restored if the helper rejects the request.
     previous: (u64, State, Option<FailureView>),
     accepted: bool,
+    /// The requests this one replaced that are still unanswered, oldest
+    /// first. A refusal of one of them hands its `previous` to the next
+    /// request in the queue; an acceptance takes it out of the queue.
+    /// Answered requests never stay here, and an accepted request is
+    /// never queued when a newer one replaces it.
+    superseded: Vec<Pending>,
     /// The app sent it to bring a VPN back after an update: nobody waits for
     /// the answer.
     #[cfg(feature = "desktop")]
@@ -614,16 +620,23 @@ impl<S: SecretStore> Broker<S> {
             Message::Accepted { id } => {
                 self.accept_signing_operation(&id);
                 for (profile, c) in &mut self.connections {
-                    if let Some(p) = &mut c.pending
-                        && p.id == id
-                    {
-                        if let Some(command) = p.diagnostic_command {
-                            let generation = c.generation;
-                            self.diagnostic_output.record(format!(
-                                "vpnt: broker: command={command} event=accepted id={profile} generation={generation}"
-                            ));
+                    if let Some(p) = &mut c.pending {
+                        if p.id == id {
+                            if let Some(command) = p.diagnostic_command {
+                                let generation = c.generation;
+                                self.diagnostic_output.record(format!(
+                                    "vpnt: broker: command={command} event=accepted id={profile} generation={generation}"
+                                ));
+                            }
+                            p.accepted = true;
+                        } else if let Some(position) =
+                            p.superseded.iter().position(|queued| queued.id == id)
+                        {
+                            // The service is in the state this request
+                            // asked for: it leaves the queue and nothing
+                            // else moves.
+                            p.superseded.remove(position);
                         }
-                        p.accepted = true;
                     }
                 }
             }
@@ -709,7 +722,7 @@ impl<S: SecretStore> Broker<S> {
                             restored = (state, failure.clone())
                                 == (pending.previous.1, pending.previous.2.clone());
                             c.generation = pending.previous.0;
-                            transition(c, state, failure);
+                            transition_with(c, state, failure, restored);
                             c.policy.redial.restored(
                                 c.generation,
                                 state,
@@ -728,6 +741,30 @@ impl<S: SecretStore> Broker<S> {
                         if let Some(command) = pending.diagnostic_command {
                             self.diagnostic_output.record(format!(
                                 "vpnt: broker: command={command} event=failed id={profile} generation={generation} error={error:?} restored={restored}"
+                            ));
+                        }
+                    } else if let Some(p) = &mut c.pending
+                        && let Some(position) =
+                            p.superseded.iter().position(|queued| queued.id == id)
+                    {
+                        // A replaced request was refused before the current
+                        // one was answered: the state on screen still
+                        // belongs to the current request, so only the
+                        // next request in the queue inherits what this
+                        // one had to restore.
+                        let failed = p.superseded.remove(position);
+                        if !failed.accepted {
+                            let next_previous = if position < p.superseded.len() {
+                                &mut p.superseded[position].previous
+                            } else {
+                                &mut p.previous
+                            };
+                            *next_previous = failed.previous;
+                        }
+                        if let Some(command) = failed.diagnostic_command {
+                            let generation = c.generation;
+                            self.diagnostic_output.record(format!(
+                                "vpnt: broker: command={command} event=failed id={profile} generation={generation} error={error:?} restored=false"
                             ));
                         }
                     }
@@ -862,6 +899,13 @@ fn set_state(c: &mut Connection, state: State) {
 /// `failure` is the helper's note for `state`; it replaces the card's note and
 /// goes into the log entry when the state changes.
 fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
+    transition_with(c, state, failure, false);
+}
+
+/// As `transition`, marking the log entry it writes when one is written:
+/// the entry a refusal leaves behind records the restoration, not a new
+/// period of the restored state.
+fn transition_with(c: &mut Connection, state: State, failure: Option<FailureView>, restored: bool) {
     c.is_note_local = false;
     c.view.cleaning = false;
     c.view.failure = failure.clone();
@@ -881,6 +925,7 @@ fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
             .as_secs(),
         state,
         failure,
+        restored,
     });
     if c.view.log.len() > 60 {
         c.view.log.remove(0);
