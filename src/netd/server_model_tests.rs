@@ -20,11 +20,26 @@ const ABANDON: Duration = Duration::from_secs(5);
 /// name delivered so far, whoever holds it now.
 #[derive(Clone, Debug)]
 enum Action {
-    Connect { uid: u32 },
-    Open { client: usize },
-    Configure { client: usize, name: usize },
-    Close { client: usize, name: usize },
-    Disconnect { client: usize },
+    Connect {
+        uid: u32,
+    },
+    Open {
+        client: usize,
+    },
+    Configure {
+        client: usize,
+        name: usize,
+    },
+    Close {
+        client: usize,
+        name: usize,
+    },
+    Disconnect {
+        client: usize,
+    },
+    /// Arm the one-shot `fail_delete` of the `Fake`: the next delete the
+    /// server attempts fails, then the failure is spent.
+    ArmDeleteFailure,
 }
 
 fn action_gen() -> Gen<Action> {
@@ -47,6 +62,7 @@ fn action_gen() -> Gen<Action> {
             gens::tuple((client(), name())).map(|(client, name)| Action::Close { client, name }),
         ),
         (2, client().map(|client| Action::Disconnect { client })),
+        (2, gens::constant(Action::ArmDeleteFailure)),
     ])
 }
 
@@ -94,6 +110,12 @@ struct World {
     delivered: Vec<String>,
     /// Delivered names not yet closed with `Ok` nor lost with their client.
     holder: HashMap<String, usize>,
+    /// Names held by each live client, in the order they were opened, so a
+    /// drop with an armed delete failure knows which name the one-shot
+    /// failure takes first.
+    held_order: Vec<(usize, String)>,
+    /// Whether the next delete attempt will fail (`fail_delete` armed).
+    delete_armed: bool,
     f: Fixture,
 }
 impl World {
@@ -107,6 +129,8 @@ impl World {
             next_id: 0,
             delivered: Vec::new(),
             holder: HashMap::new(),
+            held_order: Vec::new(),
+            delete_armed: false,
             f,
         }
     }
@@ -117,12 +141,17 @@ impl World {
 
     fn apply(&mut self, cx: &mut PropCx, action: &Action) {
         match *action {
+            Action::ArmDeleteFailure => {
+                cx.collect("delete failure: armed");
+                self.f.fake.fail_delete.store(true, Ordering::SeqCst);
+                self.delete_armed = true;
+            }
             Action::Connect { uid } => self.connect(cx, uid),
             _ if self.clients.is_empty() => cx.collect("no client: skipped"),
             Action::Open { client } => self.open(cx, client % self.clients.len()),
             Action::Disconnect { client } => {
                 cx.collect("disconnect");
-                self.disconnect(client % self.clients.len());
+                self.disconnect(cx, client % self.clients.len());
             }
             Action::Configure { .. } | Action::Close { .. } if self.delivered.is_empty() => {
                 cx.collect("no name: skipped");
@@ -177,6 +206,19 @@ impl World {
 
     fn open(&mut self, cx: &mut PropCx, index: usize) {
         let before = self.events();
+        // Pending names whose link still exists: an Open retries them
+        // inline before creating, one delete event each.
+        let mut pending_present: Vec<String> = self
+            .f
+            .server
+            .pending
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|pending| self.f.fake.names.lock().unwrap().contains(*pending))
+            .map(|pending| pending.as_str().to_owned())
+            .collect();
+        pending_present.sort_unstable();
         let (id, uid) = (self.clients[index].id, self.clients[index].uid);
         let held = self.holder.values().filter(|holder| **holder == id).count();
         let response = self.clients[index].send(OPEN);
@@ -213,13 +255,17 @@ impl World {
             self.delivered.push(name.clone());
         }
         let mut expected = before;
+        for pending_name in &pending_present {
+            expected.push(format!("delete {pending_name}"));
+        }
         expected.push(format!("create {name} {uid}"));
         prop_assert_eq!(
             self.events(),
             expected,
             "abre-abaixo-do-limite: backend events"
         );
-        self.holder.insert(name, id);
+        self.holder.insert(name.clone(), id);
+        self.held_order.push((id, name));
     }
 
     fn configure(&mut self, cx: &mut PropCx, index: usize, name: &str) {
@@ -243,12 +289,35 @@ impl World {
         let before = self.events();
         let owned = self.collect_target(cx, "close", index, name);
         let response = self.clients[index].send(&close_tun(name));
-        if owned {
+        if owned && self.delete_armed {
+            // The delete failed: the interface stays, the name stays
+            // reserved and the owner keeps the interface, so a later close
+            // without the failure succeeds. The failure is spent.
+            cx.collect("close: delete fails");
+            prop_assert!(
+                matches!(response, Response::Error(ErrorCode::Backend)),
+                "fechar-com-falha: {name} answered {response:?}"
+            );
+            let mut expected = before;
+            expected.push(format!("delete {name}"));
+            prop_assert_eq!(self.events(), expected, "fechar-com-falha: backend events");
+            let parsed = TunName::parse(name).unwrap();
+            prop_assert!(
+                self.f.server.reserved.lock().unwrap().contains(&parsed),
+                "fechar-com-falha: {name} was released"
+            );
+            prop_assert!(
+                self.f.fake.names.lock().unwrap().contains(&parsed),
+                "fechar-com-falha: {name} is gone"
+            );
+            self.delete_armed = false;
+        } else if owned {
             prop_assert!(
                 matches!(response, Response::Ok),
                 "dono-fecha: {name} answered {response:?}"
             );
             self.holder.remove(name);
+            self.held_order.retain(|entry| entry.1 != name);
         } else {
             self.check_not_owned(&response, &before, "close", name);
         }
@@ -278,11 +347,68 @@ impl World {
         );
     }
 
-    fn disconnect(&mut self, index: usize) {
+    fn disconnect(&mut self, cx: &mut PropCx, index: usize) {
         let mut client = self.clients.remove(index);
+        let held: Vec<String> = self
+            .held_order
+            .iter()
+            .filter(|(id, _)| *id == client.id)
+            .map(|(_, name)| name.clone())
+            .collect();
+        let armed_with_names = self.delete_armed && !held.is_empty();
         let ended = client.hang_up();
         prop_assert!(ended.is_ok(), "queda-limpa: the session thread panicked");
+        self.held_order.retain(|(id, _)| *id != client.id);
         self.holder.retain(|_, holder| *holder != client.id);
+        if armed_with_names {
+            // The one-shot failure takes the first held name: its delete is
+            // deferred to the cleanup queue and the name stays reserved
+            // until the queue proves the link gone. The other held names
+            // are deleted by the session drop itself.
+            let first = TunName::parse(&held[0]).unwrap();
+            if self.f.server.pending.lock().unwrap().contains_key(&first) {
+                prop_assert!(
+                    self.f.server.reserved.lock().unwrap().contains(&first),
+                    "queda-com-falha: {} was released without cleanup",
+                    held[0]
+                );
+                prop_assert!(
+                    self.f.fake.names.lock().unwrap().contains(&first),
+                    "queda-com-falha: {} is gone before cleanup",
+                    held[0]
+                );
+                // Drain through a probe Open by a live client below its
+                // limit: Open retries pending cleanups inline, before
+                // creating, instead of waiting for the background delay.
+                // With no such client, wait for the background queue.
+                match self.clients.iter().position(|client| {
+                    self.holder
+                        .values()
+                        .filter(|holder| **holder == client.id)
+                        .count()
+                        < 2
+                }) {
+                    Some(probe) => {
+                        self.open(cx, probe);
+                        if !self.f.server.pending.lock().unwrap().is_empty() {
+                            wait_for_cleanup(|| self.f.server.pending.lock().unwrap().is_empty());
+                        }
+                    }
+                    None => {
+                        wait_for_cleanup(|| self.f.server.pending.lock().unwrap().is_empty());
+                    }
+                }
+            }
+            // The queue is empty: the probe Open may legitimately reuse
+            // the cleaned name, so absence is checked by `check_no_orphan`
+            // against the holder, not here.
+            prop_assert!(
+                self.f.server.pending.lock().unwrap().is_empty(),
+                "queda-com-falha: cleanup of {} did not converge",
+                held[0]
+            );
+            self.delete_armed = false;
+        }
     }
 
     fn check_no_orphan(&self) {
@@ -296,9 +422,9 @@ impl World {
         );
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, cx: &mut PropCx) {
         while !self.clients.is_empty() {
-            self.disconnect(0);
+            self.disconnect(cx, 0);
             self.check_no_orphan();
         }
         let left = self.f.fake.names.lock().unwrap().clone();
@@ -307,6 +433,10 @@ impl World {
         prop_assert!(
             reserved.is_empty(),
             "fim-limpo: names still reserved: {reserved:?}"
+        );
+        prop_assert!(
+            self.f.server.pending.lock().unwrap().is_empty(),
+            "fim-limpo: cleanup still pending"
         );
         let leases = self.f.leases();
         prop_assert!(
@@ -327,7 +457,7 @@ fn tear_netd_clients_in_any_order() {
         for action in &actions {
             world.apply(cx, action);
         }
-        world.finish();
+        world.finish(cx);
     })
     // Catches a close without the owner check: uid 1001 deleted uid 1000's TUN.
     .example(vec![
@@ -357,6 +487,411 @@ fn tear_netd_clients_in_any_order() {
         Action::Open { client: 1 },
         Action::Open { client: 2 },
         Action::Close { client: 3, name: 4 },
+    ])
+    // A failed close keeps the interface and the owner; the next close
+    // without the failure succeeds.
+    .example(vec![
+        Action::Open { client: 0 },
+        Action::ArmDeleteFailure,
+        Action::Close { client: 0, name: 0 },
+        Action::Configure { client: 0, name: 0 },
+        Action::Close { client: 0, name: 0 },
+    ])
+    // A drop with a failing delete defers the first name to the cleanup
+    // queue, which then cleans it, and the name can be delivered again.
+    .example(vec![
+        Action::Open { client: 0 },
+        Action::ArmDeleteFailure,
+        Action::Disconnect { client: 0 },
+        Action::Open { client: 1 },
+    ])
+    .check();
+}
+
+/// One short sequence per client, run on its own thread. Configure and
+/// Close name `vpnt<n>`: whether the name is this client's own is known
+/// from this client's own `Opened` answers, so the expectation does not
+/// depend on the order the other clients run in.
+#[derive(Clone, Debug)]
+enum ConcurrentAction {
+    Open,
+    Configure { name: usize },
+    Close { name: usize },
+}
+
+fn concurrent_action_gen() -> Gen<ConcurrentAction> {
+    let name = || gens::usize_range(0..=7);
+    gens::frequency([
+        (6, gens::constant(ConcurrentAction::Open)),
+        (3, name().map(|name| ConcurrentAction::Configure { name })),
+        (5, name().map(|name| ConcurrentAction::Close { name })),
+    ])
+}
+
+#[derive(Clone, Debug)]
+struct ClientPlan {
+    uid: u32,
+    actions: Vec<ConcurrentAction>,
+}
+
+fn client_plan_gen() -> Gen<ClientPlan> {
+    gens::tuple((
+        gens::constant_from([1000, 1001]),
+        gens::vec(concurrent_action_gen(), 0..=6),
+    ))
+    .map(|(uid, actions)| ClientPlan { uid, actions })
+}
+
+#[derive(Default)]
+struct FlightTracker {
+    in_flight: std::sync::atomic::AtomicUsize,
+    max: std::sync::atomic::AtomicUsize,
+}
+
+fn concurrent_check(condition: bool, message: impl Into<String>) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.into())
+    }
+}
+
+/// Exchange with the in-flight count updated around it. The first request
+/// of a client waits until a second request is also in flight, so the
+/// case proves overlap instead of merely hoping the threads collide.
+fn tracked_exchange(
+    wire: &mut Wire,
+    request: &str,
+    tracker: &FlightTracker,
+    first: bool,
+) -> Result<Response, String> {
+    let current = tracker.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    tracker.max.fetch_max(current, Ordering::SeqCst);
+    if first {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tracker.in_flight.load(Ordering::SeqCst) < 2 {
+            if Instant::now() >= deadline {
+                return Err("overlap: no second request arrived in flight".to_owned());
+            }
+            thread::yield_now();
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exchange(wire, request)));
+    tracker.in_flight.fetch_sub(1, Ordering::SeqCst);
+    match result {
+        Ok(response) => Ok(response),
+        Err(_) => Err(format!("request {request:?} panicked")),
+    }
+}
+
+struct ConcurrentOutcome {
+    /// The admission this worker's own `accept` call made, under its uid.
+    admitted: bool,
+    labels: Vec<String>,
+}
+
+/// Hello as the wire's own acceptance probe. Concurrent `accept` calls
+/// pair a worker's client wire with another worker's session thread, so
+/// the wire is live exactly when this hello is answered; a refused
+/// admission drops the wire and the read comes back empty or failed.
+fn tracked_hello(wire: &mut Wire, tracker: &FlightTracker) -> Result<Response, String> {
+    let current = tracker.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    tracker.max.fetch_max(current, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tracker.in_flight.load(Ordering::SeqCst) < 2 {
+        if Instant::now() >= deadline {
+            tracker.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err("overlap: no second request arrived in flight".to_owned());
+        }
+        thread::yield_now();
+    }
+    let result: Result<Response, String> = (|| {
+        wire.get_mut()
+            .write_all(HELLO.as_bytes())
+            .map_err(|_| "refused: write failed".to_owned())?;
+        let line = read_line(wire).map_err(|_| "refused: read failed".to_owned())?;
+        if line.is_empty() {
+            return Err("refused: no line".to_owned());
+        }
+        decode_response(&line).map_err(|_| "refused: bad line".to_owned())
+    })();
+    tracker.in_flight.fetch_sub(1, Ordering::SeqCst);
+    result
+}
+
+fn run_concurrent_actions(
+    wire: &mut Wire,
+    plan: &ClientPlan,
+    live: &std::sync::Mutex<std::collections::HashSet<String>>,
+    tracker: &FlightTracker,
+) -> Result<Vec<String>, String> {
+    let mut labels = Vec::new();
+    let mut held: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let result = (|| -> Result<Vec<String>, String> {
+        for action in &plan.actions {
+            match *action {
+                ConcurrentAction::Open => {
+                    if held.len() >= 2 {
+                        labels.push("open: above limit".to_owned());
+                        let response = tracked_exchange(wire, OPEN, tracker, false)?;
+                        concurrent_check(
+                            matches!(response, Response::Error(ErrorCode::Limit)),
+                            format!(
+                                "limite-por-sessao: open with {} interfaces answered {response:?}",
+                                held.len()
+                            ),
+                        )?;
+                    } else {
+                        labels.push("open: below limit".to_owned());
+                        let Response::Opened(name) = tracked_exchange(wire, OPEN, tracker, false)?
+                        else {
+                            return Err(format!(
+                                "abre-abaixo-do-limite: open with {} interfaces answered an error",
+                                held.len()
+                            ));
+                        };
+                        let name = name.to_string();
+                        // A name still registered live belongs to a client
+                        // that has not started its close: the server must not
+                        // deliver it again.
+                        concurrent_check(
+                            live.lock().unwrap().insert(name.clone()),
+                            format!("nome-unico: {name} delivered while live"),
+                        )?;
+                        held.insert(name);
+                    }
+                }
+                ConcurrentAction::Configure { name } => {
+                    let target = format!("vpnt{name}");
+                    let own = held.contains(&target);
+                    labels.push(format!(
+                        "configure: {}",
+                        if own { "own" } else { "of another or none" }
+                    ));
+                    let response = tracked_exchange(wire, &configure(&target), tracker, false)?;
+                    if own {
+                        concurrent_check(
+                            matches!(response, Response::Ok),
+                            format!("dono-configura: {target} answered {response:?}"),
+                        )?;
+                    } else {
+                        concurrent_check(
+                            matches!(response, Response::Error(ErrorCode::NotOwned)),
+                            format!("so-o-dono: configure of {target} answered {response:?}"),
+                        )?;
+                    }
+                }
+                ConcurrentAction::Close { name } => {
+                    let target = format!("vpnt{name}");
+                    if held.contains(&target) {
+                        labels.push("close: own".to_owned());
+                        // Unregister before the request: the server only
+                        // re-delivers a name after the delete, so a later
+                        // delivery is not a duplicate, and a delivery while
+                        // this close is still in flight is.
+                        live.lock().unwrap().remove(&target);
+                        let response = tracked_exchange(wire, &close_tun(&target), tracker, false)?;
+                        concurrent_check(
+                            matches!(response, Response::Ok),
+                            format!("dono-fecha: {target} answered {response:?}"),
+                        )?;
+                        held.remove(&target);
+                    } else {
+                        labels.push("close: of another or none".to_owned());
+                        let response = tracked_exchange(wire, &close_tun(&target), tracker, false)?;
+                        concurrent_check(
+                            matches!(response, Response::Error(ErrorCode::NotOwned)),
+                            format!("so-o-dono: close of {target} answered {response:?}"),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(labels)
+    })();
+    // Unregister what is still held before the caller drops the wire:
+    // the server deletes on drop, and a later delivery of the same name
+    // is then a reuse, not a duplicate.
+    for name in &held {
+        live.lock().unwrap().remove(name);
+    }
+    result
+}
+
+fn run_concurrent_client(
+    fixture: Arc<Fixture>,
+    plan: ClientPlan,
+    barrier: Arc<std::sync::Barrier>,
+    live: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    tracker: Arc<FlightTracker>,
+    handles: Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>>,
+) -> Result<ConcurrentOutcome, String> {
+    barrier.wait();
+    let (mut wire, thread) = fixture.connection(plan.uid);
+    let admitted = thread.is_some();
+    if let Some(thread) = thread {
+        handles.lock().unwrap().push(thread);
+    }
+    wire.get_ref()
+        .set_read_timeout(Some(AMPLE))
+        .map_err(|error| format!("read timeout: {error}"))?;
+    let hello = tracked_hello(&mut wire, &tracker);
+    let Ok(response) = hello else {
+        drop(wire);
+        return Ok(ConcurrentOutcome {
+            admitted,
+            labels: vec!["connect: wire refused".to_owned()],
+        });
+    };
+    concurrent_check(
+        matches!(response, Response::Version(1)),
+        format!("hello answered {response:?}"),
+    )?;
+    let result = run_concurrent_actions(&mut wire, &plan, &live, &tracker);
+    drop(wire);
+    let mut labels = vec!["connect: below quota".to_owned()];
+    labels.extend(result?);
+    Ok(ConcurrentOutcome { admitted, labels })
+}
+
+#[tear_pbt::test]
+fn tear_netd_clients_at_the_same_time() {
+    property(gens::vec(client_plan_gen(), 2..=4), |cx, plans| {
+        let attempts = [1000, 1001]
+            .into_iter()
+            .map(|uid| (uid, plans.iter().filter(|plan| plan.uid == uid).count()))
+            .collect::<HashMap<u32, usize>>();
+        let uids: Vec<u32> = plans.iter().map(|plan| plan.uid).collect();
+        let mut fixture = Fixture::with_timeouts(AMPLE, AMPLE, AMPLE);
+        let server = Arc::get_mut(&mut fixture.server).expect("no session yet");
+        server.lock_timeout = AMPLE;
+        server.open_lock_timeout = AMPLE;
+        let fixture = Arc::new(fixture);
+        let live = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let tracker = Arc::new(FlightTracker::default());
+        let barrier = Arc::new(std::sync::Barrier::new(plans.len()));
+        let server_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for plan in plans {
+            handles.push(thread::spawn({
+                let fixture = Arc::clone(&fixture);
+                let barrier = Arc::clone(&barrier);
+                let live = Arc::clone(&live);
+                let tracker = Arc::clone(&tracker);
+                let server_handles = Arc::clone(&server_handles);
+                move || run_concurrent_client(fixture, plan, barrier, live, tracker, server_handles)
+            }));
+        }
+        let mut accepted: HashMap<u32, usize> = HashMap::new();
+        for (index, handle) in handles.into_iter().enumerate() {
+            let Ok(outcome) = handle.join() else {
+                prop_assert!(false, "concurrent client {index} panicked");
+                continue;
+            };
+            match outcome {
+                Ok(outcome) => {
+                    if outcome.admitted {
+                        *accepted.entry(uids[index]).or_default() += 1;
+                    }
+                    for label in outcome.labels {
+                        cx.collect(label);
+                    }
+                }
+                Err(error) => prop_assert!(false, "concurrent client {index}: {error}"),
+            }
+        }
+        for handle in server_handles.lock().unwrap().drain(..) {
+            prop_assert!(
+                handle.join().is_ok(),
+                "queda-limpa: the session thread panicked"
+            );
+        }
+        for (uid, attempts) in &attempts {
+            prop_assert_eq!(
+                accepted.get(uid).copied().unwrap_or(0),
+                (*attempts).min(2),
+                "cota-por-usuario: uid {uid} accepted a different number of connections"
+            );
+        }
+        prop_assert!(
+            tracker.max.load(Ordering::SeqCst) >= 2,
+            "overlap: no two requests were in flight together"
+        );
+        cx.collect("overlap: requests in flight together");
+        prop_assert!(
+            fixture.fake.names.lock().unwrap().is_empty(),
+            "fim-limpo: interfaces left"
+        );
+        prop_assert!(
+            fixture.server.reserved.lock().unwrap().is_empty(),
+            "fim-limpo: names still reserved"
+        );
+        prop_assert!(
+            fixture.server.pending.lock().unwrap().is_empty(),
+            "fim-limpo: cleanup still pending"
+        );
+        let leases = fixture.leases();
+        prop_assert!(
+            leases.ready.is_empty() && leases.pending.is_empty() && leases.malformed.is_empty(),
+            "fim-limpo: leases left: {leases:?}"
+        );
+    })
+    // Four attempts for one user: exactly two are admitted, together.
+    .example(vec![
+        ClientPlan {
+            uid: 1000,
+            actions: vec![ConcurrentAction::Open],
+        },
+        ClientPlan {
+            uid: 1000,
+            actions: vec![ConcurrentAction::Open],
+        },
+        ClientPlan {
+            uid: 1000,
+            actions: vec![ConcurrentAction::Open],
+        },
+        ClientPlan {
+            uid: 1000,
+            actions: vec![ConcurrentAction::Open],
+        },
+    ])
+    // Two users opening together: names must not collide.
+    .example(vec![
+        ClientPlan {
+            uid: 1000,
+            actions: vec![ConcurrentAction::Open, ConcurrentAction::Open],
+        },
+        ClientPlan {
+            uid: 1001,
+            actions: vec![ConcurrentAction::Open, ConcurrentAction::Open],
+        },
+        ClientPlan {
+            uid: 1000,
+            actions: vec![ConcurrentAction::Open],
+        },
+        ClientPlan {
+            uid: 1001,
+            actions: vec![ConcurrentAction::Open],
+        },
+    ])
+    // One client opens, configures and closes while the other aims at
+    // the same name: whoever holds it is the only one allowed.
+    .example(vec![
+        ClientPlan {
+            uid: 1000,
+            actions: vec![
+                ConcurrentAction::Open,
+                ConcurrentAction::Configure { name: 0 },
+                ConcurrentAction::Close { name: 0 },
+            ],
+        },
+        ClientPlan {
+            uid: 1001,
+            actions: vec![
+                ConcurrentAction::Close { name: 0 },
+                ConcurrentAction::Configure { name: 0 },
+            ],
+        },
     ])
     .check();
 }
