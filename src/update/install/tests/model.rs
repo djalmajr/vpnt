@@ -50,6 +50,8 @@ struct Model {
     /// The stand-in is inside the swap, or already inside the hand-over.
     opening: bool,
     swaps: usize,
+    /// The swap of this installation is already counted and checked.
+    is_swapping: bool,
     quit: Option<String>,
     /// The helper is gone.
     is_lost: bool,
@@ -58,6 +60,11 @@ struct Model {
     is_unproved: bool,
     returned: Vec<&'static str>,
     is_up: bool,
+    /// The mode is `auto`: only then may the app act alone.
+    is_auto: bool,
+    /// The step that just ran asked for the installation: the phase
+    /// change is the person's, not the automatic mode's.
+    asked: bool,
 }
 
 /// On, or still going down.
@@ -76,7 +83,7 @@ fn text(ids: &BTreeSet<&'static str>) -> Vec<String> {
 }
 
 impl Model {
-    fn new() -> Self {
+    fn new(is_auto: bool) -> Self {
         Self {
             phase: None,
             version: String::new(),
@@ -88,11 +95,14 @@ impl Model {
             listed: BTreeSet::new(),
             opening: false,
             swaps: 0,
+            is_swapping: false,
             quit: None,
             is_lost: false,
             is_unproved: false,
             returned: Vec::new(),
             is_up: false,
+            is_auto,
+            asked: false,
         }
     }
 
@@ -139,6 +149,11 @@ impl Model {
             // Everything is off: the swap begins, with its record before it.
             stage.wait(Some(Phase::Installing));
             self.phase = Some(Phase::Installing);
+        }
+        if self.phase != Some(Phase::Installing) {
+            self.is_swapping = false;
+        } else if !self.is_swapping {
+            self.is_swapping = true;
             self.swaps += 1;
             let until = std::time::Instant::now() + PATIENCE;
             while stage.count(&Event::Swap) < self.swaps {
@@ -164,8 +179,74 @@ fn connects(stage: &Stage) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
+/// The order the phases move in.
+fn rank(phase: Phase) -> u8 {
+    match phase {
+        Phase::Downloading => 0,
+        Phase::Checking => 1,
+        Phase::Ready => 2,
+        Phase::Disconnecting => 3,
+        Phase::Installing => 4,
+        Phase::Failed => 5,
+    }
+}
+
+/// Adopts what the app did by itself since the last look: a phase
+/// ahead of the model is the automatic mode's start or confirmation,
+/// which may only happen with the person away, no VPN on, no cleanup
+/// question open, and — at the swap — no different component. A view
+/// behind the model is the thread not having taken the order yet.
+fn sync(stage: &mut Stage, model: &mut Model) {
+    if let Some(install) = stage.installation() {
+        if Some(install.phase) != model.phase
+            && (model.phase.is_none() || rank(install.phase) > rank(model.phase.unwrap()))
+        {
+            let automatic = (install.phase == Phase::Downloading && model.phase.is_none())
+                || (install.phase == Phase::Disconnecting
+                    && model.phase != Some(Phase::Disconnecting));
+            if automatic {
+                prop_assert!(model.is_auto, "the app acted alone outside `auto`");
+                prop_assert!(!model.asked, "the person's action did not take effect");
+                prop_assert!(
+                    !stage.presence.window.load(Ordering::SeqCst),
+                    "automatic started with the window open"
+                );
+                prop_assert!(
+                    !stage.presence.draft.load(Ordering::SeqCst),
+                    "automatic started with a draft open"
+                );
+                prop_assert!(stage.active().is_empty(), "automatic started with a VPN on");
+                prop_assert!(
+                    stage.probe.is_none(),
+                    "automatic started with a cleanup question open"
+                );
+                if install.phase == Phase::Disconnecting {
+                    prop_assert!(
+                        stage.desk.lock().same_component,
+                        "automatic started with a different component"
+                    );
+                    let list = model.list(stage);
+                    (model.listed, model.again) = (list.clone(), list);
+                    model.waiting.clear();
+                }
+            }
+            model.phase = Some(install.phase);
+            model.version = install.version;
+            model.received = install.received;
+            if install.phase == Phase::Failed {
+                model.reason = install.reason;
+            }
+        }
+    } else if model.phase.is_some() {
+        prop_assert!(!model.asked, "the person's installation vanished");
+        model.phase = None;
+    }
+}
+
 /// One action of the sequence. Gives the VPN that the person connected.
 fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&'static str> {
+    sync(stage, model);
+    model.follow(stage);
     let pick = |ids: &[&'static str]| ids[usize::from(value) % ids.len()];
     let refused = model.busy() || model.quit.is_some();
     match kind {
@@ -188,8 +269,26 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
             } else {
                 "unavailable"
             };
-            let command = Command::InstallUpdate { version };
-            prop_assert_eq!(stage.code(command), expected);
+            let actual = stage.code(Command::InstallUpdate {
+                version: version.clone(),
+            });
+            if actual != expected {
+                // The automatic mode started the quiet run between the
+                // look and the command; the person adopted it.
+                prop_assert!(model.is_auto, "the app acted alone outside `auto`");
+                prop_assert_eq!(actual, "ok");
+                prop_assert_eq!(expected, "unavailable");
+                let install = stage.installation();
+                prop_assert_eq!(
+                    install
+                        .as_ref()
+                        .map(|install| (install.phase, install.version.clone())),
+                    Some((Phase::Downloading, version.clone()))
+                );
+                model.phase = Some(Phase::Downloading);
+                (model.version, model.received, model.reason) = (version.clone(), 0, None);
+            }
+            model.asked = actual == "ok";
         }
         6 => {
             let expected = if refused { "unavailable" } else { "ok" };
@@ -225,7 +324,24 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
                 version: model.version.clone(),
                 confirmed_ids: ids,
             };
-            prop_assert_eq!(stage.code(command), expected);
+            let actual = stage.code(command);
+            if actual != expected {
+                // The automatic mode confirmed between the look and
+                // the command; the person's confirmation came too late.
+                prop_assert!(model.is_auto, "the app acted alone outside `auto`");
+                prop_assert_eq!(actual, "unavailable");
+                prop_assert_eq!(expected, "ok");
+                prop_assert_eq!(
+                    stage.installation().map(|install| install.phase),
+                    Some(Phase::Disconnecting)
+                );
+                (model.listed, model.again) = (list.clone(), list);
+                model.waiting.clear();
+                model.phase = Some(Phase::Disconnecting);
+                model.asked = false;
+                return None;
+            }
+            model.asked = expected == "ok";
             if expected == "ok" {
                 model.phase = Some(Phase::Disconnecting);
                 (model.listed, model.again) = (list.clone(), list);
@@ -399,6 +515,16 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
             stage.new_helper();
             (model.is_lost, model.is_unproved) = (false, false);
         }
+        // The person, and the turns in which the app acts alone.
+        48 => {
+            stage.window(value.is_multiple_of(2));
+        }
+        49 => {
+            stage.draft(value.is_multiple_of(2));
+        }
+        50 => {
+            stage.turns(1);
+        }
         _ => {}
     }
     None
@@ -427,6 +553,8 @@ fn check(
             return false;
         }
     }
+    sync(stage, model);
+    model.asked = false;
     if model.phase != Some(Phase::Disconnecting) {
         stage.wait(model.phase);
     }
@@ -516,10 +644,13 @@ const ENDS: [(usize, &[(u16, u16)]); 9] = [
 
 /// Plays the first `begun` actions of the beginning and then `actions`, and
 /// checks the contract after each one.
-fn play(begun: usize, actions: impl IntoIterator<Item = (u16, u16)>) -> Reached {
+fn play(auto: bool, begun: usize, actions: impl IntoIterator<Item = (u16, u16)>) -> Reached {
     let mut stage = Stage::new();
+    if auto {
+        stage.auto();
+    }
     stage.announce(release(&next(), true));
-    let mut model = Model::new();
+    let mut model = Model::new(auto);
     let begun = BEGINNING.iter().take(begun).copied();
     for (kind, value) in begun.chain(actions) {
         let before = connects(&stage);
@@ -573,24 +704,24 @@ fn each_end_of_the_model_reaches_what_it_is_for() {
         failed(1, Failure::Install),
     ];
     for ((begun, end), expected) in ENDS.into_iter().zip(expected) {
-        assert_eq!(play(begun, end.iter().copied()), expected, "{end:?}");
+        assert_eq!(play(false, begun, end.iter().copied()), expected, "{end:?}");
     }
 }
 
 #[test]
 fn tear_an_installation_swaps_only_with_every_vpn_off_and_brings_them_back() {
-    let action = gens::u32_range(0..=48 * 1200 - 1);
-    let action = action.map(|n| ((n % 48) as u16, (n / 48) as u16));
+    let action = gens::u32_range(0..=51 * 1200 - 1);
+    let action = action.map(|n| ((n % 51) as u16, (n / 51) as u16));
     let begun = gens::usize_range(0..=BEGINNING.len() + ENDS.len());
-    let cases = (begun, gens::vec(action, 0..=40));
+    let cases = (gens::u16_range(0..=1), begun, gens::vec(action, 0..=40));
     // What each end reaches is proved above, once and always: here nothing
     // depends on how many cases reach it.
-    property(cases, |_cx, (begun, actions)| {
+    property(cases, |_cx, (auto, begun, actions)| {
         let (begun, end) = match begun.checked_sub(BEGINNING.len() + 1) {
             Some(end) => ENDS[end],
             None => (begun, &[][..]),
         };
-        play(begun, end.iter().copied().chain(actions));
+        play(auto % 2 == 0, begun, end.iter().copied().chain(actions));
     })
     .slow_case_ms(None)
     .runs(256)

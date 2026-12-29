@@ -236,6 +236,11 @@ impl Installation {
         self.quiet_failed.take()
     }
 
+    /// Whether `take_quiet_failed` has something to give.
+    pub fn has_quiet_failed(&self) -> bool {
+        self.quiet_failed.is_some()
+    }
+
     /// Discards the quiet installation while it has disconnected nothing.
     /// A `Failed` installation from `Disconnecting` on stays visible.
     /// True when one was discarded.

@@ -100,6 +100,7 @@ mod tests {
         let worker = Worker {
             input: send,
             intent: Arc::new(AtomicU64::new(1)),
+            presence: Arc::new(crate::desktop_actor::Presence::default()),
             idle_cycles: Arc::new(AtomicU64::new(0)),
         };
         let profile = serde_json::json!({"id":"one","name":"Fixture","kind":"ssl","gateway":"vpn.example.test","username":"fixture","networks":[],"port":443,"certificate":"","probeHost":"192.0.2.1","probePort":8443,"probeMethod":"tcp"});
@@ -165,6 +166,7 @@ mod tests {
         let worker = Worker {
             input: send,
             intent: Arc::new(AtomicU64::new(1)),
+            presence: Arc::new(crate::desktop_actor::Presence::default()),
             idle_cycles: Arc::new(AtomicU64::new(0)),
         };
         let profile = serde_json::json!({"id":"one","name":"Fixture","kind":"ssl","gateway":"vpn.example.test","username":"fixture","networks":[],"port":443,"certificate":"","probeHost":"192.0.2.1","probePort":8443,"probeMethod":"tcp"});

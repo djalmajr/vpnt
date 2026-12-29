@@ -78,6 +78,9 @@ impl<S: SecretStore> Broker<S> {
             return Err("backend_unavailable");
         }
         match command {
+            // The actor answers `SetDraft` before the broker sees it; a
+            // direct dispatch has nothing to do with it.
+            Command::SetDraft { .. } => return Err("unavailable"),
             Command::GetSnapshot {}
             | Command::Resize { .. }
             | Command::Dismiss { .. }

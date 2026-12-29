@@ -1,9 +1,9 @@
 //! The real actor, the real broker and the real thread of the installation.
 //! The helper and the package are stand-ins that the test drives.
 use crate::{
-    bridge::{Command, Reply, Request},
+    bridge::{Command, QuitResult, Reply, Request},
     broker::Broker,
-    desktop_actor::Actor,
+    desktop_actor::{Actor, Presence},
     helper::{
         client::{Client, Error as HelperError},
         protocol::{self, ErrorCode, Message},
@@ -13,8 +13,8 @@ use crate::{
     secrets::{Credentials, SecretError, SecretStore},
     session::ConnectionState as State,
     update::{
-        Failed, Fetch, InstallFailure, InstallPhase, InstallView, Kit, Opened, Package, Record,
-        Release, Status, Store, Swap, UpdateView, Updates, Version, release::parse_release,
+        Failed, Fetch, InstallFailure, InstallPhase, InstallView, Kit, Mode, Opened, Package,
+        Record, Release, Status, Store, Swap, UpdateView, Updates, Version, release::parse_release,
     },
 };
 use std::{
@@ -386,6 +386,8 @@ impl Default for Setup {
 
 pub struct Stage {
     actor: Option<Actor>,
+    /// The host's presence, as the actor reads it.
+    pub presence: Arc<Presence>,
     replies: Receiver<Reply>,
     requests: Receiver<protocol::Request>,
     helper: Option<SyncSender<Message>>,
@@ -464,8 +466,11 @@ impl Stage {
             connects: 0,
             disconnects: 0,
         });
+        let presence = actor.presence.clone();
+        presence.active.store(true, Ordering::SeqCst);
         let mut stage = Self {
             actor: Some(actor),
+            presence,
             replies,
             requests,
             helper: Some(helper),
@@ -883,4 +888,172 @@ impl Stage {
     pub fn exit(&mut self) -> Reply {
         self.answer("update-exit", PATIENCE).expect("the exit")
     }
+
+    /// The automatic mode, with a component that never changes.
+    pub fn auto(&mut self) {
+        self.desk.lock().same_component = true;
+        self.ok(Command::SetUpdateMode { mode: Mode::Auto });
+    }
+
+    /// The window, as the host reports it.
+    pub fn window(&self, visible: bool) {
+        self.presence.window.store(visible, Ordering::SeqCst);
+    }
+
+    /// A form open or closed, as the window reports it.
+    pub fn draft(&mut self, open: bool) {
+        self.ok(Command::SetDraft { open });
+    }
+
+    /// `turns` idle turns of the actor, each past its 20 ms wait.
+    pub fn turns(&mut self, turns: usize) {
+        self.pump();
+        for _ in 0..turns {
+            std::thread::sleep(Duration::from_millis(30));
+            self.view();
+        }
+    }
+
+    /// The automatic mode, announced, with the person away.
+    pub fn automatic_ready(&mut self) {
+        self.auto();
+        self.announce(release(&next(), true));
+        self.window(false);
+    }
+}
+
+/// The automatic trigger: with the person away and nothing on, the
+/// quiet run starts by itself and the swap begins; one condition at a
+/// time keeps it from starting, and the notice stays.
+fn installs_and_leaves(stage: &mut Stage) {
+    stage.turns(3);
+    stage.wait_for(&Event::Prepare(next()));
+    stage.order(Order::Prepared);
+    // The confirmation comes on the next idle turn, without waiting
+    // for the person: the swap begins by itself.
+    stage.wait_for(&Event::Swap);
+    stage.order(Order::Swapped);
+    stage.order(Order::Up);
+    let reply = stage.exit();
+    assert_eq!(reply.quit, Some(QuitResult::Exit {}));
+}
+
+#[test]
+fn automatic_installs_only_when_the_window_is_closed() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.window(true);
+    stage.turns(4);
+    assert_eq!(stage.count(&Event::Prepare(next())), 0);
+    assert!(stage.view().notice);
+    stage.window(false);
+    installs_and_leaves(&mut stage);
+}
+
+#[test]
+fn automatic_installs_only_without_a_draft() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.draft(true);
+    stage.turns(4);
+    assert_eq!(stage.count(&Event::Prepare(next())), 0);
+    assert!(stage.view().notice);
+    stage.draft(false);
+    installs_and_leaves(&mut stage);
+}
+
+#[test]
+fn automatic_installs_only_with_every_vpn_off() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.up("office");
+    stage.turns(4);
+    assert_eq!(stage.count(&Event::Prepare(next())), 0);
+    assert!(stage.view().notice);
+    stage.ok(Command::Disconnect {
+        id: "office".into(),
+    });
+    stage.change("office", State::Off);
+    installs_and_leaves(&mut stage);
+}
+
+#[test]
+fn automatic_installs_only_without_a_cleanup_question() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.hold_probe();
+    stage.turns(4);
+    assert_eq!(stage.count(&Event::Prepare(next())), 0);
+    assert!(stage.view().notice);
+    stage.answer_probe();
+    installs_and_leaves(&mut stage);
+}
+
+#[test]
+fn automatic_installs_only_without_a_vpn_waiting_to_redial() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.up("office");
+    stage.change("office", State::Dropped);
+    stage.turns(4);
+    assert_eq!(stage.count(&Event::Prepare(next())), 0);
+    assert!(stage.view().notice);
+    stage.change("office", State::Off);
+    installs_and_leaves(&mut stage);
+}
+
+#[test]
+fn leaving_the_automatic_mode_discards_the_copy_it_prepared() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.turns(3);
+    stage.wait_for(&Event::Prepare(next()));
+    // The person opens the window and changes the mode there.
+    stage.window(true);
+    stage.order(Order::Prepared);
+    stage.ok(Command::SetUpdateMode { mode: Mode::Notify });
+    stage.turns(3);
+    assert_eq!(stage.count(&Event::CopyRemoved), 0);
+    stage.window(false);
+    stage.turns(3);
+    stage.wait_for(&Event::CopyRemoved);
+    assert_eq!(stage.count(&Event::Swap), 0);
+    assert!(stage.view().notice);
+}
+
+#[test]
+fn a_person_command_during_the_swap_is_refused() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.turns(3);
+    stage.wait_for(&Event::Prepare(next()));
+    stage.order(Order::Prepared);
+    stage.wait_for(&Event::Swap);
+    assert_eq!(stage.phase(), Some(InstallPhase::Installing));
+    assert_eq!(
+        stage.code(Command::Connect {
+            id: "office".into()
+        }),
+        "unavailable"
+    );
+    // `SetDraft` is still accepted while the swap runs.
+    stage.draft(true);
+    stage.order(Order::Swapped);
+    stage.order(Order::Up);
+    let reply = stage.exit();
+    assert_eq!(reply.quit, Some(QuitResult::Exit {}));
+}
+
+#[test]
+fn automatic_confirms_through_the_app_not_the_person() {
+    let mut stage = Stage::new();
+    stage.automatic_ready();
+    stage.turns(3);
+    stage.wait_for(&Event::Prepare(next()));
+    stage.order(Order::Prepared);
+    // The confirmation is the app's, with no VPNs: the installation
+    // leaves `Ready` on the next idle turns without a person's click.
+    stage.turns(3);
+    assert_eq!(stage.phase(), Some(InstallPhase::Installing));
+    assert_eq!(stage.count(&Event::Swap), 1);
 }

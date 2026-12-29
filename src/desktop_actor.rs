@@ -275,15 +275,28 @@ struct Proof {
     expires: Instant,
 }
 
+/// Who confirms an update: the person, by the dialog, or the app itself,
+/// for a quiet installation it returned in the idle turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Confirmer {
+    Person,
+    App,
+}
+
 /// Turns the VPNs off for the update to `version`, when the person confirmed
-/// exactly the present ones.
+/// exactly the present ones. The app confirms a quiet installation with an
+/// empty list: no VPN is needed for it.
 fn confirm_update<B: Runtime>(
     updates: &Updates,
     normal: &mut B,
     version: &str,
     confirmed: &[String],
+    who: Confirmer,
 ) -> Result<Option<Proof>, &'static str> {
-    updates.confirmable(version)?;
+    match who {
+        Confirmer::Person => updates.confirmable(version)?,
+        Confirmer::App => updates.confirmable_by_app(version)?,
+    }
     if normal.operation_in_progress() {
         return Err("admin_busy");
     }
@@ -331,6 +344,11 @@ pub(crate) trait Runtime {
     fn finalize_quit(&mut self) -> Snapshot;
     /// Whether an operation of the administrator is running.
     fn operation_in_progress(&self) -> bool;
+    /// Whether the automatic mode may act now: no VPN active, pending or
+    /// unanswered, none that comes back by itself, no operation in
+    /// progress. The actor calls it only in `auto` with something to
+    /// decide, so idle turns in other modes never reach the broker.
+    fn idle_for_update(&mut self, expires: Instant) -> bool;
     fn begin_update(
         &mut self,
         confirmed: &[String],
@@ -363,9 +381,32 @@ pub(crate) struct Work {
     pub(crate) external_quit: bool,
 }
 
+/// Whether the person is using the app, as the host reports it: the
+/// window is visible, or a form is open. The host writes it with
+/// `SeqCst` on the window thread, the actor reads it with `SeqCst` on
+/// idle turns; a stale read costs one 20 ms turn, never a wrong
+/// decision. `active` marks that a host drives it: without a host
+/// (Linux, old tests, the demo) the automatic mode never acts.
+pub(crate) struct Presence {
+    pub active: std::sync::atomic::AtomicBool,
+    pub window: std::sync::atomic::AtomicBool,
+    pub draft: std::sync::atomic::AtomicBool,
+}
+
+impl Default for Presence {
+    fn default() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicBool::new(false),
+            window: std::sync::atomic::AtomicBool::new(false),
+            draft: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 pub(crate) struct Actor {
     pub(crate) input: SyncSender<Work>,
     pub(crate) intent: Arc<AtomicU64>,
+    pub(crate) presence: Arc<Presence>,
     #[cfg(test)]
     pub(crate) idle_cycles: Arc<AtomicU64>,
 }
@@ -483,6 +524,10 @@ impl<S: SecretStore> Runtime for Broker<S> {
         Broker::operation_in_progress(self)
     }
 
+    fn idle_for_update(&mut self, expires: Instant) -> bool {
+        Broker::idle_for_update(self, expires)
+    }
+
     fn begin_update(
         &mut self,
         confirmed: &[String],
@@ -596,6 +641,8 @@ impl Actor {
         let (input, requests) = mpsc::sync_channel::<Work>(32);
         let intent = Arc::new(AtomicU64::new(1));
         let actor_intent = intent.clone();
+        let presence = Arc::new(Presence::default());
+        let actor_presence = presence.clone();
         #[cfg(test)]
         let idle_cycles = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
@@ -913,6 +960,27 @@ impl Actor {
                                 }
                                 continue;
                             }
+                            // The window reports whether a form is open.
+                            // It answers like `GetSnapshot`: the flag is
+                            // set, and nothing else changes — no intent,
+                            // no broker queue entry, and it is accepted
+                            // while a swap runs.
+                            if let Command::SetDraft { open } = work.request.command {
+                                let id = work.request.id.clone();
+                                actor_presence.draft.store(open, Ordering::SeqCst);
+                                if let Some(demo) = &mut demo {
+                                    #[cfg(target_os = "macos")]
+                                    let now = Instant::now();
+                                    #[cfg(target_os = "linux")]
+                                    let now = work.received;
+                                    reply(Reply::from_result(id, Ok(demo.snapshot_at(now))));
+                                } else if let Some(normal) = &mut normal {
+                                    reply(Reply::from_result(id, Ok(normal.snapshot())));
+                                } else {
+                                    reply(Reply::error(id, "backend_unavailable"));
+                                }
+                                continue;
+                            }
                             if let Command::RequestQuit { confirmed_ids } = &work.request.command {
                                 let id = work.request.id.clone();
                                 // The locale is applied like for any request,
@@ -1053,12 +1121,17 @@ impl Actor {
                                 Some(normal),
                             ) = (&work.request.command, &updates, &mut normal)
                             {
-                                confirm_update(updates, normal, version, confirmed_ids).map(
-                                    |started| {
-                                        proof = started;
-                                        normal.snapshot()
-                                    },
+                                confirm_update(
+                                    updates,
+                                    normal,
+                                    version,
+                                    confirmed_ids,
+                                    Confirmer::Person,
                                 )
+                                .map(|started| {
+                                    proof = started;
+                                    normal.snapshot()
+                                })
                             } else if let Some(demo) = &mut demo {
                                 #[cfg(target_os = "macos")]
                                 let result = demo.dispatch(work.request.command);
@@ -1109,6 +1182,49 @@ impl Actor {
                                     actor_intent.load(Ordering::Acquire) == observed_intent
                                 });
                             }
+                            // The automatic trigger: on an idle turn, with
+                            // the person away, `automatic` decides and a
+                            // version it returns is confirmed at once, by
+                            // the app, with no VPN needed. Everything
+                            // between the return and the start of the
+                            // disconnects happens in this same turn; the
+                            // broker is not polled beyond what
+                            // `quit_gate` already does.
+                            let listing_busy = {
+                                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                {
+                                    listing.is_some()
+                                }
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                                {
+                                    false
+                                }
+                            };
+                            if quit.is_none()
+                                && proof.is_none()
+                                && !listing_busy
+                                && let (Some(updates), Some(normal)) = (&mut updates, &mut normal)
+                                && !updates.is_busy()
+                                && actor_intent.load(Ordering::Acquire) == observed_intent
+                                && actor_presence.active.load(Ordering::SeqCst)
+                                && !actor_presence.window.load(Ordering::SeqCst)
+                                && !actor_presence.draft.load(Ordering::SeqCst)
+                                && updates.has_something_to_decide()
+                            {
+                                let idle =
+                                    normal.idle_for_update(Instant::now() + UPDATE_PROOF_TIMEOUT);
+                                if let Some(version) = updates.automatic(idle)
+                                    && let Ok(started) = confirm_update(
+                                        updates,
+                                        normal,
+                                        &version,
+                                        &[],
+                                        Confirmer::App,
+                                    )
+                                {
+                                    proof = started;
+                                }
+                            }
                             #[cfg(test)]
                             actor_idle_cycles.fetch_add(1, Ordering::Release);
                         }
@@ -1119,6 +1235,7 @@ impl Actor {
         Ok(Self {
             input,
             intent,
+            presence,
             #[cfg(test)]
             idle_cycles,
         })

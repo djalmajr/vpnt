@@ -291,6 +291,34 @@ impl Updates {
         self.shared.lock().install.confirmable_by_app(version)
     }
 
+    /// Whether `automatic` has anything to decide about right now: a quiet
+    /// run is there, or has just failed, in any mode, since leaving `auto`
+    /// has to discard it; or the mode is `auto`, an installer can go
+    /// quietly and a package waits that was neither snoozed nor tried. The
+    /// actor asks the broker whether it is idle only when this is true, so
+    /// the other idle turns cost no broker work.
+    pub fn has_something_to_decide(&self) -> bool {
+        let inner = self.shared.lock();
+        if inner.install.quiet().is_some() || inner.install.has_quiet_failed() {
+            return true;
+        }
+        if self.automatic_blocked
+            || inner.check.effective_mode() != Mode::Auto
+            || !inner.install.is_automatic()
+        {
+            return false;
+        }
+        let Some(package) = inner.check.package() else {
+            return false;
+        };
+        let version = package.version();
+        !inner
+            .check
+            .snoozed()
+            .is_some_and(|snoozed| version <= snoozed)
+            && !inner.check.tried().is_some_and(|tried| version <= tried)
+    }
+
     /// The next step of the automatic mode, decided without a clock. The
     /// actor calls it on each idle turn. It returns the version to confirm
     /// now, with no VPN needed, only when the installation is quiet,
