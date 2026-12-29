@@ -191,6 +191,23 @@ fn rank(phase: Phase) -> u8 {
     }
 }
 
+/// What has to hold whenever the app acts alone.
+fn alone(stage: &Stage, model: &Model) {
+    prop_assert!(model.is_auto, "the app acted alone outside `auto`");
+    prop_assert!(
+        !stage.presence.window.load(Ordering::SeqCst),
+        "automatic started with the window open"
+    );
+    prop_assert!(
+        !stage.presence.draft.load(Ordering::SeqCst),
+        "automatic started with a draft open"
+    );
+    prop_assert!(
+        is_all_off(stage),
+        "automatic started with a VPN on, going down or being cleaned up"
+    );
+}
+
 /// Adopts what the app did by itself since the last look: a phase
 /// ahead of the model is the automatic mode's start or confirmation,
 /// which may only happen with the person away, no VPN on, no cleanup
@@ -205,21 +222,8 @@ fn sync(stage: &mut Stage, model: &mut Model) {
                 || (install.phase == Phase::Disconnecting
                     && model.phase != Some(Phase::Disconnecting));
             if automatic {
-                prop_assert!(model.is_auto, "the app acted alone outside `auto`");
                 prop_assert!(!model.asked, "the person's action did not take effect");
-                prop_assert!(
-                    !stage.presence.window.load(Ordering::SeqCst),
-                    "automatic started with the window open"
-                );
-                prop_assert!(
-                    !stage.presence.draft.load(Ordering::SeqCst),
-                    "automatic started with a draft open"
-                );
-                prop_assert!(stage.active().is_empty(), "automatic started with a VPN on");
-                prop_assert!(
-                    stage.probe.is_none(),
-                    "automatic started with a cleanup question open"
-                );
+                alone(stage, model);
                 if install.phase == Phase::Disconnecting {
                     prop_assert!(
                         stage.desk.lock().same_component,
@@ -274,7 +278,9 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
             });
             if actual != expected {
                 // The automatic mode started the quiet run between the
-                // look and the command; the person adopted it.
+                // look and the command; the person adopted it. It may have
+                // started a while ago, hidden: a VPN that came up since then
+                // does not stop a download, only the swap.
                 prop_assert!(model.is_auto, "the app acted alone outside `auto`");
                 prop_assert_eq!(actual, "ok");
                 prop_assert_eq!(expected, "unavailable");
@@ -328,7 +334,7 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
             if actual != expected {
                 // The automatic mode confirmed between the look and
                 // the command; the person's confirmation came too late.
-                prop_assert!(model.is_auto, "the app acted alone outside `auto`");
+                alone(stage, model);
                 prop_assert_eq!(actual, "unavailable");
                 prop_assert_eq!(expected, "ok");
                 prop_assert_eq!(

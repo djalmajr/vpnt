@@ -83,10 +83,17 @@ fn reply_event(reply: Reply, pending: &Mutex<HashSet<String>>) -> UserEvent {
 }
 
 /// Shows or hides the window and reports it to the actor in the same
-/// place, so no call site forgets the second half.
+/// place, so no call site forgets the second half. The actor hears of it
+/// before the window shows and after it hides: it never takes a window that
+/// is on the screen for a closed one.
 fn set_visibility(window: &Window, presence: &Arc<crate::desktop_actor::Presence>, visible: bool) {
+    if visible {
+        presence.window.store(true, Ordering::SeqCst);
+    }
     window.set_visible(visible);
-    presence.window.store(visible, Ordering::SeqCst);
+    if !visible {
+        presence.window.store(false, Ordering::SeqCst);
+    }
 }
 
 fn quit_reply_needs_panel(reply: &Reply, pending: &mut HashSet<String>) -> bool {
@@ -158,6 +165,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
     // This host drives the actor's presence: the automatic mode acts
     // only while the window is hidden and no form is open.
     let presence = application.presence.clone();
+    presence.window.store(show, Ordering::SeqCst);
     presence.active.store(true, Ordering::SeqCst);
     let navigation_presence = presence.clone();
     let webview = WebViewBuilder::new()

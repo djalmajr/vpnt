@@ -294,12 +294,16 @@ impl Updates {
     /// Whether `automatic` has anything to decide about right now: a quiet
     /// run is there, or has just failed, in any mode, since leaving `auto`
     /// has to discard it; or the mode is `auto`, an installer can go
-    /// quietly and a package waits that was neither snoozed nor tried. The
+    /// quietly and a package waits that was neither snoozed nor tried. A
+    /// quiet run that failed on the screen waits for the person instead. The
     /// actor asks the broker whether it is idle only when this is true, so
     /// the other idle turns cost no broker work.
     pub fn has_something_to_decide(&self) -> bool {
         let inner = self.shared.lock();
-        if inner.install.quiet().is_some() || inner.install.has_quiet_failed() {
+        if let Some((_, phase)) = inner.install.quiet() {
+            return phase != InstallPhase::Failed;
+        }
+        if inner.install.has_quiet_failed() {
             return true;
         }
         if self.automatic_blocked
