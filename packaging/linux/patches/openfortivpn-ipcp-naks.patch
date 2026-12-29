@@ -1,0 +1,16 @@
+--- a/src/tunnel.c
++++ b/src/tunnel.c
+@@ -324,6 +324,13 @@
+ 				 * reqci still NAKs any other address and vpnt-tunneld checks it.
+ 				 */
+ 				"noremoteip",
++				/*
++				 * vpnt: the gateway insists on its own peer address, and
++				 * pppd answers with a NAK 100 times, one round trip each,
++				 * before it rejects the option and both sides agree. Five is
++				 * the default of RFC 1661; the outcome is the same.
++				 */
++				"ipcp-max-failure", "5",
+ 				"receive-all",
+ 				"nodefaultroute",
+ 				"nodetach",

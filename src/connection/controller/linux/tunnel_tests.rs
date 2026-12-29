@@ -579,6 +579,13 @@ fn daemon_refusals_keep_their_typed_failure() {
             ErrorCode::FortinetRouteConflict,
             Step::Tunnel,
         ),
+        (
+            "credentials-rejected",
+            WireError::CredentialsRejected,
+            ConnectionState::CredentialsRejected,
+            ErrorCode::BackendFailure,
+            Step::Tunnel,
+        ),
     ] {
         let fixture = SocketFixture::new(name);
         thread::scope(|scope| {

@@ -11,7 +11,12 @@ const JOURNAL_PREFIX: &str = "vpnt-tunneld: fortinet client: ";
 
 /// Lines recognized whole, with their label. The `INFO:` and `ERROR:` ones are
 /// printed by `openfortivpn`; the others by `pppd` through `logfd`.
-const LINES: [(&str, &str); 15] = [
+///
+/// Only the client patched for Linux gives the reason of a failed login. Those
+/// lines stay out of the macOS build: a table that nothing reads there would
+/// still change the administrator component, and the update would ask for the
+/// password.
+const LINES: [(&str, &str); LINE_COUNT] = [
     ("INFO:   Connected to gateway.", "Connected to gateway."),
     ("INFO:   Authenticated.", "Authenticated."),
     (
@@ -29,6 +34,36 @@ const LINES: [(&str, &str); 15] = [
     (
         "ERROR:  VPN establishment deadline expired or unavailable.",
         "VPN establishment deadline expired or unavailable.",
+    ),
+    #[cfg(any(target_os = "linux", test))]
+    (
+        "ERROR:  VPN login refused: no session cookie.",
+        "VPN login refused: no session cookie.",
+    ),
+    #[cfg(any(target_os = "linux", test))]
+    (
+        "ERROR:  VPN login refused: HTTP client error.",
+        "VPN login refused: HTTP client error.",
+    ),
+    #[cfg(any(target_os = "linux", test))]
+    (
+        "ERROR:  VPN login refused: other reason.",
+        "VPN login refused: other reason.",
+    ),
+    #[cfg(any(target_os = "linux", test))]
+    (
+        "ERROR:  VPN login interrupted: TLS error.",
+        "VPN login interrupted: TLS error.",
+    ),
+    #[cfg(any(target_os = "linux", test))]
+    (
+        "ERROR:  VPN login interrupted: bad HTTP response.",
+        "VPN login interrupted: bad HTTP response.",
+    ),
+    #[cfg(any(target_os = "linux", test))]
+    (
+        "ERROR:  VPN login interrupted: HTTP server error.",
+        "VPN login interrupted: HTTP server error.",
     ),
     (
         "INFO:   Tunnel is up and running.",
@@ -61,6 +96,12 @@ const LINES: [(&str, &str); 15] = [
     ("Modem hangup", "Modem hangup"),
     ("Connection terminated.", "Connection terminated."),
 ];
+
+const LINE_COUNT: usize = if cfg!(any(target_os = "linux", test)) {
+    21
+} else {
+    15
+};
 
 /// Lines recognized by their start, with their label. What follows is never
 /// copied.
@@ -147,7 +188,7 @@ mod tests {
     }
 
     /// Every recognized line as the packaged client and pppd 2.5.4 print it.
-    const TABLE: [(&str, &str); 21] = [
+    const TABLE: [(&str, &str); 27] = [
         ("INFO:   Connected to gateway.", "Connected to gateway."),
         ("INFO:   Authenticated.", "Authenticated."),
         (
@@ -165,6 +206,30 @@ mod tests {
         (
             "ERROR:  VPN establishment deadline expired or unavailable.",
             "VPN establishment deadline expired or unavailable.",
+        ),
+        (
+            "ERROR:  VPN login refused: no session cookie.",
+            "VPN login refused: no session cookie.",
+        ),
+        (
+            "ERROR:  VPN login refused: HTTP client error.",
+            "VPN login refused: HTTP client error.",
+        ),
+        (
+            "ERROR:  VPN login refused: other reason.",
+            "VPN login refused: other reason.",
+        ),
+        (
+            "ERROR:  VPN login interrupted: TLS error.",
+            "VPN login interrupted: TLS error.",
+        ),
+        (
+            "ERROR:  VPN login interrupted: bad HTTP response.",
+            "VPN login interrupted: bad HTTP response.",
+        ),
+        (
+            "ERROR:  VPN login interrupted: HTTP server error.",
+            "VPN login interrupted: HTTP server error.",
         ),
         (
             "INFO:   Tunnel is up and running.",
@@ -285,7 +350,7 @@ mod tests {
             hostile.push(format!("alice {line}").into_bytes());
             count += 1;
         }
-        assert_eq!(count, 14, "every whole line is covered");
+        assert_eq!(count, 20, "every whole line is covered");
         // The new fixed line is not in the ends-with filter: the client prints
         // its own prefix, so a tail anywhere around it must not match.
         for variant in [
@@ -301,6 +366,36 @@ mod tests {
             journal.note(line);
         }
         assert_eq!(output.text(), "");
+    }
+
+    #[test]
+    fn login_reason_variants_have_no_label() {
+        // A reason line only counts whole: a suffix, a prefix, a missing
+        // `ERROR:  `, different case, or a trailing CR must not become a
+        // label, so server or gateway text around it never reaches the journal.
+        const REASONS: [&str; 6] = [
+            "ERROR:  VPN login refused: no session cookie.",
+            "ERROR:  VPN login refused: HTTP client error.",
+            "ERROR:  VPN login refused: other reason.",
+            "ERROR:  VPN login interrupted: TLS error.",
+            "ERROR:  VPN login interrupted: bad HTTP response.",
+            "ERROR:  VPN login interrupted: HTTP server error.",
+        ];
+        for line in REASONS {
+            assert_eq!(classify(line.as_bytes()), Some(&line[8..]), "{line}");
+            for variant in [
+                format!("{line} alice@10.20.30.40"),
+                format!("alice {line}"),
+                line[8..].to_owned(),
+                line.to_ascii_uppercase(),
+                format!("{line}\r"),
+            ] {
+                assert_eq!(classify(variant.as_bytes()), None, "{variant:?}");
+                let output = Shared::default();
+                StateJournal::new(output.clone()).note(variant.as_bytes());
+                assert_eq!(output.text(), "", "{variant:?}");
+            }
+        }
     }
 
     #[test]

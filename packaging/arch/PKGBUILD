@@ -1,20 +1,27 @@
 pkgname=vpnt
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='A menu bar app for configurable VPN connections'
 arch=('x86_64')
 url='https://github.com/djalmajr/vpnt'
-license=('MIT' 'GPL-3.0-or-later')
-depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'openvpn' 'libsecret' 'iproute2' 'systemd' 'curl' 'xdg-utils' 'strongswan' 'ppp' 'openssl' 'libssl.so' 'libcrypto.so' 'polkit')
-makedepends=('cargo' 'bun' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'autoconf' 'automake' 'pkgconf' 'openssl')
+license=('MIT' 'GPL-3.0-or-later' 'Apache-2.0')
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'openvpn' 'libsecret' 'iproute2' 'systemd' 'curl' 'xdg-utils' 'strongswan' 'ppp' 'polkit')
+makedepends=('cargo' 'bun' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'autoconf' 'automake' 'pkgconf' 'perl')
 options=('!debug')
 install=vpnt.install
 _openfortivpn_version=1.24.1
+# openfortivpn carries its own OpenSSL, linked statically. The system library
+# changes its soname (3 to 4), and a package tied to one of them stops the
+# upgrade of the whole system. This is the LTS line, supported until April 2030:
+# raise it with every security release of OpenSSL.
+_openssl_version=3.5.10
 source=("vpnt-$pkgver.tar.gz"
-        "openfortivpn-$_openfortivpn_version.tar.gz::https://github.com/adrienverge/openfortivpn/archive/refs/tags/v$_openfortivpn_version.tar.gz")
+        "openfortivpn-$_openfortivpn_version.tar.gz::https://github.com/adrienverge/openfortivpn/archive/refs/tags/v$_openfortivpn_version.tar.gz"
+        "https://github.com/openssl/openssl/releases/download/openssl-$_openssl_version/openssl-$_openssl_version.tar.gz")
 # build.sh creates this local tarball from the selected commit.
 sha256sums=('SKIP'
-            'c40d33acd97b89c2e943bfd839c19b69e5a7a5997052e2fc9a595602745c0465')
+            'c40d33acd97b89c2e943bfd839c19b69e5a7a5997052e2fc9a595602745c0465'
+            '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03')
 
 prepare() {
     local vpnt_source="$srcdir/$pkgname-$pkgver"
@@ -29,6 +36,8 @@ prepare() {
         packaging/linux/patches/openfortivpn-require-pin.patch
         packaging/linux/patches/openfortivpn-defer-password.patch
         packaging/linux/patches/openfortivpn-local-cidr.patch
+        packaging/linux/patches/openfortivpn-login-failure.patch
+        packaging/linux/patches/openfortivpn-ipcp-naks.patch
     )
 
     cd "$srcdir/openfortivpn-$_openfortivpn_version" || return
@@ -43,8 +52,22 @@ prepare() {
 }
 
 build() {
+    local openssl="$srcdir/openssl-$_openssl_version"
+    # Same trust store as the system library. It never reads the system's
+    # openssl.cnf nor loads its modules: they belong to another version, and one
+    # option that this one does not know would stop every connection. Linked from
+    # its own tree and never installed: the prefix only names the paths the
+    # library records, which must not be the build's.
+    cd "$openssl" || return
+    ./Configure linux-x86_64 --prefix=/usr --openssldir=/etc/ssl --libdir=lib/vpnt/openssl \
+        no-shared no-module no-dso no-autoload-config no-apps no-tests no-docs \
+        enable-ec_nistp_64_gcc_128 || return
+    make -j"$(nproc)" build_libs || return
+
     cd "$srcdir/openfortivpn-$_openfortivpn_version" || return
     sh ./autogen.sh || return
+    OPENSSL_CFLAGS="-I$openssl/include" \
+    OPENSSL_LIBS="$openssl/libssl.a $openssl/libcrypto.a" \
     ./configure --prefix=/usr --with-pppd=/usr/sbin/pppd --with-resolvconf=DISABLED \
         --with-systemdsystemunitdir=no --enable-legacy-pppd || return
     make || return
@@ -93,6 +116,7 @@ package() {
         install -Dm644 "packaging/linux/${art%%:*}.svg" "$pkgdir/usr/share/icons/hicolor/symbolic/apps/${art##*:}.svg"
         install -Dm644 "packaging/linux/${art%%:*}.svg" "$pkgdir/usr/share/icons/hicolor/symbolic/apps/${art##*:}"
     done
+    install -Dm644 "$srcdir/openssl-$_openssl_version/LICENSE.txt" "$pkgdir/usr/share/licenses/vpnt/LICENSE.openssl"
     if [[ -f LICENSE ]]; then
         install -Dm644 LICENSE "$pkgdir/usr/share/licenses/vpnt/LICENSE"
     fi

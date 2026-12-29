@@ -1,0 +1,33 @@
+--- a/src/tunnel.c
++++ b/src/tunnel.c
+@@ -1595,7 +1595,29 @@
+ 		return 1;
+ 	}
+ 	if (ret != 1) {
+-		log_error("Could not authenticate to gateway. Please check the password, client certificate, etc.\n");
++		// vpnt: a refused login and a broken connection are different ends.
++		// Print one fixed reason, never the number, the address or any server
++		// text; only a refusal keeps the line the app reads as a rejected
++		// credential, so a transient failure ends as a plain exit instead.
++		int refused = 0;
++		if (ret == ERR_HTTP_NO_COOKIE) {
++			log_error("VPN login refused: no session cookie.\n");
++			refused = 1;
++		} else if (ret >= 400 && ret <= 499) {
++			log_error("VPN login refused: HTTP client error.\n");
++			refused = 1;
++		} else if (ret == ERR_HTTP_TLS) {
++			log_error("VPN login interrupted: TLS error.\n");
++		} else if (ret == ERR_HTTP_BAD_RES_CODE) {
++			log_error("VPN login interrupted: bad HTTP response.\n");
++		} else if (ret >= 500 && ret <= 599) {
++			log_error("VPN login interrupted: HTTP server error.\n");
++		} else {
++			log_error("VPN login refused: other reason.\n");
++			refused = 1;
++		}
++		if (refused)
++			log_error("Could not authenticate to gateway. Please check the password, client certificate, etc.\n");
+ 		log_debug("%s (%d)\n", err_http_str(ret), ret);
+ 		ret = 1;
+ 		goto err_tunnel;

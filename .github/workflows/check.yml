@@ -544,6 +544,7 @@ jobs:
         run: |
           bash scripts/linux/check-openfortivpn-pin.sh "$OPENFORTIVPN_TREE/openfortivpn"
           bash scripts/linux/check-openfortivpn-pinentry.sh "$OPENFORTIVPN_TREE/openfortivpn"
+          bash scripts/linux/check-openfortivpn-login.sh "$OPENFORTIVPN_TREE/openfortivpn"
       - name: Check the approved local range
         if: hashFiles('scripts/linux/check-openfortivpn-local-cidr.sh') != ''
         env:
