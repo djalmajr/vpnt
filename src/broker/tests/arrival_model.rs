@@ -255,8 +255,8 @@ impl World {
                 protocol::Command::Snapshot {} => {
                     let id = match request.id.as_str() {
                         protocol::CLEANUP_PROBE_SNAPSHOT_ID => protocol::CLEANUP_ACK_SNAPSHOT_ID,
-                        protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID => {
-                            protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+                        protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID => {
+                            protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID
                         }
                         id => id,
                     };

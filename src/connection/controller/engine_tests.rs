@@ -3826,6 +3826,64 @@ fn v2_ack_projects_the_original_retained_note() {
     );
 }
 
+/// A v3 peer never sees the token-module codes: the retained note is
+/// projected to `BackendFailure` at v3 and only reaches the whole value
+/// at v4, where the app asked for it first.
+#[test]
+fn token_module_note_degrades_at_v3_and_arrives_whole_at_v4() {
+    use crate::helper::protocol::{
+        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V4_ACK_SNAPSHOT_ID, FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID, FailureNote,
+    };
+    let mut h = Harness::new(vec![profile("one")], 64);
+    failed_attempt(&mut h, "one", 1, ErrorCode::TokenModuleRefused);
+    for (probe, ack, code) in [
+        (
+            FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
+            FAILURE_NOTE_V3_ACK_SNAPSHOT_ID,
+            ErrorCode::BackendFailure,
+        ),
+        (
+            FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID,
+            FAILURE_NOTE_V4_ACK_SNAPSHOT_ID,
+            ErrorCode::TokenModuleRefused,
+        ),
+    ] {
+        h.input
+            .as_ref()
+            .unwrap()
+            .send(Request {
+                id: probe.into(),
+                command: Command::Snapshot {},
+            })
+            .unwrap();
+        h.wait(|h| {
+            h.seen
+                .iter()
+                .any(|m| matches!(m, Message::Snapshot { id, .. } if id == ack))
+        });
+        let ack_frame = h
+            .seen
+            .iter()
+            .rev()
+            .find(|m| matches!(m, Message::Snapshot { id, .. } if id == ack))
+            .unwrap();
+        let Message::Snapshot { connections, .. } = ack_frame else {
+            panic!("the {ack} frame is a snapshot")
+        };
+        assert_eq!(connections.len(), 1);
+        assert_eq!(
+            connections[0].failure,
+            Some(FailureNote {
+                code,
+                step: Step::Health,
+                conflict: None,
+            }),
+            "{probe} must project the token-module code as {code:?}"
+        );
+    }
+}
+
 /// A fixture whose first `profiles()` call fails, so a v2 probe's prep can
 /// fail while later requests succeed.
 struct FailingPrepFactory {

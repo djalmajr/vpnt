@@ -52,6 +52,13 @@ pub const FAILURE_NOTE_V2_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v2";
 /// the probe ID and the app falls back to the v2 probe.
 pub const FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID: &str = "failure-note-v3";
 pub const FAILURE_NOTE_V3_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v3";
+/// Same probe/ack pattern, carrying the token-module codes: only an app that
+/// sends this snapshot ID receives failure notes that may carry
+/// `TokenModuleMissing` or `TokenModuleRefused`; the helper answers with the
+/// v4 ack ID. A helper that predates it echoes the probe ID and the app falls
+/// back to the v3 probe.
+pub const FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID: &str = "failure-note-v4";
+pub const FAILURE_NOTE_V4_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v4";
 /// Same probe/ack pattern as cleanup, limited to the Linux runtime: only an
 /// app that sends this snapshot ID to a helper that answers with the ack ID
 /// may send the private route-evidence command. A helper that predates it
@@ -281,15 +288,17 @@ pub(crate) enum FailureNoteLevel {
     V1,
     V2,
     V3,
+    V4,
 }
 
 #[cfg(unix)]
 impl FailureNoteLevel {
     /// At frame formation, not when the note is stored: `None` omits the note,
-    /// `V1` delivers every note with the new category translated to
-    /// `BackendFailure` (step preserved), `V2` delivers the whole value,
-    /// and `V3` additionally delivers `conflict`. The conflict is stripped
-    /// below `V3`: an older peer never sees the key.
+    /// `V1` delivers every note with the new categories translated to
+    /// `BackendFailure` (step preserved), `V2` and `V3` deliver the note with
+    /// the token-module codes translated the same way, and `V4` delivers the
+    /// whole value. The conflict is stripped below `V3`: an older peer
+    /// never sees the key.
     pub(crate) fn project_note(self, note: FailureNote) -> Option<FailureNote> {
         match self {
             FailureNoteLevel::None => None,
@@ -299,25 +308,30 @@ impl FailureNoteLevel {
                 conflict: None,
             }),
             FailureNoteLevel::V2 => Some(FailureNote {
-                code: note.code,
+                code: self.project_error(note.code),
                 step: note.step,
                 conflict: None,
             }),
-            FailureNoteLevel::V3 => Some(note),
+            FailureNoteLevel::V3 => Some(FailureNote {
+                code: self.project_error(note.code),
+                step: note.step,
+                conflict: note.conflict,
+            }),
+            FailureNoteLevel::V4 => Some(note),
         }
     }
-    /// The new categories never leave a peer that has not negotiated v2,
-    /// including without any note capability at all; every other code
+    /// The approval category never leaves a peer that has not negotiated v2,
+    /// and the token-module codes never leave a peer that has not negotiated
+    /// v4, including without any note capability at all; every other code
     /// passes through unchanged at any level.
     pub(crate) fn project_error(self, error: ErrorCode) -> ErrorCode {
-        if self < FailureNoteLevel::V2
-            && matches!(
-                error,
-                ErrorCode::ApprovalNotReceived
-                    | ErrorCode::TokenModuleMissing
-                    | ErrorCode::TokenModuleRefused
-            )
-        {
+        let degraded = (self < FailureNoteLevel::V2 && error == ErrorCode::ApprovalNotReceived)
+            || (self < FailureNoteLevel::V4
+                && matches!(
+                    error,
+                    ErrorCode::TokenModuleMissing | ErrorCode::TokenModuleRefused
+                ));
+        if degraded {
             ErrorCode::BackendFailure
         } else {
             error
@@ -1085,6 +1099,7 @@ mod cleanup_tests {
             FailureNoteLevel::V1,
             FailureNoteLevel::V2,
             FailureNoteLevel::V3,
+            FailureNoteLevel::V4,
         ] {
             assert_eq!(
                 level.project_error(ErrorCode::ProfileBusy),
@@ -1146,17 +1161,40 @@ mod cleanup_tests {
                 }),
                 "{code:?} must degrade at V1"
             );
+            // Below v4 the codes degrade to the generic failure, step kept.
+            for level in [
+                FailureNoteLevel::V1,
+                FailureNoteLevel::V2,
+                FailureNoteLevel::V3,
+            ] {
+                assert_eq!(
+                    level.project_note(note.clone()),
+                    Some(FailureNote {
+                        code: ErrorCode::BackendFailure,
+                        step: Step::Tunnel,
+                        conflict: None,
+                    }),
+                    "{code:?} must degrade at {level:?}"
+                );
+                assert_eq!(
+                    level.project_error(code),
+                    ErrorCode::BackendFailure,
+                    "{code:?} must degrade at {level:?}"
+                );
+            }
             assert_eq!(
-                FailureNoteLevel::V2.project_note(note.clone()),
+                FailureNoteLevel::V4.project_note(note.clone()),
                 Some(note.clone())
             );
             assert_eq!(
-                FailureNoteLevel::V3.project_note(note),
-                Some(FailureNote {
-                    code,
-                    step: Step::Tunnel,
-                    conflict: None,
-                })
+                FailureNoteLevel::V4.project_error(code),
+                code,
+                "{code:?} passes at V4"
+            );
+            // The approval category still gates at v2, not at v4.
+            assert_eq!(
+                FailureNoteLevel::V3.project_error(ErrorCode::ApprovalNotReceived),
+                ErrorCode::ApprovalNotReceived
             );
         }
     }

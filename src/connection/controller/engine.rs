@@ -14,7 +14,8 @@ use crate::{
     helper::protocol::{
         Command, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
         FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
-        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID, FailureNote,
+        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
+        FAILURE_NOTE_V4_ACK_SNAPSHOT_ID, FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID, FailureNote,
         FailureNoteLevel, Message, Request, TunnelStatus, VERSION,
     },
     model::valid_profile_id,
@@ -548,6 +549,9 @@ fn run_with_exit<F: Factory>(
                         }
                         let note_probe = if matches!(request.command, Command::Snapshot {}) {
                             match request.id.as_str() {
+                                FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID => {
+                                    Some((FailureNoteLevel::V4, FAILURE_NOTE_V4_ACK_SNAPSHOT_ID))
+                                }
                                 FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID => {
                                     Some((FailureNoteLevel::V3, FAILURE_NOTE_V3_ACK_SNAPSHOT_ID))
                                 }

@@ -81,6 +81,30 @@ fn open_until_names_the_missing_and_refused_module() {
 
 #[cfg(unix)]
 #[test]
+fn open_until_names_the_broken_link_and_the_through_file_path() {
+    use std::os::unix::fs::symlink;
+    let fixture = super::super::private_dir::PrivateDir::create(&admitted_fixture_base()).unwrap();
+    let canceled = AtomicBool::new(false);
+    let expires = Instant::now() + Duration::from_secs(5);
+    // A link whose target does not exist: canonicalize gives NotFound.
+    let broken = fixture.path.join("broken.so");
+    symlink(fixture.path.join("absent-target.so"), &broken).unwrap();
+    assert_eq!(
+        TokenKey::open_until(&broken, &[1], &canceled, expires).err(),
+        Some(TokenError::ModuleMissing)
+    );
+    // A path passing through a regular file: canonicalize gives ENOTDIR.
+    let blocker = fixture.path.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let through = blocker.join("module.so");
+    assert_eq!(
+        TokenKey::open_until(&through, &[1], &canceled, expires).err(),
+        Some(TokenError::ModuleRefused)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn signing_rejects_a_permit_from_another_module_gate() {
     let fixture = super::super::private_dir::PrivateDir::create(&std::env::temp_dir()).unwrap();
     let source = fixture.path.join("fixture.c");

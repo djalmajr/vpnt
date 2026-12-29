@@ -654,7 +654,9 @@ impl<S: SecretStore> Broker<S> {
                         || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
                         || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
                         || id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID
-                        || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID)
+                        || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID)
                 {
                     self.failure_probe = None;
                     self.failure_capable = false;
@@ -721,9 +723,14 @@ impl<S: SecretStore> Broker<S> {
                             restored = (state, failure.clone())
                                 == (pending.previous.1, pending.previous.2.clone());
                             c.generation = pending.previous.0;
-                            // The restored generation may differ from the
-                            // one a recorded reason belonged to.
-                            c.token_module = None;
+                            // Keep a reason recorded for the restored
+                            // generation itself; one from the rejected
+                            // attempt's generation must not repeat there.
+                            if c.token_module
+                                .is_some_and(|(stored, _)| stored != c.generation)
+                            {
+                                c.token_module = None;
+                            }
                             transition(c, state, failure);
                             c.policy.redial.restored(
                                 c.generation,
@@ -877,6 +884,12 @@ fn set_state(c: &mut Connection, state: State) {
 /// `failure` is the helper's note for `state`; it replaces the card's note and
 /// goes into the log entry when the state changes.
 fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
+    // A connected tunnel no longer needs a module reason: a later drop
+    // had another cause, and a reason keyed to an older generation can
+    // never name this one again.
+    if state == State::Connected {
+        c.token_module = None;
+    }
     c.is_note_local = false;
     c.view.cleaning = false;
     c.view.failure = failure.clone();
