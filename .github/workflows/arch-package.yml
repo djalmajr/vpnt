@@ -110,18 +110,37 @@ jobs:
           fi
           depends=$(LC_ALL=C COLUMNS=4096 pacman -Qip "$pkg" | grep '^Depends On[[:space:]]*:')
           printf '%s\n' "$depends"
-          for library in libssl libcrypto; do
-            if ! grep -Eq "(^|[[:space:]])$library\\.so=[0-9]+-[0-9]+([[:space:]]|$)" <<< "$depends"; then
-              echo "the package is missing a versioned $library.so dependency" >&2
-              exit 1
-            fi
-          done
+          # A dependency on one soname of OpenSSL stops the upgrade of the whole
+          # system when Arch changes it, so the package must not declare any.
+          if grep -Eq "(^|[[:space:]])(openssl(-[0-9.]+)?|libssl\\.so|libcrypto\\.so)([=<>[:space:]]|$)" <<< "$depends"; then
+            echo "the package must not depend on the OpenSSL of the system" >&2
+            exit 1
+          fi
           extracted=$(mktemp -d)
           trap 'rm -rf -- "$extracted"' EXIT
           bsdtar -xf "$pkg" -C "$extracted"
           # polkit ignores a malformed action, and then nobody is asked for a password.
           xmllint --noout --dtdvalid /usr/share/polkit-1/policyconfig-1.dtd \
             "$extracted/usr/share/polkit-1/actions/dev.djalmajr.vpnt.update.policy"
+          # openfortivpn carries the OpenSSL that the PKGBUILD pins.
+          client="$extracted/usr/lib/vpnt/openfortivpn"
+          needed=$(readelf -d "$client" | sed -n '/NEEDED/p')
+          printf '%s\n' "$needed"
+          if grep -Eq 'lib(ssl|crypto)\.so' <<< "$needed"; then
+            echo "openfortivpn must not load the OpenSSL of the system" >&2
+            exit 1
+          fi
+          openssl_version=$(sed -n 's/^_openssl_version=//p' packaging/arch/PKGBUILD)
+          if ! strings -a "$client" | grep -Fx -- "$openssl_version" >/dev/null; then
+            echo "openfortivpn does not carry OpenSSL $openssl_version" >&2
+            exit 1
+          fi
+          # The library records its module directory, and a build path there
+          # would be read on every machine.
+          if grep -aFq packaging/arch/src "$client"; then
+            echo "openfortivpn records a path of the build" >&2
+            exit 1
+          fi
           for binary in "$extracted/usr/bin/vpnt" "$extracted"/usr/lib/vpnt/*; do
             if [[ "$binary" != "$extracted/usr/bin/vpnt" && ( ! -f "$binary" || ! -x "$binary" ) ]]; then
               continue
