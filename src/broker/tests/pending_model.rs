@@ -1325,6 +1325,75 @@ fn first_refused_second_accepted_follows_the_second_request() {
     assert_eq!(c.pending.as_ref().map(|p| p.accepted), Some(true));
 }
 
+/// VPT-182: a probe asks for no change, so its refusal puts nothing back. A
+/// drop the helper reported while the probe waited stays on the card.
+#[test]
+fn a_refused_probe_keeps_what_the_helper_said_meanwhile() {
+    let id = PROFILES[0];
+    let mut fx = PendingFixture::new();
+    assert!(fx.dispatch(Command::Connect { id: id.into() }).is_ok());
+    let connect = fx.drain().into_iter().next().expect("connect sent");
+    let accepted = Message::Accepted { id: connect.id };
+    assert_eq!(fx.broker.receive(accepted), Ok(()));
+    let changed = |state, failure| Message::Changed {
+        profile_id: id.into(),
+        generation: 1,
+        state,
+        failures: 0,
+        cleaning: false,
+        failure,
+    };
+    assert_eq!(fx.broker.receive(changed(State::Connected, None)), Ok(()));
+    assert!(fx.dispatch(Command::Probe { id: id.into() }).is_ok());
+    let probe = fx.drain().into_iter().next().expect("probe sent");
+    assert_eq!(
+        fx.broker.receive(changed(State::Reconnecting, None)),
+        Ok(())
+    );
+    let before = fx.broker.connections[id].view.log.len();
+    let refused = Message::Failed {
+        id: probe.id,
+        error: protocol::ErrorCode::ProfileBusy,
+    };
+    assert_eq!(fx.broker.receive(refused), Ok(()));
+    let connection = &fx.broker.connections[id];
+    assert_eq!(connection.view.state, State::Reconnecting);
+    assert_eq!(connection.view.log.len(), before, "nothing was restored");
+    assert!(connection.pending.is_none());
+}
+
+/// VPT-182: the log of the app closes each request it sent, also one that a
+/// newer request replaced before its answer.
+#[test]
+fn an_accepted_request_in_the_queue_is_recorded() {
+    let id = PROFILES[0];
+    let mut fx = PendingFixture::new();
+    let lines = Lines::default();
+    fx.broker.diagnostic_output = Box::new(lines.clone());
+    for command in [
+        Command::Connect { id: id.into() },
+        Command::Reconnect { id: id.into() },
+    ] {
+        assert!(fx.dispatch(command).is_ok());
+    }
+    for request in fx.drain() {
+        let accepted = Message::Accepted { id: request.id };
+        assert_eq!(fx.broker.receive(accepted), Ok(()));
+    }
+    let lines = lines.0.lock().unwrap();
+    let count = |event: &str| lines.iter().filter(|line| line.contains(event)).count();
+    assert_eq!(count("event=submitted"), 2);
+    assert_eq!(count("event=accepted"), 2);
+}
+
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+impl crate::diagnostic_sink::Sink for Lines {
+    fn record(&mut self, line: String) {
+        self.0.lock().unwrap().push(line);
+    }
+}
+
 /// VPT-182: a VPN an update turned off is still owed its return when a newer
 /// request replaces the return connect. If both are refused, the card says it
 /// dropped and one notice goes out. A disconnect gives the return up, and an

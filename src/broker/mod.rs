@@ -710,7 +710,13 @@ impl<S: SecretStore> Broker<S> {
                         let generation = c.generation;
                         let mut restored = false;
                         let connect = pending.diagnostic_command == Some("connect");
-                        if !pending.accepted {
+                        // A probe moves neither the generation nor the state,
+                        // so its refusal has nothing to put back: what the
+                        // helper said meanwhile is the state.
+                        let moved = pending.previous.0 != generation;
+                        if !pending.accepted && !moved {
+                            rejected = true;
+                        } else if !pending.accepted {
                             let (state, failure) = (pending.previous.1, pending.previous.2.clone());
                             // Connect advances the generation and sets Connecting or
                             // Reconnecting. Probe keeps the generation, Disconnect
