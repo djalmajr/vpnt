@@ -34,8 +34,9 @@ tree=$work/openfortivpn-$version
 rm -rf -- "$tree"
 tar -xzf "$tarball" -C "$work"
 
-# Same order as packaging/arch/PKGBUILD: the five patches shared with macOS,
-# then the Linux ones. Linux patches that a branch does not carry yet are
+# Same order as packaging/arch/PKGBUILD: the patches shared with macOS
+# (the five first, then the login-failure patch in its position), then the
+# Linux-only ones. Linux patches that a branch does not carry yet are
 # skipped, so this script works before and after they land.
 patches=(
   scripts/macos/patches/openfortivpn-no-routes.patch
@@ -46,7 +47,7 @@ patches=(
   packaging/linux/patches/openfortivpn-require-pin.patch
   packaging/linux/patches/openfortivpn-defer-password.patch
   packaging/linux/patches/openfortivpn-local-cidr.patch
-  packaging/linux/patches/openfortivpn-login-failure.patch
+  scripts/macos/patches/openfortivpn-login-failure.patch
   packaging/linux/patches/openfortivpn-ipcp-naks.patch
 )
 cd -- "$tree"

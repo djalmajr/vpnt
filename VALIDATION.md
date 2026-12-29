@@ -2751,7 +2751,17 @@ foi criado nesta máquina.
 python3 scripts/macos/build-runtime.py
 python3 scripts/macos/build-runtime.py --verify-only
 python3 scripts/macos/check-openvpn-runtime.py
+bash scripts/linux/check-openfortivpn-login.sh target/vpnt-runtime/bin/openfortivpn
 ```
+
+O último comando roda no macOS contra o cliente montado pelo projeto, com
+servidor TLS falso em 127.0.0.1, nos mesmos casos do Linux: recusa imprime o
+motivo e a linha `Could not authenticate`; interrupção imprime só o motivo. Sem
+`unshare`, o cliente exige uid efetivo 0, e o teste monta uma biblioteca
+descartável no seu diretório temporário que interpõe `geteuid` pela seção
+`__DATA,__interpose` e a passa só ao processo do cliente, com
+`DYLD_INSERT_LIBRARIES`; ela não entra no runtime nem no pacote. No CI, o job
+`runtime-handoff` monta o runtime e roda o mesmo comando.
 
 O runtime inclui OpenVPN 2.7.9, sem plugins, PKCS#11 e DCO, com management
 habilitado. O SHA-256 da fonte é `c42a6ed892ddfe2d6e3317a5040f19bec5827564affb2fe3f2b3904a94daacb1`;
@@ -2769,9 +2779,11 @@ SHA-256. O strongSwan é compilado com os plugins necessários incorporados; seu
 PID padrão fica em um prefixo próprio. O patch versionado permite ao futuro
 driver indicar um PID diferente por perfil em configuração privada. A fonte
 é extraída novamente do arquivo verificado antes de cada build. O openfortivpn
-também é compilado da fonte restaurada, com os patches de `--no-routes`,
-vínculo de transporte e suporte ao pppd legado do macOS. Nenhum comando instala
-em `/Library` ou inicia túneis.
+também é compilado da fonte restaurada, com seis patches: os cinco de
+`--no-routes`, vínculo de transporte, supervisor do pppd, rotas divididas e
+DNS dividido, mais o de login-failure aplicado depois deles, que separa
+recusa de interrupção na saída. Nenhum comando instala em `/Library` ou
+inicia túneis.
 
 A verificação confere inventário/hashes, dependências Mach-O com prefixos
 privados ou do sistema, assinaturas ad hoc e a versão mínima real do macOS.
