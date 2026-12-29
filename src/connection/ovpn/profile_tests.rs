@@ -171,7 +171,7 @@ fn malformed_block_boundaries_and_directive_quoting_are_rejected() {
             "{line}"
         );
     }
-    assert!(inspect(append("setenv _Test2 \"quoted value\" # comment").as_bytes()).is_ok());
+    assert!(inspect(append("setenv UV_Test2 \"quoted value\" # comment").as_bytes()).is_ok());
 }
 
 #[test]
@@ -368,6 +368,141 @@ fn refused_block_named_after_an_allowed_directive_keeps_its_name() {
         assert!(!super::REFUSED.contains(&tag) && !super::INLINE.contains(&tag));
         assert_eq!(detail(&format!("<{tag}>")), tag, "{tag}");
     }
+}
+
+#[test]
+fn setenv_keeps_only_known_names_with_the_value_intact() {
+    for line in [
+        "setenv FORWARD_COMPATIBLE 1",
+        "setenv PUSH_PEER_INFO 1",
+        "setenv SERVER_POLL_TIMEOUT 60",
+        "setenv CLIENT_CERT client",
+        "setenv GENERIC_CONFIG on",
+        "setenv FRIENDLY_NAME \"my vpn\"",
+        "setenv UV_FOO \"a b\"",
+        "setenv UV_ bare-prefix",
+        "setenv IV_BAR value",
+        "setenv IV_ bare-prefix",
+        "--setenv UV_Quoted \"a b\" # note",
+    ] {
+        let inspected = inspect(append(line).as_bytes()).unwrap();
+        assert!(
+            inspected.normalized.ends_with(&format!("{line}\n")),
+            "{line}: normalized was {:?}",
+            inspected.normalized
+        );
+        let again = inspect(inspected.normalized.as_bytes()).unwrap();
+        assert_eq!(again.normalized, inspected.normalized, "{line}");
+    }
+}
+
+#[test]
+fn setenv_drops_unknown_names_without_refusing_the_import() {
+    // Names that steer a program OpenVPN runs, plus any other name: the line
+    // leaves the normalized text and the import continues.
+    for name in [
+        "BASH_ENV",
+        "ENV",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "PATH",
+        "OPENSSL_CONF",
+        "FOO",
+        "_Test2",
+        "uv_foo",
+        "iv_bar",
+        "UV",
+        "IV",
+        "HOME",
+        "LD_LIBRARY_PATH",
+    ] {
+        let line = format!("setenv {name} secret-value");
+        let inspected = inspect(append(&line).as_bytes()).unwrap();
+        assert!(
+            !inspected.normalized.contains("setenv"),
+            "{name}: line survived in {:?}",
+            inspected.normalized
+        );
+        assert!(!inspected.normalized.contains("secret-value"), "{name}");
+        let again = inspect(inspected.normalized.as_bytes()).unwrap();
+        assert_eq!(again.normalized, inspected.normalized, "{name}");
+    }
+    // The `--` form and a trailing comment drop the whole line too.
+    for line in ["--setenv BASH_ENV /tmp/evil", "setenv PATH /evil # note"] {
+        let inspected = inspect(append(line).as_bytes()).unwrap();
+        assert!(!inspected.normalized.contains("setenv"), "{line}");
+    }
+}
+
+#[test]
+fn setenv_inside_an_inline_block_is_not_a_directive() {
+    let profile = "remote vpn.example.test\n<ca>\nsetenv BASH_ENV /tmp/evil\n</ca>\n";
+    let inspected = inspect(profile.as_bytes()).unwrap();
+    assert!(inspected.normalized.contains("setenv BASH_ENV /tmp/evil\n"));
+}
+
+#[test]
+fn dev_and_dev_type_are_validated() {
+    for line in ["dev tun", "dev tun0", "dev utun3", "dev tun-1.a_b", "dev-type tun"] {
+        assert!(inspect(append(line).as_bytes()).is_ok(), "{line}");
+    }
+    // 15 characters is the longest accepted name.
+    let longest = "a".repeat(15);
+    assert!(inspect(append(&format!("dev {longest}")).as_bytes()).is_ok());
+    for (line, expected) in [
+        ("dev tap0", "dev"),
+        ("dev tap", "dev"),
+        ("dev null", "dev"),
+        ("dev ../x", "dev"),
+        ("dev", "dev"),
+        ("dev tun extra", "dev"),
+        ("dev ", "dev"),
+        ("--dev tap0", "dev"),
+        ("dev-type tap", "dev-type"),
+        ("dev-type TUN", "dev-type"),
+        ("dev-type", "dev-type"),
+        ("dev-type tun extra", "dev-type"),
+        ("--dev-type null", "dev-type"),
+    ] {
+        assert_eq!(
+            inspect(append(line).as_bytes()).unwrap_err(),
+            ImportError::Forbidden(expected.into()),
+            "{line}"
+        );
+    }
+    // 16 characters is one too many.
+    let too_long = "a".repeat(16);
+    assert_eq!(
+        inspect(append(&format!("dev {too_long}")).as_bytes()).unwrap_err(),
+        ImportError::Forbidden("dev".into())
+    );
+    // A character outside the set is refused the same way.
+    assert_eq!(
+        inspect(append("dev tun*").as_bytes()).unwrap_err(),
+        ImportError::Forbidden("dev".into())
+    );
+}
+
+#[test]
+fn dropping_setenv_keeps_a_profile_at_the_size_limit() {
+    // A profile at exactly the limit whose dropped setenv line leaves the
+    // stored text shorter than the input: both limits still hold.
+    let mut content = String::from(MINIMAL);
+    content.push_str("setenv BASH_ENV /tmp/evil\n");
+    while content.len() + 3 <= MAX_PROFILE_BYTES {
+        content.push_str("#x\n");
+    }
+    if content.len() + 2 == MAX_PROFILE_BYTES {
+        content.push_str("#\n");
+    } else if content.len() + 1 == MAX_PROFILE_BYTES {
+        content.push(' ');
+    }
+    assert_eq!(content.len(), MAX_PROFILE_BYTES);
+    let inspected = inspect(content.as_bytes()).unwrap();
+    assert!(!inspected.normalized.contains("setenv"));
+    assert!(inspected.normalized.len() < MAX_PROFILE_BYTES);
+    let again = inspect(inspected.normalized.as_bytes()).unwrap();
+    assert_eq!(again.normalized, inspected.normalized);
 }
 
 // ---------------------------------------------------------------------------
@@ -645,7 +780,7 @@ fn item() -> Gen<Item> {
         "remote-cert-tls server",
         "cipher AES-256-GCM",
         "tls-version-min 1.2",
-        "setenv FOO \"a b\" # note",
+        "setenv UV_FOO \"a b\" # note",
         "ignore-unknown-option up",
     ])
     .map(Item::Plain);
@@ -1145,5 +1280,122 @@ fn tear_profile_diagnostics_hide_the_secret() {
             );
         },
     )
+    .check();
+}
+
+/// [E3] A `setenv` line outside an inline block keeps its line only when its
+/// name is one of the fixed names or starts with `UV_` or `IV_` in exact
+/// case. A well-formed name outside the list drops the whole line and the
+/// import continues; a malformed name or `opt` is refused. The expected
+/// names are written here from the obligation, not read from production.
+#[tear_pbt::test]
+fn tear_profile_setenv_only_keeps_known_names() {
+    fn known(name: &str) -> bool {
+        matches!(
+            name,
+            "FORWARD_COMPATIBLE"
+                | "PUSH_PEER_INFO"
+                | "SERVER_POLL_TIMEOUT"
+                | "CLIENT_CERT"
+                | "GENERIC_CONFIG"
+                | "FRIENDLY_NAME"
+        ) || name.starts_with("UV_")
+            || name.starts_with("IV_")
+    }
+    let injection = gens::tuple((
+        gens::usize_range(0..=31),
+        gens::bool(),
+        gens::constant_from([
+            "BASH_ENV",
+            "ENV",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "OPENSSL_CONF",
+            "FOO",
+            "_Test",
+            "UV_FOO",
+            "IV_BAR",
+            "UV_",
+            "IV_",
+            "uv_foo",
+            "iv_bar",
+            "UV",
+            "FORWARD_COMPATIBLE",
+            "GENERIC_CONFIG",
+            "opt",
+            "4bad",
+            "bad-name",
+        ]),
+        gens::constant_from(["bar", "\"a b\"", "x", "a\\ b"]),
+    ));
+    property(gens::tuple((sample(), injection)), |cx, (sample, (at, dashes, name, value))| {
+        let mut lines = sample.lines();
+        // Only spots outside a block: inside one, `setenv` is body text.
+        // A spot at the end of the list lands after the last line, which is
+        // outside too, because every block is closed.
+        // Past the `# Name:` header when there is one: a directive before
+        // it ends the header, so the first and second passes would read the
+        // name differently for a reason this property does not test.
+        let spots: Vec<usize> = (usize::from(sample.name.is_some())..=lines.len())
+            .filter(|&index| index == lines.len() || !lines[index].in_block)
+            .collect();
+        let spot = spots[at % spots.len()];
+        let text = format!(
+            "{}setenv {name} {value}",
+            if dashes { "--" } else { "" }
+        );
+        lines.insert(spot, Line { text, in_block: false });
+        let (raw, stored) = sample.render(&lines);
+        let result = inspect(&raw);
+        cx.collect(match (name, known(name)) {
+            ("opt", _) => "opt refused",
+            ("4bad", _) | ("bad-name", _) => "malformed refused",
+            (_, true) => "known kept",
+            (_, false) => "unknown dropped",
+        });
+        if name == "opt" {
+            prop_assert_eq!(
+                result.err(),
+                Some(ImportError::Forbidden("setenv opt".into())),
+                "setenv-opt: {name}"
+            );
+        } else if matches!(name, "4bad" | "bad-name") {
+            prop_assert_eq!(
+                result.err(),
+                Some(ImportError::Malformed),
+                "setenv-malformado: {name}"
+            );
+        } else {
+            let inspected = result.unwrap_or_else(|error| {
+                panic!("setenv-aceito: {name} gave {error:?}")
+            });
+            // `stored` has one line per input line, in the same order, so
+            // dropping the inserted line removes exactly `spot` from it.
+            let expected: String = if known(name) {
+                stored.clone()
+            } else {
+                stored
+                    .lines()
+                    .enumerate()
+                    .filter(|(index, _)| *index != spot)
+                    .map(|(_, line)| format!("{line}\n"))
+                    .collect()
+            };
+            prop_assert_eq!(
+                &inspected.normalized,
+                &expected,
+                "setenv-normalizado: {name} kept={}",
+                known(name)
+            );
+            if !known(name) {
+                prop_assert!(
+                    !inspected.normalized.contains(&format!("{name} {value}")),
+                    "setenv-fora-da-lista: {name} survived"
+                );
+            }
+            assert_stable(&inspected);
+        }
+    })
     .check();
 }
