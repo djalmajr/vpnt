@@ -421,11 +421,13 @@ impl<S: SecretStore> Broker<S> {
             retry.defer();
         }
         // A quit previously had an active session, a pending teardown by the
-        // quit predicate, or a previous session the helper reported as
-        // finishing: remember it before the states are erased below, so a new
-        // attempt is refused until a complete, compatible, accepted initial
-        // snapshot is served again. Set once; never cleared on loss or reconnect.
+        // quit predicate, a refusal whose cleanup was still to be named, or a
+        // previous session the helper reported as finishing: remember it before
+        // the states are erased below, so a new attempt is refused until a
+        // complete, compatible, accepted initial snapshot is served again. Set
+        // once; never cleared on loss or reconnect.
         let had_quit_proof = self.waiting_previous
+            || self.cleanup_unanswered()
             || !self.pending_teardowns().is_empty()
             || self.connections.values().any(|c| c.view.state.active());
         if had_quit_proof {

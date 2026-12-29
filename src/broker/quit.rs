@@ -252,7 +252,7 @@ impl<S: SecretStore> Broker<S> {
     /// still has to say which. Until then that VPN reads as off. The question
     /// asked when the channel opens is not one of these: the initial snapshot is
     /// already the proof.
-    fn cleanup_unanswered(&self) -> bool {
+    pub(super) fn cleanup_unanswered(&self) -> bool {
         self.cleanup_refused && self.cleanup_probe.is_some()
     }
 
@@ -1088,6 +1088,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_helper_lost_before_the_answer_about_a_cleanup_leaves_the_quit_without_proof() {
+        // Without a refusal nothing was running, and the quit is free.
+        for refused in [false, true] {
+            let mut f = if refused {
+                busy_refusal()
+            } else {
+                fixture(vec![("one", "One")])
+            };
+            f.broker.lost(false);
+            let expires = Instant::now() + Duration::from_secs(20);
+            let progress = f.broker.begin_quit(None, expires);
+            if refused {
+                assert_eq!(progress.unwrap_err(), "backend_unavailable");
+            } else {
+                assert_eq!(progress.unwrap(), QuitProgress::Ready);
+            }
+        }
+    }
+
     #[cfg(feature = "desktop")]
     #[test]
     fn an_update_waits_for_the_answer_about_a_cleanup_after_a_busy_refusal() {
@@ -1099,7 +1119,7 @@ mod tests {
             else {
                 panic!("cleaning {cleaning}: the update did not wait");
             };
-            let mut proved = |f: &mut Fixture| f.broker.poll_update(pending.as_ref(), expires);
+            let proved = |f: &mut Fixture| f.broker.poll_update(pending.as_ref(), expires);
             assert!(!proved(&mut f).unwrap(), "cleaning {cleaning}");
             answer(&mut f, cleaning);
             if cleaning {
