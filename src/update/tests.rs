@@ -1525,6 +1525,11 @@ mod services {
                         updates =
                             Updates::start_no_threads(Box::new(store.clone()), |_| {}).unwrap();
                         prop_assert_eq!(updates.publisher().view().mode, before);
+                        // The thread of the old process ended with it, and
+                        // the new process counts its tickets from the
+                        // start: an old ticket would name a new attempt.
+                        job = None;
+                        stale_ticket = None;
                     }
                     11 if quiet_version(&updates).is_some() && job.is_none() => {
                         job = updates.inner().install.begin();
