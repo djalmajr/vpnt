@@ -197,18 +197,21 @@ impl<'a> Session<'a> {
     }
 }
 
-/// The history with the attempts a refusal put back removed: a `restored`
-/// entry repeats a state an earlier entry already had, and the optimistic
-/// entries between them belong to the refused attempt. Entries after the
-/// restored one stay, so a real transition that followed keeps its place.
+/// The history with the attempts a refusal put back removed. A `restored`
+/// entry repeats the state from before the attempt, and only the entries a
+/// request writes on its own (`connecting`, `reconnecting`, `disconnecting`)
+/// right before it belong to that attempt. A state the service reported in
+/// the meantime is real and stays.
 fn effective_log<'a>(log: &'a [Value]) -> Vec<&'a Value> {
     let mut kept: Vec<&'a Value> = Vec::with_capacity(log.len());
     for entry in log {
         if entry.get("restored").and_then(Value::as_bool) == Some(true) {
-            if let Some(previous) = kept.iter().rposition(|kept_entry| {
-                Some(entry_state(entry).unwrap_or_default()) == entry_state(kept_entry)
+            while kept.last().is_some_and(|last| {
+                let state = entry_state(last);
+                state != entry_state(entry)
+                    && matches!(state, Some("connecting" | "reconnecting" | "disconnecting"))
             }) {
-                kept.truncate(previous + 1);
+                kept.pop();
             }
             continue;
         }
@@ -561,6 +564,55 @@ mod tests {
                 "failure": {"code": "backend_failure", "step": "tunnel"}
             })
         );
+    }
+
+    /// VPT-165: a drop the service reported while the refused request was
+    /// still unanswered is real, also with two refusals and a full history.
+    #[test]
+    fn a_real_drop_during_a_refused_attempt_stays() {
+        let failure = json!({"code": "backend_failure", "step": "tunnel"});
+        let tail = [
+            json!({"timestamp": 101, "state": "connecting"}),
+            json!({"timestamp": 102, "state": "off"}),
+            json!({"timestamp": 103, "state": "dropped", "failure": failure}),
+            json!({"timestamp": 104, "state": "off", "restored": true}),
+        ];
+        let again = [
+            json!({"timestamp": 105, "state": "connecting"}),
+            json!({"timestamp": 106, "state": "off", "restored": true}),
+        ];
+        let filler = |count: u64| (1..=count).map(|t| json!({"timestamp": t, "state": "off"}));
+        for log in [
+            tail.to_vec(),
+            [tail.to_vec(), again.to_vec()].concat(),
+            filler(54)
+                .chain(tail.clone())
+                .chain(again.clone())
+                .collect(),
+        ] {
+            let drop = &session_json("off", Value::Array(log))["lastDrop"];
+            assert_eq!(drop["timestamp"], json!(103));
+            assert_eq!(drop["failure"], failure);
+        }
+    }
+
+    /// VPT-165: with several periods in the history, a refusal goes back to
+    /// the last one, also when two requests were refused in a row.
+    #[test]
+    fn a_refusal_goes_back_to_the_last_period() {
+        let log = json!([
+            {"timestamp": 100, "state": "connected"},
+            {"timestamp": 200, "state": "dropped"},
+            {"timestamp": 300, "state": "connected"},
+            {"timestamp": 400, "state": "reconnecting"},
+            {"timestamp": 500, "state": "connected", "restored": true},
+            {"timestamp": 600, "state": "disconnecting"},
+            {"timestamp": 700, "state": "reconnecting"},
+            {"timestamp": 800, "state": "connected", "restored": true}
+        ]);
+        let session = session_json("connected", log);
+        assert_eq!(session["connectedSince"], json!(300));
+        assert_eq!(session["lastDrop"]["timestamp"], json!(200));
     }
 
     /// VPT-165 E5: a real reconnect (no `restored` mark) starts a new

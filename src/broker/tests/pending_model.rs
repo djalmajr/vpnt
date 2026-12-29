@@ -1325,6 +1325,77 @@ fn first_refused_second_accepted_follows_the_second_request() {
     assert_eq!(c.pending.as_ref().map(|p| p.accepted), Some(true));
 }
 
+/// VPT-182: a VPN an update turned off is still owed its return when a newer
+/// request replaces the return connect. If both are refused, the card says it
+/// dropped and one notice goes out. A disconnect gives the return up, and an
+/// accepted request settles it.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_replaced_return_that_is_refused_still_reports_the_drop() {
+    let id = PROFILES[0];
+    let notices = |fx: &PendingFixture| {
+        fx.broker
+            .automatic
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    automatic::Action::Dropped {
+                        kind: behavior::DropNotice::GaveUp,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    let refuse = |fx: &mut PendingFixture, id: &str| {
+        let refusal = Message::Failed {
+            id: id.into(),
+            error: protocol::ErrorCode::BackendFailure,
+        };
+        assert_eq!(fx.broker.receive(refusal), Ok(()));
+    };
+    let replaced = |second: Command| {
+        let mut fx = PendingFixture::new();
+        fx.broker.preferences.notify = true;
+        fx.broker.come_back(vec![id.into()]);
+        fx.broker.connect_returning();
+        let first = fx.drain().into_iter().next().expect("return connect sent");
+        assert!(fx.dispatch(second).is_ok());
+        let second = fx.drain().into_iter().next().expect("second request sent");
+        (fx, first.id, second.id)
+    };
+
+    let (mut fx, first, second) = replaced(Command::Reconnect { id: id.into() });
+    refuse(&mut fx, &first);
+    assert_eq!(
+        notices(&fx),
+        0,
+        "the second request may still bring it back"
+    );
+    refuse(&mut fx, &second);
+    let view = &fx.broker.connections[id].view;
+    assert_eq!(view.state, State::Dropped);
+    assert_eq!(
+        view.failure.as_ref().map(|failure| failure.step),
+        Some(protocol::Step::Runtime)
+    );
+    assert_eq!(notices(&fx), 1);
+
+    let (mut fx, first, second) = replaced(Command::Reconnect { id: id.into() });
+    refuse(&mut fx, &first);
+    let accepted = Message::Accepted { id: second };
+    assert_eq!(fx.broker.receive(accepted), Ok(()));
+    assert_eq!(fx.broker.connections[id].view.state, State::Reconnecting);
+    assert_eq!(notices(&fx), 0);
+
+    let (mut fx, first, second) = replaced(Command::Disconnect { id: id.into() });
+    refuse(&mut fx, &first);
+    refuse(&mut fx, &second);
+    assert_eq!(fx.broker.connections[id].view.state, State::Off);
+    assert_eq!(notices(&fx), 0);
+}
+
 /// VPT-165: a refusal that puts the previous state back marks the log
 /// entry it writes; entries from real transitions are not marked.
 #[test]

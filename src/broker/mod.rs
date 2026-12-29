@@ -635,7 +635,13 @@ impl<S: SecretStore> Broker<S> {
                             // The service is in the state this request
                             // asked for: it leaves the queue and nothing
                             // else moves.
-                            p.superseded.remove(position);
+                            let queued = p.superseded.remove(position);
+                            if let Some(command) = queued.diagnostic_command {
+                                let generation = c.generation;
+                                self.diagnostic_output.record(format!(
+                                    "vpnt: broker: command={command} event=accepted id={profile} generation={generation}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -754,12 +760,18 @@ impl<S: SecretStore> Broker<S> {
                         // one had to restore.
                         let failed = p.superseded.remove(position);
                         if !failed.accepted {
-                            let next_previous = if position < p.superseded.len() {
-                                &mut p.superseded[position].previous
+                            let next = if position < p.superseded.len() {
+                                &mut p.superseded[position]
                             } else {
-                                &mut p.previous
+                                &mut *p
                             };
-                            *next_previous = failed.previous;
+                            next.previous = failed.previous;
+                            // The VPN is still owed its return after an
+                            // update, unless the person turned it off.
+                            #[cfg(feature = "desktop")]
+                            if next.diagnostic_command != Some("disconnect") {
+                                next.is_return |= failed.is_return;
+                            }
                         }
                         if let Some(command) = failed.diagnostic_command {
                             let generation = c.generation;

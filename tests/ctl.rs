@@ -2501,7 +2501,7 @@ fn disconnect_reports_a_refused_request_and_never_acts_on_the_demo() {
 /// values. Every JSON verb goes through the same escape.
 #[test]
 fn json_output_escapes_c1_controls_and_keeps_text_intact() {
-    let name = "A\u{7f}B\u{80}C\u{9b} ç 🔑";
+    let name = "A\u{7f}B\u{80}C\u{9b}D\u{9f} ç 🔑";
     let fixture = Fixture::new("json-c1-controls");
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let listener = {
@@ -2546,7 +2546,7 @@ fn json_output_escapes_c1_controls_and_keeps_text_intact() {
             stderr(&output)
         );
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        for control in ['\u{7f}', '\u{80}', '\u{9b}'] {
+        for control in ['\u{7f}', '\u{80}', '\u{9b}', '\u{9f}'] {
             assert!(
                 !stdout.contains(control),
                 "{args:?} prints raw U+{:04X}: {stdout}",
@@ -2556,6 +2556,7 @@ fn json_output_escapes_c1_controls_and_keeps_text_intact() {
         let is_log = args.first() == Some(&"log");
         if !is_log {
             assert!(stdout.contains("\\u0080"), "{args:?}: {stdout}");
+            assert!(stdout.contains("\\u009f"), "{args:?}: {stdout}");
             assert!(stdout.contains('ç'), "{args:?}: {stdout}");
             assert!(stdout.contains("🔑"), "{args:?}: {stdout}");
         }
