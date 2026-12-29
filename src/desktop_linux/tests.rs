@@ -961,6 +961,7 @@ fn tray_view(
                 timestamp: *timestamp,
                 state,
                 failure: None,
+                restored: false,
             })
             .collect(),
     }
