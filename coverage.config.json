@@ -82,7 +82,7 @@
       "files": [
         "src/desktop_linux/**", "src/netd/**", "src/netlease.rs", "src/netlease/**", "src/secret_service.rs", "src/tunnel_policy.rs", "src/tunneld/**",
         "src/broker/linux.rs", "src/broker/ovpn_route_evidence.rs", "src/connection/controller/linux.rs", "src/connection/controller/linux/**",
-        "src/connection/controller/ovpn_route_evidence.rs", "src/helper/user_lock.rs"
+        "src/connection/controller/ovpn_route_evidence.rs", "src/helper/user_lock.rs", "src/update/install/linux.rs", "src/update/linux/**"
       ],
       "reason": "it is built only on Linux, and this measurement runs on macOS"
     },
