@@ -510,8 +510,9 @@ Os mesmos da seção Linux anterior. A CI roda também:
   correção de segurança do OpenSSL, porque a atualização do sistema não a cobre.
   A inspeção confere isso e roda `ldd` em cada executável. Se mexer nessa parte,
   prove num container a passagem do espelho antigo para o atual com o pacote já
-  instalado: `pacman -Syu` tem de terminar sem comando extra. Para um host com
-  espelho congelado,
+  instalado: `pacman -Syu` tem de terminar sem comando extra, e o cliente tem de
+  fazer TLS mesmo com uma opção desconhecida no `/etc/ssl/openssl.cnf`. Para um
+  host com espelho congelado,
   gere o pacote com `gh workflow run arch-package.yml -f
   archive_date=AAAA/MM/DD`, a data do snapshot do host.
 

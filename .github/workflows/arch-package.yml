@@ -112,7 +112,7 @@ jobs:
           printf '%s\n' "$depends"
           # A dependency on one soname of OpenSSL stops the upgrade of the whole
           # system when Arch changes it, so the package must not declare any.
-          if grep -Eq "(^|[[:space:]])(openssl(-[0-9]+)?|libssl\\.so|libcrypto\\.so)([=<>[:space:]]|$)" <<< "$depends"; then
+          if grep -Eq "(^|[[:space:]])(openssl(-[0-9.]+)?|libssl\\.so|libcrypto\\.so)([=<>[:space:]]|$)" <<< "$depends"; then
             echo "the package must not depend on the OpenSSL of the system" >&2
             exit 1
           fi
@@ -124,7 +124,7 @@ jobs:
             "$extracted/usr/share/polkit-1/actions/dev.djalmajr.vpnt.update.policy"
           # openfortivpn carries the OpenSSL that the PKGBUILD pins.
           client="$extracted/usr/lib/vpnt/openfortivpn"
-          needed=$(readelf -d "$client" | grep NEEDED)
+          needed=$(readelf -d "$client" | sed -n '/NEEDED/p')
           printf '%s\n' "$needed"
           if grep -Eq 'lib(ssl|crypto)\.so' <<< "$needed"; then
             echo "openfortivpn must not load the OpenSSL of the system" >&2

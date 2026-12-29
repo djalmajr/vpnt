@@ -51,12 +51,15 @@ prepare() {
 
 build() {
     local openssl="$srcdir/openssl-$_openssl_version"
-    # Same trust store and configuration directory as the system library, and no
-    # loadable modules. Linked from its own tree and never installed: the prefix
-    # only names the paths the library records, which must not be the build's.
+    # Same trust store as the system library. It never reads the system's
+    # openssl.cnf nor loads its modules: they belong to another version, and one
+    # option that this one does not know would stop every connection. Linked from
+    # its own tree and never installed: the prefix only names the paths the
+    # library records, which must not be the build's.
     cd "$openssl" || return
     ./Configure linux-x86_64 --prefix=/usr --openssldir=/etc/ssl --libdir=lib/vpnt/openssl \
-        no-shared no-module no-apps no-tests no-docs enable-ec_nistp_64_gcc_128 || return
+        no-shared no-module no-dso no-autoload-config no-apps no-tests no-docs \
+        enable-ec_nistp_64_gcc_128 || return
     make -j"$(nproc)" build_libs || return
 
     cd "$srcdir/openfortivpn-$_openfortivpn_version" || return
