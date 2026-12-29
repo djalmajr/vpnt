@@ -256,6 +256,15 @@ fn updown_events() {
 }
 
 #[test]
+fn sign_debug_shows_the_size_of_the_data_only() {
+    let event = parse(b">PK_SIGN:AAEC,RSA_PKCS1_PADDING\n");
+    assert_eq!(
+        format!("{event:?}"),
+        r#"Sign { data: <3 bytes>, algorithm: Some("RSA_PKCS1_PADDING") }"#
+    );
+}
+
+#[test]
 fn environment_debug_redacts_value() {
     let event = parse(b">UPDOWN:ENV,probe_key=synthetic_private_value\n");
     let debug = format!("{event:?}");

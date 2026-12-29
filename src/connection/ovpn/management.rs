@@ -1,6 +1,7 @@
 //! The subset of the OpenVPN management protocol the OVPN driver speaks.
 //! Lines from openvpn are untrusted: they are parsed into typed events with a
-//! hard length bound and their text is never retained.
+//! hard length bound. An event keeps only the values the driver needs, and
+//! its `Debug` never shows an environment value or the data to sign.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     fmt,
@@ -56,7 +57,7 @@ impl fmt::Debug for Event {
             Self::State(state) => f.debug_tuple("State").field(state).finish(),
             Self::Sign { data, algorithm } => f
                 .debug_struct("Sign")
-                .field("data", data)
+                .field("data", &format_args!("<{} bytes>", data.len()))
                 .field("algorithm", algorithm)
                 .finish(),
             Self::Up => f.write_str("Up"),
