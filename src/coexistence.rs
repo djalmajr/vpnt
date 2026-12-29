@@ -46,6 +46,13 @@ impl RouteRange {
     pub fn overlaps(&self, other: &Self) -> bool {
         self.contains(other.network) || other.contains(self.network)
     }
+
+    /// Whether `other` lies inside this range and is narrower, so the kernel's
+    /// longest-prefix choice keeps sending `other` its own way. Two equal
+    /// ranges dispute the same destination: neither nests the other.
+    pub fn nests(&self, other: &Self) -> bool {
+        self.prefix < other.prefix && self.contains(other.network)
+    }
 }
 
 /// The effective route and DNS scope of one tunnel installation, as

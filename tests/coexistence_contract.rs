@@ -265,3 +265,25 @@ fn generated_scopes_conflict_symmetrically() {
         "expected some coexisting pairs, got {coexisting_pairs}"
     );
 }
+
+/// The longest prefix wins: only a strictly narrower range inside a broader
+/// one nests, and never the other way round.
+#[test]
+fn only_a_narrower_range_inside_nests() {
+    let range = |a: u8, b: u8, c: u8, prefix: u8| {
+        RouteRange::new(std::net::Ipv4Addr::new(a, b, c, 0), prefix).unwrap()
+    };
+    for (broad, narrow, nests) in [
+        (range(10, 0, 0, 8), range(10, 20, 30, 24), true),
+        (range(10, 0, 0, 8), range(10, 0, 0, 9), true),
+        (range(0, 0, 0, 1), range(10, 0, 0, 32), true),
+        // The same destination is a dispute, not a nested route.
+        (range(10, 0, 0, 8), range(10, 0, 0, 8), false),
+        // Narrower, but somewhere else.
+        (range(10, 0, 0, 8), range(11, 0, 0, 24), false),
+        (range(10, 0, 0, 24), range(10, 0, 1, 32), false),
+    ] {
+        assert_eq!(broad.nests(&narrow), nests, "{broad:?} {narrow:?}");
+        assert!(!narrow.nests(&broad), "{narrow:?} {broad:?}");
+    }
+}
