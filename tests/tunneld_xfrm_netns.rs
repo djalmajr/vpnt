@@ -15,6 +15,9 @@ use std::{
 use vpnt::netd;
 
 #[allow(dead_code)]
+#[path = "../src/coexistence.rs"]
+mod coexistence;
+#[allow(dead_code)]
 #[path = "../src/netlease.rs"]
 mod netlease;
 #[allow(dead_code)]

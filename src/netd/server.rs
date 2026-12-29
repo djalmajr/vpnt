@@ -874,7 +874,7 @@ fn preserved_partner_routes(
     let connected = RouteRange::new(config.address, config.prefix).ok()?;
     let mut preserved = Vec::new();
     let conflict = candidate.conflicts_except_routes(&partner.scope, |ours, theirs| {
-        if ours.prefix() >= theirs.prefix()
+        if !ours.nests(theirs)
             || *ours == connected
             || !matches!(partner.kind, LeaseKind::Ipsec | LeaseKind::Fortinet)
             || !config
