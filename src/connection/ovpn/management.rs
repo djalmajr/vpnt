@@ -199,24 +199,42 @@ fn sign(payload: &str) -> Event {
     }
 }
 
-/// Reads one line of at most MAX_LINE bytes. Ok(false) means end of stream;
-/// a longer line is an error, so a misbehaving peer cannot grow the buffer.
-pub fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
-    line.clear();
-    let read = reader
-        .by_ref()
-        .take(MAX_LINE as u64 + 1)
-        .read_until(b'\n', line)?;
-    if read == 0 {
-        return Ok(false);
-    }
+/// What one read of the management socket produced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadLine {
+    Line,
+    /// The read timeout of the socket passed. The bytes read so far stay in
+    /// the caller's buffer, and the next read completes the line.
+    Timeout,
+    End,
+}
+
+/// Reads one line of at most MAX_LINE bytes into `line`, after what a timeout
+/// left there. The caller clears `line` once it has used it. A longer line is
+/// an error, so a misbehaving peer cannot grow the buffer.
+pub fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<ReadLine> {
+    let room = (MAX_LINE + 1).saturating_sub(line.len()) as u64;
+    let read = reader.by_ref().take(room).read_until(b'\n', line);
     if line.len() > MAX_LINE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "management line too long",
         ));
     }
-    Ok(true)
+    match read {
+        Ok(_) if line.is_empty() => Ok(ReadLine::End),
+        // The end of the stream also ends the last line.
+        Ok(_) => Ok(ReadLine::Line),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(ReadLine::Timeout)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn certificate(der: &[u8]) -> String {

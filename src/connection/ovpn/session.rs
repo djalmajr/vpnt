@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -1326,54 +1326,6 @@ fn drive_with_stall(
     );
 }
 
-/// What one read of the management socket produced. A `Timeout` leaves
-/// the bytes read so far in the caller's buffer, so a line split across
-/// two reads is completed by the next read instead of being lost.
-enum ReadOutcome {
-    Line,
-    Timeout,
-    Eof,
-}
-
-/// Reads one line of at most `management::MAX_LINE` bytes, resuming a
-/// line a previous read left partly filled. A read timeout is not an
-/// error: the caller decides whether the stall deadline has passed.
-fn read_line_preserving(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<ReadOutcome> {
-    loop {
-        if line.len() > management::MAX_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "management line too long",
-            ));
-        }
-        let remaining = (management::MAX_LINE as u64 + 1) - line.len() as u64;
-        let read = match reader.by_ref().take(remaining).read_until(b'\n', line) {
-            Ok(read) => read,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(ReadOutcome::Timeout);
-            }
-            Err(error) => return Err(error),
-        };
-        if line.len() > management::MAX_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "management line too long",
-            ));
-        }
-        if line.last() == Some(&b'\n') {
-            return Ok(ReadOutcome::Line);
-        }
-        if read == 0 {
-            return Ok(ReadOutcome::Eof);
-        }
-    }
-}
-
 // The management loop carries the session's whole conversation state; the
 // diagnostics sink is one more piece of it, as in the engine's dispatch.
 #[allow(clippy::too_many_arguments)]
@@ -1412,9 +1364,9 @@ fn drive_with_approval(
                 let _ = reader.get_ref().set_read_timeout(None);
             }
         }
-        match read_line_preserving(&mut reader, &mut line) {
-            Ok(ReadOutcome::Line) => {}
-            Ok(ReadOutcome::Timeout) => {
+        match management::read_line(&mut reader, &mut line) {
+            Ok(management::ReadLine::Line) => {}
+            Ok(management::ReadLine::Timeout) => {
                 if let Some(seconds) = stall.fire_due(approval_pending.load(Ordering::Acquire)) {
                     diagnostics.record(format!(
                         "vpnt: ovpn negotiation stalled: restart requested after {seconds}s"

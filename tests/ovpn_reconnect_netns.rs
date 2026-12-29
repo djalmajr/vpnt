@@ -21,7 +21,7 @@ mod fixture;
 use fixture::{Fixture, KeyFileSigner};
 use std::{
     fs,
-    io::{self, BufReader, Write},
+    io::{BufReader, Write},
     net::Ipv4Addr,
     os::unix::fs::DirBuilderExt,
     os::unix::net::{UnixListener, UnixStream},
@@ -282,18 +282,12 @@ impl Client {
                 signal_at = None;
             }
             match management::read_line(&mut self.reader, &mut line) {
-                Ok(true) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue;
-                }
+                Ok(management::ReadLine::Line) => {}
+                Ok(management::ReadLine::Timeout) => continue,
                 _ => break,
             }
             let event = management::parse(&line);
+            line.clear();
             let recorded = match event {
                 Event::State(state) => Some(Recorded {
                     at: self.started.elapsed(),
