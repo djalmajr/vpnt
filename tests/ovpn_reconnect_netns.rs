@@ -155,6 +155,18 @@ impl Topology {
             &CLIENT_A.to_string(),
         ]);
     }
+
+    /// The server's answers to the current client address are dropped on
+    /// its side, so the client keeps its route and only loses packets.
+    fn cut_replies(&self) {
+        let client = format!("{CLIENT_B}/32");
+        ns_ip(self.holder_pid(), &["route", "add", "blackhole", &client]);
+    }
+
+    fn restore_replies(&self) {
+        let client = format!("{CLIENT_B}/32");
+        ns_ip(self.holder_pid(), &["route", "del", "blackhole", &client]);
+    }
 }
 
 impl Drop for Topology {
@@ -561,6 +573,10 @@ enum ProductionPlan {
     /// Delay the second signature 25 s: the clock must not run while the
     /// approval is pending, and the negotiation must finish as signed.
     SlowSign,
+    /// Lose every packet from the server for 22 s after the second
+    /// signature, on the same route: openvpn recovers by itself, and a
+    /// restart would only cost one more approval.
+    Loss,
 }
 
 /// Counts signatures and delays one of them, so the test thread can swap
@@ -600,7 +616,7 @@ impl Signer for CountingSigner {
 /// restart policy) instead of a hand-written management driver: the
 /// first connection goes through, the egress swap makes the silence
 /// deadline restart the negotiation, and the second negotiation is
-/// then stalled (Swap) or approved slowly (SlowSign).
+/// then stalled (Swap), approved slowly (SlowSign) or cut off (Loss).
 fn run_production(name: &str, plan: ProductionPlan) {
     let topology = Topology::new();
     let Some(fixture) = Fixture::new(name) else {
@@ -613,7 +629,7 @@ fn run_production(name: &str, plan: ProductionPlan) {
     // negotiation while the approval is pending.
     let ping_restart = match plan {
         ProductionPlan::Swap => 25,
-        ProductionPlan::SlowSign => 35,
+        ProductionPlan::SlowSign | ProductionPlan::Loss => 35,
     };
     let config = fixture.client_config_for(
         SERVER,
@@ -636,7 +652,7 @@ fn run_production(name: &str, plan: ProductionPlan) {
         inner: fixture.signer(),
         delay_on: 2,
         delay: match plan {
-            ProductionPlan::Swap => Duration::from_secs(2),
+            ProductionPlan::Swap | ProductionPlan::Loss => Duration::from_secs(2),
             ProductionPlan::SlowSign => Duration::from_secs(25),
         },
         signs: Arc::new(Mutex::new(0)),
@@ -662,14 +678,19 @@ fn run_production(name: &str, plan: ProductionPlan) {
     let deadline = started
         + match plan {
             ProductionPlan::Swap => Duration::from_secs(70),
-            ProductionPlan::SlowSign => Duration::from_secs(75),
+            ProductionPlan::SlowSign | ProductionPlan::Loss => Duration::from_secs(75),
         };
     let mut connected = 0usize;
     let mut approvals = 0usize;
     let mut restarting = 0usize;
     let mut second_approval_at: Option<Instant> = None;
     let mut second_connected_at: Option<Instant> = None;
+    let mut cut_until: Option<Instant> = None;
     while Instant::now() < deadline && second_connected_at.is_none() {
+        if cut_until.is_some_and(|until| Instant::now() >= until) {
+            topology.restore_replies();
+            cut_until = None;
+        }
         match session.progress().recv_timeout(Duration::from_millis(100)) {
             Ok(Progress::Restarting { epoch, .. }) => {
                 restarting += 1;
@@ -690,8 +711,13 @@ fn run_production(name: &str, plan: ProductionPlan) {
                 approvals += 1;
                 if approvals == 2 {
                     second_approval_at = Some(Instant::now());
-                    if plan == ProductionPlan::Swap {
-                        topology.swap_to_a();
+                    match plan {
+                        ProductionPlan::Swap => topology.swap_to_a(),
+                        ProductionPlan::Loss => {
+                            topology.cut_replies();
+                            cut_until = Some(Instant::now() + Duration::from_secs(22));
+                        }
+                        ProductionPlan::SlowSign => {}
                     }
                 }
             }
@@ -744,6 +770,17 @@ fn run_production(name: &str, plan: ProductionPlan) {
                 "{name}: second connection took {stall_window:?} after the second approval, expected the 25 s signature to be absorbed"
             );
         }
+        ProductionPlan::Loss => {
+            assert_eq!(
+                signs, 2,
+                "{name}: lost packets must not ask for a signature"
+            );
+            assert_eq!(restarting, 1, "{name}: only the ping restart may happen");
+            assert!(
+                stall_window >= Duration::from_secs(20) && stall_window < Duration::from_secs(45),
+                "{name}: second connection took {stall_window:?}, expected it to outlast the 22 s cut"
+            );
+        }
     }
     assert!(
         !fs::read_to_string(&server_log)
@@ -771,6 +808,10 @@ fn enter(test_name: &str) {
             }
             "production_stall_restart_waits_for_slow_signature" => {
                 run_production(test_name, ProductionPlan::SlowSign);
+                return;
+            }
+            "production_packet_loss_keeps_the_negotiation" => {
+                run_production(test_name, ProductionPlan::Loss);
                 return;
             }
             _ => {}
@@ -874,4 +915,9 @@ fn production_stall_restart_recovers_after_route_swap() {
 #[test]
 fn production_stall_restart_waits_for_slow_signature() {
     enter("production_stall_restart_waits_for_slow_signature");
+}
+
+#[test]
+fn production_packet_loss_keeps_the_negotiation() {
+    enter("production_packet_loss_keeps_the_negotiation");
 }

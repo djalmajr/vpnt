@@ -17,7 +17,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufReader, Read, Write},
-    net::Shutdown,
+    net::{IpAddr, Ipv4Addr, Shutdown, UdpSocket},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -308,124 +308,152 @@ const MANAGEMENT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether a reconnect that stalls in `AUTH` gets one restart request.
 ///
-/// The clock measures time without progress: it runs from the most recent
-/// `STATE` event or signature delivery, only on a reconnect (a session
-/// that already reached `CONNECTED` and received `RECONNECTING`), and
-/// only while the last state is `AUTH`. It never runs while a signature
-/// is being delivered, which the management loop spends inside the
-/// signer. The Linux controller enables it; every other caller starts
-/// with it disabled.
-#[derive(Clone, Copy, Debug)]
-pub struct StallRestart {
-    enabled: bool,
+/// The server knows a negotiation by the address its first packets came from.
+/// When the way out changes after that, as on a swap from Wi-Fi to cable, it
+/// discards everything else and openvpn waits the whole `hand-window`. Lost
+/// packets alone also leave `AUTH` silent, but openvpn recovers from them, and
+/// a restart would only ask the user for one more approval. So the restart
+/// needs both: the silence, and a local address towards the server that is not
+/// the one the negotiation started with.
+///
+/// The Linux controller enables it; every other caller leaves it disabled.
+#[derive(Clone)]
+pub struct StallRestart(Option<StallRule>);
+
+#[derive(Clone)]
+struct StallRule {
     timeout: Duration,
+    /// How often to look again once the silence is long enough.
+    recheck: Duration,
+    egress: Arc<dyn Fn(Ipv4Addr) -> Option<IpAddr> + Send + Sync>,
 }
 
 impl StallRestart {
     /// No restart is ever requested.
-    pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            timeout: Duration::from_secs(15),
-        }
+    pub fn disabled() -> Self {
+        Self(None)
     }
 
     /// One restart request per reconnect, after 15 s without progress.
-    pub const fn enabled() -> Self {
-        Self {
-            enabled: true,
+    pub fn enabled() -> Self {
+        Self(Some(StallRule {
             timeout: Duration::from_secs(15),
-        }
-    }
-
-    /// Test seam: the same rule with a shorter clock.
-    #[cfg(test)]
-    fn with_timeout(timeout: Duration) -> Self {
-        Self {
-            enabled: true,
-            timeout,
-        }
+            recheck: Duration::from_secs(1),
+            egress: Arc::new(egress_address),
+        }))
     }
 }
 
-/// The stall clock inside `drive_with_approval`: which reconnect attempt
-/// is running, whether its one restart was already spent, and when the
-/// last progress was seen.
+/// The local address the system uses now to reach `server`. Connecting a UDP
+/// socket only asks for the route; no packet leaves.
+fn egress_address(server: Ipv4Addr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((server, 9)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// The negotiation of a reconnect while it is in `AUTH`.
+struct Negotiation {
+    from: IpAddr,
+    progress: Instant,
+    check_at: Instant,
+}
+
+/// The stall clock inside `drive_with_approval`. It never runs while the user
+/// approves a signature: the management loop spends that time in the signer.
 struct StallState {
-    config: StallRestart,
-    seen_connected: bool,
+    rule: Option<StallRule>,
+    /// Where the last established connection went.
+    server: Option<Ipv4Addr>,
     reconnecting: bool,
     used: bool,
-    phase: Option<management::Phase>,
-    last_progress: Instant,
+    negotiation: Option<Negotiation>,
 }
 
 impl StallState {
-    fn new(config: StallRestart) -> Self {
+    fn new(StallRestart(rule): StallRestart) -> Self {
         Self {
-            config,
-            seen_connected: false,
+            rule,
+            server: None,
             reconnecting: false,
             used: false,
-            phase: None,
-            last_progress: Instant::now(),
+            negotiation: None,
         }
-    }
-
-    fn armed(&self, approval_pending: bool) -> bool {
-        self.config.enabled
-            && self.seen_connected
-            && self.reconnecting
-            && self.phase == Some(management::Phase::Auth)
-            && !self.used
-            && !approval_pending
     }
 
     /// How long the next read may block before the clock must wake the
-    /// loop: `None` blocks without a deadline, as before.
-    fn read_timeout(&self, approval_pending: bool) -> Option<Duration> {
-        if !self.armed(approval_pending) {
-            return None;
-        }
-        let remaining = self
-            .last_progress
-            .checked_add(self.config.timeout)
-            .map_or(Duration::ZERO, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
+    /// loop: `None` blocks without a deadline.
+    fn read_timeout(&self) -> Option<Duration> {
+        let check_at = self.negotiation.as_ref()?.check_at;
+        let remaining = check_at.saturating_duration_since(Instant::now());
         Some(remaining.max(Duration::from_millis(1)))
     }
 
-    /// Marks the one restart spent and returns the whole seconds since
-    /// the last progress, when the deadline has passed.
-    fn fire_due(&mut self, approval_pending: bool) -> Option<u64> {
-        if self.armed(approval_pending)
-            && Instant::now() >= self.last_progress + self.config.timeout
-        {
-            self.used = true;
-            return Some(self.last_progress.elapsed().as_secs());
+    /// Spends the one restart and returns the whole seconds without progress,
+    /// when the clock is due and the way to the server has changed.
+    fn fire_due(&mut self) -> Option<u64> {
+        let (rule, server) = (self.rule.as_ref()?, self.server?);
+        let negotiation = self.negotiation.as_mut()?;
+        let now = Instant::now();
+        if now < negotiation.check_at {
+            return None;
         }
-        None
+        // Without a route there is nothing to restart into yet.
+        if (rule.egress)(server).is_none_or(|from| from == negotiation.from) {
+            negotiation.check_at = now + rule.recheck;
+            return None;
+        }
+        let silence = now.duration_since(negotiation.progress).as_secs();
+        self.used = true;
+        self.negotiation = None;
+        Some(silence)
     }
 
     fn on_state(&mut self, state: &State) {
-        self.last_progress = Instant::now();
-        self.phase = Some(state.phase);
         match state.phase {
-            management::Phase::Connected => {
-                self.seen_connected = true;
-                self.reconnecting = false;
-                self.used = false;
+            management::Phase::Auth if self.negotiation.is_some() => self.on_progress(),
+            management::Phase::Auth => self.negotiation = self.begin(),
+            phase => {
+                self.negotiation = None;
+                match phase {
+                    management::Phase::Connected => {
+                        self.server = state.remote_ipv4;
+                        self.reconnecting = false;
+                        self.used = false;
+                    }
+                    management::Phase::Reconnecting => self.reconnecting = true,
+                    _ => {}
+                }
             }
-            management::Phase::Reconnecting => {
-                self.reconnecting = true;
-            }
-            _ => {}
         }
     }
 
-    fn on_signature_delivered(&mut self) {
-        self.last_progress = Instant::now();
+    fn begin(&self) -> Option<Negotiation> {
+        let (rule, server) = (self.rule.as_ref()?, self.server?);
+        if !self.reconnecting || self.used {
+            return None;
+        }
+        let from = (rule.egress)(server)?;
+        let progress = Instant::now();
+        Some(Negotiation {
+            from,
+            progress,
+            check_at: progress + rule.timeout,
+        })
+    }
+
+    /// The token answered: the silence counts from here.
+    fn on_progress(&mut self) {
+        if let (Some(rule), Some(negotiation)) = (&self.rule, &mut self.negotiation) {
+            negotiation.progress = Instant::now();
+            negotiation.check_at = negotiation.progress + rule.timeout;
+        }
+    }
+
+    /// The driver asked openvpn to leave: nothing may restart it any more.
+    fn end(&mut self) {
+        self.rule = None;
+        self.negotiation = None;
     }
 }
 
@@ -578,14 +606,17 @@ impl RestartHold {
     }
 
     fn send_release(&self, control: &Mutex<UnixStream>) {
-        if !self.await_withdrawal(control) {
-            return;
+        if self.await_withdrawal(control) {
+            self.send_unless_stopped(control, management::HOLD_RELEASE);
         }
+    }
+
+    /// Orders the write with TERMINATE without holding the gate during I/O.
+    fn send_unless_stopped(&self, control: &Mutex<UnixStream>, text: &str) {
         let mut writer = lock(control);
-        // Order the write with TERMINATE without holding the gate during I/O.
         let stopped = lock(&self.state).stopped;
         if !stopped {
-            let _ = writer.write_all(management::HOLD_RELEASE.as_bytes());
+            let _ = writer.write_all(text.as_bytes());
         }
     }
 }
@@ -1354,24 +1385,20 @@ fn drive_with_approval(
     let mut block: Option<Option<Vec<(String, String)>>> = None;
     loop {
         // Wake at the stall deadline only when the clock is armed; any
-        // other wait blocks as before. A partial line stays in `line`
-        // across a wake, and the next read completes it.
-        match stall.read_timeout(approval_pending.load(Ordering::Acquire)) {
-            Some(timeout) => {
-                let _ = reader.get_ref().set_read_timeout(Some(timeout));
-            }
-            None => {
-                let _ = reader.get_ref().set_read_timeout(None);
-            }
-        }
+        // other wait blocks. A partial line stays in `line` across a wake,
+        // and the next read completes it.
+        let _ = reader.get_ref().set_read_timeout(stall.read_timeout());
         match management::read_line(&mut reader, &mut line) {
             Ok(management::ReadLine::Line) => {}
             Ok(management::ReadLine::Timeout) => {
-                if let Some(seconds) = stall.fire_due(approval_pending.load(Ordering::Acquire)) {
+                if let Some(seconds) = stall.fire_due() {
                     diagnostics.record(format!(
-                        "vpnt: ovpn negotiation stalled: restart requested after {seconds}s"
+                        "vpnt: ovpn negotiation stalled on a new route: restart requested after {seconds}s"
                     ));
-                    let _ = send(control, management::SIGNAL_USR1);
+                    match restart_hold {
+                        Some(hold) => hold.send_unless_stopped(control, management::SIGNAL_USR1),
+                        None => drop(send(control, management::SIGNAL_USR1)),
+                    }
                 }
                 continue;
             }
@@ -1386,6 +1413,7 @@ fn drive_with_approval(
                 if pairs.len() == 1024 {
                     diagnostics.record("vpnt: ovpn up refused: TooLarge fields=1024".to_owned());
                     let _ = progress.send(Progress::BadNetwork(NetworkError::TooLarge));
+                    stall.end();
                     let _ = send(control, management::TERMINATE);
                     block = Some(None);
                 } else {
@@ -1401,6 +1429,7 @@ fn drive_with_approval(
                 // The line itself is never logged: it is unparsed peer input.
                 diagnostics.record("vpnt: ovpn up refused: Malformed malformed_line".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
+                stall.end();
                 let _ = send(control, management::TERMINATE);
                 block = Some(None);
             }
@@ -1429,12 +1458,14 @@ fn drive_with_approval(
                             network::up_summary(&pairs)
                         ));
                         let _ = progress.send(Progress::BadNetwork(error));
+                        stall.end();
                         let _ = send(control, management::TERMINATE);
                     }
                 }
             } else {
                 diagnostics.record("vpnt: ovpn up refused: Malformed incomplete_block".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
+                stall.end();
                 let _ = send(control, management::TERMINATE);
             }
         }
@@ -1458,7 +1489,10 @@ fn drive_with_approval(
                 Some(management::HOLD_RELEASE.to_owned())
             }
             Event::NeedCertificate => Some(match signer.certificate() {
-                Ok(der) => management::certificate(&der),
+                Ok(der) => {
+                    stall.on_progress();
+                    management::certificate(&der)
+                }
                 Err(error) => refuse(progress, error),
             }),
             Event::Sign { .. } | Event::UnreadableSign if signature_refused => {
@@ -1480,7 +1514,7 @@ fn drive_with_approval(
                     approval_pending.store(false, Ordering::Release);
                     match signature {
                         Ok(signature) => {
-                            stall.on_signature_delivered();
+                            stall.on_progress();
                             management::signature(&signature)
                         }
                         Err(error) => {
@@ -1517,6 +1551,9 @@ fn drive_with_approval(
             Event::Ignored => None,
         };
         if let Some(reply) = reply {
+            if reply == management::TERMINATE {
+                stall.end();
+            }
             let _ = send(control, &reply);
         }
     }

@@ -16,6 +16,8 @@ struct FakeToken {
     no_certificate: bool,
     /// How long `sign` takes, like a user approving on a phone.
     delay: Duration,
+    /// How long the token takes to hand over the certificate.
+    certificate_delay: Duration,
     /// When set, `sign` waits for the test to open the gate.
     gate: Option<Arc<Mutex<mpsc::Receiver<()>>>>,
     signing: Option<mpsc::Sender<()>>,
@@ -24,6 +26,7 @@ struct FakeToken {
 
 impl Signer for FakeToken {
     fn certificate(&mut self) -> Result<Vec<u8>, SignError> {
+        thread::sleep(self.certificate_delay);
         if self.no_certificate {
             return Err(SignError::Unavailable);
         }
@@ -1147,7 +1150,11 @@ impl RestartPeer {
         Self::start_with(FakeToken::default(), test_policy())
     }
 
-    fn start_with(mut token: FakeToken, policy: RestartPolicy) -> Self {
+    fn start_with(token: FakeToken, policy: RestartPolicy) -> Self {
+        Self::start_with_stall(token, policy, StallRestart::disabled())
+    }
+
+    fn start_with_stall(mut token: FakeToken, policy: RestartPolicy, stall: StallRestart) -> Self {
         let (entered, signing) = mpsc::channel();
         token.signing = Some(entered);
         let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
@@ -1177,7 +1184,9 @@ with socket.socket(socket.AF_UNIX) as management, socket.socket(socket.AF_UNIX) 
 "#,
             0o700,
         );
-        let session = start_scripted_with_policy(&executable, token, policy);
+        let session =
+            Session::start_with_stall(launch(&executable), token, &session_base(), policy, stall)
+                .unwrap();
         let until = Instant::now() + Duration::from_secs(2);
         let wire = loop {
             match listener.accept() {
@@ -2133,169 +2142,264 @@ fn openvpn_session_starts_without_writing_when_the_log_is_a_symlink() {
     );
 }
 
-const STALL_CONNECTED: &str = ">STATE:3,CONNECTED\n";
+const STALL_CONNECTED: &str = ">STATE:3,CONNECTED,SUCCESS,10.8.0.2,198.51.100.7\n";
 const STALL_RECONNECTING: &str = ">STATE:2,RECONNECTING,ping-restart\n";
 const STALL_AUTH: &str = ">STATE:2,AUTH\n";
+const STALL: Duration = Duration::from_millis(300);
+/// Long enough for a due clock to have fired and looked again.
+const STALL_QUIET: Duration = Duration::from_millis(700);
 
-fn stall_openvpn(timeout: Duration) -> Openvpn {
-    Openvpn::connect_with_stall(
-        FakeToken::default(),
-        Diagnostics::Engine,
-        StallRestart::with_timeout(timeout),
-    )
+/// A stall rule with a short clock whose local address towards the server
+/// follows `hosts`, one look at a time, and stays at the last one. The driver
+/// looks once when a negotiation starts and again when the clock is due.
+/// `None` is a moment without any route.
+fn stall_rule(hosts: &[Option<u8>]) -> StallRestart {
+    let hosts = hosts.to_vec();
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    StallRestart(Some(StallRule {
+        timeout: STALL,
+        recheck: Duration::from_millis(50),
+        egress: Arc::new(move |server| {
+            assert_eq!(server, Ipv4Addr::new(198, 51, 100, 7));
+            let look = looks.fetch_add(1, Ordering::SeqCst);
+            hosts[look.min(hosts.len() - 1)].map(|host| Ipv4Addr::new(192, 0, 2, host).into())
+        }),
+    }))
+}
+
+/// The way out changes after every negotiation starts.
+const SWAPPED: [Option<u8>; 4] = [Some(1), Some(2), Some(1), Some(2)];
+
+fn stall_openvpn(token: FakeToken, hosts: &[Option<u8>]) -> Openvpn {
+    Openvpn::connect_with_stall(token, Diagnostics::Engine, stall_rule(hosts))
+}
+
+fn reconnect_into_auth(openvpn: &mut Openvpn) {
+    openvpn.say(STALL_CONNECTED);
+    openvpn.say(STALL_RECONNECTING);
+    openvpn.say(STALL_AUTH);
 }
 
 #[test]
 fn stall_restart_fires_once_when_a_reconnect_stalls_in_auth() {
     let (log, diagnostics) = observed_sink();
-    let mut openvpn = Openvpn::connect_with_stall(
-        FakeToken::default(),
-        diagnostics,
-        StallRestart::with_timeout(Duration::from_millis(400)),
-    );
-    openvpn.say(STALL_CONNECTED);
-    openvpn.say(STALL_RECONNECTING);
-    openvpn.say(STALL_AUTH);
+    let mut openvpn =
+        Openvpn::connect_with_stall(FakeToken::default(), diagnostics, stall_rule(&SWAPPED));
+    reconnect_into_auth(&mut openvpn);
     assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
-    // A second stall in the same return gets no second restart.
+    // The restart announces itself; a second stall in the same return gets
+    // no second restart.
+    openvpn.say(">STATE:2,RECONNECTING,SIGUSR1\n");
     openvpn.say(STALL_AUTH);
-    openvpn.expect_nothing(Duration::from_millis(700));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let recorded = log.lock().unwrap().clone();
-        if recorded.lines().any(|line| {
-            line.starts_with("vpnt: ovpn negotiation stalled: restart requested after ")
-                && line.ends_with('s')
-        }) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "stall restart was not recorded; got: {recorded:?}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    openvpn.hang_up();
-}
-
-#[test]
-fn stall_restart_never_fires_on_the_first_connection() {
-    let mut openvpn = stall_openvpn(Duration::from_millis(300));
-    openvpn.say(STALL_AUTH);
-    openvpn.expect_nothing(Duration::from_millis(700));
-    openvpn.hang_up();
-}
-
-#[test]
-fn stall_restart_never_fires_before_a_connected_and_a_reconnecting() {
-    let mut openvpn = stall_openvpn(Duration::from_millis(300));
-    openvpn.say(STALL_AUTH);
-    openvpn.expect_nothing(Duration::from_millis(600));
-    openvpn.say(STALL_RECONNECTING);
-    openvpn.expect_nothing(Duration::from_millis(600));
-    openvpn.hang_up();
-}
-
-#[test]
-fn stall_restart_never_fires_when_disabled() {
-    // A disabled clock with a short timeout: if the flag were ignored,
-    // the restart would fire well inside the wait below.
-    let mut openvpn = Openvpn::connect_with_stall(
-        FakeToken::default(),
-        Diagnostics::Engine,
-        StallRestart {
-            enabled: false,
-            timeout: Duration::from_millis(300),
-        },
+    openvpn.expect_nothing(STALL_QUIET);
+    let recorded = log.lock().unwrap().clone();
+    assert!(
+        recorded.lines().any(|line| line
+            == "vpnt: ovpn negotiation stalled on a new route: restart requested after 0s"),
+        "{recorded:?}"
     );
-    openvpn.say(STALL_CONNECTED);
+    openvpn.hang_up();
+}
+
+#[test]
+fn stall_restart_leaves_a_silent_negotiation_on_the_same_route_alone() {
+    // Lost packets: openvpn retransmits and recovers without a new approval.
+    let mut openvpn = stall_openvpn(FakeToken::default(), &[Some(1)]);
+    reconnect_into_auth(&mut openvpn);
+    openvpn.expect_nothing(STALL_QUIET);
+    openvpn.hang_up();
+}
+
+#[test]
+fn stall_restart_waits_for_a_route_before_restarting() {
+    // Two looks find no route, a third the first address again, and only the
+    // fourth a new one.
+    let hosts = [Some(1), None, None, Some(1), Some(2)];
+    let mut openvpn = stall_openvpn(FakeToken::default(), &hosts);
+    let started = Instant::now();
+    reconnect_into_auth(&mut openvpn);
+    assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= STALL + 3 * Duration::from_millis(50),
+        "{elapsed:?}"
+    );
+    openvpn.hang_up();
+}
+
+#[test]
+fn stall_restart_never_fires_without_a_known_server_or_first_route() {
+    // An openvpn that does not say where it connected.
+    let mut openvpn = stall_openvpn(FakeToken::default(), &SWAPPED);
+    openvpn.say(">STATE:3,CONNECTED\n");
     openvpn.say(STALL_RECONNECTING);
     openvpn.say(STALL_AUTH);
-    openvpn.expect_nothing(Duration::from_millis(700));
+    openvpn.expect_nothing(STALL_QUIET);
+    openvpn.hang_up();
+    // No route when the negotiation started: nothing to compare with.
+    let mut openvpn = stall_openvpn(FakeToken::default(), &[None, Some(2)]);
+    reconnect_into_auth(&mut openvpn);
+    openvpn.expect_nothing(STALL_QUIET);
+    openvpn.hang_up();
+}
+
+#[test]
+fn stall_restart_never_fires_outside_a_reconnect() {
+    let mut openvpn = stall_openvpn(FakeToken::default(), &SWAPPED);
+    openvpn.say(STALL_AUTH);
+    openvpn.expect_nothing(STALL_QUIET);
+    openvpn.say(STALL_CONNECTED);
+    openvpn.say(STALL_AUTH);
+    openvpn.expect_nothing(STALL_QUIET);
     openvpn.hang_up();
 }
 
 #[test]
 fn stall_restart_waits_out_a_signature_then_restarts_from_its_delivery() {
     let token = FakeToken {
-        delay: Duration::from_millis(900),
+        delay: 3 * STALL,
         ..FakeToken::default()
     };
-    let mut openvpn = Openvpn::connect_with_stall(
-        token,
-        Diagnostics::Engine,
-        StallRestart::with_timeout(Duration::from_millis(300)),
-    );
-    openvpn.say(STALL_CONNECTED);
-    openvpn.say(STALL_RECONNECTING);
-    openvpn.say(STALL_AUTH);
+    let mut openvpn = stall_openvpn(token, &SWAPPED);
+    reconnect_into_auth(&mut openvpn);
     openvpn.say(&pss_request(32));
-    // The 900 ms signature is delivered before any restart: the reply is
-    // the signature block, not a signal, and the clock restarts from it.
+    // The signature is delivered before any restart: the reply is the
+    // signature block, not a signal, and the clock restarts from it.
     let _ = openvpn.hear_block();
     let delivered = Instant::now();
     assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
     let elapsed = delivered.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(200),
+        elapsed >= STALL * 2 / 3,
         "restart fired {elapsed:?} after the signature, before the clock ran again"
     );
     openvpn.hang_up();
 }
 
 #[test]
+fn stall_restart_counts_from_the_delivery_of_a_slow_certificate() {
+    let token = FakeToken {
+        certificate_delay: 3 * STALL,
+        ..FakeToken::default()
+    };
+    let mut openvpn = stall_openvpn(token, &SWAPPED);
+    reconnect_into_auth(&mut openvpn);
+    openvpn.say(">NEED-CERTIFICATE:vpnt\n");
+    let _ = openvpn.hear_block();
+    openvpn.expect_nothing(STALL * 2 / 3);
+    assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
+    openvpn.hang_up();
+}
+
+#[test]
+fn stall_restart_never_follows_a_refusal() {
+    let refused = FakeToken {
+        refusal: Some(SignError::Canceled),
+        ..FakeToken::default()
+    };
+    let missing = FakeToken {
+        no_certificate: true,
+        ..FakeToken::default()
+    };
+    for (token, request) in [
+        (refused, pss_request(32)),
+        (missing, ">NEED-CERTIFICATE:vpnt\n".to_owned()),
+        (FakeToken::default(), ">PK_SIGN:%%%,RSA\n".to_owned()),
+    ] {
+        let mut openvpn = stall_openvpn(token, &SWAPPED);
+        reconnect_into_auth(&mut openvpn);
+        openvpn.say(&request);
+        assert_eq!(openvpn.hear(), management::TERMINATE, "{request}");
+        openvpn.expect_nothing(STALL_QUIET);
+        openvpn.hang_up();
+    }
+}
+
+#[test]
+fn stall_restart_never_follows_a_stop() {
+    let mut peer = RestartPeer::start_with_stall(
+        FakeToken::default(),
+        RestartPolicy::Immediate,
+        stall_rule(&SWAPPED),
+    );
+    peer.say(STALL_CONNECTED);
+    peer.say(STALL_RECONNECTING);
+    peer.say(STALL_AUTH);
+    let until = Instant::now() + Duration::from_secs(2);
+    while !matches!(
+        peer.session.progress().recv_timeout(until.saturating_duration_since(Instant::now())),
+        Ok(Progress::State(state)) if state.phase == management::Phase::Auth
+    ) {
+        assert!(Instant::now() < until, "AUTH was not reported");
+    }
+    peer.session.stop().unwrap();
+    assert_eq!(
+        peer.reply(Duration::from_secs(2)).unwrap(),
+        management::TERMINATE
+    );
+    let extra = peer.reply(STALL_QUIET);
+    assert!(extra.is_err(), "unexpected reply after stop: {extra:?}");
+    assert!(peer.finish().status.success());
+}
+
+#[test]
 fn stall_restart_resets_on_each_state_event() {
-    let mut openvpn = stall_openvpn(Duration::from_millis(400));
-    openvpn.say(STALL_CONNECTED);
-    openvpn.say(STALL_RECONNECTING);
+    let mut openvpn = stall_openvpn(FakeToken::default(), &SWAPPED);
+    reconnect_into_auth(&mut openvpn);
+    thread::sleep(STALL * 2 / 3);
     openvpn.say(STALL_AUTH);
-    thread::sleep(Duration::from_millis(250));
-    openvpn.say(STALL_AUTH);
-    openvpn.expect_nothing(Duration::from_millis(300));
+    openvpn.expect_nothing(STALL * 2 / 3);
     assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
     openvpn.hang_up();
 }
 
 #[test]
 fn stall_restart_only_waits_in_auth() {
-    let mut openvpn = stall_openvpn(Duration::from_millis(300));
-    openvpn.say(STALL_CONNECTED);
-    openvpn.say(STALL_RECONNECTING);
-    openvpn.say(">STATE:2,CONNECTING\n");
-    openvpn.expect_nothing(Duration::from_millis(700));
-    openvpn.say(STALL_AUTH);
-    assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
+    let mut openvpn = stall_openvpn(FakeToken::default(), &SWAPPED);
+    reconnect_into_auth(&mut openvpn);
+    openvpn.say(">STATE:2,GET_CONFIG\n");
+    openvpn.expect_nothing(STALL_QUIET);
     openvpn.hang_up();
 }
 
 #[test]
 fn stall_restart_arms_again_after_connected() {
-    let mut openvpn = stall_openvpn(Duration::from_millis(300));
-    openvpn.say(STALL_CONNECTED);
-    openvpn.say(STALL_RECONNECTING);
-    openvpn.say(STALL_AUTH);
-    assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
-    openvpn.say(STALL_CONNECTED);
-    openvpn.say(STALL_RECONNECTING);
-    openvpn.say(STALL_AUTH);
-    assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
+    let mut openvpn = stall_openvpn(FakeToken::default(), &SWAPPED);
+    for _ in 0..2 {
+        reconnect_into_auth(&mut openvpn);
+        assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
+    }
     openvpn.hang_up();
 }
 
 #[test]
 fn stall_restart_survives_a_line_split_across_the_deadline() {
-    let mut openvpn = stall_openvpn(Duration::from_millis(300));
-    openvpn.say(STALL_CONNECTED);
-    openvpn.say(STALL_RECONNECTING);
-    openvpn.say(STALL_AUTH);
+    let mut openvpn = stall_openvpn(FakeToken::default(), &SWAPPED);
+    reconnect_into_auth(&mut openvpn);
     openvpn.say(">STATE:3,CONN");
     assert_eq!(openvpn.hear(), management::SIGNAL_USR1);
     openvpn.say("ECTED\n");
-    assert!(matches!(
-        openvpn.progress.recv_timeout(Duration::from_secs(2)),
-        Ok(Progress::State(state)) if state.phase == management::Phase::Connected
-    ));
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut connected = 0;
+    while connected < 2 {
+        let left = until.saturating_duration_since(Instant::now());
+        match openvpn.progress.recv_timeout(left) {
+            Ok(Progress::State(state)) if state.phase == management::Phase::Connected => {
+                connected += 1;
+            }
+            Ok(_) => {}
+            Err(error) => panic!("the split line was lost: {error}"),
+        }
+    }
     openvpn.hang_up();
+}
+
+#[test]
+fn egress_address_is_the_local_end_of_the_route() {
+    assert_eq!(
+        egress_address(Ipv4Addr::LOCALHOST),
+        Some(Ipv4Addr::LOCALHOST.into())
+    );
 }
 
 #[test]

@@ -415,8 +415,8 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
             ));
         }
         // Linux keeps its existing /tmp directories and the controller-owned
-        // acknowledgement of each restart. A reconnect that stalls in AUTH
-        // gets one restart request after 15 s without progress; the other
+        // acknowledgement of each restart. A reconnect that stalls because the
+        // way to the server changed gets one restart request; the other
         // platforms keep the stall restart off.
         let session = Session::start_with_stall(
             launch_from_environment(
