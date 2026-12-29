@@ -142,6 +142,7 @@ impl DemoUpdate {
             },
             size: PACKAGE_BYTES,
             component: false,
+            password: false,
             targets: if install.phase == InstallPhase::Ready {
                 targets
             } else {
@@ -217,6 +218,7 @@ impl App {
                 .update
                 .as_ref()
                 .map_or(env!("CARGO_PKG_VERSION"), |update| update.label),
+            component_version: crate::identifiers::COMPONENT_VERSION,
             demo: self.demo,
             helper: if self.demo { "installed" } else { "missing" },
             component_operation: None,

@@ -1,17 +1,37 @@
 import type { Command, Snapshot } from "./model";
 
 /** Explicit result of one action. A superseded action does not own the
- * snapshot or error banner; the host may still have applied it. A
- * refusal or timeout of the current action carries `code` and `superseded:
- * false`. */
+ * snapshot; its failure still reports, with its own identity. A refusal or
+ * timeout of the current action carries `code` and `superseded: false`. */
 export type RunResult =
   | { ok: true; snapshot: Snapshot }
   | { ok: false; code?: string; superseded: boolean };
 
+/** What caused an error: the command type and, when it has one, the VPN id.
+ * Two errors with the same text but different identities are different errors. */
+export type ErrorIdentity = { type: string; id?: string };
+
+export function commandIdentity(command: Command): ErrorIdentity {
+  const withId = command as { id?: unknown; profile?: { id?: unknown } };
+  const id = typeof withId.id === "string" ? withId.id : undefined;
+  const profileId =
+    typeof withId.profile?.id === "string" ? withId.profile.id : undefined;
+  return id !== undefined || profileId !== undefined
+    ? { type: command.type, id: id ?? profileId }
+    : { type: command.type };
+}
+
+export function sameErrorIdentity(
+  left: ErrorIdentity | undefined,
+  right: ErrorIdentity | undefined,
+): boolean {
+  return left?.type === right?.type && left?.id === right?.id;
+}
+
 export function commandFlow(
   invoke: (command: Command) => Promise<Snapshot>,
   receive: (snapshot: Snapshot) => void,
-  fail: (code?: string) => void,
+  fail: (code?: string, identity?: ErrorIdentity) => void,
   onComponentBusy?: (busy: boolean) => void,
 ) {
   let running = 0;
@@ -36,17 +56,21 @@ export function commandFlow(
       const snapshot = await invoke({ type: "get_snapshot" });
       if (!current()) return { ok: false, superseded: true };
       receive(snapshot);
+      fail(undefined, { type: "get_snapshot" });
       return { ok: true, snapshot };
     } catch {
       // The action owns its error. A pending read may be retried.
       return { ok: false, superseded: !current() };
     }
   }
-  /** `report` takes the errors of this command away from the page. Only the
-   * result says what a superseded command got: no `code` means it was done. */
+  /** `report` retires only the errors of this same command (same type, same
+   * VPN) when called without a code, and reports a failure with the command's
+   * identity when called with one. A superseded command still reports its
+   * failure: only a component operation in flight keeps the page's error, as
+   * the component guards already did. */
   const dispatch = async (
     command: Command,
-    report: (code?: string) => void = fail,
+    report: (code?: string, identity?: ErrorIdentity) => void = fail,
   ): Promise<RunResult> => {
     if (command.type === "get_snapshot" && componentBusy())
       return pollComponent(() => true);
@@ -56,6 +80,11 @@ export function commandFlow(
       command.type === "remove_helper";
     if (component && componentBusy()) return { ok: false, superseded: true };
     const started = ++revision;
+    const identity = commandIdentity(command);
+    // Issued while a component operation owns the page: the component guards
+    // keep its failure off the page, even when the answer lands after the
+    // operation finished.
+    const issuedDuringComponent = !component && componentBusy();
     const current = () =>
       component
         ? started === componentRevision
@@ -64,7 +93,7 @@ export function commandFlow(
       componentRevision = started;
       onComponentBusy?.(true);
     }
-    if (current()) report();
+    if (current()) report(undefined, identity);
     running += 1;
     try {
       const snapshot = await invoke(command);
@@ -74,7 +103,7 @@ export function commandFlow(
     } catch (error) {
       const code = error instanceof Error ? error.message : "error";
       const superseded = !current();
-      if (!superseded) report(code);
+      if (component || !issuedDuringComponent) report(code, identity);
       return { ok: false, code, superseded };
     } finally {
       running -= 1;
@@ -97,7 +126,9 @@ export function commandFlow(
     /** One read-only refresh of the authoritative state. It keeps the action
      * guards (paused while an action runs, dropped when a newer action starts)
      * but never bumps the revision itself, so refreshing cannot cancel a user
-     * action. True only when the reply committed a new snapshot. */
+     * action. True only when the reply committed a new snapshot. A read that
+     * works retires the error of a read; a failed read reports with the read's
+     * identity. */
     async poll(live: () => boolean): Promise<boolean> {
       if (running) return false;
       const started = revision;
@@ -109,12 +140,13 @@ export function commandFlow(
         }
         receive(snapshot);
         appliedPollSeq = seq;
+        fail(undefined, { type: "get_snapshot" });
         return true;
       } catch {
         // A stale poll keeps its hands off the error banner too: the newer
         // poll that committed already told the host the backend answered.
         if (live() && started === revision && appliedPollSeq <= seq)
-          fail("backend_unavailable");
+          fail("backend_unavailable", { type: "get_snapshot" });
         return false;
       }
     },

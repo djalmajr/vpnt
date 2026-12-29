@@ -31,6 +31,11 @@ impl Repository {
         )
         .unwrap();
         fs::copy(
+            source.join("native/component-version"),
+            root.join("native/component-version"),
+        )
+        .unwrap();
+        fs::copy(
             source.join("scripts/macos/identifiers.py"),
             root.join("scripts/macos/identifiers.py"),
         )
@@ -60,6 +65,7 @@ impl Repository {
     pub fn run(&self) -> std::process::Output {
         Command::new("python3")
             .arg(self.root.join("scripts/macos/prepare-installation.py"))
+            .env("VPNT_BUILD_PROFILE", "debug")
             .output()
             .unwrap()
     }

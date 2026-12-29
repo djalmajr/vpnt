@@ -23,6 +23,7 @@
     --omarchy-foreground,
     var(--omarchy-popup-text, rgba(0, 0, 0, 0.55))
   );
+  --disabled: color-mix(in srgb, var(--text) 55%, var(--surface));
   --control: color-mix(
     in srgb,
     var(--omarchy-foreground, var(--omarchy-popup-text, rgba(0, 0, 0, 0.06))) 4%,
@@ -122,6 +123,7 @@
     --omarchy-foreground,
     var(--omarchy-popup-text, rgba(255, 255, 255, 0.55))
   );
+  --disabled: color-mix(in srgb, var(--text) 55%, var(--surface));
   --control: color-mix(
     in srgb,
     var(

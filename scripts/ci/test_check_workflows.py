@@ -31,6 +31,8 @@ FALLBACK_IF = ("steps.co-merge.outcome != 'success' || "
 REPO = "djalmajr/vpnt"
 HEAVY_JOBS = ["linux-desktop", "linux-openfortivpn", "macos",
               "runtime-handoff", "core"]
+# Only the release PR runs these: a slice PR runs what its change affects.
+RELEASE_ONLY_JOBS = ["macos", "runtime-handoff"]
 
 
 def job_names(source):
@@ -195,23 +197,74 @@ class CheckWorkflowsTests(unittest.TestCase):
         self.assertEqual(draft_group, "checks-42")
         self.assertNotEqual(ready_group, draft_group)
 
-    def test_slice_draft_opened_runs_every_check_job(self):
-        # Control for the slice-ready noop: in draft, the same PR runs
-        # release-scope, the light jobs and every heavy job.
-        runs = self.check_jobs_run(
-            scenario("opened", "release/1.2.3", "feat-x", True))
-        self.assertEqual([j for j, ran in runs.items() if not ran], [])
+    def test_slice_runs_every_job_but_the_heavy_macos_ones(self):
+        # A push to a slice PR, draft or ready, runs release-scope, the light
+        # jobs and the Linux jobs. The heavy macOS jobs wait for the release.
+        for action in ("opened", "synchronize", "reopened"):
+            for draft in (True, False):
+                with self.subTest(action=action, draft=draft):
+                    runs = self.check_jobs_run(
+                        scenario(action, "release/1.2.3", "feat-x", draft))
+                    self.assertEqual(
+                        [j for j, ran in runs.items() if not ran],
+                        RELEASE_ONLY_JOBS)
 
     def test_release_ready_runs_every_check_job(self):
-        # Release PR (release/* to main) marked ready: every job runs,
-        # heavy ones included, as in the baseline.
-        ctx = scenario("ready_for_review", "main", "release/1.2.3", False)
-        runs = self.check_jobs_run(ctx)
-        self.assertEqual([j for j, ran in runs.items() if not ran], [])
-        for job in HEAVY_JOBS:
-            self.assertTrue(runs[job], job)
+        # Release PR (release/* to main) that is ready: every job runs, heavy
+        # ones included, also on a push after ready.
         group, _ = concurrency(self.check)
-        self.assertEqual(eval_gha(group, ctx), "checks-42")
+        for action in trigger_types(self.check):
+            with self.subTest(action=action):
+                ctx = scenario(action, "main", "release/1.2.3", False)
+                runs = self.check_jobs_run(ctx)
+                self.assertEqual([j for j, ran in runs.items() if not ran], [])
+                for job in HEAVY_JOBS:
+                    self.assertTrue(runs[job], job)
+                self.assertEqual(eval_gha(group, ctx), "checks-42")
+
+    def test_no_heavy_job_runs_for_another_repository(self):
+        for action in trigger_types(self.check):
+            for base, head in (("main", "release/1.2.3"), ("release/1.2.3", "x")):
+                ctx = dict(scenario(action, base, head, False))
+                ctx["github.event.pull_request.head.repo.full_name"] = "other/vpnt"
+                runs = self.check_jobs_run(ctx)
+                for job in HEAVY_JOBS:
+                    with self.subTest(action=action, base=base, job=job):
+                        self.assertFalse(runs[job])
+
+    def test_light_macos_runs_only_when_the_diff_selects_it(self):
+        ctx = dict(scenario("opened", "release/1.2.3", "feat-x", True))
+        self.assertTrue(self.check_jobs_run(ctx)["light-macos"])
+        ctx["needs.release-scope.outputs.selection"] = {"macos": False}
+        self.assertFalse(self.check_jobs_run(ctx)["light-macos"])
+
+    def test_a_slice_runs_the_portable_checks_of_the_macos_job(self):
+        # The macos job waits for the release. What it has that also runs on
+        # Linux runs in every slice; only the named scripts need macOS.
+        light = job_block(self.check, "light-checks")
+        step = light.split("- name: Test the scripts of the macOS package that also run on Linux\n")[1].split("      - name:")[0]
+        self.assertNotIn("if:", step)
+        self.assertIn("for test in scripts/macos/tests/test_*.py; do\n", step)
+        self.assertTrue(step.endswith(
+            '            esac\n            echo "$test"\n'
+            '            python3 "$test"\n          done\n'), step)
+        skipped = set(re.findall(r"test_\w+\.py", step))
+        self.assertEqual(skipped, {
+            "test_check_mutation_anchors.py", "test_openvpn_runtime_oracle.py",
+            "test_payload_signing.py", "test_runtime_configure_recovery.py",
+            "test_signed_package.py"})
+        for name in skipped:
+            self.assertTrue((ROOT / "scripts/macos/tests" / name).is_file(), name)
+        design = light.split("- name: Check design tokens and classes\n")[1].split("      - name:")[0]
+        commands = ("bun scripts/design/check-tokens.ts",
+                    "bun scripts/design/check-classes.ts")
+        for command in commands:
+            self.assertIn(command, design)
+        condition = design.split("if: >-\n")[1].split("        run:")[0]
+        for selected in ("ui", "shared_fallback"):
+            from_diff = {"ui": False, "shared_fallback": False, selected: True}
+            self.assertTrue(eval_gha(" ".join(condition.split()), {
+                "needs.release-scope.outputs.selection": from_diff}), selected)
 
     def test_release_draft_opened_skips_only_the_heavy_jobs(self):
         # Control for the release-ready case: opened as a draft, the
@@ -228,15 +281,32 @@ class CheckWorkflowsTests(unittest.TestCase):
         self.assertEqual(job_names(self.ready), ["macos-oracles"])
         self.assertNotIn("needs:", job_block(self.ready, "macos-oracles"))
 
+    def test_only_a_ready_release_runs_the_oracles(self):
+        condition = job_if(self.ready, "macos-oracles")
+        own = [(action, base, head, draft)
+               for action in trigger_types(self.ready)
+               for base, head in (("release/1.2.3", "feat-x"),
+                                  ("release/1.2.3", "release/1.2.4"),
+                                  ("main", "feat-x"),
+                                  ("main", "release/1.2.3"))
+               for draft in (True, False)]
+        ran = [case for case in own if eval_gha(condition, scenario(*case))]
+        self.assertEqual(ran, [
+            (action, "main", "release/1.2.3", False)
+            for action in trigger_types(self.ready)])
+        fork = dict(scenario("opened", "main", "release/1.2.3", False))
+        fork["github.event.pull_request.head.repo.full_name"] = "other/vpnt"
+        self.assertFalse(eval_gha(condition, fork))
+
     def test_oracles_condition_requires_non_draft_own_repo_release_paths(self):
         block = normalized(job_block(self.ready, "macos-oracles"))
         self.assertIn("github.event.pull_request.draft == false", block)
         self.assertIn(
             "github.event.pull_request.head.repo.full_name == github.repository",
             block)
-        self.assertIn("startsWith(github.base_ref, 'release/')", block)
+        self.assertNotIn("startsWith(github.base_ref", block)
         self.assertIn(
-            "(github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))",
+            "github.base_ref == 'main' && startsWith(github.head_ref, 'release/')",
             block)
         self.assertIn("group: [installation, control, network]", block)
 
@@ -284,6 +354,18 @@ class CheckWorkflowsTests(unittest.TestCase):
             self.assertIn(job, job_names(self.check))
             self.assert_merge_checkout(self.check, job)
         self.assert_merge_checkout(self.ready, "macos-oracles")
+
+    def test_the_component_guard_compares_a_release_with_main(self):
+        block = job_block(self.check, "macos")
+        step = block.split("- name: Refuse a changed component that kept its version\n")[1].split("      - name:")[0]
+        self.assertIn("if: github.base_ref == 'main'\n", step)
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}\n", step)
+        # The guard calls plain cargo: the toolchain is the one of the release.
+        toolchain = re.search(r"rustup toolchain install (\S+)", block).group(1)
+        self.assertIn(f"RUSTUP_TOOLCHAIN: {toolchain}\n", step)
+        # A shallow checkout may lack the base commit.
+        fetch = step.index('git fetch --no-tags --depth=1 origin "$BASE_SHA"')
+        self.assertLess(fetch, step.index('component_guard.py --base "$BASE_SHA"'))
 
     def test_release_scope_keeps_full_fetch_and_explicit_sha_diff(self):
         block = job_block(self.check, "release-scope")

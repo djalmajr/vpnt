@@ -135,6 +135,14 @@ const FAILURES: Record<InstallFailure, Failure> = {
   install: { text: "updateFailure.install", retry: true, vpnsReturn: true },
   vpn: { text: "updateFailure.vpn", retry: true, vpnsReturn: true },
   restart: { text: "updateFailure.restart", retry: false, vpnsReturn: true },
+  canceled: { text: "updateFailure.canceled", retry: true, vpnsReturn: true },
+  denied: { text: "updateFailure.denied", retry: true, vpnsReturn: true },
+  dependency: {
+    text: "updateFailure.dependency",
+    retry: true,
+    vpnsReturn: true,
+  },
+  busy: { text: "updateFailure.busy", retry: true, vpnsReturn: true },
 };
 const UNKNOWN_FAILURE: Failure = { text: "updateFailure.other", retry: false };
 
@@ -180,6 +188,7 @@ function consequences(
     texts.push(say(other, "updateStayOtherOne", "updateStayOtherMany"));
   if (install.component)
     texts.push(t("updateComponent"), t("updateComponentFirst"));
+  if (install.password) texts.push(t("updatePassword"));
   return texts.length ? texts : [t("updateReopens")];
 }
 
@@ -222,7 +231,7 @@ export function UpdateDialog({
   vpns,
   current,
   error,
-  clearError,
+  retireUpdateErrors,
   run,
   confirm,
   downloadManually,
@@ -235,8 +244,11 @@ export function UpdateDialog({
   vpns: VpnView[];
   /** The version that keeps working after a failure. */
   current: string;
+  /** An error of this dialog, or that the app does not answer. Any other one
+   * stays on the page behind and is there when the dialog closes. */
   error?: MessageKey;
-  clearError: () => void;
+  /** Retires only the errors of this dialog's own commands. */
+  retireUpdateErrors: () => void;
   run: Run;
   /** True when the list of VPNs is not the confirmed one any more. */
   confirm: (
@@ -285,7 +297,10 @@ export function UpdateDialog({
   }
   const [spoken, setSpoken] = useState("");
   const final = phase === "disconnecting" || phase === "installing";
-  const waiting = WAITING[phase];
+  const waiting =
+    phase === "installing" && install.password
+      ? "updateInstallingPassword"
+      : WAITING[phase];
   const failed = phase === "failed" ? failure(install.reason) : undefined;
   const title = failed
     ? t("updateInstallFailed")
@@ -304,8 +319,14 @@ export function UpdateDialog({
   // The region is in the page before its text: one that arrives with the text
   // may stay silent.
   useEffect(() => setSpoken(announcement), [announcement]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new step drops the message about the one before.
-  useEffect(clearError, [step, clearError]);
+  // A change of step retires only the errors of this dialog's own commands.
+  // Opening is not a change: an error of this dialog stays to be read.
+  const previousStep = useRef(step);
+  useEffect(() => {
+    if (previousStep.current === step) return;
+    previousStep.current = step;
+    retireUpdateErrors();
+  }, [step, retireUpdateErrors]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new step may take away the button that had the focus.
   useLayoutEffect(() => {
     // A dialog that opens gives the focus to its first control, which in a

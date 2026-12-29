@@ -37,6 +37,7 @@ pub enum Program {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Manifest {
     format: u32,
+    // Holds the component version (native/component-version); the JSON field name is unchanged.
     app_version: String,
     prefix: String,
     #[serde(rename = "minimumMacOS")]
@@ -199,7 +200,7 @@ impl Runtime {
         let manifest: Manifest =
             serde_json::from_slice(&bytes).map_err(|_| RuntimeError::InvalidManifest)?;
         if manifest.format != 1
-            || manifest.app_version != env!("CARGO_PKG_VERSION")
+            || manifest.app_version != crate::identifiers::COMPONENT_VERSION
             || Path::new(&manifest.prefix) != paths::runtime_directory()
             || Path::new(&manifest.strongswan.pid_directory)
                 != paths::runtime_directory().join("run")
@@ -363,21 +364,32 @@ impl Runtime {
                 check_macho(&bytes, &self.manifest.files, executable)?;
             }
         }
+        #[cfg(test)]
+        if let Some(change) = AFTER_CONTENT.take() {
+            change();
+        }
         Ok(())
     }
 
     /// Reuse the content verification only while every admitted file is
-    /// unchanged. Inventory, ancestors, POSIX modes and ACLs are always fresh.
-    /// A changed identity/ctime/mtime forces a full hash/Mach-O pass. Failed or
-    /// racing verification is never stored as a successful cache entry.
+    /// unchanged. The quick stamps use `lstat` only, so an unchanged call
+    /// opens no file; the parent folders are still checked on every call.
+    /// A changed identity/ctime/mtime forces a full hash/Mach-O pass. The
+    /// stamps are remembered only when they are equal before and after a
+    /// successful full verification, from the same call. Failed or racing
+    /// verification is never stored as a successful cache entry.
     pub(crate) fn verify_unchanged(&self) -> Result<(), RuntimeError> {
         let mut verified = self.verified.lock().map_err(|_| RuntimeError::Io)?;
-        let before = self.stamps()?;
+        let before = self.quick_stamps()?;
         if verified.as_ref() == Some(&before) {
             return Ok(());
         }
         self.verify()?;
-        let after = self.stamps()?;
+        // `verify` admits the files that the manifest names. The manifest
+        // itself passes the same owner, mode, link and ACL checks here.
+        let manifest = self.directory.join("manifest.json");
+        open_file(&manifest, self.owner, false, MAX_FILE)?;
+        let after = self.quick_stamps()?;
         if before != after {
             return Err(RuntimeError::Integrity);
         }
@@ -385,36 +397,33 @@ impl Runtime {
         Ok(())
     }
 
-    fn stamps(&self) -> Result<BTreeMap<String, FileStamp>, RuntimeError> {
+    /// `lstat` of the runtime folder, of each folder inside it and of each
+    /// file, keyed by the path relative to the runtime folder. Folders are
+    /// part of the stamps, so a new or removed entry changes the map. No
+    /// file is opened and no symlink is followed.
+    fn quick_stamps(&self) -> Result<BTreeMap<String, FileStamp>, RuntimeError> {
         check_directory(&self.directory, self.owner)?;
-        let mut actual = BTreeSet::new();
-        inventory(&self.directory, &self.directory, self.owner, &mut actual)?;
-        let expected: BTreeSet<_> = self
-            .manifest
-            .files
-            .keys()
-            .cloned()
-            .chain(std::iter::once("manifest.json".into()))
-            .collect();
-        if actual != expected {
-            return Err(RuntimeError::Integrity);
-        }
-        actual
-            .into_iter()
-            .map(|name| {
-                let executable = matches!(
-                    name.as_str(),
-                    "bin/charon" | "bin/openfortivpn" | "bin/openvpn"
-                );
-                let path = self.directory.join(&name);
-                let (_, meta) = open_file(&path, self.owner, executable, MAX_FILE)?;
-                let named = fs::symlink_metadata(&path).map_err(map_io)?;
-                if FileStamp::of(&named) != FileStamp::of(&meta) {
-                    return Err(RuntimeError::Integrity);
+        let mut stamps = BTreeMap::new();
+        let mut stack = vec![self.directory.clone()];
+        while let Some(path) = stack.pop() {
+            let metadata = fs::symlink_metadata(&path).map_err(map_io)?;
+            let relative = path
+                .strip_prefix(&self.directory)
+                .map_err(|_| RuntimeError::Untrusted)?;
+            if metadata.is_dir() && relative.components().count() > 8 {
+                return Err(RuntimeError::Untrusted);
+            }
+            let key = relative.to_str().ok_or(RuntimeError::Untrusted)?.to_owned();
+            if stamps.insert(key, FileStamp::of(&metadata)).is_some() {
+                return Err(RuntimeError::Integrity);
+            }
+            if metadata.is_dir() {
+                for entry in fs::read_dir(&path).map_err(map_io)? {
+                    stack.push(entry.map_err(map_io)?.path());
                 }
-                Ok((name, FileStamp::of(&meta)))
-            })
-            .collect()
+            }
+        }
+        Ok(stamps)
     }
 }
 
@@ -484,6 +493,29 @@ fn read_file(
     Ok(bytes)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs once, right after the content of every file was accepted.
+    static AFTER_CONTENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn count_file_open() {
+    FILE_OPENS.with(|opens| opens.set(opens.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+fn file_opens() -> usize {
+    FILE_OPENS.with(|opens| opens.get())
+}
+
+#[cfg(test)]
+fn reset_file_opens() {
+    FILE_OPENS.with(|opens| opens.set(0));
+}
+
 fn open_file(
     path: &Path,
     owner: u32,
@@ -495,6 +527,8 @@ fn open_file(
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .map_err(map_io)?;
+    #[cfg(test)]
+    count_file_open();
     let metadata = file.metadata().map_err(map_io)?;
     if !metadata.is_file()
         || metadata.uid() != owner

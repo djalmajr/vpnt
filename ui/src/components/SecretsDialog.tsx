@@ -1,4 +1,5 @@
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
+import type { ErrorIdentity } from "../commandFlow";
 import type { MessageKey } from "../i18n";
 import type { Command, VpnView } from "../model";
 import { hasShellExpression } from "../shellExpression";
@@ -8,8 +9,7 @@ export function SecretsDialog({
   vpn,
   connect,
   run,
-  pageError,
-  setPageError,
+  reportPageError,
   close,
   t,
 }: {
@@ -17,12 +17,8 @@ export function SecretsDialog({
   connect: boolean;
   /** Resolves to the message of a failure, or to nothing when it was done. */
   run: (command: Command) => Promise<MessageKey | undefined>;
-  /** The error on the page behind, and the place of one that comes after this
-   * dialog closed. */
-  pageError: MessageKey | undefined;
-  setPageError: (
-    next: (previous: MessageKey | undefined) => MessageKey | undefined,
-  ) => void;
+  /** Reports a late failure on the page, with its command identity. */
+  reportPageError: (key: MessageKey, identity: ErrorIdentity) => void;
   close: () => void;
   t: T;
 }) {
@@ -30,7 +26,6 @@ export function SecretsDialog({
   const [psk, setPsk] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<MessageKey>();
-  const [oldPageError] = useState(pageError);
   // Each opening is a new instance, so a late answer never takes the dialog of
   // now, even of the same VPN, for its own.
   const open = useRef(false);
@@ -47,14 +42,15 @@ export function SecretsDialog({
     event.preventDefault();
     setSaving(true);
     setError(undefined);
-    // A new command retires the old error of the page, but not one that came
-    // behind this dialog, which nobody has read yet.
-    setPageError((shown) => (shown === oldPageError ? undefined : shown));
-    let failure = await run({ type: "save_secrets", id, password, psk });
+    let failure: MessageKey | undefined;
+    let failed: ErrorIdentity | undefined;
+    failure = await run({ type: "save_secrets", id, password, psk });
+    if (failure) failed = { type: "save_secrets", id };
     if (!failure && connect && open.current)
       failure = await run({ type: "connect", id });
+    if (failure && !failed) failed = { type: "connect", id };
     if (!open.current) {
-      if (failure) setPageError(() => failure);
+      if (failure && failed) reportPageError(failure, failed);
       return;
     }
     setSaving(false);

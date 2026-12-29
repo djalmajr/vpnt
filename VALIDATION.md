@@ -15,6 +15,75 @@ e a futura camada de VPN real. Nenhuma evidência de demonstração prova uma VP
 - tear-ui: `cd ui && bun run test:tear`
 - coverage: manual: `node tools/coverage/coverage.mjs run` e depois `node tools/coverage/coverage.mjs report --missing`; só informa, por jornada, o que exercitaram os testes unitários, os testes do navegador sobre a demonstração e os testes de integração do `vpnt ctl`: não bloqueia PR nem tem limite. O filtro que tira os testes do Rust tem os seus: `node --test tools/coverage/rust-lcov.test.mjs` (precisa do `cargo-llvm-cov` 0.8.5, do Rust 1.99.0 e do Chromium em `.tmp/e2e-browsers` ou em `PLAYWRIGHT_BROWSERS_PATH`; antes, `cd ui && bun install --frozen-lockfile && bun run build`)
 
+## Quando rodar cada teste
+
+A completa roda uma vez por versão, no PR de release pronto para revisão, no
+conteúdo final. Só ela libera a `main`, a tag e a publicação. Enquanto as fatias
+entram, ninguém publica nem instala a partir da branch de release.
+
+Cada fatia entra na branch de release por PR, com o afetado verde e a revisão
+fechada. O texto do PR lista o que não rodou.
+
+**Comandos**
+
+- Afetado, na máquina: `cargo test --locked --lib <módulo>`, ou `bun test <arquivo>`
+  em `ui`. No PR de fatia, `scripts/ci/release_scope.py` escolhe as etapas leves
+  pelos caminhos alterados, inclusive as do macOS. Rust fora do mapa roda a suíte
+  portátil. As etapas do Linux rodam sempre, porque só elas compilam e analisam o
+  app do Linux; levam uns 15 min.
+- No macOS, o PR de fatia roda só `fmt`, clippy e os testes da biblioteca, e só
+  quando a mudança tem Rust que compila lá. Se ela mexe em `scripts/macos`, no
+  empacotamento, na janela de senha ou no cliente SSL, rode o `check-*.py` ou o
+  teste afetado no Mac, pela fila, e diga no PR.
+- Completa: os workflows `check.yml` e `check-ready-oracles.yml` no PR de release.
+  Não há comando único local, porque parte dela exige macOS e parte exige Linux.
+- Se a completa cair, rode só o teste que falhou nas junções da release, pela
+  metade a cada vez, até achar a fatia. Corrija e rode a completa de novo.
+- Uma parte cancelada por falta de máquina não é verde. `gh run rerun <id> --failed`
+  repete todas as que faltaram, e as que passaram no mesmo conteúdo valem. Para
+  repetir uma só, use `gh run rerun <id> --job <databaseId>`; o número vem de
+  `gh run view <id> --json jobs`, e não do endereço da página.
+- Antes de repetir a completa numa junção, compare a árvore:
+  `git merge-tree --write-tree <base> <head>`. Igual à testada, não repita.
+
+**O que obriga a rodar tudo.** Entra primeiro na versão; uma completa no meio só com
+o motivo escrito.
+
+- `Cargo.toml`, `Cargo.lock`, a versão do Rust, `build.rs` e os workflows.
+- `scripts/ci`, o apoio de teste compartilhado e `tests/fixtures`.
+- As versões dos programas empacotados: charon, OpenVPN e openfortivpn.
+- Código com `cfg` de sistema não obriga tudo: compila, passa no clippy e roda o
+  afetado em cada sistema. Verde no Linux não vale para o macOS.
+- A tela entra no binário (`ui/dist`): mudar `ui` também compila o Rust.
+
+**Etapa cara:** os `macos-oracles`, medidos nos PRs #244 e #245 em 28/12/2026:
+`control` 153 a 174 min, `network` 111 min e `installation` 97 min. Rodam só no PR
+de release, como as etapas `macos` (32 min) e `runtime-handoff` (6 min).
+`scripts/macos/check_mutation_anchors.py` confere em segundos, a cada PR, se os
+defeitos plantados ainda se aplicam.
+
+**O que nenhuma suíte cobre,** e quem publica confere no app instalado:
+
+- VPN real de cada tipo, com rotas, DNS e acesso aos hosts internos.
+- A janela de senha do sistema e a troca do componente.
+- A atualização de uma versão publicada para a seguinte.
+- Assinatura, notarização e o consumo do app parado e conectado.
+- No Arch: a janela de senha do `pkexec`, a troca pelo `pacman`, o app que
+  reabre e as VPNs que voltam. Os testes usam programas falsos no lugar do
+  `pkexec`, do `pacman` e do `systemd-run`.
+
+**Sensíveis a porta ou concorrência,** que rodam de novo na release:
+
+- Porta local: `src/update/tests.rs`, `src/update/package/tests/fixture.rs`,
+  `src/helper/server/tests.rs`, `tests/preview.rs`, `tests/ovpn_session/` e
+  `scripts/linux/check-openfortivpn-*.sh`.
+- Concorrência: os testes `tear_*`. A falha imprime a semente; guarde-a. No
+  Linux, também `src/update/linux/program/tests.rs`, com duas atualizações ao
+  mesmo tempo, e `src/netd/server_tests.rs`, com o prazo de ociosidade.
+
+**Ainda fora da regra:** um push novo no PR de release pronto repete a completa
+inteira, mesmo nas partes que ele não toca (VPT-194).
+
 ## PRs de release
 
 Use `release/<X.Y.Z>` com a próxima versão final em SemVer. A tag anotada
@@ -35,17 +104,15 @@ esse run sem jobs fica num grupo de concorrência próprio
 No PR de release (`release/*` para `main`), aberto em rascunho, o
 `ready_for_review` roda todos os jobs do `check.yml` — os pesados inclusive,
 como na baseline — porque em rascunho eles não rodaram nesse head.
-Os PRs deste repositório para um branch `release/*` (PRs de fatia) também rodam nele a matriz completa e os
-gates de runtime, inclusive em rascunho, para que a suíte inteira rode na CI
-(sob o grupo de concorrência `checks-<PR>`) enquanto a revisão acontece. O
-workflow `check-ready-oracles.yml` roda só o job `macos-oracles` (grupos
-`installation`, `control` e `network`), só quando o PR está pronto para
-revisão (`draft == false`), é do próprio repositório e vai para um branch
-`release/*` — ou é o PR de release (`release/*` para `main`) —, sob o grupo
-próprio `checks-ready-<PR>`, para o ready não cancelar o run do `check.yml` nem
-repetir a suíte inteira num PR de fatia. Um `synchronize` depois do ready
-dispara os dois workflows no head novo. Não há `needs` entre os workflows: o merge exige todos os checks
-verdes nos dois, lidos pelo orquestrador. O PR de release pronto para
+Os PRs deste repositório para um branch `release/*` (PRs de fatia) rodam os jobs
+leves e os do Linux, em rascunho ou não. Os jobs `macos` e `runtime-handoff` rodam
+só no PR de release pronto. O workflow `check-ready-oracles.yml` roda só o job
+`macos-oracles` (grupos `installation`, `control` e `network`), também só no PR de
+release (`release/*` para `main`) do próprio repositório e pronto para revisão
+(`draft == false`), sob o grupo próprio `checks-ready-<PR>`, para o ready não
+cancelar o run do `check.yml`. Um `synchronize` depois do ready dispara os dois
+workflows no head novo. Não há `needs` entre os workflows: o merge na `main` exige
+todos os checks verdes nos dois, lidos pelo orquestrador. O PR de release pronto para
 revisão roda tudo nos dois e é o último gate: o push na `main` e a tag não
 rodam testes. Os jobs que executam scripts ou código do repositório
 (`release-scope`, `light-checks`, `light-macos`, `linux-desktop`,
@@ -148,6 +215,25 @@ equipe, e cobre app zipado com `ditto` e disco enviado direto, submissão,
 redação de segredos em todo erro. A do disco cobre o staging, a assinatura e
 verificação, a recusa antes do staging (inclusive de app sem grampo), a limpeza
 em cada falha e o nome do volume.
+
+### Versão do componente e reaproveitamento (VPT-169)
+
+O componente tem número próprio, em `native/component-version`. Se ele não
+mudou, a versão nova leva o mesmo conteúdo assinado da anterior e a atualização
+não pede senha. Quem muda o componente sobe o número.
+
+```bash
+python3 scripts/macos/tests/test_identifiers.py
+python3 scripts/macos/tests/test_reuse_component.py
+python3 scripts/macos/tests/test_component_guard.py
+python3 scripts/macos/component_guard.py --base <commit da versão anterior> --work <pasta privada vazia>
+```
+
+A guarda compila os cinco programas do componente dos dois lados e compara os
+bytes. O runtime demora para compilar, então dele compara as fontes, e também o
+script que monta o conteúdo. Sai com 0 se nada mudou ou se o número subiu, com 1
+se o componente mudou com o mesmo número e com 2 se não conseguiu comparar. O
+job `macos` a executa no PR para o `main`.
 
 [NOT RUN, campanhas de mutação] As campanhas continuam sob
 `python3 scripts/macos/check-*.py`, uma por campanha, como no job

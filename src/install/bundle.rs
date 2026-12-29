@@ -20,6 +20,7 @@ pub(crate) mod signed;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Metadata {
     pub format: u32,
+    // Holds the component version (native/component-version); the JSON field name is unchanged.
     pub app_version: String,
     pub build: String,
     #[serde(rename = "minimumMacOS")]
@@ -97,7 +98,7 @@ impl Component {
         } else if metadata.format != 1 || metadata.host_sha256.is_none() {
             return Err(Error::Incompatible);
         }
-        if metadata.app_version != env!("CARGO_PKG_VERSION") {
+        if metadata.app_version != crate::identifiers::COMPONENT_VERSION {
             return Err(Error::Incompatible);
         }
         let parts = metadata.minimum_macos.split('.').collect::<Vec<_>>();
@@ -142,6 +143,15 @@ impl Component {
     }
     pub fn package(&self) -> &Path {
         &self.package
+    }
+    pub fn signed_team(&self) -> Option<&'static str> {
+        match &self.mode {
+            Mode::Signed(team) => Some(team),
+            Mode::Local { .. } => None,
+        }
+    }
+    pub fn open_package(&self) -> Result<fs::File, Error> {
+        open_trusted(&self.package, self.principal, 300 * 1024 * 1024)
     }
     pub fn revalidate(&self) -> Result<(), Error> {
         let uid = self.principal;

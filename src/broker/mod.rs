@@ -13,7 +13,7 @@
 )]
 mod admin;
 mod approval_notice;
-#[cfg(all(target_os = "macos", feature = "desktop"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
 mod arrival;
 mod automatic;
 mod behavior;
@@ -163,14 +163,18 @@ pub struct Broker<S: SecretStore> {
     /// The VPNs an update turned off that have to come back, each once.
     returning: BTreeSet<String>,
     /// What the former version of the app left to do.
-    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
     arrival: Option<arrival::Arrival>,
     preferences_host: Box<dyn crate::preferences::host::Host>,
     /// Tests move the clock of the waits after a drop without sleeping.
     #[cfg(test)]
     test_now: Option<Instant>,
     /// The same for the time since an update, which also counts the sleep.
-    #[cfg(all(test, target_os = "macos", feature = "desktop"))]
+    #[cfg(all(
+        test,
+        any(target_os = "macos", target_os = "linux"),
+        feature = "desktop"
+    ))]
     test_arrival_now: Option<Duration>,
 }
 impl<S: SecretStore> Broker<S> {
@@ -182,7 +186,7 @@ impl<S: SecretStore> Broker<S> {
         }
         Instant::now()
     }
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "macos", feature = "desktop")))]
     pub(crate) fn fixture(client: Client, secrets: S) -> Self {
         Self::new(Some(client), secrets)
     }
@@ -335,12 +339,16 @@ impl<S: SecretStore> Broker<S> {
             route_evidence: None,
             quit_needs_snapshot: false,
             returning: BTreeSet::new(),
-            #[cfg(all(target_os = "macos", feature = "desktop"))]
+            #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
             arrival: None,
             preferences_host: Box::new(crate::preferences::host::Coordinator::memory()),
             #[cfg(test)]
             test_now: None,
-            #[cfg(all(test, target_os = "macos", feature = "desktop"))]
+            #[cfg(all(
+                test,
+                any(target_os = "macos", target_os = "linux"),
+                feature = "desktop"
+            ))]
             test_arrival_now: None,
         };
         result.begin();
@@ -541,7 +549,7 @@ impl<S: SecretStore> Broker<S> {
                     self.quit_needs_snapshot = true;
                     return Err(());
                 }
-                if version != env!("CARGO_PKG_VERSION") {
+                if version != crate::identifiers::COMPONENT_VERSION {
                     // Same evidence on an outdated helper: the quit proof stays
                     // missing, and the outdated-helper handling is unchanged.
                     self.quit_needs_snapshot = true;
@@ -796,6 +804,7 @@ impl<S: SecretStore> Broker<S> {
         let (ovpn_route_diagnostics_available, ovpn_route_diagnostic) = self.route_diagnostics();
         Snapshot {
             version: env!("CARGO_PKG_VERSION"),
+            component_version: crate::identifiers::COMPONENT_VERSION,
             demo: false,
             #[cfg(target_os = "macos")]
             helper: self.helper,
@@ -878,6 +887,11 @@ mod linux_log_tests;
 mod preferences_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+// The arrival model on Linux, from the same file as the macOS suite: only
+// the tests that do not depend on the component run here.
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+#[path = "tests/arrival_model.rs"]
+mod arrival_model;
 // VPT-121: a propriedade do ciclo da operação pendente é neutra quanto à
 // plataforma; como a suíte acima só compila no macOS, no Linux ela monta
 // aqui, a partir do mesmo arquivo.

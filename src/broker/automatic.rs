@@ -82,7 +82,7 @@ impl<S: SecretStore> Broker<S> {
     #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub(crate) fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
-        #[cfg(all(target_os = "macos", feature = "desktop"))]
+        #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
         self.observe_arrival_language();
     }
     /// A superseding user action abandons pending background reconnects even
@@ -105,7 +105,7 @@ impl<S: SecretStore> Broker<S> {
         ) {
             return;
         }
-        #[cfg(all(target_os = "macos", feature = "desktop"))]
+        #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
         self.observe_arrival_command(command);
         let target = match command {
             Command::Connect { id }

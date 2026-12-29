@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   ComponentDialog,
   ComponentDialogBody,
+  ComponentStatus,
 } from "./components/ComponentDialog";
 import type { T } from "./components/common";
 import { RemoveDialogBody } from "./components/RemoveDialog";
@@ -33,6 +34,7 @@ function expectSpinnerOnlyInPrimary(html: string, cls: string, label: string) {
 
 const snapshot: Snapshot = {
   version: "0.1.0",
+  componentVersion: "1.0.0",
   demo: false,
   helper: "installed",
   preferences: defaultPreferences,
@@ -119,6 +121,32 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         expect(html).toMatch(/<button[^>]*class="primary"[^>]*disabled/);
       }
     });
+    test("the pending text names the window that macOS opens", () => {
+      const password = "componentUpdatePending";
+      const installer = "componentInstallPending";
+      const either = "componentUpdateStarting";
+      for (const [componentOperation, installing, updating, expected] of [
+        // The request stays pending while the snapshot reports the operation.
+        ["updating", true, true, password],
+        ["updating", false, false, password],
+        ["installing", true, true, installer],
+        ["installing", true, false, installer],
+        // Before the first snapshot of the operation.
+        [undefined, true, true, either],
+        [undefined, true, false, installer],
+      ] as const) {
+        const html = renderToStaticMarkup(
+          createElement(ComponentStatus, {
+            snapshot: { ...snapshot, componentOperation },
+            installing,
+            updating,
+            t,
+          }),
+        );
+        for (const text of [password, installer, either] as const)
+          expect(html.includes(t(text))).toBe(text === expected);
+      }
+    });
     test("installed version and Remove share one administrator row", () => {
       const html = renderToStaticMarkup(preferences());
       const lastGroup = html.slice(html.lastIndexOf('<section class="group">'));
@@ -126,7 +154,8 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       expect(lastGroup).toContain('class="setting-row component-row"');
       expect(lastGroup).toContain(t("helperInstalled"));
       expect(lastGroup).toContain(t("installedHint"));
-      expect(lastGroup).toContain(snapshot.version);
+      expect(lastGroup).toContain(snapshot.componentVersion);
+      expect(lastGroup).not.toContain(snapshot.version);
       expect(lastGroup).toContain(`aria-label="${t("remove")}"`);
       expect(lastGroup).toContain(`title="${t("remove")}"`);
       expect(lastGroup).toContain('class="icon-button component-remove"');
@@ -327,7 +356,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
           t,
           run: async () => {
             commands++;
-            return true;
+            return undefined;
           },
           close: () => {},
         }),

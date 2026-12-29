@@ -1,9 +1,13 @@
 mod arrival;
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 mod flow;
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+mod flow_linux;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 mod model;
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 mod stage;
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 mod table;

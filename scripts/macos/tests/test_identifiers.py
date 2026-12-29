@@ -36,6 +36,7 @@ print(json.dumps({'base': BASE, 'channel': CHANNEL,
 def env(channel):
     result = dict(os.environ, PYTHONPATH=str(SCRIPTS))
     result.pop('VPNT_CHANNEL', None)
+    result.pop('VPNT_BUILD_PROFILE', None)
     if channel is not None:
         result['VPNT_CHANNEL'] = channel
     return result
@@ -71,6 +72,63 @@ class Channels(unittest.TestCase):
                                     env=env(channel), capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'VPNT_CHANNEL must be dev or prd', result.stderr)
+
+    def test_the_build_profile_selects_one_of_two_folders(self):
+        check = 'import identifiers; print(identifiers.BUILD_PROFILE)'
+        for value, expected in ((None, b'debug'), ('debug', b'debug'), ('release', b'release')):
+            chosen = {**env('dev'), **({} if value is None else {'VPNT_BUILD_PROFILE': value})}
+            result = subprocess.run([sys.executable, '-c', check], env=chosen, capture_output=True)
+            self.assertEqual(result.stdout.strip(), expected)
+        for value in ('', 'Release', '../release', 'test'):
+            result = subprocess.run([sys.executable, '-c', check],
+                                    env={**env('dev'), 'VPNT_BUILD_PROFILE': value}, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'VPNT_BUILD_PROFILE must be debug or release', result.stderr)
+
+    def test_the_packagers_read_the_folder_of_the_profile(self):
+        check = '''
+import importlib.util, sys
+from pathlib import Path
+from unittest.mock import patch
+def load(name):
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), Path(sys.argv[1]) / f'{name}.py')
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); return module
+package, prepare = load('package-installation'), load('prepare-installation')
+with patch.object(package.preparer, 'inspect', lambda binary, _: print(binary.parent.name, binary.name)):
+    package.inspect(Path('payload'))
+class Stop(Exception): pass
+def first(binary):
+    print(binary.parent.name, binary.name); raise Stop
+with patch.object(prepare, 'require_binary_channel', first):
+    try: prepare.prepare(Path('unused'))
+    except Stop: pass
+'''
+        for value in ('debug', 'release'):
+            result = subprocess.run([sys.executable, '-c', check, str(SCRIPTS)],
+                                    env={**env('dev'), 'VPNT_BUILD_PROFILE': value},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.stdout.splitlines(), [f'{value} vpnt-install', f'{value} vpnt-helper'], result.stderr)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O packaging is macOS only')
+    def test_the_password_window_and_the_app_use_the_folder_of_the_profile(self):
+        (ROOT / 'target').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='vpnt-profile-test-', dir=ROOT / 'target') as temporary:
+            directory = Path(temporary)
+            for value, other in (('debug', 'release'), ('release', 'debug')):
+                chosen = {**env('dev'), 'VPNT_BUILD_PROFILE': value,
+                          'CARGO_TARGET_DIR': str(directory / value / 'target')}
+                built = subprocess.run([sys.executable, str(SCRIPTS / 'build-askpass.py')],
+                                       env=chosen, capture_output=True, text=True)
+                self.assertEqual(built.returncode, 0, built.stderr)
+                folder = directory / value / 'target' / value
+                self.assertEqual([p.name for p in folder.iterdir()], ['vpnt-askpass'])
+                # The password window carries the marker that the app needs.
+                (folder / 'vpnt-askpass').rename(folder / 'vpnt')
+                for profile, expected in ((value, 0), (other, 2)):
+                    packaged = subprocess.run([sys.executable, str(SCRIPTS / 'package-app.py'), '--replace'],
+                                              cwd=directory / value, capture_output=True,
+                                              env={**chosen, 'VPNT_BUILD_PROFILE': profile})
+                    self.assertEqual(packaged.returncode, expected, packaged.stderr)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Apple PPP consumer is macOS only')
     def test_pinned_ppp_consumer_compiles_with_each_generated_channel_path(self):
@@ -153,6 +211,38 @@ class Channels(unittest.TestCase):
                                     env=env('dev'), capture_output=True)
             self.assertNotEqual(result.returncode, 0)
 
+
+class ComponentVersion(unittest.TestCase):
+    def call(self, content):
+        with tempfile.TemporaryDirectory(prefix='vpnt-component-version-') as temporary:
+            target = Path(temporary) / 'component-version'
+            if content is not None:
+                target.write_bytes(content if isinstance(content, bytes) else content.encode())
+            result = subprocess.run([sys.executable, '-c',
+                'from identifiers import component_version; import sys; print(component_version(sys.argv[1]))',
+                str(target)], cwd=ROOT, env=env(None), capture_output=True, text=True)
+            return result
+
+    def test_valid_values(self):
+        for content, expected in [('1.0.0', '1.0.0\n'), ('1.0.0\n', '1.0.0\n'),
+                                  ('0.0.0\n', '0.0.0\n'), ('10.20.30\n', '10.20.30\n')]:
+            result = self.call(content)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected)
+
+    def test_refusals_name_the_file(self):
+        for content in [None, '', '\n', '1.0\n', '1.0.0.0\n', '01.0.0\n', '1.00.0\n',
+                        '1.0.0-rc.1\n', '1.0.0\n2.0.0\n', '1.0.0\n\n', ' 1.0.0\n', '1.0.0 \n',
+                        '1.0.0\r\n', '1.0.0\r', b'1.0.\xff\n']:
+            result = self.call(content)
+            self.assertNotEqual(result.returncode, 0, content)
+            self.assertIn('component-version', result.stderr, content)
+            self.assertIn('Traceback', result.stderr)
+
+    def test_single_source_matches_the_repository_file(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from identifiers import component_version
+        self.assertEqual(component_version(), (ROOT / 'native' / 'component-version').read_text().strip())
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

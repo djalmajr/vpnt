@@ -269,13 +269,14 @@ while time.monotonic() < expires:
     wire.settimeout(2)
     try:
         tag, command, request = packet(wire)
-    except (EOFError, ConnectionResetError):
+        if tag == 3:
+            assert command == 'list-sa' and request == {}
+            wire.sendall(b'\0\0\0\x01\x05')
+            tag, command, request = packet(wire)
+    except (EOFError, ConnectionError):
+        # The client gave up, as it does with a peer that was frozen.
         wire.close()
         continue
-    if tag == 3:
-        assert command == 'list-sa' and request == {}
-        wire.sendall(b'\0\0\0\x01\x05')
-        tag, command, request = packet(wire)
     assert tag == 0
     counts[command] = counts.get(command, 0) + 1
     with open(audit, 'a', encoding='ascii') as output:

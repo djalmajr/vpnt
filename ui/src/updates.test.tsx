@@ -123,6 +123,7 @@ async function mount(
   host = async () => undefined;
   snapshot = {
     version: "0.6.0",
+    componentVersion: "1.0.0",
     demo: false,
     helper: "installed",
     preferences: defaultPreferences,
@@ -990,6 +991,60 @@ describe("confirmation of the update", () => {
     },
   );
 
+  test.each([
+    [
+      "alone",
+      { password: true },
+      [
+        "O sistema vai pedir a senha de administrador. Depois disso, o app fecha e reabre.",
+      ],
+      [
+        "The system will ask for the administrator password. After that, the app closes and reopens.",
+      ],
+    ],
+    [
+      "after the VPNs",
+      { password: true, targets: [CLUSTER] },
+      [
+        "Cluster vai desligar agora e liga sozinha quando o app reabrir.",
+        "O sistema vai pedir a senha de administrador. Depois disso, o app fecha e reabre.",
+      ],
+      [
+        "Cluster will disconnect now and reconnect by itself when the app reopens.",
+        "The system will ask for the administrator password. After that, the app closes and reopens.",
+      ],
+    ],
+  ] as [string, Partial<InstallView>, string[], string[]][])(
+    "with password %s, the question warns of the password and not of the reopen",
+    async (_, install, pt, en) => {
+      await mount(ready(install), "pt-BR", VPNS);
+      expect(shown().body).toEqual(pt);
+      await act(async () => root?.unmount());
+      container?.remove();
+      await mount(ready(install), "en-US", VPNS);
+      expect(shown().body).toEqual(en);
+    },
+  );
+
+  test.each([
+    ["pt-BR", "Autorize na janela do sistema. Depois, o app vai reabrir…"],
+    ["en-US", "Authorize it in the system window. The app will then reopen…"],
+  ] as const)(
+    "installing with password in %s says where to authorize",
+    async (locale, text) => {
+      await mount(during({ phase: "installing", password: true }), locale);
+      expect(shown()).toEqual({
+        title:
+          locale === "pt-BR" ? "Atualizando para a 0.6.1" : "Updating to 0.6.1",
+        body: [text],
+        buttons: [],
+      });
+      expect(dialog()?.querySelector('[role="status"]')?.textContent).toBe(
+        text,
+      );
+    },
+  );
+
   test("a list that changed keeps the dialog, shows the new one and sends it", async () => {
     await mount(ready({ targets: [CLUSTER] }), "en-US", VPNS);
     await pass(HELD);
@@ -1670,6 +1725,30 @@ describe("update that failed", () => {
       "The new version did not open, and the previous one is back.",
     ],
     [
+      "canceled",
+      true,
+      "A senha não foi informada, e nada foi trocado.",
+      "The password was not given, so nothing was replaced.",
+    ],
+    [
+      "denied",
+      true,
+      "O sistema não autorizou a troca.",
+      "The system did not authorize the replacement.",
+    ],
+    [
+      "dependency",
+      true,
+      "Falta no sistema um pacote que a versão nova exige. Atualize o sistema antes de tentar de novo.",
+      "The system is missing a package that the new version needs. Update the system before trying again.",
+    ],
+    [
+      "busy",
+      true,
+      "O sistema está instalando outro pacote. Espere terminar antes de tentar de novo.",
+      "The system is installing another package. Wait for it to finish before trying again.",
+    ],
+    [
       "a reason of a newer app",
       false,
       "Não foi possível concluir a atualização.",
@@ -1689,7 +1768,15 @@ describe("update that failed", () => {
     ],
   ])("%s has its text, and a new try is %p", async (reason, retry, pt, en) => {
     // Only these come after the VPNs were asked to disconnect.
-    const off = ["install", "vpn", "restart"].includes(String(reason));
+    const off = [
+      "install",
+      "vpn",
+      "restart",
+      "canceled",
+      "denied",
+      "dependency",
+      "busy",
+    ].includes(String(reason));
     const failed = during({
       phase: "failed",
       reason: reason as InstallView["reason"],
@@ -1903,8 +1990,14 @@ describe("one save at a time in Preferences", () => {
     expect(mode().getAttribute("aria-busy")).toBeNull();
   });
 
-  test("an expired save of the mode keeps the message of a newer command", async () => {
+  test("an expired save of the mode shows, and the message of a newer command waits behind it", async () => {
     await overtaken("backend_unavailable");
+    expect(errors()).toEqual([
+      "The change was not confirmed. It may still be applied.",
+    ]);
+    const close = document.querySelector<HTMLButtonElement>(".notice-dismiss");
+    if (!close) throw new Error("no error to close");
+    await click(close);
     expect(errors()).toEqual(["Could not complete the action."]);
   });
 

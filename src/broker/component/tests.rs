@@ -355,14 +355,13 @@ fn installation_requires_a_fresh_installed_snapshot_even_if_old_session_was_inst
     });
     assert_eq!(broker.epoch, old_epoch);
     assert_eq!(broker.component.current.as_ref().unwrap().epoch, old_epoch);
-    // Inject the retained snapshot after enrollment's own controller handoff
-    // has finished. No new runtime has been admitted at this point.
+    // Inject the retained snapshot after the installer has finished. No new runtime has been admitted at this point.
     broker.helper = "installed";
     broker.ready = true;
     broker.poll_component();
     assert!(
         broker.take_component_result().is_none(),
-        "old installed snapshot must not confirm enrollment"
+        "old installed snapshot must not confirm the access"
     );
     let mut completion = None;
     wait_stage("fresh installer completion", || {
@@ -514,7 +513,7 @@ while not (root/'refusal-release').exists() and time.monotonic()<deadline:
 "#,
                 ])
                 .arg(&peer_root)
-                .arg(env!("CARGO_PKG_VERSION"));
+                .arg(crate::identifiers::COMPONENT_VERSION);
             return Operation::fixture(kind, command, id, locale, expires);
         }
         assert_eq!(enroll_calls, 2, "at most two explicit attempts");
@@ -589,6 +588,80 @@ while not (root/'refusal-release').exists() and time.monotonic()<deadline:
     assert_eq!(snapshot.helper, "installed");
     assert_eq!(snapshot.enrollment, None);
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn updating_cancel_shows_updating_then_clears_busy_and_allows_a_retry() {
+    let mut peer = flow_peer();
+    let mut broker = Broker::new(Some(peer.take()), Secrets(Arc::new(AtomicUsize::new(0))));
+    wait_stage("initial installed snapshot", || {
+        broker.snapshot().helper == "installed"
+    });
+    let root = peer.root().to_owned();
+    let package = root.join("component.pkg");
+    fs::write(&package, b"fixture-package").unwrap();
+    let script = root.join("update.py");
+    fs::write(
+        &script,
+        "import pathlib,sys,time\np=pathlib.Path(sys.argv[1])\n(p/'calls').write_text('1')\nsys.stdin.buffer.read()\n(p/'started').touch()\ndeadline=time.monotonic()+30\nwhile not (p/'release').exists() and time.monotonic()<deadline:time.sleep(0.005)\nraise SystemExit(1)\n",
+    )
+    .unwrap();
+    let directory = root.clone();
+    broker.component.connect = Box::new(move |kind, id, locale, expires| {
+        let mut command = Process::new("/usr/bin/python3");
+        command.arg(&script).arg(&directory);
+        let file = fs::File::open(&package).unwrap();
+        Operation::fixture_update(kind, command, file, id, locale, expires)
+    });
+    let token = broker
+        .begin_component(
+            Command::InstallHelper {},
+            Locale::EnUs,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+    wait_stage("updating child started", || {
+        broker.poll();
+        root.join("started").exists()
+    });
+    assert_eq!(
+        serde_json::to_value(broker.snapshot()).unwrap()["componentOperation"],
+        "updating"
+    );
+    assert!(broker.component_busy());
+    fs::write(root.join("release"), b"").unwrap();
+    let mut result = None;
+    wait_stage("cancelled update completes", || {
+        broker.poll();
+        result = broker.take_component_result();
+        result.is_some()
+    });
+    let (got, outcome) = result.unwrap();
+    assert_eq!(got, token);
+    assert_eq!(outcome.unwrap_err(), "component_canceled");
+    wait_stage("cancelled update clears busy", || {
+        broker.poll();
+        !broker.component_busy()
+    });
+    assert!(
+        serde_json::to_value(broker.snapshot())
+            .unwrap()
+            .get("componentOperation")
+            .is_none()
+    );
+    // The button is ready: a new request is admitted.
+    assert!(
+        broker
+            .begin_component(
+                Command::InstallHelper {},
+                Locale::EnUs,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .is_ok()
+    );
+    broker.component.close();
+    drop(broker);
+    drop(peer);
 }
 
 #[test]

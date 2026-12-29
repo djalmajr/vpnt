@@ -1,9 +1,9 @@
 use super::{
     Route, TrayRoutes, backend::Backend, dispatch_reply_to_tray, icon, navigation_decision,
     note_ipc_quit_dialog_closed, note_navigation_for_menu, note_reply_for_menu, placement,
-    tray_menu,
+    replace_process, restart_command_args, restart_decision, tray_menu,
 };
-use crate::bridge::{Command, Reply, Request};
+use crate::bridge::{Command, QuitResult, Reply, Request};
 use std::{
     collections::HashMap,
     sync::{Arc, mpsc},
@@ -79,6 +79,73 @@ fn generation_invalidates_older_open_and_hidden_panel() {
     assert_eq!(effects, ["second"]);
     assert!(!placement::is_current(&generation, first));
     assert!(!placement::is_current(&generation, second));
+}
+
+fn exit_reply(id: &str) -> Reply {
+    Reply {
+        id: id.into(),
+        quit: Some(QuitResult::Exit {}),
+        ..Reply::default()
+    }
+}
+
+#[test]
+fn only_the_update_exit_reopens_the_app() {
+    assert!(restart_decision(&exit_reply(
+        crate::desktop_actor::UPDATE_EXIT
+    )));
+    // A quit the person asked for, by any other id, never reopens.
+    assert!(!restart_decision(&exit_reply("quit-1")));
+    // An exit mark carried with an error authorizes nothing.
+    let mut failed = exit_reply(crate::desktop_actor::UPDATE_EXIT);
+    failed.error = Some("backend_unavailable".into());
+    assert!(!restart_decision(&failed));
+    // A confirm is not an exit.
+    assert!(!restart_decision(&Reply {
+        id: crate::desktop_actor::UPDATE_EXIT.into(),
+        quit: Some(QuitResult::Confirm { targets: vec![] }),
+        ..Reply::default()
+    }));
+}
+
+/// The change is of the whole process, so it happens in one of its own.
+#[test]
+fn the_reopening_process_gets_no_open_file() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--ignored", "--nocapture"])
+        .arg("desktop::tests::replaced_with_a_file_left_open")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("new process: closed"), "{text}");
+}
+
+#[test]
+#[ignore = "run by the_reopening_process_gets_no_open_file"]
+fn replaced_with_a_file_left_open() {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open("/dev/null").unwrap();
+    // SAFETY: a copy of a live descriptor, without the mark that closes it.
+    let left = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+    assert!(left >= 100);
+    let script = format!(
+        "if [ -e /proc/$$/fd/{left} ]; then echo new process: open; else echo new process: closed; fi"
+    );
+    let error = replace_process("/bin/sh", &["-c".to_owned(), script]);
+    panic!("{error}");
+}
+
+#[test]
+fn the_reopening_process_keeps_the_other_arguments_without_show() {
+    assert_eq!(
+        restart_command_args(&["vpnt".into(), "--demo".into(), "--show".into()]),
+        ["/usr/bin/vpnt", "--demo"]
+    );
+    assert_eq!(restart_command_args(&["vpnt".into()]), ["/usr/bin/vpnt"]);
+    assert_eq!(
+        restart_command_args(&["vpnt".into(), "--show".into()]),
+        ["/usr/bin/vpnt"]
+    );
 }
 
 #[test]
@@ -902,6 +969,7 @@ fn tray_view(
 fn tray_snapshot(vpns: Vec<crate::model::VpnView>) -> crate::model::Snapshot {
     crate::model::Snapshot {
         version: "0.0.0-test",
+        component_version: crate::identifiers::COMPONENT_VERSION,
         demo: false,
         helper: "installed",
         component_operation: None,

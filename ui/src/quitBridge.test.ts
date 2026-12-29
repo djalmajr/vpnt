@@ -26,6 +26,7 @@ const globals = ["window", "document", "fetch"].map(
 
 const snap = (overrides: Partial<Snapshot> = {}): Snapshot => ({
   version: "0.1.0",
+  componentVersion: "1.0.0",
   demo: true,
   helper: "installed",
   preferences: { interval: 10, notify: true, reconnect: false, startup: false },

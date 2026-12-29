@@ -1,18 +1,18 @@
 //! The record that the former app left, as the new one reads it.
-use super::super::{
-    arrival::{Former, folder, take},
-    native::write_record_for_test,
-};
+#[cfg(target_os = "macos")]
+use super::super::arrival::{Former, folder};
+use super::super::{arrival::take, record::write_record_for_test};
 use crate::update::{Swap, Version};
 use std::{
     ffi::CString,
     fs,
     os::unix::fs::symlink,
-    path::{Path, PathBuf},
-    process::Command,
+    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+use std::{path::Path, process::Command};
 use tear_pbt::{gens, prop_assert, prop_assert_eq, property};
 
 const NOW: u64 = 1_800_000_000;
@@ -90,6 +90,7 @@ fn a_record_of_the_former_app_is_used_once_and_is_gone() {
     assert_eq!(taken(&folder), None);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_record_is_read_where_the_former_app_writes_it() {
     let expected = format!(
@@ -288,6 +289,7 @@ fn tear_a_record_is_used_only_when_every_rule_holds() {
     .check();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn the_component_waits_until_the_former_app_left() {
     let second = Duration::from_secs(1);
@@ -315,6 +317,7 @@ fn the_component_waits_until_the_former_app_left() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_former_app_that_stays_holds_the_component_for_thirty_seconds() {
     let started = Instant::now();

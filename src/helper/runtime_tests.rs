@@ -46,7 +46,7 @@ impl Fixture {
         // Only content verification is under test here; manifest admission is
         // exercised by the existing producer fixtures using Runtime::inspect.
         let manifest: Manifest = serde_json::from_value(serde_json::json!({
-            "format":1,"appVersion":env!("CARGO_PKG_VERSION"),"prefix":"fixture",
+            "format":1,"appVersion":crate::identifiers::COMPONENT_VERSION,"prefix":"fixture",
             "minimumMacOS":"13.0",
             "strongswan":{"version":"6.1.0","source":"fixture","sha256":"fixture",
                 "backend":"kernel-libipsec","pidDirectory":"fixture","patches":{}},
@@ -167,7 +167,7 @@ fn inspect_rejects_openvpn_identity_and_binary_mutations() {
             .into(),
         );
     }
-    let data = serde_json::json!({"format":1,"appVersion":env!("CARGO_PKG_VERSION"),"prefix":paths::runtime_directory(),"minimumMacOS":"13.0",
+    let data = serde_json::json!({"format":1,"appVersion":crate::identifiers::COMPONENT_VERSION,"prefix":paths::runtime_directory(),"minimumMacOS":"13.0",
             "strongswan":{"version":"6.1.0","source":"https://download.strongswan.org/strongswan-6.1.0.tar.bz2","sha256":"fe6c97481298767213cfc2e9a1da29fdd8018d481ff4cb9cf0283099654f20d4","backend":"kernel-libipsec","pidDirectory":paths::runtime_directory().join("run"),"patches":{"charon-private-pid.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/charon-private-pid.patch"))),"strongswan-utun-framing.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/strongswan-utun-framing.patch"))),"strongswan-libipsec-no-routes.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/strongswan-libipsec-no-routes.patch"))),"charon-parent-eof.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/charon-parent-eof.patch"))),"strongswan-retain-utun.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/strongswan-retain-utun.patch"))),"strongswan-protected-udp.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/strongswan-protected-udp.patch")))}},
             "openfortivpn":{"version":"1.24.1","source":"https://github.com/adrienverge/openfortivpn/archive/refs/tags/v1.24.1.tar.gz","sha256":"c40d33acd97b89c2e943bfd839c19b69e5a7a5997052e2fc9a595602745c0465","patches":{"openfortivpn-no-routes.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/openfortivpn-no-routes.patch"))),"openfortivpn-bound-transport.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/openfortivpn-bound-transport.patch"))),"openfortivpn-ppp-supervisor.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/openfortivpn-ppp-supervisor.patch"))),"openfortivpn-split-routes.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/openfortivpn-split-routes.patch"))),"openfortivpn-split-dns.patch":format!("{:x}",Sha256::digest(include_bytes!("../../scripts/macos/patches/openfortivpn-split-dns.patch")))}},
             "openvpn":{"version":"2.7.9","source":"https://github.com/OpenVPN/openvpn/releases/download/v2.7.9/openvpn-2.7.9.tar.gz","sha256":"c42a6ed892ddfe2d6e3317a5040f19bec5827564affb2fe3f2b3904a94daacb1"},"files":files});
@@ -199,6 +199,172 @@ fn inspect_rejects_openvpn_identity_and_binary_mutations() {
     fs::write(&binary, b"replaced").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o500)).unwrap();
     assert!(Runtime::inspect(directory, fixture.0.owner).is_err());
+}
+
+#[test]
+fn second_unchanged_call_opens_no_file() {
+    let fixture = Fixture::new();
+    reset_file_opens();
+    fixture.0.verify_unchanged().unwrap();
+    let first_opens = file_opens();
+    assert!(first_opens > 0, "the first call must open files");
+    assert_eq!(fixture.passes(), 1);
+    reset_file_opens();
+    fixture.0.verify_unchanged().unwrap();
+    assert_eq!(file_opens(), 0, "the quick path must open no file");
+    assert_eq!(fixture.passes(), 1);
+}
+
+#[test]
+fn quick_path_leaves_on_each_listed_change() {
+    for case in [
+        "same_size_content_mtime_restored",
+        "chmod",
+        "added_acl",
+        "another_hard_link",
+        "replaced_same_content",
+        "file_added",
+        "file_removed",
+        "folder_added",
+        "symlink_in_place_of_file",
+        // The manifest names every other file but not itself.
+        "manifest_chmod",
+        "manifest_added_acl",
+        "manifest_another_hard_link",
+        "manifest_removed",
+    ] {
+        // Only the `chmod` of macOS writes an ACL.
+        if cfg!(not(target_os = "macos")) && case.ends_with("added_acl") {
+            continue;
+        }
+        let fixture = Fixture::new();
+        fixture.0.verify_unchanged().unwrap();
+        assert_eq!(fixture.passes(), 1, "{case}");
+        let (path, change) = match case.strip_prefix("manifest_") {
+            Some("removed") => (fixture.0.directory.join("manifest.json"), "file_removed"),
+            Some(change) => (fixture.0.directory.join("manifest.json"), change),
+            None => (fixture.0.directory.join("certs/ca-bundle.pem"), case),
+        };
+        let expected = match change {
+            "same_size_content_mtime_restored" => {
+                let original = fs::metadata(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                fs::write(&path, vec![b'X'; original.len() as usize]).unwrap();
+                fs::set_times(
+                    &path,
+                    FileTimes::new().set_modified(original.modified().unwrap()),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+                Err(RuntimeError::Integrity)
+            }
+            "chmod" => {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+                Err(RuntimeError::Untrusted)
+            }
+            "added_acl" => {
+                let output = std::process::Command::new("chmod")
+                    .arg("+a")
+                    .arg("everyone allow write")
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "chmod +a failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Err(RuntimeError::Untrusted)
+            }
+            "another_hard_link" => {
+                let link = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                    ".vpnt-runtime-hardlink-{}-{case}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_file(&link);
+                fs::hard_link(&path, &link).unwrap();
+                let result = fixture.0.verify_unchanged();
+                fs::remove_file(&link).unwrap();
+                assert_eq!(result, Err(RuntimeError::Untrusted), "{case}");
+                assert_eq!(fixture.passes(), 2, "{case}");
+                continue;
+            }
+            "replaced_same_content" => {
+                let bytes = fs::read(&path).unwrap();
+                let replacement = fixture.0.directory.join("replacement");
+                fs::write(&replacement, bytes).unwrap();
+                fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+                Ok(())
+            }
+            "file_added" => {
+                fs::write(fixture.0.directory.join("extra"), b"unknown").unwrap();
+                Err(RuntimeError::Untrusted)
+            }
+            "file_removed" => {
+                fs::remove_file(&path).unwrap();
+                Err(RuntimeError::Integrity)
+            }
+            "folder_added" => {
+                fs::create_dir(fixture.0.directory.join("newdir")).unwrap();
+                Ok(())
+            }
+            "symlink_in_place_of_file" => {
+                fs::remove_file(&path).unwrap();
+                symlink("../bin/charon", &path).unwrap();
+                Err(RuntimeError::Untrusted)
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(fixture.0.verify_unchanged(), expected, "{case}");
+        assert_eq!(fixture.passes(), 2, "{case}: full verification must run");
+    }
+}
+
+#[test]
+fn racing_change_during_verification_is_not_remembered() {
+    let fixture = Fixture::new();
+    let path = fixture.0.directory.join("certs/ca-bundle.pem");
+    let bytes = fs::read(&path).unwrap();
+    let replacement = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".vpnt-runtime-race-{}", std::process::id()));
+    fs::write(&replacement, &bytes).unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+    // The replacement has identical content and arrives after the content was
+    // accepted, so only the stamps before and after can tell.
+    AFTER_CONTENT.set(Some(Box::new(move || {
+        fs::rename(&replacement, &path).unwrap();
+    })));
+    let result = fixture.0.verify_unchanged();
+    assert_eq!(result, Err(RuntimeError::Integrity));
+    assert_eq!(fixture.passes(), 1);
+    fixture.0.verify_unchanged().unwrap();
+    assert_eq!(fixture.passes(), 2, "the race must not warm the cache");
+}
+
+#[test]
+fn a_parent_folder_is_checked_on_every_unchanged_call() {
+    struct Parent(PathBuf);
+    impl Drop for Parent {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let parent = Parent(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!(".vpnt-runtime-parent-{}", std::process::id())),
+    );
+    DirBuilder::new().mode(0o700).create(&parent.0).unwrap();
+    let mut fixture = Fixture::new();
+    let inside = parent.0.join("runtime");
+    fs::rename(&fixture.0.directory, &inside).unwrap();
+    fixture.0.directory = inside;
+    fixture.0.verify_unchanged().unwrap();
+    fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o722)).unwrap();
+    assert_eq!(fixture.0.verify_unchanged(), Err(RuntimeError::Untrusted));
+    fs::set_permissions(&parent.0, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.0.verify_unchanged().unwrap();
+    assert_eq!(fixture.passes(), 1, "no runtime entry changed");
 }
 
 #[test]

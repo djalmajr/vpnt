@@ -165,7 +165,8 @@ cantos da primeira e da última linha. O foco visível continua visível.
 Por correção do Djalma em 2026-11-16, o acesso de administrador instalado
 usa três colunas: título e versão na primeira linha, explicação na segunda,
 e lixeira à direita centralizada verticalmente nas duas linhas; as demais
-`Row` continuam como estão. O botão reutiliza `icon-button` com cor neutra do
+`Row` continuam como estão. A versão é a
+do componente, que tem número próprio, e não a do app. O botão reutiliza `icon-button` com cor neutra do
 tema e nome acessível e `title` traduzidos de Remover. O clique abre a
 mesma confirmação de remoção; não há rótulo separado de remoção.
 Por indicação do Djalma em 2026-11-16, Instalar e Atualizar agem em um clique
@@ -223,8 +224,8 @@ passo vem sempre do snapshot; a interface não guarda o passo.
 |---|---|---|---|
 | `downloading` | Atualizando para a X | Icon loader e “Baixando: 6 de 15 MB” | Cancelar |
 | `checking` | Atualizando para a X | Icon loader e “Conferindo…” | Cancelar |
-| `ready` | Atualizar para a X? | um parágrafo por consequência ou, sem nenhuma, “O app vai fechar e reabrir.” | Cancelar; “Desligar e atualizar” ou, sem VPN a desligar, “Atualizar” |
-| `disconnecting`, `installing` | Atualizando para a X | Icon loader e o passo | nenhuma |
+| `ready` | Atualizar para a X? | um parágrafo por consequência ou, sem nenhuma, “O app vai fechar e reabrir.” Com `password`, um parágrafo a mais depois dos das VPNs diz que o sistema vai pedir a senha de administrador, e “O app vai fechar e reabrir.” não aparece | Cancelar; “Desligar e atualizar” ou, sem VPN a desligar, “Atualizar” |
+| `disconnecting`, `installing` | Atualizando para a X | Icon loader e o passo. Com `password`, em `installing` o passo diz para autorizar na janela do sistema | nenhuma |
 | `failed`, nova tentativa ajuda | A atualização falhou | motivo, a versão que continua funcionando e o link “Baixar à mão” | Fechar; “Tentar de novo” |
 | `failed`, nos outros casos | A atualização falhou | motivo e a versão que continua funcionando | Fechar; “Baixar à mão” |
 
@@ -235,8 +236,11 @@ download; sem tamanho, o texto é “Baixando…”. A linha de andamento usa
 A pergunta diz por que uma VPN fica desligada só quando ela é OpenVPN (nova
 aprovação no celular); as outras têm uma frase própria, sem motivo. Com
 `component`, “As VPNs só ligam depois disso.” aparece sempre. Nas falhas `vpn`,
-`install` e `restart`, um segundo parágrafo diz que as VPNs desligadas voltam
-sozinhas, menos a que precisa de aprovação no celular ou de uma senha.
+`install`, `restart`, `canceled`, `denied`, `dependency` e `busy`, um segundo
+parágrafo diz que as VPNs desligadas voltam sozinhas, menos a que precisa de
+aprovação no celular ou de uma senha. As quatro últimas têm “Tentar de novo”:
+senha não informada, sistema que não autorizou, pacote que falta no sistema e
+outra instalação em andamento.
 
 A ação principal (a da direita na pergunta e na falha) só aceita clique ou tecla
 depois de 600 ms com o mesmo passo, a mesma versão e a mesma lista de VPNs na
@@ -262,6 +266,16 @@ Os passos sem botão, e a espera dos diálogos de sair, de remover uma VPN e de
 remover o componente, usam `noWayOut` no `Dialog`, sem `aria-busy="true"`: um
 leitor de tela pode calar a região dentro dele.
 Um erro de comando aparece dentro do diálogo, não no painel atrás dele.
+
+A operação do componente usa `installing` só quando o Instalador do macOS abre.
+Quando o componente já está instalado e o caminho de senha é usado, o snapshot
+traz `updating`: o botão fica ocupado, a janela de senha do macOS é o passo a
+concluir e o aviso usa o texto de `componentUpdatePending`. Entre o clique e o
+primeiro snapshot, o aviso é `componentUpdateStarting`, que não diz qual janela
+abre. Os dois valores
+bloqueiam a mesma forma (`!!snapshot.componentOperation`); o fim da operação
+volta ao estado anterior e a mensagem de falha de hoje, com o botão pronto
+para tentar de novo.
 
 ### Edição por teclado (menu Editar nativo)
 

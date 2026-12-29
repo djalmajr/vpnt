@@ -836,7 +836,7 @@ mod tests {
                 assert!(matches!(
                     protocol::read_message(&mut BufReader::new(peer)),
                     Ok(Some(Message::PreviousSessionFinishing { protocol_version, version }))
-                        if protocol_version == protocol::VERSION && version == env!("CARGO_PKG_VERSION")
+                        if protocol_version == protocol::VERSION && version == crate::identifiers::COMPONENT_VERSION
                 ));
                 assert!(fixture.fence_path(fixture.uid).exists());
                 recovery_deadline = Some(deadline);

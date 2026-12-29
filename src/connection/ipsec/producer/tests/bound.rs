@@ -184,6 +184,31 @@ fn stale_after_attempt_is_latched_and_retire_still_stops() {
     assert!(peer.producer.lock().unwrap().child_exited());
 }
 
+/// A late answer about the binding must not end the attempt: the same producer
+/// serves the next call. The other errors stay, as above.
+#[test]
+fn a_late_binding_after_the_attempt_is_asked_again() {
+    let fixture = Fixture::new();
+    let context = fixture.context();
+    let mut registry = Registry::new(context.observer(Kernel::default()));
+    let reservation = registry.reserve(owner("bound", 7)).unwrap();
+    let profile = profile("bound");
+    let (_, mut peer) = prepared(&context, &registry, &reservation, &profile);
+    peer.open(reservation.owner(), until(), token()).unwrap();
+    for (error, next) in [
+        (Error::Timeout, None),
+        (Error::Canceled, Some(Error::Canceled)),
+    ] {
+        let producer = peer.producer.clone();
+        producer.lock().unwrap().fail_next_binding(error.clone());
+        let late = peer.open(reservation.owner(), until(), token());
+        assert_eq!(late.err(), Some(error));
+        let again = peer.open(reservation.owner(), until(), token());
+        assert_eq!(again.err(), next);
+    }
+    assert_eq!(peer.retire(reservation.owner()), Ok(true));
+}
+
 #[test]
 fn zero_durable_index_is_refused_by_record_admission() {
     let fixture = Fixture::new();

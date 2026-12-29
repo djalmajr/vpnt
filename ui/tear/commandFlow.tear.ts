@@ -136,6 +136,7 @@ type HostReply =
 
 const snapshot = (version: string): Snapshot => ({
   version,
+  componentVersion: "1.0.0",
   demo: false,
   helper: "installed",
   preferences: PREFERENCES,

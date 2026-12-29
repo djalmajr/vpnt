@@ -4,6 +4,7 @@
 - Keep functional UI text in the shared pt-BR/en-US catalogs. Do not present demo connections as real tunnels.
 - Run the checks in `VALIDATION.md`; report native, simulated, fixture and real VPN evidence separately.
 - Work on a feature branch. Do not install privileged components, modify existing VPN configuration, or publish without the applicable user authorization.
+- The macOS component has its own version in `native/component-version`. Raise it once per release when the release changes the helper, the installer, askpass, pinentry, pppd or the runtime; otherwise keep it, and the update asks for no password. `scripts/macos/component_guard.py` checks this in the pull request to `main`.
 - Give each parallel implementation slice its own branch and Git worktree under `.worktrees/`. Keep `/.worktrees/` in the root `.gitignore`.
 - Open soho workers through their lanes, with the assistant, model and effort the soho configuration sets. Override with `--kind` or `SOHO_LANES=off` only after that assistant refused or stalled on the same slice, and tell the owner why.
 

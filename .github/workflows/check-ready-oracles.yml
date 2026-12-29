@@ -1,14 +1,12 @@
 name: Checks ready oracles
 
-# The macOS native oracles for pull requests that are ready for review
-# (draft == false) from this repository into a release/* branch, or from a
-# release/* branch into main. This workflow is separate from check.yml so
-# ready_for_review reruns only the oracles on a slice PR's already-tested
-# head instead of the whole Checks suite; on a release PR check.yml also
-# reruns every job on ready_for_review. A synchronize after ready fires both
-# on the new head. There is deliberately no `needs: macos` (and no cross-
-# workflow needs): the merge gate is every check green across both workflows,
-# read by the orchestrator, as there is no branch protection requiring them.
+# The macOS native oracles: the longest part of the complete suite, which runs
+# once per version, in the release PR (base main, head release/*) that is
+# ready for review. A slice PR (base release/*) never runs them. Each group is
+# a job of its own, so a group that found no machine is repeated alone. There
+# is deliberately no `needs: macos` (and no cross-workflow needs): the merge
+# gate is every check green across both workflows, read by the orchestrator,
+# as there is no branch protection requiring them.
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
@@ -25,9 +23,9 @@ jobs:
     if: >-
       !cancelled() && github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
-      (startsWith(github.base_ref, 'release/') || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')))
+      github.base_ref == 'main' && startsWith(github.head_ref, 'release/')
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:

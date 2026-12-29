@@ -211,6 +211,10 @@ impl Kit for Stand {
         !self.0.lock().same_component
     }
 
+    fn asks_password(&self) -> bool {
+        false
+    }
+
     fn write_record(&mut self, swap: &Swap) -> Result<(), Failed> {
         if self.0.lock().cannot_write {
             return Err(Failed);
@@ -507,7 +511,7 @@ impl Stage {
         self.tell(Message::Snapshot {
             id: id.into(),
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
             build: self.build.clone(),
             profiles: vpns.iter().map(|vpn| profile(vpn.id, vpn.kind)).collect(),
             connections: connections.collect(),

@@ -123,6 +123,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       createElement(Log, {
         snapshot: {
           version: "test",
+          componentVersion: "1.0.0",
           demo: false,
           helper: "installed",
           preferences: {

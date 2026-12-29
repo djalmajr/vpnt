@@ -374,7 +374,7 @@ fn links_in_the_runtime_tree_are_preserved_not_removed_by_cleanup() {
     let mut f = Fixture::new();
     f.activate().unwrap();
     let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
-    let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
+    let version_dir = runtime_root.join(crate::identifiers::COMPONENT_VERSION);
     let bin = version_dir.join("bin");
     let target = f.root.join("link-target");
     fs::write(&target, b"foreign fixture content").unwrap();
@@ -415,7 +415,7 @@ fn a_lib_branch_link_is_preserved_empty_siblings_are_collected_and_presence_is_i
     let mut f = Fixture::new();
     f.activate().unwrap();
     let runtime_root = f.executor.tree.tools.join(crate::identifiers::RUNTIME);
-    let version_dir = runtime_root.join(env!("CARGO_PKG_VERSION"));
+    let version_dir = runtime_root.join(crate::identifiers::COMPONENT_VERSION);
     let target = f.root.join("fake-lib-target");
     fs::create_dir(&target).unwrap();
     fs::write(target.join("marker.txt"), b"preserved foreign payload").unwrap();

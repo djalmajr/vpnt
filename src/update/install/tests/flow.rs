@@ -160,19 +160,20 @@ fn the_leftovers_go_once_at_their_time_or_before_the_first_preparation() {
             ..Setup::default()
         })
     };
+    // The clock starts before the stage, so a slow machine only adds time.
+    let start = Instant::now();
     let mut stage = later_on(SECOND / 5);
-    std::thread::sleep(SECOND / 20);
-    assert_eq!(stage.events(), []);
     // Nothing is known about versions, so no package is kept.
     stage.wait_for(&Event::Clean(None));
+    assert!(start.elapsed() >= SECOND / 5);
     stage.install();
     stage.wait_for(&Event::Prepare(next()));
     assert_eq!(stage.events(), [Event::Clean(None), Event::Prepare(next())]);
 
-    let mut stage = later_on(SECOND / 5);
+    let mut stage = later_on(SECOND);
     stage.install();
     stage.wait_for(&Event::Prepare(next()));
-    std::thread::sleep(SECOND * 2 / 5);
+    std::thread::sleep(SECOND * 6 / 5);
     stage.ok(Command::CancelUpdate {});
     stage.ok(installation(next()));
     stage.order(Order::Prepared);

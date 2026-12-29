@@ -168,7 +168,7 @@ fn send_wait_notice(stream: &mut UnixStream) -> Result<Instant, ErrorCode> {
         stream,
         &Message::PreviousSessionFinishing {
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
         },
     )?;
     Ok(announced)
@@ -238,7 +238,7 @@ mod ovpn_startup_tests {
         assert!(matches!(
             protocol::read_message(&mut reader),
             Ok(Some(Message::PreviousSessionFinishing { protocol_version, version }))
-                if protocol_version == protocol::VERSION && version == env!("CARGO_PKG_VERSION")
+                if protocol_version == protocol::VERSION && version == crate::identifiers::COMPONENT_VERSION
         ));
         reader
     }
@@ -672,7 +672,7 @@ fn admin(
         &mut stream,
         &Message::AdminReady {
             protocol_version: protocol::VERSION,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::identifiers::COMPONENT_VERSION.into(),
         },
     )?;
     let input = stream.try_clone().map_err(|_| ErrorCode::Unavailable)?;

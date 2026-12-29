@@ -25,6 +25,14 @@ fn manager_id() -> Result<u64, Error> {
     }
 }
 
+/// One key of a whole-claim check: a created receipt, or a borrowed route
+/// with the exact route it must still match.
+#[derive(Clone, Copy)]
+pub enum ClaimCheck<'a, R> {
+    Receipt(&'a R),
+    Borrowed { key: Key, expected: Route },
+}
+
 /// The native implementation must retain evidence from its own create attempt
 /// and refuse removal on uncertainty/change. A matching destination alone is
 /// not ownership. create may return an unconfirmed receipt: receipt_state must
@@ -40,6 +48,28 @@ pub trait Backend {
     fn create(&mut self, route: Route) -> Result<Self::Receipt, Error>;
     fn receipt_state(&mut self, receipt: &Self::Receipt) -> Result<Presence, Error>;
     fn remove(&mut self, receipt: &Self::Receipt) -> Result<(), Error>;
+    /// Check every key of a claim, in claim order, returning the same
+    /// `Error` the per-key loop would return for the first failing key.
+    /// The default checks each key fresh through `receipt_state` /
+    /// `existing`; a backend that can read its table once may override it
+    /// with the same result from a single reading.
+    fn validate_claim(&mut self, checks: &[ClaimCheck<'_, Self::Receipt>]) -> Result<(), Error> {
+        for check in checks {
+            match check {
+                ClaimCheck::Receipt(receipt) => {
+                    if self.receipt_state(receipt)? != Presence::Owned {
+                        return Err(Error::Changed);
+                    }
+                }
+                ClaimCheck::Borrowed { key, expected } => {
+                    if self.existing(*key)? != Some(*expected) {
+                        return Err(Error::Changed);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Owner {
@@ -226,16 +256,23 @@ impl<B: Backend> Coordinator<B> {
         if claim.releasing || claim.failed {
             return Err(Error::Changed);
         }
-        let keys = &claim.keys;
-        for key in keys {
-            let entry = self.entries.get(key).ok_or(Error::Changed)?;
-            let current = match &entry.receipt {
-                Some(receipt) => self.backend.receipt_state(receipt)? == Presence::Owned,
-                None => self.backend.existing(*key)? == Some(entry.route),
+        let mut checks = Vec::with_capacity(claim.keys.len());
+        for key in &claim.keys {
+            let Some(entry) = self.entries.get(key) else {
+                break;
             };
-            if !current {
-                return Err(Error::Changed);
-            }
+            checks.push(match &entry.receipt {
+                Some(receipt) => ClaimCheck::Receipt(receipt),
+                None => ClaimCheck::Borrowed {
+                    key: *key,
+                    expected: entry.route,
+                },
+            });
+        }
+        self.backend.validate_claim(&checks)?;
+        // A key without an entry fails only after the ones before it.
+        if checks.len() != claim.keys.len() {
+            return Err(Error::Changed);
         }
         Ok(())
     }

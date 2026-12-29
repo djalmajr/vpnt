@@ -65,6 +65,7 @@ function harness() {
     version = "snapshot",
   ): Snapshot => ({
     version,
+    componentVersion: "1.0.0",
     demo: true,
     helper: "installed",
     preferences,
@@ -493,6 +494,7 @@ describe("preferências nativas da UI", () => {
         createElement(Preferences, {
           snapshot: {
             version: "snapshot",
+            componentVersion: "1.0.0",
             demo: true,
             helper: "installed",
             preferences: defaultPreferences,

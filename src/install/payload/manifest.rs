@@ -6,6 +6,7 @@ use std::fmt;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Manifest {
     pub format: u32,
+    // Holds the component version (native/component-version); the JSON field name is unchanged.
     pub app_version: String,
     #[serde(deserialize_with = "unique_files")]
     pub files: BTreeMap<String, String>,

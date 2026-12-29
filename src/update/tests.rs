@@ -102,18 +102,36 @@ mod decisions {
         parse_release(answer.to_string().as_bytes()).unwrap()
     }
 
+    fn package_name(version: &str) -> String {
+        if cfg!(target_os = "linux") {
+            format!("vpnt-{version}-1-x86_64.pkg.tar.zst")
+        } else {
+            format!("VPN-Tray-v{version}.dmg")
+        }
+    }
+
+    fn sidecar(name: &str) -> serde_json::Value {
+        json!({"name": name, "size": 1, "digest": null})
+    }
+
     #[test]
     fn the_package_is_the_one_asset_with_the_name_of_the_version() {
         let digits = "0123456789abcdef".repeat(4);
         let ours = |size: u64| {
             json!({
-                "name": "VPN-Tray-v0.6.1.dmg", "size": size, "digest": format!("sha256:{digits}"),
+                "name": package_name("0.6.1"), "size": size, "digest": format!("sha256:{digits}"),
                 "browser_download_url": "https://example.com/evil",
             })
         };
         let sums = json!({"name": "SHA256SUMS", "size": 86, "digest": null});
         for size in [1, 14_949_688, 209_715_200] {
-            let found = with_assets(json!([sums, ours(size), sums]));
+            let mut assets = vec![sums.clone(), ours(size)];
+            if cfg!(target_os = "linux") {
+                assets.push(sidecar(&format!("{}.manifest", package_name("0.6.1"))));
+                assets.push(sidecar(&format!("{}.manifest.sig", package_name("0.6.1"))));
+                assets.push(sums.clone());
+            }
+            let found = with_assets(json!(assets));
             assert_eq!(found.version, version("0.6.1"));
             let package = found.package.unwrap();
             assert_eq!(package.version(), version("0.6.1"));
@@ -175,6 +193,47 @@ mod decisions {
                 Ok(announced("0.6.1")),
                 "{body}"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_package_needs_manifest_and_signature_once_each() {
+        let digits = "0123456789abcdef".repeat(4);
+        let name = package_name("0.6.1");
+        let ours = json!({
+            "name": name, "size": 5, "digest": format!("sha256:{digits}"),
+        });
+        let manifest = sidecar(&format!("{name}.manifest"));
+        let signature = sidecar(&format!("{name}.manifest.sig"));
+        let other = sidecar(&format!("{}.manifest", package_name("0.6.2")));
+        let found = with_assets(json!([ours.clone(), manifest.clone(), signature.clone()]));
+        assert_eq!(found.version, version("0.6.1"));
+        let package = found.package.unwrap();
+        assert_eq!(package.version(), version("0.6.1"));
+        assert_eq!(package.size(), 5);
+        let half = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        assert_eq!(package.sha256()[..], half.repeat(4));
+        for assets in [
+            json!([ours.clone()]),
+            json!([ours.clone(), manifest.clone()]),
+            json!([ours.clone(), signature.clone()]),
+            json!([
+                ours.clone(),
+                manifest.clone(),
+                manifest.clone(),
+                signature.clone()
+            ]),
+            json!([
+                ours.clone(),
+                manifest.clone(),
+                signature.clone(),
+                signature.clone()
+            ]),
+            json!([ours.clone(), other, signature.clone()]),
+            json!([manifest.clone(), signature.clone()]),
+        ] {
+            assert_eq!(with_assets(assets.clone()), announced("0.6.1"), "{assets}");
         }
     }
 
@@ -1051,6 +1110,10 @@ fn the_installation_has_a_closed_contract() {
         InstallFailure::Install,
         InstallFailure::Vpn,
         InstallFailure::Restart,
+        InstallFailure::Canceled,
+        InstallFailure::Denied,
+        InstallFailure::Dependency,
+        InstallFailure::Busy,
     ];
     assert_eq!(
         json!(failures),
@@ -1063,7 +1126,11 @@ fn the_installation_has_a_closed_contract() {
             "space",
             "install",
             "vpn",
-            "restart"
+            "restart",
+            "canceled",
+            "denied",
+            "dependency",
+            "busy"
         ])
     );
     let mut view = InstallView {
@@ -1072,6 +1139,7 @@ fn the_installation_has_a_closed_contract() {
         received: 5,
         size: 5,
         component: true,
+        password: false,
         targets: vec![InstallTarget {
             id: "a".into(),
             name: "Matriz".into(),
@@ -1084,6 +1152,9 @@ fn the_installation_has_a_closed_contract() {
         json!({"version": "0.6.1", "phase": "ready", "received": 5, "size": 5, "component": true,
                "targets": [{"id": "a", "name": "Matriz", "returns": false}]})
     );
+    view.password = true;
+    assert_eq!(json!(view)["password"], true);
+    view.password = false;
     view.phase = InstallPhase::Failed;
     view.targets.clear();
     view.reason = Some(InstallFailure::Vpn);

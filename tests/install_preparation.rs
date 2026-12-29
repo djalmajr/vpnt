@@ -3,6 +3,9 @@ use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 mod helper {
     pub use vpnt::helper::paths;
 }
+mod identifiers {
+    pub use vpnt::identifiers::COMPONENT_VERSION;
+}
 #[path = "installation/fixture.rs"]
 mod fixture;
 use fixture::Repository;
@@ -114,6 +117,7 @@ fn read_only_preparation_has_no_environment_or_argument_switch_to_activation() {
     );
     let nested = repository.root.join("target/debug/payload-output");
     let overlap = Command::new("python3")
+        .env("VPNT_BUILD_PROFILE", "debug")
         .arg(
             repository
                 .root

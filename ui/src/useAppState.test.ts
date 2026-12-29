@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { sameErrorIdentity } from "./commandFlow";
 import { translate } from "./i18n";
 import type { Snapshot } from "./model";
 import { profileOriginRoute, type Route } from "./navigation";
@@ -13,6 +14,9 @@ scope.window = {};
 const {
   reconcileRoute,
   reconcileComponentError,
+  clearMatchingPageErrors,
+  appendPageError,
+  updateErrorFrom,
   componentBlocked,
   actionErrorKeys,
 } = await import("./useAppState");
@@ -52,6 +56,7 @@ test("origem de perfil resolve Home, Preferências e fallback do host", () => {
 
 const snapshot = (overrides: Partial<Snapshot> = {}): Snapshot => ({
   version: "0.1.0",
+  componentVersion: "1.0.0",
   demo: false,
   helper: "installed",
   preferences: { interval: 10, notify: true, reconnect: false, startup: false },
@@ -145,4 +150,97 @@ test("invalid_profile mapeia para o aviso próprio, não para o genérico", () =
     expect(text).not.toBe(translate(locale, "error"));
     expect(text).not.toBe("invalid_profile");
   }
+});
+
+test("VPT-183: identities match on type and VPN, not on text", () => {
+  expect(
+    sameErrorIdentity(
+      { type: "toggle", id: "one" },
+      { type: "toggle", id: "one" },
+    ),
+  ).toBe(true);
+  expect(
+    sameErrorIdentity(
+      { type: "toggle", id: "one" },
+      { type: "toggle", id: "two" },
+    ),
+  ).toBe(false);
+  expect(
+    sameErrorIdentity(
+      { type: "toggle", id: "one" },
+      { type: "connect", id: "one" },
+    ),
+  ).toBe(false);
+  expect(
+    sameErrorIdentity({ type: "set_preferences" }, { type: "set_preferences" }),
+  ).toBe(true);
+  expect(
+    sameErrorIdentity({ type: "toggle", id: "one" }, { type: "toggle" }),
+  ).toBe(false);
+  expect(sameErrorIdentity(undefined, { type: "toggle" })).toBe(false);
+});
+
+test("VPT-183: clearing retires only the matching command for the same VPN", () => {
+  const errors = [
+    { seq: 1, key: "error" as const, identity: { type: "toggle", id: "one" } },
+    { seq: 2, key: "error" as const, identity: { type: "toggle", id: "two" } },
+    { seq: 3, key: "error" as const, identity: { type: "connect", id: "one" } },
+  ];
+  expect(
+    clearMatchingPageErrors(errors, { type: "toggle", id: "one" }).map(
+      (e) => e.seq,
+    ),
+  ).toEqual([2, 3]);
+  expect(
+    clearMatchingPageErrors(errors, { type: "toggle", id: "two" }).map(
+      (e) => e.seq,
+    ),
+  ).toEqual([1, 3]);
+  expect(
+    clearMatchingPageErrors(errors, { type: "disconnect", id: "one" }),
+  ).toEqual(errors);
+});
+
+test("VPT-183 correction: the update dialog sees only its own commands", () => {
+  const errors = [
+    { seq: 1, key: "error" as const, identity: { type: "connect", id: "one" } },
+    {
+      seq: 2,
+      key: "profileBusy" as const,
+      identity: { type: "cancel_update" },
+    },
+    { seq: 3, key: "error" as const, identity: { type: "toggle", id: "two" } },
+  ];
+  expect(updateErrorFrom(errors)).toBe("profileBusy");
+  expect(updateErrorFrom([errors[0], errors[2]])).toBeUndefined();
+  expect(updateErrorFrom([])).toBeUndefined();
+  expect(
+    updateErrorFrom([
+      { seq: 1, key: "error" as const, identity: { type: "install_update" } },
+      {
+        seq: 2,
+        key: "profileBusy" as const,
+        identity: { type: "open_release" },
+      },
+    ]),
+  ).toBe("profileBusy");
+});
+
+test("VPT-183 correction: appending replaces a read error and stacks others", () => {
+  const read = appendPageError(
+    [],
+    "backendUnavailable",
+    { type: "get_snapshot" },
+    1,
+  );
+  expect(read.map((e) => [e.seq, e.key])).toEqual([[1, "backendUnavailable"]]);
+  const replaced = appendPageError(read, "error", { type: "get_snapshot" }, 2);
+  expect(replaced.map((e) => [e.seq, e.key])).toEqual([[2, "error"]]);
+  const stacked = appendPageError(
+    replaced,
+    "profileBusy",
+    { type: "connect", id: "one" },
+    3,
+  );
+  expect(stacked.map((e) => e.seq)).toEqual([2, 3]);
 });

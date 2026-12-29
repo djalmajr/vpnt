@@ -36,7 +36,7 @@ impl Fixture {
         fs::write(component.join("component.pkg"), b"fictional package bytes").unwrap();
         let metadata = Metadata {
             format: 1,
-            app_version: env!("CARGO_PKG_VERSION").into(),
+            app_version: crate::identifiers::COMPONENT_VERSION.into(),
             build: "a".repeat(64),
             minimum_macos: "26.0".into(),
             host_sha256: Some(digest(b"fictional host bytes")),
@@ -87,6 +87,28 @@ fn packaged_component_is_bound_to_the_running_host_and_unchanged_bytes() {
     .unwrap();
     assert_eq!(component.revalidate(), Err(Error::Integrity));
     assert!(matches!(f.admit(), Err(Error::Integrity)));
+}
+
+#[test]
+fn open_package_uses_the_trusted_opener_and_local_mode_has_no_team() {
+    let f = Fixture::new();
+    let component = f.admit().unwrap();
+    assert_eq!(component.signed_team(), None);
+    let mut bytes = Vec::new();
+    component
+        .open_package()
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"fictional package bytes");
+    let other = f.root.join("other.pkg");
+    fs::write(&other, b"replaced").unwrap();
+    fs::remove_file(f.component.join("component.pkg")).unwrap();
+    std::os::unix::fs::symlink(&other, f.component.join("component.pkg")).unwrap();
+    assert!(matches!(
+        component.open_package(),
+        Err(Error::UntrustedPath)
+    ));
 }
 
 #[test]
@@ -442,4 +464,22 @@ fn an_externally_signed_developer_id_app_proves_the_bundle_positive_when_supplie
         super::signed::verify_bundle(Path::new(&app), &team).is_ok(),
         "an official Developer ID app must verify"
     );
+}
+
+#[test]
+fn component_version_is_admitted_and_the_one_of_0_6_0_is_incompatible() {
+    // The default fixture carries the component version and is admitted.
+    let admitted = Fixture::new();
+    assert!(admitted.admit().is_ok());
+    assert_eq!(
+        admitted.metadata.app_version,
+        crate::identifiers::COMPONENT_VERSION
+    );
+
+    // The component.json of 0.6.0 carried the version of its app. It is refused
+    // as incompatible, before any install is offered.
+    let mut fixture = Fixture::new();
+    fixture.metadata.app_version = "0.6.0".into();
+    fixture.write();
+    assert!(matches!(fixture.admit(), Err(Error::Incompatible)));
 }

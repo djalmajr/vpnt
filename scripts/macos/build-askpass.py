@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build the local graphical askpass adapter; never install or invoke sudo."""
-from identifiers import CHANNEL, BASE
+from identifiers import BASE, BUILD_PROFILE, CHANNEL
 import json
 import os
 from pathlib import Path
@@ -24,7 +24,7 @@ for locale,catalog in parsed.items():
         assert len(text)<=limit,(locale,key,len(text),limit)
 # Embed only the fields this adapter consumes after validating the shared catalog.
 data=json.dumps({locale:{key:catalog[key] for key in sorted(auth)} for locale,catalog in parsed.items()},ensure_ascii=False).encode()
-output=Path(os.environ.get('CARGO_TARGET_DIR', ROOT/'target'))/'debug/vpnt-askpass'
+output=Path(os.environ.get('CARGO_TARGET_DIR', ROOT/'target'))/BUILD_PROFILE/'vpnt-askpass'
 output.parent.mkdir(parents=True,exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='vpnt-askpass-',dir=output.parent) as directory:
     temporary=Path(directory)

@@ -112,7 +112,7 @@ impl Harness {
                 .arg(&mode)
                 // The admin worker scrubs the child environment, so the
                 // fixture learns the current version from the harness argv.
-                .arg(env!("CARGO_PKG_VERSION"));
+                .arg(crate::identifiers::COMPONENT_VERSION);
             Admin::fixture(command, request, locale, expires)
         });
         Self {
@@ -508,7 +508,7 @@ fn the_missing_program_warning_holds_only_for_a_same_generation_off_snapshot() {
     broker
         .receive_snapshot(
             protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
-            env!("CARGO_PKG_VERSION").into(),
+            crate::identifiers::COMPONENT_VERSION.into(),
             None,
             vec![ovpn.clone()],
             vec![status(0, State::Off)],
@@ -533,7 +533,7 @@ fn the_missing_program_warning_holds_only_for_a_same_generation_off_snapshot() {
         });
         broker.receive_snapshot(
             "merge".into(),
-            env!("CARGO_PKG_VERSION").into(),
+            crate::identifiers::COMPONENT_VERSION.into(),
             None,
             vec![profile],
             vec![TunnelStatus {

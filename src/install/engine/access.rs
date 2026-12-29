@@ -121,7 +121,9 @@ pub(super) fn admitted_details(tree: &Tree, uid: u32) -> Result<(String, bool), 
         return Err(Error::RecoveryRequired);
     }
     let receipt = Receipt::load(tree)?.ok_or(Error::Conflict)?;
-    if receipt.app_version != env!("CARGO_PKG_VERSION") || !receipt.users.contains_key(&uid) {
+    if receipt.app_version != crate::identifiers::COMPONENT_VERSION
+        || !receipt.users.contains_key(&uid)
+    {
         return Err(Error::PermissionDenied);
     }
     if !tree.account_exists(uid)? {
