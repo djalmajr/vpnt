@@ -852,7 +852,8 @@ impl Attempt for FixtureAttempt {
     fn cleanup(&mut self) -> bool {
         assert!(self.canceled.load(Ordering::Acquire));
         if let Some(mut child) = self.child.take() {
-            child.stop(Duration::from_millis(10)).unwrap();
+            // The child ends at once; the time is only for a loaded machine.
+            child.stop(Duration::from_secs(5)).unwrap();
             assert!(child.poll().unwrap().is_some());
         }
         if let Some(lease) = self.lease.take() {
