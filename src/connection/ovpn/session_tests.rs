@@ -609,6 +609,89 @@ fn an_openvpn_that_exits_early_fails_the_start_promptly() {
 }
 
 #[test]
+fn an_unreadable_version_never_opens_openvpn_and_is_not_cached() {
+    // The stand-in answers `--version` with garbage until a control file
+    // appears, then with a real version. Every invocation is counted, and a
+    // connect invocation leaves a marker the refused attempts must not make.
+    let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let count = scratch.path.join("calls");
+    let marker = scratch.path.join("connected");
+    let control = scratch.path.join("good");
+    let executable = scratch.path.join("openvpn");
+    write_script_with_mode(
+        &executable,
+        &format!(
+            "#!/usr/bin/env python3\nimport os, socket, sys, time\n\
+             open({count:?}, 'a').write('x')\n\
+             if '--version' in sys.argv:\n\
+             \tprint('OpenVPN 2.7.8' if os.path.exists({control:?}) else 'garbage')\n\
+             \tsys.exit(0)\n\
+             open({marker:?}, 'w').write('connect')\n\
+             s = socket.socket(socket.AF_UNIX)\n\
+             s.connect(sys.argv[sys.argv.index('--management') + 1])\n\
+             time.sleep(.2)\n",
+            count = count.display().to_string(),
+            control = control.display().to_string(),
+            marker = marker.display().to_string(),
+        ),
+        0o755,
+    );
+    assert!(
+        Session::start(launch(&executable), FakeToken::default()).is_err(),
+        "an unreadable version must refuse the session"
+    );
+    assert_eq!(
+        fs::read(&count).unwrap(),
+        b"x",
+        "only the version check ran"
+    );
+    assert!(!marker.exists(), "openvpn was opened for a connection");
+    assert!(
+        Session::start(launch(&executable), FakeToken::default()).is_err(),
+        "the unreadable version must be read again, not cached"
+    );
+    assert_eq!(fs::read(&count).unwrap(), b"xx");
+    assert!(!marker.exists());
+    fs::write(&control, b"").unwrap();
+    let session = Session::start(launch(&executable), FakeToken::default()).unwrap();
+    assert!(marker.exists(), "a readable version must connect");
+    session.wait().unwrap();
+}
+
+#[test]
+fn dns_updown_disable_is_the_last_word_for_2_7() {
+    let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let executable = scratch.path.join("openvpn");
+    write_script_with_mode(
+        &executable,
+        "#!/usr/bin/env python3\nimport socket, sys, time\na = sys.argv\n\
+         if '--version' in a: print('OpenVPN 2.7.8'); sys.exit(0)\n\
+         at = a.index('--dns-updown')\n\
+         assert a[at + 1] == 'disable' and a.index('--remote-cert-tls') > at, a\n\
+         s = socket.socket(socket.AF_UNIX)\ns.connect(a[a.index('--management') + 1])\ntime.sleep(.2)\n",
+        0o755,
+    );
+    let session = Session::start(launch(&executable), FakeToken::default()).unwrap();
+    session.wait().unwrap();
+}
+
+#[test]
+fn dns_updown_is_absent_for_2_6() {
+    let scratch = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let executable = scratch.path.join("openvpn");
+    write_script_with_mode(
+        &executable,
+        "#!/usr/bin/env python3\nimport socket, sys, time\na = sys.argv\n\
+         if '--version' in a: print('OpenVPN 2.6.19'); sys.exit(0)\n\
+         assert '--dns-updown' not in a, a\n\
+         s = socket.socket(socket.AF_UNIX)\ns.connect(a[a.index('--management') + 1])\ntime.sleep(.2)\n",
+        0o755,
+    );
+    let session = Session::start(launch(&executable), FakeToken::default()).unwrap();
+    session.wait().unwrap();
+}
+
+#[test]
 fn a_refusal_reported_just_before_exit_reaches_the_outcome() {
     // Mutation captured: reading the reason as soon as openvpn is reaped,
     // before its last lines are parsed, reports a refused profile as an
@@ -869,15 +952,14 @@ fn openvpn_version_parsing() {
 fn dns_updown_follows_extra_options_only_for_supported_versions() {
     for (version, expected) in [
         (
-            Some((2, 7)),
+            (2, 7),
             vec!["--dns-updown", "other", "--dns-updown", "disable"],
         ),
         (
-            Some((3, 0)),
+            (3, 0),
             vec!["--dns-updown", "other", "--dns-updown", "disable"],
         ),
-        (Some((2, 6)), vec!["--dns-updown", "other"]),
-        (None, vec!["--dns-updown", "other"]),
+        ((2, 6), vec!["--dns-updown", "other"]),
     ] {
         let mut command = Command::new("openvpn");
         add_extra_options(
@@ -908,17 +990,75 @@ fn version_detection_caches_and_times_out() {
         ),
         0o755,
     );
-    assert_eq!(version_for(&executable).unwrap(), Some((2, 7)));
-    assert_eq!(version_for(&executable).unwrap(), Some((2, 7)));
+    assert_eq!(
+        version_for(&executable, &Diagnostics::Engine).unwrap(),
+        (2, 7)
+    );
+    assert_eq!(
+        version_for(&executable, &Diagnostics::Engine).unwrap(),
+        (2, 7)
+    );
     assert_eq!(fs::read(&marker).unwrap(), b"x");
     let slow = dir.path.join("slow");
     write_script_with_mode(&slow, "#!/bin/sh\nexec /bin/sleep 30\n", 0o755);
     let start = Instant::now();
     assert_eq!(
-        version_for(&slow).unwrap_err().kind(),
+        version_for(&slow, &Diagnostics::Engine).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
     assert!(start.elapsed() < Duration::from_secs(7));
+}
+
+#[test]
+fn unreadable_version_is_not_cached_and_is_logged() {
+    // First call: garbage on stdout, exit 0. Second call: a real version.
+    // The first result must not be cached, and the refusal must reach the
+    // diagnostic sink without any path.
+    let dir = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let executable = dir.path.join("version");
+    let marker = dir.path.join("calls");
+    let flag = dir.path.join("seen");
+    write_script_with_mode(
+        &executable,
+        &format!(
+            "#!/bin/sh\nprintf x >> '{}'\nif [ ! -f '{}' ]; then touch '{}'; printf 'garbage\\n'; exit 0; fi\nprintf 'OpenVPN 2.7.8 test\\n'\n",
+            marker.display(),
+            flag.display(),
+            flag.display()
+        ),
+        0o755,
+    );
+    let (log, diagnostics) = observed_sink();
+    assert!(version_for(&executable, &diagnostics).is_err());
+    wait_for_sink_line(&log, "vpnt: openvpn version could not be read");
+    assert_eq!(version_for(&executable, &diagnostics).unwrap(), (2, 7));
+    // The readable version is cached: a third call does not run the script.
+    assert_eq!(version_for(&executable, &diagnostics).unwrap(), (2, 7));
+    assert_eq!(fs::read(&marker).unwrap(), b"xx");
+}
+
+#[test]
+fn a_failed_version_check_is_not_cached() {
+    // First call: exit 1. Second call: a real version.
+    let dir = PrivateDir::create(&std::env::temp_dir()).unwrap();
+    let executable = dir.path.join("version");
+    let marker = dir.path.join("calls");
+    let flag = dir.path.join("seen");
+    write_script_with_mode(
+        &executable,
+        &format!(
+            "#!/bin/sh\nprintf x >> '{}'\nif [ ! -f '{}' ]; then touch '{}'; exit 1; fi\nprintf 'OpenVPN 2.6.19 test\\n'\n",
+            marker.display(),
+            flag.display(),
+            flag.display()
+        ),
+        0o755,
+    );
+    assert!(version_for(&executable, &Diagnostics::Engine).is_err());
+    assert_eq!(
+        version_for(&executable, &Diagnostics::Engine).unwrap(),
+        (2, 6)
+    );
 }
 
 #[test]

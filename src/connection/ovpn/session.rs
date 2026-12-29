@@ -35,11 +35,11 @@ use std::{
     ptr,
 };
 
-type Version = Option<(u64, u64)>;
+type Version = (u64, u64);
 static VERSIONS: OnceLock<Mutex<HashMap<PathBuf, Version>>> = OnceLock::new();
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn parse_version(output: &[u8]) -> Version {
+fn parse_version(output: &[u8]) -> Option<Version> {
     let line = std::str::from_utf8(output).ok()?.lines().next()?;
     let mut words = line.split_whitespace();
     if words.next()? != "OpenVPN" {
@@ -51,7 +51,21 @@ fn parse_version(output: &[u8]) -> Version {
     Some((major, minor))
 }
 
-fn version_for(path: &Path) -> io::Result<Version> {
+/// Reads the OpenVPN version once per path, caching only a version that was
+/// read. An unreadable version is an error and is not cached, so the next
+/// attempt reads it again; the failure is recorded without any path, which
+/// the app log keeps next to the connection that was refused.
+fn version_for(path: &Path, diagnostics: &Diagnostics) -> io::Result<Version> {
+    match version_for_inner(path) {
+        Ok(version) => Ok(version),
+        Err(error) => {
+            diagnostics.record("vpnt: openvpn version could not be read".to_owned());
+            Err(error)
+        }
+    }
+}
+
+fn version_for_inner(path: &Path) -> io::Result<Version> {
     let mut cache = lock(VERSIONS.get_or_init(|| Mutex::new(HashMap::new())));
     if let Some(version) = cache.get(path) {
         return Ok(*version);
@@ -107,10 +121,12 @@ fn version_for(path: &Path) -> io::Result<Version> {
                     Err(e) => return Err(e),
                 }
             }
-            let version = parse_version(&captured);
-            if version.is_none() {
-                eprintln!("warning: could not read OpenVPN version");
-            }
+            let Some(version) = parse_version(&captured) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "could not read OpenVPN version",
+                ));
+            };
             cache.insert(path.to_owned(), version);
             return Ok(version);
         }
@@ -126,7 +142,7 @@ fn version_for(path: &Path) -> io::Result<Version> {
 
 fn add_extra_options(command: &mut Command, extra: &[OsString], version: Version) {
     command.args(extra);
-    if version.is_some_and(|version| version >= (2, 7)) {
+    if version >= (2, 7) {
         command.args(["--dns-updown", "disable"]);
     }
 }
@@ -615,7 +631,9 @@ impl Session {
             super::private_dir::check_socket_limit(&canonical)?;
             canonical
         };
-        let version = version_for(&launch.openvpn)?;
+        // Before any socket, process or profile file is created: without a
+        // known version the session must not open OpenVPN at all.
+        let version = version_for(&launch.openvpn, &Diagnostics::Engine)?;
         #[cfg(target_os = "linux")]
         let directory = PrivateDir::create(base)?;
         #[cfg(not(target_os = "linux"))]

@@ -240,7 +240,7 @@ impl Fixture {
                 .map(|line| format!("{line}\n"))
                 .collect();
             format!(
-                "tls-client\npull\ndev null\nproto udp4\nremote 127.0.0.1 {}\n\
+                "tls-client\npull\nproto udp4\nremote 127.0.0.1 {}\n\
                  <ca>\n{}</ca>\nremote-cert-tls server\nverb 1\n{profile_extra}",
                 ports.0,
                 fs::read_to_string(self.path("ca.crt")).unwrap()
@@ -261,6 +261,9 @@ impl Fixture {
         #[cfg(not(target_os = "linux"))]
         {
             let mut args: Vec<OsString> = vec![
+                // The inspector refuses this device in a profile.
+                "--dev".into(),
+                "null".into(),
                 "--local".into(),
                 "127.0.0.1".into(),
                 "--lport".into(),
