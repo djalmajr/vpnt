@@ -505,8 +505,13 @@ Os mesmos da seção Linux anterior. A CI roda também:
 - o workflow `arch-package.yml`, que gera o pacote num container Arch como
   usuário comum, exige `vpnt-tunneld`, `vpnt-pinentry` e `openfortivpn` em
   `/usr/lib/vpnt/`, recusa sudoers e publica o pacote como artefato. O
-  pacote declara `libssl.so`/`libcrypto.so` com a versão do build, e a
-  inspeção roda `ldd` em cada executável. Para um host com espelho congelado,
+  pacote não depende do OpenSSL do sistema: o `openfortivpn` leva o seu, com a
+  versão fixada em `_openssl_version`, no `PKGBUILD`. Suba essa versão a cada
+  correção de segurança do OpenSSL, porque a atualização do sistema não a cobre.
+  A inspeção confere isso e roda `ldd` em cada executável. Se mexer nessa parte,
+  prove num container a passagem do espelho antigo para o atual com o pacote já
+  instalado: `pacman -Syu` tem de terminar sem comando extra. Para um host com
+  espelho congelado,
   gere o pacote com `gh workflow run arch-package.yml -f
   archive_date=AAAA/MM/DD`, a data do snapshot do host.
 
