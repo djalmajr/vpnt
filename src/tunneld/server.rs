@@ -2980,6 +2980,8 @@ mod cadence_fixture_tests {
         stale_completion: bool,
         restart_pending: Arc<AtomicBool>,
         observer_teardown: bool,
+        /// The channel of the instance that runs the tunnel.
+        channel: Option<UnixStream>,
         proof_counts_override: Option<(u32, u32, u64)>,
         cap_reached: bool,
         last_launch: Option<Instant>,
@@ -2996,6 +2998,11 @@ mod cadence_fixture_tests {
 
         fn with_observer_teardown(mut self) -> Self {
             self.observer_teardown = true;
+            self
+        }
+
+        fn with_channel(mut self, channel: UnixStream) -> Self {
+            self.channel = Some(channel);
             self
         }
 
@@ -3040,6 +3047,7 @@ mod cadence_fixture_tests {
                 stale_completion: false,
                 restart_pending: Arc::new(AtomicBool::new(false)),
                 observer_teardown: false,
+                channel: None,
                 proof_counts_override: None,
                 cap_reached: false,
                 last_launch: None,
@@ -3066,6 +3074,10 @@ mod cadence_fixture_tests {
                 .binding
                 .clone()
                 .expect("probe_binding requires a binding"))
+        }
+
+        fn channel_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.channel.as_ref().map(|stream| stream.as_fd())
         }
 
         fn watch_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
@@ -4500,11 +4512,14 @@ mod cadence_fixture_tests {
             if scenario == "observer" {
                 session = session.with_observer_teardown();
             }
+            let (channel, instance) = UnixStream::pair().unwrap();
+            session = session.with_channel(channel);
             let (worker, active_rx, done_rx) =
                 v2_worker_result!(scope, stream, record_ref, Box::new(session), budget, tick);
             v2_handshake_client(&mut client);
             active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
             match scenario.as_str() {
+                "backend_ended" => instance.shutdown(Shutdown::Both).unwrap(),
                 "proof_failed" => completion_write
                     .as_mut()
                     .expect("completion write")
@@ -4576,6 +4591,12 @@ mod cadence_fixture_tests {
                 "proof_launch",
                 Some(
                     "vpnt-tunneld: session ended: reason=proof_launch failed=0 stale=0 since_valid=0",
+                ),
+            ),
+            (
+                "backend_ended",
+                Some(
+                    "vpnt-tunneld: session ended: reason=backend_ended failed=0 stale=0 since_valid=0",
                 ),
             ),
             (
