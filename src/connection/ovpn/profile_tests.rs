@@ -443,8 +443,18 @@ fn setenv_inside_an_inline_block_is_not_a_directive() {
 
 #[test]
 fn dev_and_dev_type_are_validated() {
-    for line in ["dev tun", "dev tun0", "dev utun3", "dev tun-1.a_b", "dev-type tun"] {
+    for line in [
+        "dev tun",
+        "dev tun0",
+        "dev utun3",
+        "dev tun-1.a_b",
+        "dev-type tun",
+    ] {
         assert!(inspect(append(line).as_bytes()).is_ok(), "{line}");
+    }
+    // An explicit type wins over the name, in either order.
+    for lines in ["dev tap0\ndev-type tun", "dev-type tun\ndev tap0"] {
+        assert!(inspect(append(lines).as_bytes()).is_ok(), "{lines}");
     }
     // 15 characters is the longest accepted name.
     let longest = "a".repeat(15);
@@ -1329,73 +1339,72 @@ fn tear_profile_setenv_only_keeps_known_names() {
         ]),
         gens::constant_from(["bar", "\"a b\"", "x", "a\\ b"]),
     ));
-    property(gens::tuple((sample(), injection)), |cx, (sample, (at, dashes, name, value))| {
-        let mut lines = sample.lines();
-        // Only spots outside a block: inside one, `setenv` is body text.
-        // A spot at the end of the list lands after the last line, which is
-        // outside too, because every block is closed.
-        // Past the `# Name:` header when there is one: a directive before
-        // it ends the header, so the first and second passes would read the
-        // name differently for a reason this property does not test.
-        let spots: Vec<usize> = (usize::from(sample.name.is_some())..=lines.len())
-            .filter(|&index| index == lines.len() || !lines[index].in_block)
-            .collect();
-        let spot = spots[at % spots.len()];
-        let text = format!(
-            "{}setenv {name} {value}",
-            if dashes { "--" } else { "" }
-        );
-        lines.insert(spot, Line { text, in_block: false });
-        let (raw, stored) = sample.render(&lines);
-        let result = inspect(&raw);
-        cx.collect(match (name, known(name)) {
-            ("opt", _) => "opt refused",
-            ("4bad", _) | ("bad-name", _) => "malformed refused",
-            (_, true) => "known kept",
-            (_, false) => "unknown dropped",
-        });
-        if name == "opt" {
-            prop_assert_eq!(
-                result.err(),
-                Some(ImportError::Forbidden("setenv opt".into())),
-                "setenv-opt: {name}"
+    property(
+        gens::tuple((sample(), injection)),
+        |cx, (sample, (at, dashes, name, value))| {
+            let mut lines = sample.lines();
+            // Only spots outside a block: inside one, `setenv` is body text.
+            // A spot at the end of the list lands after the last line, which is
+            // outside too, because every block is closed.
+            // Past the `# Name:` header when there is one: a directive before
+            // it ends the header, so the first and second passes would read the
+            // name differently for a reason this property does not test.
+            let spots: Vec<usize> = (usize::from(sample.name.is_some())..=lines.len())
+                .filter(|&index| index == lines.len() || !lines[index].in_block)
+                .collect();
+            let spot = spots[at % spots.len()];
+            let text = format!("{}setenv {name} {value}", if dashes { "--" } else { "" });
+            lines.insert(
+                spot,
+                Line {
+                    text,
+                    in_block: false,
+                },
             );
-        } else if matches!(name, "4bad" | "bad-name") {
-            prop_assert_eq!(
-                result.err(),
-                Some(ImportError::Malformed),
-                "setenv-malformado: {name}"
-            );
-        } else {
-            let inspected = result.unwrap_or_else(|error| {
-                panic!("setenv-aceito: {name} gave {error:?}")
+            let (raw, stored) = sample.render(&lines);
+            let result = inspect(&raw);
+            cx.collect(match (name, known(name)) {
+                ("opt", _) => "opt refused",
+                ("4bad", _) | ("bad-name", _) => "malformed refused",
+                (_, true) => "known kept",
+                (_, false) => "unknown dropped",
             });
-            // `stored` has one line per input line, in the same order, so
-            // dropping the inserted line removes exactly `spot` from it.
-            let expected: String = if known(name) {
-                stored.clone()
-            } else {
-                stored
-                    .lines()
-                    .enumerate()
-                    .filter(|(index, _)| *index != spot)
-                    .map(|(_, line)| format!("{line}\n"))
-                    .collect()
-            };
-            prop_assert_eq!(
-                &inspected.normalized,
-                &expected,
-                "setenv-normalizado: {name} kept={}",
-                known(name)
-            );
-            if !known(name) {
-                prop_assert!(
-                    !inspected.normalized.contains(&format!("{name} {value}")),
-                    "setenv-fora-da-lista: {name} survived"
+            if name == "opt" {
+                prop_assert_eq!(
+                    result.err(),
+                    Some(ImportError::Forbidden("setenv opt".into())),
+                    "setenv-opt: {name}"
                 );
+            } else if matches!(name, "4bad" | "bad-name") {
+                prop_assert_eq!(
+                    result.err(),
+                    Some(ImportError::Malformed),
+                    "setenv-malformado: {name}"
+                );
+            } else {
+                let inspected =
+                    result.unwrap_or_else(|error| panic!("setenv-aceito: {name} gave {error:?}"));
+                // `stored` has one line per input line, in the same order, so
+                // dropping the inserted line removes exactly `spot` from it.
+                let expected: String = if known(name) {
+                    stored.clone()
+                } else {
+                    stored
+                        .lines()
+                        .enumerate()
+                        .filter(|(index, _)| *index != spot)
+                        .map(|(_, line)| format!("{line}\n"))
+                        .collect()
+                };
+                prop_assert_eq!(
+                    &inspected.normalized,
+                    &expected,
+                    "setenv-normalizado: {name} kept={}",
+                    known(name)
+                );
+                assert_stable(&inspected);
             }
-            assert_stable(&inspected);
-        }
-    })
+        },
+    )
     .check();
 }

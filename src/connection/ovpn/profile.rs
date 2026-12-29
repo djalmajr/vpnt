@@ -81,6 +81,8 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
     let mut remotes = Vec::new();
     let mut block = None;
     let mut has_ca = false;
+    let mut names_tap = false;
+    let mut says_tun = false;
 
     for line in lines.split_terminator('\n') {
         let line = line.trim_end_matches([' ', '\t']);
@@ -160,8 +162,11 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
         match directive {
             "remote" => remotes.push(parse_remote(&args)?),
             "setenv" => keep = check_setenv(&args)?,
-            "dev" => check_dev(&args)?,
-            "dev-type" => check_dev_type(&args)?,
+            "dev" => names_tap |= check_dev(&args)?,
+            "dev-type" => {
+                check_dev_type(&args)?;
+                says_tun = true;
+            }
             "remote-cert-tls" if args.as_slice() != ["server"] => {
                 return Err(ImportError::Forbidden("remote-cert-tls".into()));
             }
@@ -175,6 +180,10 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
 
     if block.is_some() {
         return Err(ImportError::Malformed);
+    }
+    // OpenVPN takes the type from the name only without a `dev-type`.
+    if names_tap && !says_tun {
+        return Err(ImportError::Forbidden("dev".into()));
     }
     if remotes.is_empty() {
         return Err(ImportError::NoRemote);
@@ -408,13 +417,13 @@ fn check_setenv(args: &[String]) -> Result<bool, ImportError> {
     Ok(setenv_allowed(name))
 }
 
-fn check_dev(args: &[String]) -> Result<(), ImportError> {
+/// Returns whether the name alone would select a tap device.
+fn check_dev(args: &[String]) -> Result<bool, ImportError> {
     let [name] = args else {
         return Err(ImportError::Forbidden("dev".into()));
     };
     if name.is_empty()
         || name.len() > 15
-        || name.starts_with("tap")
         || name == "null"
         || !name
             .bytes()
@@ -422,7 +431,7 @@ fn check_dev(args: &[String]) -> Result<(), ImportError> {
     {
         return Err(ImportError::Forbidden("dev".into()));
     }
-    Ok(())
+    Ok(name.starts_with("tap"))
 }
 
 fn check_dev_type(args: &[String]) -> Result<(), ImportError> {

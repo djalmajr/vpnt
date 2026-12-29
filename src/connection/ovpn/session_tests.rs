@@ -640,7 +640,11 @@ fn an_unreadable_version_never_opens_openvpn_and_is_not_cached() {
         Session::start(launch(&executable), FakeToken::default()).is_err(),
         "an unreadable version must refuse the session"
     );
-    assert_eq!(fs::read(&count).unwrap(), b"x", "only the version check ran");
+    assert_eq!(
+        fs::read(&count).unwrap(),
+        b"x",
+        "only the version check ran"
+    );
     assert!(!marker.exists(), "openvpn was opened for a connection");
     assert!(
         Session::start(launch(&executable), FakeToken::default()).is_err(),
@@ -986,8 +990,14 @@ fn version_detection_caches_and_times_out() {
         ),
         0o755,
     );
-    assert_eq!(version_for(&executable, &Diagnostics::Engine).unwrap(), (2, 7));
-    assert_eq!(version_for(&executable, &Diagnostics::Engine).unwrap(), (2, 7));
+    assert_eq!(
+        version_for(&executable, &Diagnostics::Engine).unwrap(),
+        (2, 7)
+    );
+    assert_eq!(
+        version_for(&executable, &Diagnostics::Engine).unwrap(),
+        (2, 7)
+    );
     assert_eq!(fs::read(&marker).unwrap(), b"x");
     let slow = dir.path.join("slow");
     write_script_with_mode(&slow, "#!/bin/sh\nexec /bin/sleep 30\n", 0o755);
@@ -1045,7 +1055,10 @@ fn a_failed_version_check_is_not_cached() {
         0o755,
     );
     assert!(version_for(&executable, &Diagnostics::Engine).is_err());
-    assert_eq!(version_for(&executable, &Diagnostics::Engine).unwrap(), (2, 6));
+    assert_eq!(
+        version_for(&executable, &Diagnostics::Engine).unwrap(),
+        (2, 6)
+    );
 }
 
 #[test]
