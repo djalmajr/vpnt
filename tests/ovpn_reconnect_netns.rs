@@ -27,12 +27,15 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     process::{Child, Command, ExitStatus},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use vpnt::connection::ovpn::{
     management::{self, Event, Phase, Reason},
-    session::Signer,
+    session::{
+        ConfigSource, Launch, Progress, RestartPolicy, Session, Signatures, Signer, StallRestart,
+    },
     signing::Padding,
 };
 
@@ -138,6 +141,18 @@ impl Topology {
             "ethB",
             "src",
             &CLIENT_B.to_string(),
+        ]);
+    }
+
+    fn swap_to_a(&self) {
+        ip(&[
+            "route",
+            "replace",
+            "10.30.0.0/24",
+            "dev",
+            "ethA",
+            "src",
+            &CLIENT_A.to_string(),
         ]);
     }
 }
@@ -544,6 +559,206 @@ fn run_scenario(name: &str, plan: Plan) {
     assert!(!server_log_text.is_empty(), "{name}: server log is empty");
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ProductionPlan {
+    /// Swap the egress back mid-negotiation on the reconnect: the stall
+    /// restart must recover the negotiation well inside `hand-window 60`.
+    Swap,
+    /// Delay the second signature 25 s: the clock must not run while the
+    /// approval is pending, and the negotiation must finish as signed.
+    SlowSign,
+}
+
+/// Counts signatures and delays one of them, so the test thread can swap
+/// the egress while the driver is inside the signer, the way a phone
+/// approval holds a real negotiation.
+#[derive(Clone)]
+struct CountingSigner {
+    inner: KeyFileSigner,
+    delay_on: usize,
+    delay: Duration,
+    signs: Arc<Mutex<usize>>,
+}
+
+impl Signer for CountingSigner {
+    fn certificate(&mut self) -> Result<Vec<u8>, vpnt::connection::ovpn::session::SignError> {
+        self.inner.certificate()
+    }
+
+    fn sign(
+        &mut self,
+        padding: Padding,
+        data: &[u8],
+    ) -> Result<Vec<u8>, vpnt::connection::ovpn::session::SignError> {
+        let count = {
+            let mut count = self.signs.lock().unwrap();
+            *count += 1;
+            *count
+        };
+        if count == self.delay_on {
+            thread::sleep(self.delay);
+        }
+        self.inner.sign(padding, data)
+    }
+}
+
+/// Drives the production `Session` (stall restart enabled, Linux
+/// restart policy) instead of a hand-written management driver: the
+/// first connection goes through, the egress swap makes the silence
+/// deadline restart the negotiation, and the second negotiation is
+/// then stalled (Swap) or approved slowly (SlowSign).
+fn run_production(name: &str, plan: ProductionPlan) {
+    let topology = Topology::new();
+    let Some(fixture) = Fixture::new(name) else {
+        panic!("{name}: VPNT_TEST_OPENVPN is required inside the namespace");
+    };
+    let server_port = port_for_process();
+    // Swap needs the silence deadline beyond the 15 s stall clock but
+    // short enough for the test; SlowSign needs it beyond the 25 s
+    // signature, so OpenVPN's own deadline cannot restart the
+    // negotiation while the approval is pending.
+    let ping_restart = match plan {
+        ProductionPlan::Swap => 25,
+        ProductionPlan::SlowSign => 35,
+    };
+    let config = fixture.client_config_for(
+        SERVER,
+        server_port,
+        "udp4",
+        &format!("hand-window 60\ntls-timeout 2\nping 2\nping-restart {ping_restart}\n"),
+    );
+    let server_log = fixture.path("server.log");
+    let server = fixture.server_on(
+        SERVER,
+        "udp4",
+        server_port,
+        None,
+        Ipv4Addr::new(10, 81, 0, 2),
+        Some(&server_log),
+        Some(topology.holder_pid()),
+    );
+    thread::sleep(Duration::from_millis(200));
+    let signer = CountingSigner {
+        inner: fixture.signer(),
+        delay_on: 2,
+        delay: match plan {
+            ProductionPlan::Swap => Duration::from_secs(2),
+            ProductionPlan::SlowSign => Duration::from_secs(25),
+        },
+        signs: Arc::new(Mutex::new(0)),
+    };
+    let signs = Arc::clone(&signer.signs);
+    let started = Instant::now();
+    let session = Session::start_with_stall(
+        Launch {
+            openvpn: fixture.openvpn.clone(),
+            config: ConfigSource::Path(config),
+            dev: None,
+            signatures: Signatures::Any,
+            extra: Vec::new(),
+            env: Vec::new(),
+            log: None,
+        },
+        signer,
+        std::path::Path::new("/tmp"),
+        RestartPolicy::Caller,
+        StallRestart::enabled(),
+    )
+    .unwrap();
+    let deadline = started
+        + match plan {
+            ProductionPlan::Swap => Duration::from_secs(70),
+            ProductionPlan::SlowSign => Duration::from_secs(75),
+        };
+    let mut connected = 0usize;
+    let mut approvals = 0usize;
+    let mut restarting = 0usize;
+    let mut second_approval_at: Option<Instant> = None;
+    let mut second_connected_at: Option<Instant> = None;
+    while Instant::now() < deadline && second_connected_at.is_none() {
+        match session.progress().recv_timeout(Duration::from_millis(100)) {
+            Ok(Progress::Restarting { epoch, .. }) => {
+                restarting += 1;
+                session.release_restart_hold(epoch);
+            }
+            Ok(Progress::State(state)) if state.phase == Phase::Connected => {
+                connected += 1;
+                if connected == 1 {
+                    // The swap makes the server discard the pings from
+                    // the new source, so the silence deadline restarts
+                    // the negotiation after 25 s.
+                    topology.swap_to_b();
+                } else {
+                    second_connected_at = Some(Instant::now());
+                }
+            }
+            Ok(Progress::AwaitingApproval) => {
+                approvals += 1;
+                if approvals == 2 {
+                    second_approval_at = Some(Instant::now());
+                    if plan == ProductionPlan::Swap {
+                        topology.swap_to_a();
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(error) => panic!("{name}: progress channel ended: {error}"),
+        }
+    }
+    let second_connected_at = second_connected_at.unwrap_or_else(|| {
+        panic!(
+            "{name}: never connected twice within {:?}; signs={} restarting={} approvals={}",
+            deadline.saturating_duration_since(started),
+            *signs.lock().unwrap(),
+            restarting,
+            approvals
+        )
+    });
+    session.stop().unwrap();
+    let outcome = session.wait().unwrap();
+    drop(server);
+    let signs = *signs.lock().unwrap();
+    let stall_window = second_approval_at
+        .map(|at| second_connected_at.saturating_duration_since(at))
+        .expect("second approval was seen");
+    println!(
+        "PRODUCTION {name} signs={signs} restarting={restarting} approvals={approvals} stall_window={stall_window:?}"
+    );
+    assert!(
+        outcome.status.success(),
+        "{name}: openvpn exited with {}",
+        outcome.status
+    );
+    match plan {
+        ProductionPlan::Swap => {
+            assert_eq!(signs, 3, "{name}: the stall restart must sign again");
+            assert_eq!(restarting, 2, "{name}: ping restart plus stall restart");
+            assert!(
+                stall_window >= Duration::from_secs(10) && stall_window < Duration::from_secs(20),
+                "{name}: second connection took {stall_window:?} after the second approval, expected the 15 s stall restart, not the 25 s ping-restart or the 60 s hand-window"
+            );
+        }
+        ProductionPlan::SlowSign => {
+            assert_eq!(
+                signs, 2,
+                "{name}: no restart may fire while the signature is pending"
+            );
+            assert_eq!(restarting, 1, "{name}: only the ping restart may happen");
+            assert!(
+                stall_window >= Duration::from_secs(25) && stall_window < Duration::from_secs(45),
+                "{name}: second connection took {stall_window:?} after the second approval, expected the 25 s signature to be absorbed"
+            );
+        }
+    }
+    assert!(
+        !fs::read_to_string(&server_log)
+            .unwrap_or_default()
+            .is_empty(),
+        "{name}: server log is empty"
+    );
+}
+
 fn enter(test_name: &str) {
     if std::env::var_os(CHILD).is_some() {
         let mapping = fs::read_to_string("/proc/self/uid_map").unwrap();
@@ -555,6 +770,17 @@ fn enter(test_name: &str) {
         );
         assert_eq!(fields[0], "0");
         assert_eq!(fields[2], "1");
+        match test_name {
+            "production_stall_restart_recovers_after_route_swap" => {
+                run_production(test_name, ProductionPlan::Swap);
+                return;
+            }
+            "production_stall_restart_waits_for_slow_signature" => {
+                run_production(test_name, ProductionPlan::SlowSign);
+                return;
+            }
+            _ => {}
+        }
         let plan = match test_name {
             "control_reconnects_without_route_swap" => Plan::Control,
             "route_swap_after_first_server_packet" => Plan::SwapOnSign,
@@ -644,4 +870,14 @@ fn management_signal_after_route_swap() {
 #[test]
 fn route_swap_after_first_server_packet_tcp() {
     enter("route_swap_after_first_server_packet_tcp");
+}
+
+#[test]
+fn production_stall_restart_recovers_after_route_swap() {
+    enter("production_stall_restart_recovers_after_route_swap");
+}
+
+#[test]
+fn production_stall_restart_waits_for_slow_signature() {
+    enter("production_stall_restart_waits_for_slow_signature");
 }

@@ -11,7 +11,7 @@ use crate::{
         pkcs11::TokenKey,
         session::{
             ConfigSource, Launch, LogTarget, Progress, RestartPolicy, Session, SignError,
-            Signatures,
+            Signatures, StallRestart,
         },
     },
     helper::protocol::{ErrorCode, Step},
@@ -415,8 +415,10 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
             ));
         }
         // Linux keeps its existing /tmp directories and the controller-owned
-        // acknowledgement of each restart.
-        let session = Session::start_with(
+        // acknowledgement of each restart. A reconnect that stalls in AUTH
+        // gets one restart request after 15 s without progress; the other
+        // platforms keep the stall restart off.
+        let session = Session::start_with_stall(
             launch_from_environment(
                 |name| std::env::var_os(name),
                 unsafe { libc::geteuid() },
@@ -428,6 +430,7 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
             key,
             Path::new("/tmp"),
             RestartPolicy::Caller,
+            StallRestart::enabled(),
         )
         .map_err(|_| Failure::at(Step::Spawn))?;
         Ok(RealTunnel {

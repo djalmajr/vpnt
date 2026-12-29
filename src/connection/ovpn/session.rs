@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -305,6 +305,129 @@ pub enum RestartPolicy {
 
 const RESTART_HOLD_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGEMENT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a reconnect that stalls in `AUTH` gets one restart request.
+///
+/// The clock measures time without progress: it runs from the most recent
+/// `STATE` event or signature delivery, only on a reconnect (a session
+/// that already reached `CONNECTED` and received `RECONNECTING`), and
+/// only while the last state is `AUTH`. It never runs while a signature
+/// is being delivered, which the management loop spends inside the
+/// signer. The Linux controller enables it; every other caller starts
+/// with it disabled.
+#[derive(Clone, Copy, Debug)]
+pub struct StallRestart {
+    enabled: bool,
+    timeout: Duration,
+}
+
+impl StallRestart {
+    /// No restart is ever requested.
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            timeout: Duration::from_secs(15),
+        }
+    }
+
+    /// One restart request per reconnect, after 15 s without progress.
+    pub const fn enabled() -> Self {
+        Self {
+            enabled: true,
+            timeout: Duration::from_secs(15),
+        }
+    }
+
+    /// Test seam: the same rule with a shorter clock.
+    #[cfg(test)]
+    fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            enabled: true,
+            timeout,
+        }
+    }
+}
+
+/// The stall clock inside `drive_with_approval`: which reconnect attempt
+/// is running, whether its one restart was already spent, and when the
+/// last progress was seen.
+struct StallState {
+    config: StallRestart,
+    seen_connected: bool,
+    reconnecting: bool,
+    used: bool,
+    phase: Option<management::Phase>,
+    last_progress: Instant,
+}
+
+impl StallState {
+    fn new(config: StallRestart) -> Self {
+        Self {
+            config,
+            seen_connected: false,
+            reconnecting: false,
+            used: false,
+            phase: None,
+            last_progress: Instant::now(),
+        }
+    }
+
+    fn armed(&self, approval_pending: bool) -> bool {
+        self.config.enabled
+            && self.seen_connected
+            && self.reconnecting
+            && self.phase == Some(management::Phase::Auth)
+            && !self.used
+            && !approval_pending
+    }
+
+    /// How long the next read may block before the clock must wake the
+    /// loop: `None` blocks without a deadline, as before.
+    fn read_timeout(&self, approval_pending: bool) -> Option<Duration> {
+        if !self.armed(approval_pending) {
+            return None;
+        }
+        let remaining = self
+            .last_progress
+            .checked_add(self.config.timeout)
+            .map_or(Duration::ZERO, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+        Some(remaining.max(Duration::from_millis(1)))
+    }
+
+    /// Marks the one restart spent and returns the whole seconds since
+    /// the last progress, when the deadline has passed.
+    fn fire_due(&mut self, approval_pending: bool) -> Option<u64> {
+        if self.armed(approval_pending)
+            && Instant::now() >= self.last_progress + self.config.timeout
+        {
+            self.used = true;
+            return Some(self.last_progress.elapsed().as_secs());
+        }
+        None
+    }
+
+    fn on_state(&mut self, state: &State) {
+        self.last_progress = Instant::now();
+        self.phase = Some(state.phase);
+        match state.phase {
+            management::Phase::Connected => {
+                self.seen_connected = true;
+                self.reconnecting = false;
+                self.used = false;
+            }
+            management::Phase::Reconnecting => {
+                self.reconnecting = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_signature_delivered(&mut self) {
+        self.last_progress = Instant::now();
+    }
+}
 
 struct RestartHold {
     policy: RestartPolicy,
@@ -601,11 +724,29 @@ impl Session {
 
     /// Starts a session with the base directory and restart policy chosen by
     /// the caller. Both are kept out of `Launch` so existing launchers compile.
+    /// The stall restart stays disabled.
     pub fn start_with<C: Into<ConfigSource>>(
         launch: Launch<C>,
         signer: impl Signer,
         base: &Path,
         restart_policy: RestartPolicy,
+    ) -> io::Result<Self> {
+        Self::start_with_stall(
+            launch,
+            signer,
+            base,
+            restart_policy,
+            StallRestart::disabled(),
+        )
+    }
+
+    /// Like `start_with`, with the stall restart the caller enables.
+    pub fn start_with_stall<C: Into<ConfigSource>>(
+        launch: Launch<C>,
+        signer: impl Signer,
+        base: &Path,
+        restart_policy: RestartPolicy,
+        stall: StallRestart,
     ) -> io::Result<Self> {
         let config = launch.config.into();
         let log_target = launch.log.clone();
@@ -785,6 +926,7 @@ impl Session {
                     &approval,
                     Some(&management_hold),
                     &Diagnostics::Engine,
+                    stall,
                 );
             })?;
         Ok(Self {
@@ -1162,13 +1304,14 @@ impl Diagnostics {
 }
 
 #[cfg(test)]
-fn drive(
+fn drive_with_stall(
     stream: UnixStream,
     control: &Mutex<UnixStream>,
     signer: impl Signer,
     progress: &mpsc::Sender<Progress>,
     reason: &Mutex<Option<Reason>>,
     diagnostics: &Diagnostics,
+    stall: StallRestart,
 ) {
     drive_with_approval(
         stream,
@@ -1179,7 +1322,56 @@ fn drive(
         &AtomicBool::new(false),
         None,
         diagnostics,
+        stall,
     );
+}
+
+/// What one read of the management socket produced. A `Timeout` leaves
+/// the bytes read so far in the caller's buffer, so a line split across
+/// two reads is completed by the next read instead of being lost.
+enum ReadOutcome {
+    Line,
+    Timeout,
+    Eof,
+}
+
+/// Reads one line of at most `management::MAX_LINE` bytes, resuming a
+/// line a previous read left partly filled. A read timeout is not an
+/// error: the caller decides whether the stall deadline has passed.
+fn read_line_preserving(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<ReadOutcome> {
+    loop {
+        if line.len() > management::MAX_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "management line too long",
+            ));
+        }
+        let remaining = (management::MAX_LINE as u64 + 1) - line.len() as u64;
+        let read = match reader.by_ref().take(remaining).read_until(b'\n', line) {
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(ReadOutcome::Timeout);
+            }
+            Err(error) => return Err(error),
+        };
+        if line.len() > management::MAX_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "management line too long",
+            ));
+        }
+        if line.last() == Some(&b'\n') {
+            return Ok(ReadOutcome::Line);
+        }
+        if read == 0 {
+            return Ok(ReadOutcome::Eof);
+        }
+    }
 }
 
 // The management loop carries the session's whole conversation state; the
@@ -1194,9 +1386,11 @@ fn drive_with_approval(
     approval_pending: &AtomicBool,
     restart_hold: Option<&RestartHold>,
     diagnostics: &Diagnostics,
+    stall: StallRestart,
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
+    let mut stall = StallState::new(stall);
     // A refused signature is terminal for this session: a remaining request
     // must not reach the signer, announce a second approval or start another
     // approval. The flag lives here, in the one driver loop of the session,
@@ -1207,12 +1401,34 @@ fn drive_with_approval(
     let _ = send(control, management::VERSION).and_then(|()| send(control, management::STATE_ON));
     let mut block: Option<Option<Vec<(String, String)>>> = None;
     loop {
-        match management::read_line(&mut reader, &mut line) {
-            Ok(true) => {}
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => break,
+        // Wake at the stall deadline only when the clock is armed; any
+        // other wait blocks as before. A partial line stays in `line`
+        // across a wake, and the next read completes it.
+        match stall.read_timeout(approval_pending.load(Ordering::Acquire)) {
+            Some(timeout) => {
+                let _ = reader.get_ref().set_read_timeout(Some(timeout));
+            }
+            None => {
+                let _ = reader.get_ref().set_read_timeout(None);
+            }
+        }
+        match read_line_preserving(&mut reader, &mut line) {
+            Ok(ReadOutcome::Line) => {}
+            Ok(ReadOutcome::Timeout) => {
+                if let Some(seconds) = stall.fire_due(approval_pending.load(Ordering::Acquire)) {
+                    diagnostics.record(format!(
+                        "vpnt: ovpn negotiation stalled: restart requested after {seconds}s"
+                    ));
+                    let _ = send(control, management::SIGNAL_USR1);
+                }
+                continue;
+            }
             _ => break,
         }
         let event = management::parse(&line);
+        // Only a completed line is consumed; a timeout above kept the
+        // partial bytes in `line` for the next read.
+        line.clear();
         if let Event::Env { key, value } = event {
             if let Some(Some(pairs)) = &mut block {
                 if pairs.len() == 1024 {
@@ -1311,7 +1527,10 @@ fn drive_with_approval(
                     let signature = signer.sign(padding, &data);
                     approval_pending.store(false, Ordering::Release);
                     match signature {
-                        Ok(signature) => management::signature(&signature),
+                        Ok(signature) => {
+                            stall.on_signature_delivered();
+                            management::signature(&signature)
+                        }
                         Err(error) => {
                             signature_refused = true;
                             refuse(progress, error)
@@ -1328,6 +1547,7 @@ fn drive_with_approval(
                 Some(refuse(progress, SignError::Unsupported))
             }
             Event::State(state) => {
+                stall.on_state(&state);
                 if state.reason.is_some() {
                     *lock(reason) = state.reason;
                 }

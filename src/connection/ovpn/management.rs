@@ -16,6 +16,10 @@ pub const VERSION: &str = "version 3\n";
 pub const STATE_ON: &str = "state on\n";
 pub const HOLD_RELEASE: &str = "hold release\n";
 pub const TERMINATE: &str = "signal SIGTERM\n";
+/// Restarts the negotiation in place, with a fresh session id, when a
+/// reconnect has made no progress: the server discards packets that arrive
+/// from a new source address after the egress route changes.
+pub const SIGNAL_USR1: &str = "signal SIGUSR1\n";
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum Event {
