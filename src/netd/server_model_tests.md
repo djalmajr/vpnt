@@ -45,18 +45,27 @@ abaixo não arma falha.
 ## Pedidos simultâneos
 
 `tear_netd_clients_at_the_same_time` gera 2 a 4 tentativas, cada uma com seu
-usuário e sua sequência curta de abrir, configurar e fechar, cada uma numa
-thread própria, largadas juntas por uma barreira. Cada thread decide o
-esperado só pelas suas próprias respostas `Opened`: configurar ou fechar
-um nome que não é dela responde `NotOwned`, e a terceira abertura da sessão
-responde `Limit`. Um registro compartilhado de nomes vivos, retirado antes
-de um fechar e ao desligar, prova `nome-unico` também quando um nome volta
-a ser entregue depois de uma limpeza. A contagem de aceites por usuário, a
-partir das chamadas de `accept`, é `min(tentativas, 2)` em qualquer ordem.
-O `hello` de cada thread espera até haver duas requisições em voo, de modo
-que o rótulo de cobertura `overlap: requests in flight together` aparece em
-todo caso. Ao fim, não resta interface, nome reservado, limpeza pendente
-nem registro de lease.
+usuário e sua sequência curta de abrir, configurar e fechar. Os pares são
+feitos em série na thread principal — conectar e aceitar um por um,
+guardando fio do cliente, ponta do servidor e usuário juntos — e só o
+`Server::dispatch` roda ao mesmo tempo, numa thread por par, atrás de uma
+barreira. Depois das admissões decididas, com todos os fios ainda abertos,
+cada um confere o seu lado: aceito responde ao `hello`, recusado lê o fim
+do fluxo. Só então os aceitos largam juntos, atrás de outra barreira, e
+fazem a sequência. A cota é conferida sobre o resultado da admissão, por
+usuário, exatamente `min(tentativas, 2)`: ninguém saiu ainda, então a
+contagem não depende de vaga que voltou. Cada thread decide o esperado
+só pelas suas próprias respostas `Opened`: configurar ou fechar um nome
+que não é dela responde `NotOwned`, e a terceira abertura da sessão
+responde `Limit`. Um registro compartilhado de nomes vivos, retirado
+antes de um fechar e ao desligar, prova `nome-unico` também quando um
+nome volta a ser entregue depois de uma limpeza. A sobreposição é medida
+no tempo: cada pedido da fase de sequência guarda o instante do envio e
+o da resposta, e o rótulo `overlap` só é coletado quando os intervalos
+de dois clientes diferentes se cruzam; `.cover("overlap", 0.0)` exige ao
+menos um caso cruzado na corrida. Nenhum erro vira rótulo: toda resposta
+inesperada reprova com a mensagem do que veio. Ao fim, não resta
+interface, nome reservado, limpeza pendente nem registro de lease.
 
 Fora da propriedade: o limite de 8 conexões no total (dois usuários chegam a 4;
 veja `ninth_connection_closes_and_hello_deadline_expires`) e falha do backend

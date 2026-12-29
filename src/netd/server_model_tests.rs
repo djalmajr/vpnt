@@ -542,12 +542,6 @@ fn client_plan_gen() -> Gen<ClientPlan> {
     .map(|(uid, actions)| ClientPlan { uid, actions })
 }
 
-#[derive(Default)]
-struct FlightTracker {
-    in_flight: std::sync::atomic::AtomicUsize,
-    max: std::sync::atomic::AtomicUsize,
-}
-
 fn concurrent_check(condition: bool, message: impl Into<String>) -> Result<(), String> {
     if condition {
         Ok(())
@@ -556,74 +550,34 @@ fn concurrent_check(condition: bool, message: impl Into<String>) -> Result<(), S
     }
 }
 
-/// Exchange with the in-flight count updated around it. The first request
-/// of a client waits until a second request is also in flight, so the
-/// case proves overlap instead of merely hoping the threads collide.
-fn tracked_exchange(
+/// Exchange a phase (c) request, recording the interval between the
+/// send and the answer. The interval is the overlap evidence: two
+/// requests of different clients overlap when their intervals cross.
+/// No rendezvous forces a crossing and there is no deadline to wait
+/// out; a failure is an error, never a label.
+fn timed_exchange(
     wire: &mut Wire,
     request: &str,
-    tracker: &FlightTracker,
-    first: bool,
+    intervals: &std::sync::Mutex<Vec<(usize, Instant, Instant)>>,
+    client: usize,
 ) -> Result<Response, String> {
-    let current = tracker.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-    tracker.max.fetch_max(current, Ordering::SeqCst);
-    if first {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while tracker.in_flight.load(Ordering::SeqCst) < 2 {
-            if Instant::now() >= deadline {
-                return Err("overlap: no second request arrived in flight".to_owned());
-            }
-            thread::yield_now();
-        }
-    }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exchange(wire, request)));
-    tracker.in_flight.fetch_sub(1, Ordering::SeqCst);
-    match result {
-        Ok(response) => Ok(response),
-        Err(_) => Err(format!("request {request:?} panicked")),
-    }
-}
-
-struct ConcurrentOutcome {
-    /// The admission this worker's own `accept` call made, under its uid.
-    admitted: bool,
-    labels: Vec<String>,
-}
-
-/// Hello as the wire's own acceptance probe. Concurrent `accept` calls
-/// pair a worker's client wire with another worker's session thread, so
-/// the wire is live exactly when this hello is answered; a refused
-/// admission drops the wire and the read comes back empty or failed.
-fn tracked_hello(wire: &mut Wire, tracker: &FlightTracker) -> Result<Response, String> {
-    let current = tracker.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-    tracker.max.fetch_max(current, Ordering::SeqCst);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while tracker.in_flight.load(Ordering::SeqCst) < 2 {
-        if Instant::now() >= deadline {
-            tracker.in_flight.fetch_sub(1, Ordering::SeqCst);
-            return Err("overlap: no second request arrived in flight".to_owned());
-        }
-        thread::yield_now();
-    }
-    let result: Result<Response, String> = (|| {
-        wire.get_mut()
-            .write_all(HELLO.as_bytes())
-            .map_err(|_| "refused: write failed".to_owned())?;
-        let line = read_line(wire).map_err(|_| "refused: read failed".to_owned())?;
-        if line.is_empty() {
-            return Err("refused: no line".to_owned());
-        }
-        decode_response(&line).map_err(|_| "refused: bad line".to_owned())
-    })();
-    tracker.in_flight.fetch_sub(1, Ordering::SeqCst);
-    result
+    let start = Instant::now();
+    wire.get_mut()
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("request {request:?} write failed: {error}"))?;
+    let line =
+        read_line(wire).map_err(|error| format!("request {request:?} read failed: {error}"))?;
+    let end = Instant::now();
+    intervals.lock().unwrap().push((client, start, end));
+    decode_response(&line).map_err(|error| format!("request {request:?} bad answer: {error:?}"))
 }
 
 fn run_concurrent_actions(
     wire: &mut Wire,
     plan: &ClientPlan,
     live: &std::sync::Mutex<std::collections::HashSet<String>>,
-    tracker: &FlightTracker,
+    intervals: &std::sync::Mutex<Vec<(usize, Instant, Instant)>>,
+    client: usize,
 ) -> Result<Vec<String>, String> {
     let mut labels = Vec::new();
     let mut held: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -633,7 +587,7 @@ fn run_concurrent_actions(
                 ConcurrentAction::Open => {
                     if held.len() >= 2 {
                         labels.push("open: above limit".to_owned());
-                        let response = tracked_exchange(wire, OPEN, tracker, false)?;
+                        let response = timed_exchange(wire, OPEN, intervals, client)?;
                         concurrent_check(
                             matches!(response, Response::Error(ErrorCode::Limit)),
                             format!(
@@ -643,10 +597,10 @@ fn run_concurrent_actions(
                         )?;
                     } else {
                         labels.push("open: below limit".to_owned());
-                        let Response::Opened(name) = tracked_exchange(wire, OPEN, tracker, false)?
-                        else {
+                        let response = timed_exchange(wire, OPEN, intervals, client)?;
+                        let Response::Opened(name) = response else {
                             return Err(format!(
-                                "abre-abaixo-do-limite: open with {} interfaces answered an error",
+                                "abre-abaixo-do-limite: open with {} interfaces answered {response:?}",
                                 held.len()
                             ));
                         };
@@ -668,7 +622,7 @@ fn run_concurrent_actions(
                         "configure: {}",
                         if own { "own" } else { "of another or none" }
                     ));
-                    let response = tracked_exchange(wire, &configure(&target), tracker, false)?;
+                    let response = timed_exchange(wire, &configure(&target), intervals, client)?;
                     if own {
                         concurrent_check(
                             matches!(response, Response::Ok),
@@ -690,7 +644,8 @@ fn run_concurrent_actions(
                         // delivery is not a duplicate, and a delivery while
                         // this close is still in flight is.
                         live.lock().unwrap().remove(&target);
-                        let response = tracked_exchange(wire, &close_tun(&target), tracker, false)?;
+                        let response =
+                            timed_exchange(wire, &close_tun(&target), intervals, client)?;
                         concurrent_check(
                             matches!(response, Response::Ok),
                             format!("dono-fecha: {target} answered {response:?}"),
@@ -698,7 +653,8 @@ fn run_concurrent_actions(
                         held.remove(&target);
                     } else {
                         labels.push("close: of another or none".to_owned());
-                        let response = tracked_exchange(wire, &close_tun(&target), tracker, false)?;
+                        let response =
+                            timed_exchange(wire, &close_tun(&target), intervals, client)?;
                         concurrent_check(
                             matches!(response, Response::Error(ErrorCode::NotOwned)),
                             format!("so-o-dono: close of {target} answered {response:?}"),
@@ -718,40 +674,33 @@ fn run_concurrent_actions(
     result
 }
 
-fn run_concurrent_client(
-    fixture: Arc<Fixture>,
+/// One client of the simultaneous property, paired in series on the
+/// main thread: the client wire and the server end it was accepted
+/// from, for exactly this plan's uid. `dispatch` runs later, on its
+/// own thread, so the pairing never crosses between clients.
+struct ConcurrentPair {
+    uid: u32,
+    actions: Vec<ConcurrentAction>,
+    wire: Option<Wire>,
+    server_stream: Option<UnixStream>,
+    session: Option<thread::JoinHandle<()>>,
+}
+
+/// Phase (c) worker: released with the other accepted clients, runs
+/// the sequence, then hangs up.
+fn run_concurrent_worker(
+    wire: Wire,
     plan: ClientPlan,
     barrier: Arc<std::sync::Barrier>,
     live: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    tracker: Arc<FlightTracker>,
-    handles: Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>>,
-) -> Result<ConcurrentOutcome, String> {
+    intervals: Arc<std::sync::Mutex<Vec<(usize, Instant, Instant)>>>,
+    client: usize,
+) -> Result<Vec<String>, String> {
     barrier.wait();
-    let (mut wire, thread) = fixture.connection(plan.uid);
-    let admitted = thread.is_some();
-    if let Some(thread) = thread {
-        handles.lock().unwrap().push(thread);
-    }
-    wire.get_ref()
-        .set_read_timeout(Some(AMPLE))
-        .map_err(|error| format!("read timeout: {error}"))?;
-    let hello = tracked_hello(&mut wire, &tracker);
-    let Ok(response) = hello else {
-        drop(wire);
-        return Ok(ConcurrentOutcome {
-            admitted,
-            labels: vec!["connect: wire refused".to_owned()],
-        });
-    };
-    concurrent_check(
-        matches!(response, Response::Version(1)),
-        format!("hello answered {response:?}"),
-    )?;
-    let result = run_concurrent_actions(&mut wire, &plan, &live, &tracker);
+    let mut wire = wire;
+    let result = run_concurrent_actions(&mut wire, &plan, &live, &intervals, client);
     drop(wire);
-    let mut labels = vec!["connect: below quota".to_owned()];
-    labels.extend(result?);
-    Ok(ConcurrentOutcome { admitted, labels })
+    result
 }
 
 #[tear_pbt::test]
@@ -761,63 +710,146 @@ fn tear_netd_clients_at_the_same_time() {
             .into_iter()
             .map(|uid| (uid, plans.iter().filter(|plan| plan.uid == uid).count()))
             .collect::<HashMap<u32, usize>>();
-        let uids: Vec<u32> = plans.iter().map(|plan| plan.uid).collect();
         let mut fixture = Fixture::with_timeouts(AMPLE, AMPLE, AMPLE);
         let server = Arc::get_mut(&mut fixture.server).expect("no session yet");
         server.lock_timeout = AMPLE;
         server.open_lock_timeout = AMPLE;
         let fixture = Arc::new(fixture);
-        let live = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let tracker = Arc::new(FlightTracker::default());
-        let barrier = Arc::new(std::sync::Barrier::new(plans.len()));
-        let server_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut handles = Vec::new();
-        for plan in plans {
-            handles.push(thread::spawn({
-                let fixture = Arc::clone(&fixture);
-                let barrier = Arc::clone(&barrier);
-                let live = Arc::clone(&live);
-                let tracker = Arc::clone(&tracker);
-                let server_handles = Arc::clone(&server_handles);
-                move || run_concurrent_client(fixture, plan, barrier, live, tracker, server_handles)
+
+        // Pairs in series: connect and accept one by one, keeping the
+        // client wire, the server end and the uid together. No client
+        // has left yet, so the admission quota below is exact.
+        let mut pairs: Vec<ConcurrentPair> = Vec::new();
+        for plan in &plans {
+            let client = UnixStream::connect(&fixture.path).unwrap();
+            client.set_read_timeout(Some(AMPLE)).unwrap();
+            let (server_stream, _) = fixture.listener.accept().unwrap();
+            pairs.push(ConcurrentPair {
+                uid: plan.uid,
+                actions: plan.actions.clone(),
+                wire: Some(BufReader::new(client)),
+                server_stream: Some(server_stream),
+                session: None,
+            });
+        }
+
+        // Phase (a): every `dispatch` runs together behind a barrier.
+        // Admission is decided here, and only here.
+        let barrier = Arc::new(std::sync::Barrier::new(pairs.len()));
+        let mut dispatch_threads = Vec::new();
+        for pair in pairs.iter_mut() {
+            let server_stream = pair.server_stream.take().expect("server end");
+            let uid = pair.uid;
+            let barrier = Arc::clone(&barrier);
+            let server = Arc::clone(&fixture.server);
+            dispatch_threads.push(thread::spawn(move || {
+                barrier.wait();
+                server.dispatch(server_stream, move |_| Ok(uid))
             }));
         }
-        let mut accepted: HashMap<u32, usize> = HashMap::new();
-        for (index, handle) in handles.into_iter().enumerate() {
-            let Ok(outcome) = handle.join() else {
+        for (pair, thread) in pairs.iter_mut().zip(dispatch_threads) {
+            pair.session = thread.join().expect("dispatch thread panicked");
+        }
+        for (uid, attempts) in &attempts {
+            let admitted = pairs
+                .iter()
+                .filter(|pair| pair.uid == *uid && pair.session.is_some())
+                .count();
+            prop_assert_eq!(
+                admitted,
+                (*attempts).min(2),
+                "cota-por-usuario: uid {uid} admitted a different number of connections"
+            );
+        }
+
+        // Phase (b): every wire is still open. Accepted clients answer
+        // the hello; refused admissions read the end of the stream.
+        for pair in pairs.iter_mut() {
+            let mut wire = pair.wire.take().expect("client wire");
+            if pair.session.is_some() {
+                wire.get_mut().write_all(HELLO.as_bytes()).unwrap();
+                let line = read_line(&mut wire).unwrap();
+                let response = decode_response(&line).unwrap();
+                prop_assert!(
+                    matches!(response, Response::Version(1)),
+                    "hello answered {response:?}"
+                );
+            } else {
+                let line = read_line(&mut wire).unwrap();
+                prop_assert!(
+                    line.is_empty(),
+                    "cota-por-usuario: a refused connection got a line"
+                );
+            }
+            pair.wire = Some(wire);
+        }
+
+        // Phase (c): only the accepted clients, released together.
+        let live = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let intervals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepted: Vec<usize> = pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, pair)| pair.session.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        let barrier = Arc::new(std::sync::Barrier::new(accepted.len()));
+        let mut workers = Vec::new();
+        for &index in &accepted {
+            let wire = pairs[index].wire.take().expect("accepted wire");
+            let plan = ClientPlan {
+                uid: pairs[index].uid,
+                actions: std::mem::take(&mut pairs[index].actions),
+            };
+            let barrier = Arc::clone(&barrier);
+            let live = Arc::clone(&live);
+            let intervals = Arc::clone(&intervals);
+            workers.push(thread::spawn(move || {
+                run_concurrent_worker(wire, plan, barrier, live, intervals, index)
+            }));
+        }
+        for (worker, index) in workers.into_iter().zip(accepted) {
+            let Ok(result) = worker.join() else {
                 prop_assert!(false, "concurrent client {index} panicked");
                 continue;
             };
-            match outcome {
-                Ok(outcome) => {
-                    if outcome.admitted {
-                        *accepted.entry(uids[index]).or_default() += 1;
-                    }
-                    for label in outcome.labels {
+            match result {
+                Ok(labels) => {
+                    for label in labels {
                         cx.collect(label);
                     }
                 }
                 Err(error) => prop_assert!(false, "concurrent client {index}: {error}"),
             }
         }
-        for handle in server_handles.lock().unwrap().drain(..) {
-            prop_assert!(
-                handle.join().is_ok(),
-                "queda-limpa: the session thread panicked"
-            );
+        for pair in pairs.iter_mut() {
+            if let Some(session) = pair.session.take() {
+                prop_assert!(
+                    session.join().is_ok(),
+                    "queda-limpa: the session thread panicked"
+                );
+            }
         }
-        for (uid, attempts) in &attempts {
-            prop_assert_eq!(
-                accepted.get(uid).copied().unwrap_or(0),
-                (*attempts).min(2),
-                "cota-por-usuario: uid {uid} accepted a different number of connections"
-            );
+        // Overlap is measured, not forced: the label is collected only
+        // when the recorded intervals of two different clients cross.
+        // The `.cover("overlap", 0.0)` below requires at least one case
+        // in the whole run to have crossed.
+        let intervals = intervals.lock().unwrap();
+        let crossed = intervals
+            .iter()
+            .enumerate()
+            .any(|(i, (first, start, end))| {
+                intervals
+                    .iter()
+                    .skip(i + 1)
+                    .any(|(other, other_start, other_end)| {
+                        *other != *first && start < other_end && other_start < end
+                    })
+            });
+        if crossed {
+            cx.collect("overlap");
         }
-        prop_assert!(
-            tracker.max.load(Ordering::SeqCst) >= 2,
-            "overlap: no two requests were in flight together"
-        );
-        cx.collect("overlap: requests in flight together");
+        drop(intervals);
         prop_assert!(
             fixture.fake.names.lock().unwrap().is_empty(),
             "fim-limpo: interfaces left"
@@ -893,5 +925,6 @@ fn tear_netd_clients_at_the_same_time() {
             ],
         },
     ])
+    .cover("overlap", 0.0)
     .check();
 }
