@@ -5,6 +5,11 @@
 //
 //   import { countCoverage } from "./tools/coverage/vite-istanbul.mjs"
 //   plugins: [...(process.env.COVERAGE_DIR ? [countCoverage()] : []), react()]
+//
+// Our adaptation of the skill template: istanbul-lib-instrument is loaded with
+// createRequire from the `package.json` of `root` (the page), not by a bare
+// import, because this file lives in tools/coverage, outside the page package.
+// Everything else is the template.
 import { createRequire } from "node:module"
 import { join, relative, sep } from "node:path"
 

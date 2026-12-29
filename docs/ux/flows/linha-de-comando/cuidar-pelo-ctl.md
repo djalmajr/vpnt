@@ -44,3 +44,14 @@ Operar o app aberto sem usar a tela, e decidir pelo código de saída.
 ## Resultado esperado
 
 Nenhum comando fica sem resposta, e nenhum erro sai com código 0.
+
+## Criteria
+
+- **C1** `vpnt ctl status` sai com 0 e mostra uma linha por VPN com id, nome, tipo e estado.
+- **C2** `vpnt ctl helper status` sai com 0 e imprime `installed`.
+- **C3** `vpnt ctl profile get` sai com 0 e imprime o perfil em JSON, sem segredo.
+- **C4** `vpnt ctl connect --wait` sai com 0 quando a VPN liga, com 5 e `wait_timeout` quando o prazo acaba e com 6 e `missing_secret` quando falta uma pessoa.
+- **C5** `vpnt ctl reconnect` sai com 0 e imprime o id e o estado novo.
+- **C6** `vpnt ctl dismiss`, depois de uma queda, sai com 0, imprime o id e `dropped` e fecha o aviso.
+- **C7** `vpnt ctl disconnect` sai com 0 e imprime o id e `disconnecting`.
+- **C8** `vpnt ctl connect` de um perfil que não existe sai com 1 e `not_found`, e `vpnt ctl quit` com uma VPN ligada sai com 1 e `confirmation_required`, com a lista das VPNs.

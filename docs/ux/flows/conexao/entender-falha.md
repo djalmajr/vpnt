@@ -37,3 +37,12 @@ Ler o motivo da falha no cartão, conferir o histórico e escolher a ação cert
 ## Resultado esperado
 
 O aviso fechado não volta para a mesma falha. Uma falha nova mostra um aviso novo.
+
+## Criteria
+
+- **C1** Uma falha mostra no cartão o passo em que a VPN falhou, com "Reconectar" e "Ver log".
+- **C2** "Ver log" abre a tela "Log" na aba da VPN, com a última linha da queda.
+- **C3** Quando o servidor recusa a senha, o aviso diz isso e oferece "Tentar de novo" e "Trocar senha".
+- **C4** "Trocar senha" abre "Segredos" da VPN, com "Guardar e conectar".
+- **C5** Fechar o aviso faz o cartão voltar a "Desligado" e o interruptor recebe o foco; o aviso fechado não volta para a mesma falha.
+- **C6** Trocar para outra aba do Log mostra o histórico da VPN dela.

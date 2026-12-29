@@ -32,6 +32,14 @@
       "inputs": [{ "platform": "ui", "files": "bun-*.json" }],
       "built": false
     },
+    "ui-tear": {
+      "command": ["bun", "run", "test:tear"],
+      "cwd": "ui",
+      "env": { "BUN_OPTIONS": "\"--preload={root}/tools/coverage/bun-tear.mjs\"" },
+      "requires": ["node_modules/istanbul-lib-instrument/package.json"],
+      "inputs": [{ "platform": "ui", "files": "tear-*.json" }],
+      "built": false
+    },
     "rust-unit": {
       "command": ["node", "tools/coverage/rust-lcov.mjs", "--locked", "--lib", "--", "--test-threads=2", "--skip", "keychain"],
       "env": { "CARGO_LLVM_COV_TARGET_DIR": "{root}/target/llvm-cov-target" },
@@ -45,6 +53,13 @@
       "requires": ["ui/dist/index.html", "ui/dist/app.js", "ui/dist/app.css"],
       "inputs": [{ "platform": "rust", "files": "product.lcov" }],
       "surfaces": ["command"],
+      "built": false
+    },
+    "rust-model": {
+      "command": ["node", "tools/coverage/rust-lcov.mjs", "--locked", "--lib", "--", "tear_", "--test-threads=2"],
+      "env": { "CARGO_LLVM_COV_TARGET_DIR": "{root}/target/llvm-cov-target" },
+      "requires": ["ui/dist/index.html", "ui/dist/app.js", "ui/dist/app.css"],
+      "inputs": [{ "platform": "rust", "files": "product.lcov" }],
       "built": false
     },
     "demo-e2e": {
@@ -81,5 +96,17 @@
       "reason": "it only declares modules, types or constants: it has no function to run"
     }
   ],
-  "journeys": { "path": "docs/ux/flows" }
+  "journeys": { "path": "docs/ux/flows" },
+  "criteria": {
+    "map": "docs/ux/coverage",
+    "layers": {
+      "unit": "lógica, com o corredor de testes",
+      "e2e": "fluxo sobre a demonstração, no navegador",
+      "ctl-integration": "comando vpnt ctl contra o app de fixture",
+      "tear": "modelo Tear, com contadores no fim do processo"
+    },
+    "tests": [
+      { "files": "**/*.rs", "pattern": "#\\[(?:test|(?:tear_pbt|tokio)::test)\\](?:\\s*#\\[[^\\n]*\\])*\\s*(?:async\\s+)?fn\\s+(?<name>[A-Za-z_]\\w*)" }
+    ]
+  }
 }
