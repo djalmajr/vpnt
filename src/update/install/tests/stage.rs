@@ -630,8 +630,13 @@ impl Stage {
 
     /// The held answer comes, without the profile `id`.
     pub fn remove(&mut self, id: &str) {
-        self.probe.take().expect("a held question");
         self.vpns.retain(|vpn| vpn.id != id);
+        self.answer_probe();
+    }
+
+    /// The held answer comes, with every profile as it is now.
+    pub fn answer_probe(&mut self) {
+        self.probe.take().expect("a held question");
         let vpns: Vec<_> = self.vpns.iter().collect();
         self.describe(protocol::CLEANUP_ACK_SNAPSHOT_ID, &vpns);
         self.view();

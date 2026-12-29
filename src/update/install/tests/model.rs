@@ -53,7 +53,8 @@ struct Model {
     quit: Option<String>,
     /// The helper is gone.
     is_lost: bool,
-    /// It went while a VPN was not off: only another one proves the contrary.
+    /// It went while a VPN was not off, or before it said which cleanup it
+    /// refused a VPN for: only another one proves the contrary.
     is_unproved: bool,
     returned: Vec<&'static str>,
     is_up: bool,
@@ -62,6 +63,12 @@ struct Model {
 /// On, or still going down.
 fn is_on(vpn: &Vpn) -> bool {
     vpn.state.active() || vpn.state == State::Disconnecting
+}
+
+/// Every VPN is off, and the app knows it: after a refusal, the helper still has
+/// to say which cleanup it was about.
+fn is_all_off(stage: &Stage) -> bool {
+    stage.probe.is_none() && !stage.vpns.iter().any(is_on)
 }
 
 fn text(ids: &BTreeSet<&'static str>) -> Vec<String> {
@@ -128,7 +135,7 @@ impl Model {
 
     /// Follows what the app does by itself, and checks that it had to.
     fn follow(&mut self, stage: &mut Stage) {
-        if self.phase == Some(Phase::Disconnecting) && !stage.vpns.iter().any(is_on) {
+        if self.phase == Some(Phase::Disconnecting) && is_all_off(stage) {
             // Everything is off: the swap begins, with its record before it.
             stage.wait(Some(Phase::Installing));
             self.phase = Some(Phase::Installing);
@@ -336,6 +343,8 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
                 stage.remove(id);
                 model.waiting.remove(id);
                 model.again.remove(id);
+            } else if known.is_some() {
+                stage.answer_probe();
             }
         }
         42 => {
@@ -373,7 +382,7 @@ fn step(stage: &mut Stage, model: &mut Model, kind: u16, value: u16) -> Option<&
         }
         46 if !model.is_lost => {
             model.is_lost = true;
-            model.is_unproved = stage.vpns.iter().any(is_on);
+            model.is_unproved = !is_all_off(stage);
             stage.lose_helper();
             // Nobody waits for the redial any more, but what the installation
             // turned off is still owed.
@@ -404,14 +413,17 @@ fn check(
 ) -> bool {
     stage.pump();
     if let Some(quit) = model.quit.clone() {
-        let off = !stage.vpns.iter().any(is_on);
+        let off = is_all_off(stage);
         let patience = Duration::from_millis(if off { 5000 } else { 0 });
         let reply = stage.answer(&quit, patience);
         prop_assert_eq!(reply.is_some(), off);
         if let Some(reply) = reply {
             prop_assert_eq!(reply.quit, Some(QuitResult::Exit {}));
             prop_assert_eq!(stage.count(&Event::Swap), model.swaps);
-            prop_assert!(connects(stage) == before, "a VPN came back in a quit");
+            // A profile may have left the list with the last answer.
+            let after = connects(stage);
+            let is_same = after.iter().all(|vpn| before.contains(vpn));
+            prop_assert!(is_same, "a VPN came back in a quit");
             return false;
         }
     }
@@ -487,9 +499,10 @@ const BEGINNING: [(u16, u16); 12] = [
 ];
 /// How many of them, and what comes next: the swap fails, the hand-over begins,
 /// it opens, it does not, the proof does not come in time, the bytes seem to go
-/// back, or the helper is lost during the disconnects or during the swap and
-/// another one answers.
-const ENDS: [(usize, &[(u16, u16)]); 8] = [
+/// back, the helper is lost during the disconnects or during the swap and
+/// another one answers, or everything is off before the helper says which
+/// cleanup it refused a VPN for.
+const ENDS: [(usize, &[(u16, u16)]); 9] = [
     (12, &[(15, 2)]),
     (12, &[(15, 1)]),
     (12, &[(15, 1), (15, 0)]),
@@ -498,6 +511,7 @@ const ENDS: [(usize, &[(u16, u16)]); 8] = [
     (8, &[(13, 500), (13, 200)]),
     (10, &[(46, 0), (43, 0), (47, 0)]),
     (12, &[(46, 0), (15, 2), (47, 0)]),
+    (9, &[(40, 0), (7, 4), (30, 2), (30, 7), (41, 0), (15, 2)]),
 ];
 
 /// Plays the first `begun` actions of the beginning and then `actions`, and
@@ -555,6 +569,7 @@ fn each_end_of_the_model_reaches_what_it_is_for() {
         failed(0, Failure::Vpn),
         downloading,
         failed(0, Failure::Vpn),
+        failed(1, Failure::Install),
         failed(1, Failure::Install),
     ];
     for ((begun, end), expected) in ENDS.into_iter().zip(expected) {
