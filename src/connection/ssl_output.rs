@@ -1485,6 +1485,64 @@ mod tests {
     }
 
     #[test]
+    fn login_reason_lines_only_refuse_with_the_authenticate_line() {
+        // The patched client prints one fixed reason line for every failed
+        // login; only a refusal is followed by the `Could not authenticate`
+        // line the parser reads as CredentialsRejected. An interruption, a
+        // refusal without that line, or any near miss of either must not.
+        const INTERRUPTED: [&str; 3] = [
+            "ERROR:  VPN login interrupted: TLS error.",
+            "ERROR:  VPN login interrupted: bad HTTP response.",
+            "ERROR:  VPN login interrupted: HTTP server error.",
+        ];
+        const REFUSED: [&str; 3] = [
+            "ERROR:  VPN login refused: no session cookie.",
+            "ERROR:  VPN login refused: HTTP client error.",
+            "ERROR:  VPN login refused: other reason.",
+        ];
+        const AUTHENTICATE: &str = "ERROR:  Could not authenticate to gateway. Please check the password, client certificate, etc.";
+        let drain = |input: &[u8]| {
+            let state = State::new();
+            prepare_log(&state.directory, State::owner()).unwrap();
+            let log = DiagnosticLog::open(&state.directory, State::owner());
+            run_drain(input, log).failure
+        };
+        for line in INTERRUPTED {
+            assert_eq!(drain(format!("{line}\n").as_bytes()), None, "{line}");
+            assert_eq!(
+                drain(format!("{line}\n{line}\n").as_bytes()),
+                None,
+                "{line} repeated"
+            );
+        }
+        for line in REFUSED {
+            assert_eq!(drain(format!("{line}\n").as_bytes()), None, "{line}");
+            assert_eq!(
+                drain(format!("{line}\n{AUTHENTICATE}\n").as_bytes()),
+                Some(SslFailure::CredentialsRejected),
+                "{line} followed by the authenticate line"
+            );
+        }
+        for variant in [
+            format!("{AUTHENTICATE} alice"),
+            format!("alice {AUTHENTICATE}"),
+            AUTHENTICATE[8..].to_owned(),
+            AUTHENTICATE.to_ascii_uppercase(),
+            format!("{AUTHENTICATE}\r"),
+            "ERROR:  VPN login interrupted: TLS error. 500".to_string(),
+            "alice ERROR:  VPN login interrupted: TLS error.".to_string(),
+            "ERROR:  VPN login interrupted: TLS error.".to_ascii_uppercase(),
+            "ERROR:  VPN login interrupted: TLS error.\r".to_owned(),
+        ] {
+            assert_eq!(
+                drain(format!("{variant}\n").as_bytes()),
+                None,
+                "{variant:?}"
+            );
+        }
+    }
+
+    #[test]
     fn clean_lines_keep_their_bytes_with_a_timestamp_prefix() {
         let state = State::new();
         prepare_log(&state.directory, State::owner()).unwrap();

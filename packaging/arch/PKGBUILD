@@ -29,6 +29,7 @@ prepare() {
         packaging/linux/patches/openfortivpn-require-pin.patch
         packaging/linux/patches/openfortivpn-defer-password.patch
         packaging/linux/patches/openfortivpn-local-cidr.patch
+        packaging/linux/patches/openfortivpn-login-failure.patch
     )
 
     cd "$srcdir/openfortivpn-$_openfortivpn_version" || return

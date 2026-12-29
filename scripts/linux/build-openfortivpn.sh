@@ -45,6 +45,7 @@ patches=(
   packaging/linux/patches/openfortivpn-require-pin.patch
   packaging/linux/patches/openfortivpn-defer-password.patch
   packaging/linux/patches/openfortivpn-local-cidr.patch
+  packaging/linux/patches/openfortivpn-login-failure.patch
 )
 cd -- "$tree"
 for patch_file in "${patches[@]}"; do
