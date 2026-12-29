@@ -161,6 +161,28 @@ describe("aprovação não recebida no card", () => {
     );
   });
 
+  test("permission_denied no túnel segue o texto genérico, não o da senha salva", () => {
+    const denied: VpnView = {
+      ...approvalTerminal,
+      state: "dropped",
+      failure: { code: "permission_denied", step: "tunnel" },
+    };
+    const english = textOf(card(denied, "en-US").tree);
+    expect(english).toContain(
+      "Could not connect: failed at tunnel. See the Log.",
+    );
+    expect(english).not.toContain(
+      "The system denied access to the saved password. Try again and allow access.",
+    );
+    const portuguese = textOf(card(denied, "pt-BR").tree);
+    expect(portuguese).toContain(
+      "Não foi possível ligar: falhou em túnel. Veja o Log.",
+    );
+    expect(portuguese).not.toContain(
+      "O sistema negou o acesso à senha salva. Tente de novo e permita o acesso.",
+    );
+  });
+
   test("credentials_rejected com invalid_secret mantém o texto de credencial recusada", () => {
     const { tree } = card(
       {

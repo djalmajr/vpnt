@@ -10996,7 +10996,7 @@ mod tests {
                     matches!(
                         reply,
                         Response::Error {
-                            code: ErrorCode::PermissionDenied
+                            code: ErrorCode::PolicyReapprovalRequired
                         }
                     ),
                     "{reply:?}"
