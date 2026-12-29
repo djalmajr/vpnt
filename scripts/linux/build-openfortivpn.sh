@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build openfortivpn 1.24.1 with the vpnt patches, outside the package, so CI
 # and local checks exercise the same client that packaging/arch/PKGBUILD ships.
+# Only the OpenSSL differs: here it is the system's, there the package's own.
 #
 # usage: scripts/linux/build-openfortivpn.sh <work-dir> [<source-tarball>]
 #
