@@ -56,7 +56,7 @@
       "built": false
     },
     "rust-model": {
-      "command": ["node", "tools/coverage/rust-lcov.mjs", "--locked", "--lib", "--", "tear_", "--test-threads=2"],
+      "command": ["node", "tools/coverage/rust-lcov.mjs", "--locked", "--lib", "--", "::tear_", "--test-threads=2"],
       "env": { "CARGO_LLVM_COV_TARGET_DIR": "{root}/target/llvm-cov-target" },
       "requires": ["ui/dist/index.html", "ui/dist/app.js", "ui/dist/app.css"],
       "inputs": [{ "platform": "rust", "files": "product.lcov" }],
@@ -106,7 +106,7 @@
       "tear": "modelo Tear, com contadores no fim do processo"
     },
     "tests": [
-      { "files": "**/*.rs", "pattern": "#\\[(?:test|(?:tear_pbt|tokio)::test)\\](?:\\s*#\\[[^\\n]*\\])*\\s*(?:async\\s+)?fn\\s+(?<name>[A-Za-z_]\\w*)" }
+      { "files": "**/*.rs", "pattern": "#\\[(?<skip>ignore(?:\\s*=\\s*\"[^\"]*\")?)\\](?:\\s*#\\[[^\\n]*\\])*\\s*#\\[(?:test|(?:tear_pbt|tokio)::test)\\](?:\\s*#\\[[^\\n]*\\])*\\s*(?:async\\s+)?fn\\s+(?<name>[A-Za-z_]\\w*)|#\\[(?:test|(?:tear_pbt|tokio)::test)\\](?:\\s*#\\[[^\\n]*\\])*\\s*#\\[(?<skip>ignore(?:\\s*=\\s*\"[^\"]*\")?)\\](?:\\s*#\\[[^\\n]*\\])*\\s*(?:async\\s+)?fn\\s+(?<name>[A-Za-z_]\\w*)|#\\[(?:test|(?:tear_pbt|tokio)::test)\\](?:\\s*#\\[[^\\n]*\\])*\\s*(?:async\\s+)?fn\\s+(?<name>[A-Za-z_]\\w*)" }
     ]
   }
 }

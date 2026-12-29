@@ -157,7 +157,8 @@ jobs:
           fromJSON(needs.release-scope.outputs.selection).ui ||
           fromJSON(needs.release-scope.outputs.selection).shared_fallback ||
           fromJSON(needs.release-scope.outputs.selection).integration_check ||
-          fromJSON(needs.release-scope.outputs.selection).lib_filter_check
+          fromJSON(needs.release-scope.outputs.selection).lib_filter_check ||
+          fromJSON(needs.release-scope.outputs.selection).rust_check
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -166,7 +167,8 @@ jobs:
           fromJSON(needs.release-scope.outputs.selection).ui ||
           fromJSON(needs.release-scope.outputs.selection).shared_fallback ||
           fromJSON(needs.release-scope.outputs.selection).integration_check ||
-          fromJSON(needs.release-scope.outputs.selection).lib_filter_check
+          fromJSON(needs.release-scope.outputs.selection).lib_filter_check ||
+          fromJSON(needs.release-scope.outputs.selection).rust_check
         run: |
           node tools/coverage/coverage.mjs criteria
           node --test tools/coverage/*.test.mjs
