@@ -240,6 +240,25 @@ fn fortinet_route_conflict_is_a_fixed_category_on_the_wire() {
     ));
 }
 
+#[test]
+fn credentials_rejected_is_a_fixed_category_on_the_wire() {
+    let bytes = serde_json::to_vec(&Response::Error {
+        code: ErrorCode::CredentialsRejected,
+    })
+    .unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(text, r#"{"op":"error","code":"credentials_rejected"}"#);
+    let mut line = text.into_bytes();
+    line.push(b'\n');
+    let response = decode_response(&line).unwrap();
+    assert!(matches!(
+        response,
+        Response::Error {
+            code: ErrorCode::CredentialsRejected
+        }
+    ));
+}
+
 fn assert_named_object<T: serde::de::DeserializeOwned>(
     fields: &str,
     sequence: &str,

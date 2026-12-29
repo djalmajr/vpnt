@@ -506,7 +506,7 @@ fn fatal_code(fatal: &fortinet_network::Fatal) -> ErrorCode {
     use fortinet_instance::Failure as Reported;
     use fortinet_network::Fatal;
     match fatal {
-        Fatal::Failure(Reported::CredentialsRejected) => ErrorCode::PermissionDenied,
+        Fatal::Failure(Reported::CredentialsRejected) => ErrorCode::CredentialsRejected,
         Fatal::Failure(Reported::GatewayTimeout) => ErrorCode::Timeout,
         Fatal::Failure(Reported::LocalAddressDenied) => ErrorCode::FortinetLocalAddressDenied,
         Fatal::InterfaceMismatch | Fatal::Exited { .. } | Fatal::Invalid => ErrorCode::Backend,
@@ -5564,7 +5564,10 @@ mod tests {
                 return;
             }
             for (kind, code) in [
-                (Reported::CredentialsRejected, ErrorCode::PermissionDenied),
+                (
+                    Reported::CredentialsRejected,
+                    ErrorCode::CredentialsRejected,
+                ),
                 (Reported::GatewayTimeout, ErrorCode::Timeout),
                 (
                     Reported::LocalAddressDenied,

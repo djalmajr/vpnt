@@ -661,6 +661,11 @@ fn a_failure_only_a_person_can_solve_has_exit_six() {
             Some("approval_not_received"),
             "approval",
         ),
+        (
+            "credentials_rejected",
+            Some("backend_failure"),
+            "credentials",
+        ),
         ("helper_missing", None, "component"),
         ("missing_program", None, "component"),
         ("dropped", Some("policy_reapproval_required"), "policy"),
