@@ -18,7 +18,7 @@ let originalFetch: typeof fetch;
 let snapshot: Snapshot;
 let sent: Command[];
 let holdDrafts = false;
-let draftReplies: { resolve: (response: Response) => void }[] = [];
+let draftReplies: { id: string; resolve: (response: Response) => void }[] = [];
 
 const scope = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean;
@@ -110,7 +110,9 @@ async function mount() {
     if (command.type !== "get_snapshot" && command.type !== "resize")
       sent.push(command);
     if (command.type === "set_draft" && holdDrafts)
-      return new Promise<Response>((resolve) => draftReplies.push({ resolve }));
+      return new Promise<Response>((resolve) =>
+        draftReplies.push({ id, resolve }),
+      );
     if (command.type === "save_profile")
       snapshot = {
         ...snapshot,
@@ -253,7 +255,7 @@ test("a late set_draft answer does not replace the snapshot of another command",
   // The draft answer arrives late, carrying a snapshot that was never sent.
   const poison = new Response(
     JSON.stringify({
-      id: "ui-1",
+      id: draftReplies[0].id,
       snapshot: { ...snapshot, version: "9.9.9", helper: "missing", vpns: [] },
     }),
     { status: 200, headers: { "Content-Type": "application/json" } },
@@ -319,9 +321,19 @@ test("a typed route destination in the log counts as an open draft", async () =>
   if (!input) throw new Error("destination input not found");
   await edit("IPv4 destination", "192.0.2.9");
   expect(drafts()).toEqual([{ type: "set_draft", open: true }]);
-  await edit("IPv4 destination", "");
+  // Once checked, the text stays in the field but is no longer unsaved work.
+  await click(button("Check route"));
+  expect(input.value).toBe("192.0.2.9");
   expect(drafts()).toEqual([
     { type: "set_draft", open: true },
     { type: "set_draft", open: false },
+  ]);
+  await edit("IPv4 destination", "192.0.2.10");
+  await edit("IPv4 destination", "");
+  expect(drafts().map((command) => command.open)).toEqual([
+    true,
+    false,
+    true,
+    false,
   ]);
 });

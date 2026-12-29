@@ -64,9 +64,11 @@ export function Log({
   const [selected, setSelected] = useState(id ?? snapshot.vpns[0]?.profile.id);
   const [copied, setCopied] = useState(false);
   const [destination, setDestination] = useState("");
-  // A typed destination is unsaved work until it is sent.
-  useDraft(destination.trim() !== "");
   const [request, setRequest] = useState<RouteRequest | null>(null);
+  // A typed destination is unsaved work until it is sent; the one already
+  // checked stays in the field and must not hold the app.
+  const typed = destination.trim();
+  useDraft(typed !== "" && typed !== request?.destination);
   const [inFlight, setInFlight] = useState(false);
   const requestSeq = useRef(0);
   const panelId = useId();
