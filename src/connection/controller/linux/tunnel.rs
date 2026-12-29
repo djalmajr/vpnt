@@ -223,6 +223,11 @@ fn wire_failure(error: FrameError, step: Step) -> Failure {
                 step,
             )
         }
+        FrameError::Protocol(WireError::CredentialsRejected) => (
+            ConnectionState::CredentialsRejected,
+            ErrorCode::BackendFailure,
+            step,
+        ),
         FrameError::Protocol(WireError::Busy) => {
             (ConnectionState::Dropped, ErrorCode::ProfileBusy, step)
         }

@@ -499,9 +499,10 @@ VPT-113).
 Os mesmos da seção Linux anterior. A CI roda também:
 
 - o job `linux-openfortivpn`: `scripts/linux/build-openfortivpn.sh` compila o
-  openfortivpn 1.24.1 com os oito patches, na ordem do `PKGBUILD`, e roda
-  `check-openfortivpn-pin.sh`, `check-openfortivpn-pinentry.sh` e
-  `check-openfortivpn-local-cidr.sh` contra fixtures TLS em loopback;
+  openfortivpn 1.24.1 com os nove patches, na ordem do `PKGBUILD`, e roda
+  `check-openfortivpn-pin.sh`, `check-openfortivpn-pinentry.sh`,
+  `check-openfortivpn-login.sh` e `check-openfortivpn-local-cidr.sh` contra
+  fixtures TLS em loopback;
 - o workflow `arch-package.yml`, que gera o pacote num container Arch como
   usuário comum, exige `vpnt-tunneld`, `vpnt-pinentry` e `openfortivpn` em
   `/usr/lib/vpnt/`, recusa sudoers e publica o pacote como artefato. O
