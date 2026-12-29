@@ -99,8 +99,11 @@ mod signing_gate {
 pub enum TokenError {
     /// The module or its directory chain is not trusted.
     UntrustedModule,
-    /// The module could not be loaded or initialized.
-    Module,
+    /// The module file does not exist.
+    ModuleMissing,
+    /// The system did not load or initialize the module. The underlying
+    /// error is never carried: it can name the module path.
+    ModuleRefused,
     /// No token holds a certificate and private key with this id.
     NotFound,
     /// The user declined or did not approve in time (CKR_FUNCTION_CANCELED).
@@ -146,7 +149,13 @@ fn admit_module_with(
     if !crate::model::valid_module_path(path) {
         return Err(TokenError::UntrustedModule);
     }
-    let resolved = std::fs::canonicalize(path).map_err(|_| TokenError::Module)?;
+    let resolved = std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            TokenError::ModuleMissing
+        } else {
+            TokenError::ModuleRefused
+        }
+    })?;
     let stop = std::fs::canonicalize(stop_at).map_err(|_| TokenError::UntrustedModule)?;
     if !resolved.starts_with(&stop) || resolved == stop {
         return Err(TokenError::UntrustedModule);
@@ -210,7 +219,7 @@ impl From<Error> for TokenError {
         match error {
             Error::Pkcs11(RvError::FunctionCanceled, _) => Self::Canceled,
             Error::Pkcs11(code, _) => Self::Failed(code),
-            _ => Self::Module,
+            _ => Self::ModuleRefused,
         }
     }
 }
@@ -515,7 +524,7 @@ impl TokenKey {
         let context = context.into();
         #[cfg(unix)]
         if !context.permit.belongs_to(&self.gate) {
-            return Err(TokenError::Module);
+            return Err(TokenError::ModuleRefused);
         }
         enum Attempt {
             Signed(Vec<u8>),
@@ -613,10 +622,10 @@ fn context_admitted(module: &Path) -> Result<Arc<Pkcs11>, TokenError> {
     if let Some((_, pkcs11)) = contexts.iter().find(|(path, _)| path == module) {
         return Ok(Arc::clone(pkcs11));
     }
-    let pkcs11 = Pkcs11::new(module).map_err(|_| TokenError::Module)?;
+    let pkcs11 = Pkcs11::new(module).map_err(|_| TokenError::ModuleRefused)?;
     match pkcs11.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
         Ok(()) | Err(Error::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
-        Err(_) => return Err(TokenError::Module),
+        Err(_) => return Err(TokenError::ModuleRefused),
     }
     let pkcs11 = Arc::new(pkcs11);
     contexts.push((module.to_path_buf(), Arc::clone(&pkcs11)));

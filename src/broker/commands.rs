@@ -418,6 +418,11 @@ impl<S: SecretStore> Broker<S> {
             #[cfg(feature = "desktop")]
             is_return: false,
         });
+        if c.generation != generation {
+            // Connect and disconnect advance the generation; a reason from
+            // the previous attempt never names the new one.
+            c.token_module = None;
+        }
         c.generation = generation;
         if let Some(state) = state {
             set_state(c, state);

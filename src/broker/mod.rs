@@ -88,6 +88,11 @@ struct CleanupVerify {
 struct Connection {
     view: VpnView,
     generation: u64,
+    /// The token-module reason the app signer recorded for this generation,
+    /// if any. The component reports only the generic tunnel failure; the
+    /// broker swaps in this code for a `Dropped`/`tunnel` note of the same
+    /// generation. Cleared whenever the generation changes.
+    token_module: Option<(u64, protocol::ErrorCode)>,
     pending: Option<Pending>,
     failures: u32,
     policy: behavior::Policy,
@@ -466,6 +471,7 @@ impl<S: SecretStore> Broker<S> {
         }
         for connection in self.connections.values_mut() {
             connection.pending = None;
+            connection.token_module = None;
             set_state(connection, State::HelperMissing);
         }
         // The loss ends the waits after a drop. Follow it now: the next
@@ -602,7 +608,13 @@ impl<S: SecretStore> Broker<S> {
                 }
                 #[cfg(target_os = "macos")]
                 let ended = diagnostics::ended(c.view.state, c.view.cleaning, state, cleaning);
-                transition(c, state, failure.map(FailureView::from));
+                let failure = signer::apply_token_module_reason(
+                    c.generation,
+                    c.token_module,
+                    state,
+                    failure.map(FailureView::from),
+                );
+                transition(c, state, failure);
                 c.failures = failures;
                 c.view.cleaning = cleaning;
                 self.refresh_actions();
@@ -709,6 +721,9 @@ impl<S: SecretStore> Broker<S> {
                             restored = (state, failure.clone())
                                 == (pending.previous.1, pending.previous.2.clone());
                             c.generation = pending.previous.0;
+                            // The restored generation may differ from the
+                            // one a recorded reason belonged to.
+                            c.token_module = None;
                             transition(c, state, failure);
                             c.policy.redial.restored(
                                 c.generation,

@@ -7,8 +7,8 @@ use crate::{
     },
     diagnostic_sink::Memory,
     helper::protocol::{
-        ErrorCode, PssHashName, PssOperation, PssPaddingName, SignDataBytes, SignFields,
-        SignOperation, SignOperationName, TunnelStatus,
+        ErrorCode, FailureNote, PssHashName, PssOperation, PssPaddingName, SignDataBytes,
+        SignFields, SignOperation, SignOperationName, Step, TunnelStatus,
     },
 };
 use std::{
@@ -205,7 +205,7 @@ impl Wire {
                 ))
                 .unwrap();
             if let Some(error) = open_error {
-                return Err(error);
+                return Err(crate::broker::signer::OpenFailure::Sign(error));
             }
             Ok(Some(Box::new(Fake {
                 events: send_event.clone(),
@@ -924,6 +924,122 @@ fn opening_and_signing_map_errors_and_failed_open_leaves_no_signer() {
         wire.event(Event::Open("/fixture/one.dylib".into(), "01".into()));
         wire.event(Event::Sign);
     }
+}
+
+fn module_wire(reason: crate::broker::signer::TokenModuleReason) -> Wire {
+    let mut wire = Wire::new(None, None, None);
+    wire.broker.signing.open =
+        Arc::new(move |_, _, _| Err(crate::broker::signer::OpenFailure::Module(reason)));
+    wire
+}
+
+fn drop_note(generation: u64, state: State, code: ErrorCode, step: Step) -> Message {
+    Message::Changed {
+        profile_id: "one".into(),
+        generation,
+        state,
+        failures: 0,
+        cleaning: false,
+        failure: Some(FailureNote {
+            code,
+            step,
+            conflict: None,
+        }),
+    }
+}
+
+#[test]
+fn a_missing_token_module_swaps_only_the_same_generation_tunnel_failure() {
+    let mut wire = module_wire(crate::broker::signer::TokenModuleReason::Missing);
+    let generation = wire.accept("one", State::Connecting);
+    wire.sign(1, "one", generation, certificate());
+    // The wire never learns the reason.
+    assert_eq!(wire.reply(1, "one", generation), error("unavailable"));
+    // A failure of another shape keeps the component's code.
+    wire.send(drop_note(
+        generation,
+        State::Dropped,
+        ErrorCode::BackendFailure,
+        Step::Routes,
+    ));
+    assert_eq!(
+        wire.broker.snapshot().vpns[0]
+            .failure
+            .as_ref()
+            .unwrap()
+            .code,
+        ErrorCode::BackendFailure
+    );
+    wire.send(drop_note(
+        generation,
+        State::Dropped,
+        ErrorCode::BackendFailure,
+        Step::Tunnel,
+    ));
+    let view = &wire.broker.snapshot().vpns[0];
+    assert_eq!(view.state, State::Dropped);
+    assert_eq!(
+        view.failure.as_ref().unwrap().code,
+        ErrorCode::TokenModuleMissing
+    );
+    assert_eq!(view.failure.as_ref().unwrap().step, Step::Tunnel);
+    // The JSON the UI reads carries the new code, not a path.
+    let json = serde_json::to_value(wire.broker.snapshot()).unwrap();
+    assert_eq!(
+        json["vpns"][0]["failure"],
+        serde_json::json!({"code": "token_module_missing", "step": "tunnel"})
+    );
+}
+
+#[test]
+fn a_refused_token_module_swaps_only_the_same_generation_tunnel_failure() {
+    let mut wire = module_wire(crate::broker::signer::TokenModuleReason::Refused);
+    let generation = wire.accept("one", State::Connecting);
+    wire.sign(1, "one", generation, certificate());
+    assert_eq!(wire.reply(1, "one", generation), error("unavailable"));
+    wire.send(drop_note(
+        generation,
+        State::Dropped,
+        ErrorCode::BackendFailure,
+        Step::Tunnel,
+    ));
+    assert_eq!(
+        wire.broker.snapshot().vpns[0]
+            .failure
+            .as_ref()
+            .unwrap()
+            .code,
+        ErrorCode::TokenModuleRefused
+    );
+}
+
+#[test]
+fn a_token_module_reason_never_names_the_next_generation() {
+    let mut wire = module_wire(crate::broker::signer::TokenModuleReason::Missing);
+    let generation = wire.accept("one", State::Connecting);
+    wire.sign(1, "one", generation, certificate());
+    assert_eq!(wire.reply(1, "one", generation), error("unavailable"));
+    // Connecting again advances the generation and clears the reason.
+    let next = wire.accept("one", State::Connecting);
+    assert!(next > generation);
+    assert!(
+        wire.broker.connections["one"].token_module.is_none(),
+        "connect must clear the reason recorded for the previous generation"
+    );
+    wire.send(drop_note(
+        next,
+        State::Dropped,
+        ErrorCode::BackendFailure,
+        Step::Tunnel,
+    ));
+    assert_eq!(
+        wire.broker.snapshot().vpns[0]
+            .failure
+            .as_ref()
+            .unwrap()
+            .code,
+        ErrorCode::BackendFailure
+    );
 }
 
 #[test]

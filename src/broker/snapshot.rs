@@ -180,6 +180,9 @@ impl<S: SecretStore> Broker<S> {
                 let same_generation = c.generation == status.generation;
                 if !same_generation {
                     c.pending = None;
+                    // A reason recorded for the previous generation never
+                    // names this one.
+                    c.token_module = None;
                 }
                 c.generation = status.generation;
                 let state =
@@ -207,7 +210,15 @@ impl<S: SecretStore> Broker<S> {
                 let (state, failure) = if is_note_local {
                     (c.view.state, c.view.failure.clone())
                 } else {
-                    (state, status.failure.map(FailureView::from))
+                    (
+                        state,
+                        signer::apply_token_module_reason(
+                            c.generation,
+                            c.token_module,
+                            state,
+                            status.failure.map(FailureView::from),
+                        ),
+                    )
                 };
                 transition(&mut c, state, failure);
                 c.is_note_local = is_note_local;
@@ -242,6 +253,7 @@ impl<S: SecretStore> Broker<S> {
                             log: vec![],
                         },
                         generation: status.generation,
+                        token_module: None,
                         pending: None,
                         failures: status.failures,
                         policy: behavior::Policy::default(),

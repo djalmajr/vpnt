@@ -596,6 +596,7 @@ mod tests {
                         log: vec![],
                     },
                     generation: 1,
+                    token_module: None,
                     pending: None,
                     failures: 3,
                     policy: behavior::Policy::default(),

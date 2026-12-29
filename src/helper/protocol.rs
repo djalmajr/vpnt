@@ -194,6 +194,8 @@ pub enum ErrorCode {
     ProfileBusy,
     InvalidSecret,
     ApprovalNotReceived,
+    TokenModuleMissing,
+    TokenModuleRefused,
     MissingProgram,
     PermissionDenied,
     Unavailable,
@@ -304,11 +306,18 @@ impl FailureNoteLevel {
             FailureNoteLevel::V3 => Some(note),
         }
     }
-    /// The new category never leaves a peer that has not negotiated v2,
+    /// The new categories never leave a peer that has not negotiated v2,
     /// including without any note capability at all; every other code
     /// passes through unchanged at any level.
     pub(crate) fn project_error(self, error: ErrorCode) -> ErrorCode {
-        if self < FailureNoteLevel::V2 && error == ErrorCode::ApprovalNotReceived {
+        if self < FailureNoteLevel::V2
+            && matches!(
+                error,
+                ErrorCode::ApprovalNotReceived
+                    | ErrorCode::TokenModuleMissing
+                    | ErrorCode::TokenModuleRefused
+            )
+        {
             ErrorCode::BackendFailure
         } else {
             error
@@ -1095,6 +1104,61 @@ mod cleanup_tests {
             FailureNoteLevel::V2.project_error(ErrorCode::ApprovalNotReceived),
             ErrorCode::ApprovalNotReceived
         );
+    }
+    #[test]
+    fn token_module_codes_serialize_as_the_closed_keys() {
+        for (code, key) in [
+            (ErrorCode::TokenModuleMissing, "token_module_missing"),
+            (ErrorCode::TokenModuleRefused, "token_module_refused"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(key));
+            assert_eq!(
+                serde_json::from_value::<ErrorCode>(serde_json::json!(key)).unwrap(),
+                code
+            );
+            let note = FailureNote {
+                code,
+                step: Step::Tunnel,
+                conflict: None,
+            };
+            assert_eq!(
+                serde_json::to_value(&note).unwrap(),
+                serde_json::json!({"code": key, "step": "tunnel"})
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn token_module_codes_project_like_the_new_category() {
+        for code in [ErrorCode::TokenModuleMissing, ErrorCode::TokenModuleRefused] {
+            let note = FailureNote {
+                code,
+                step: Step::Tunnel,
+                conflict: None,
+            };
+            assert_eq!(FailureNoteLevel::None.project_note(note.clone()), None);
+            assert_eq!(
+                FailureNoteLevel::V1.project_note(note.clone()),
+                Some(FailureNote {
+                    code: ErrorCode::BackendFailure,
+                    step: Step::Tunnel,
+                    conflict: None,
+                }),
+                "{code:?} must degrade at V1"
+            );
+            assert_eq!(
+                FailureNoteLevel::V2.project_note(note.clone()),
+                Some(note.clone())
+            );
+            assert_eq!(
+                FailureNoteLevel::V3.project_note(note),
+                Some(FailureNote {
+                    code,
+                    step: Step::Tunnel,
+                    conflict: None,
+                })
+            );
+        }
     }
     #[cfg(unix)]
     #[test]
