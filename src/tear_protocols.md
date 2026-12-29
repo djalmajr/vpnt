@@ -38,8 +38,22 @@ As propriedades usam as constantes de limite da produção. O número de cada
 uma fica fixado num teste comum por módulo: `line_limit_is_64_kib`,
 `line_limit_is_16_kib` e `frame_limits_are_128_kib_and_1_mib`.
 
-A forma fechada e a ida e volta cobrem os pedidos. As respostas e mensagens
-entram só em "bytes quaisquer".
+A forma fechada, a ida e volta e o quadro partido cobrem os pedidos e as
+respostas: `…_response_round_trips`, `…_response_form_is_closed` e
+`…_response_frame_survives_chunks` (no `netd`, o quadro passa por
+`read_line`; no `tunneld`, por `read_control` com `decode_response`; no
+`helper`, `tear_helper_message_frames_survive_chunks` lê duas mensagens).
+Os geradores de resposta incluem todas as variantes e os campos opcionais
+presentes e ausentes — no `tunneld`, `Prepared` com e sem geração; no
+`helper`, `build` e `failure`/`cleaning` do `Snapshot` e do `Changed`,
+`interface` do `OvpnRouteEvidence` e os três formatos de `SignRequest`
+(`certificate`, PKCS#1 e PSS com os três hashes). Cada rótulo de variante
+tem um `cover(..., 0.0)`, então a propriedade só passa com cada um visto
+ao menos uma vez. O apoio comum (`Input`, `inputs`, `members`,
+`opened_forms`, `unknown_values`, `Chunks`, `sizes`) mora uma vez só em
+`src/tear_support.rs`; cada `check_reader` fica no arquivo de origem, onde o
+tipo de erro e a regra de quadro diferem. O `at` máximo do `Edited` segue
+distinto: 400 no `netd` e no `tunneld`, 600 no `helper`.
 
 ## Como rodar
 

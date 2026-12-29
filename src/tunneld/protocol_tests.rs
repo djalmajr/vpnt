@@ -692,7 +692,7 @@ fn v2_ready_binding_has_a_generation_nonzero_index_and_bounded_ipv4_scope() {
 /// VPT-148: generated input against the readers. See `src/tear_protocols.md`.
 mod tear {
     use super::super::*;
-    use std::ops::Range;
+    use crate::tear_support::*;
     use tear_pbt::prelude::*;
 
     /// A valid request in plain values: `Request` is neither `Clone` nor
@@ -846,164 +846,6 @@ mod tear {
         ])
     }
 
-    #[derive(Clone, Copy, Debug)]
-    enum Edit {
-        Replace(u8),
-        Insert(u8),
-        Remove,
-        Cut,
-    }
-
-    /// Input for a reader. `Edited` and `Padded` start from a valid line,
-    /// since pure bytes almost never get past the JSON parser.
-    #[derive(Clone, Debug)]
-    enum Input<S> {
-        Raw(Vec<u8>),
-        Edited {
-            from: S,
-            at: usize,
-            edit: Edit,
-        },
-        /// Spaces before the LF up to `over` bytes past the limit: still
-        /// valid JSON, so only the size can refuse it.
-        Padded {
-            from: S,
-            over: isize,
-        },
-    }
-
-    fn inputs<S: Clone + std::fmt::Debug + 'static>(valid: Gen<S>) -> Gen<Input<S>> {
-        // Blanks and digits often keep the line valid, so both sides are reached.
-        let byte = || {
-            gens::frequency([
-                (3, gens::constant(b' ')),
-                (2, gens::u8_range(b'0'..=b'9')),
-                (2, gens::constant_from(*b"a\"{}[],:\\\n")),
-                (1, gens::u8_range(0..=255)),
-            ])
-        };
-        let edit = gens::frequency([
-            (3, byte().map(Edit::Replace)),
-            (3, byte().map(Edit::Insert)),
-            (2, gens::constant(Edit::Remove)),
-            (1, gens::constant(Edit::Cut)),
-        ]);
-        gens::frequency([
-            (2, gens::vec(byte(), 0..=64).map(Input::Raw)),
-            (
-                6,
-                gens::tuple((valid.clone(), gens::usize_range(0..=400), edit))
-                    .map(|(from, at, edit)| Input::Edited { from, at, edit }),
-            ),
-            (
-                2,
-                gens::tuple((valid, gens::isize_range(-2..=2)))
-                    .map(|(from, over)| Input::Padded { from, over }),
-            ),
-        ])
-    }
-
-    impl<S> Input<S> {
-        /// `limit` counts the whole line, LF included.
-        fn bytes(&self, limit: usize, encode: impl Fn(&S) -> Vec<u8>) -> Vec<u8> {
-            match self {
-                Self::Raw(bytes) => bytes.clone(),
-                Self::Edited { from, at, edit } => {
-                    let mut line = encode(from);
-                    let at = at % line.len();
-                    match edit {
-                        Edit::Replace(byte) => line[at] = *byte,
-                        Edit::Insert(byte) => line.insert(at, *byte),
-                        Edit::Remove => drop(line.remove(at)),
-                        Edit::Cut => line.truncate(at),
-                    }
-                    line
-                }
-                Self::Padded { from, over } => {
-                    let mut line = encode(from);
-                    line.pop();
-                    line.resize(limit.strict_add_signed(*over) - 1, b' ');
-                    line.push(b'\n');
-                    line
-                }
-            }
-        }
-
-        fn label(&self) -> &'static str {
-            match self {
-                Self::Raw(_) => "raw",
-                Self::Edited { .. } => "edited",
-                Self::Padded { over: 1.., .. } => "too long",
-                Self::Padded { .. } => "at the limit",
-            }
-        }
-    }
-
-    /// Where each object of a well-formed JSON text opens, and the span of
-    /// each `"key":value` member. Textual, because a map cannot repeat a key.
-    fn members(text: &str) -> (Vec<usize>, Vec<Range<usize>>) {
-        let bytes = text.as_bytes();
-        let (mut opens, mut spans, mut stack) = (vec![], vec![], vec![]);
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'"' => {
-                    i += 1;
-                    while bytes[i] != b'"' {
-                        i += 1 + usize::from(bytes[i] == b'\\');
-                    }
-                }
-                b'{' => {
-                    opens.push(i + 1);
-                    stack.push(Some(i + 1));
-                }
-                b'[' => stack.push(None),
-                b',' => {
-                    if let Some(Some(start)) = stack.last_mut() {
-                        spans.push(*start..i);
-                        *start = i + 1;
-                    }
-                }
-                b'}' | b']' => {
-                    if let Some(Some(start)) = stack.pop() {
-                        spans.push(start..i);
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        (opens, spans)
-    }
-
-    /// Every way of opening a closed form, one at a time: an unknown field in
-    /// each object, each field repeated, and each proper prefix.
-    /// No object of these requests is empty.
-    fn opened_forms(text: &str, value: &str) -> Vec<(&'static str, String)> {
-        let spliced = |at: usize, piece: String| format!("{}{piece}{}", &text[..at], &text[at..]);
-        let (opens, spans) = members(text);
-        let unknown = opens.into_iter().map(|at| {
-            (
-                "unknown-field",
-                spliced(at, format!("\"unknown_field\":{value},")),
-            )
-        });
-        let repeated = spans.into_iter().map(|span| {
-            (
-                "repeated-field",
-                spliced(span.end, format!(",{}", &text[span])),
-            )
-        });
-        let truncated = (0..text.len())
-            .filter(|end| text.is_char_boundary(*end))
-            .map(|end| ("truncated", text[..end].to_owned()));
-        unknown.chain(repeated).chain(truncated).collect()
-    }
-
-    fn unknown_values() -> Gen<&'static str> {
-        gens::constant_from(["0", "null", "\"x\"", "{}", "[]"])
-    }
-
     /// What each input form must give. `read` returns the second encoding of
     /// an accepted value; `version` says whether a refusal may be about it.
     fn check_reader<S>(
@@ -1045,63 +887,65 @@ mod tear {
         }
     }
 
-    /// A stream that hands over at most the next generated size per read.
-    struct Chunks<'a> {
-        left: &'a [u8],
-        sizes: Vec<usize>,
-        turn: usize,
-    }
-
-    impl<'a> Chunks<'a> {
-        fn new(left: &'a [u8], sizes: Vec<usize>) -> Self {
-            Self {
-                left,
-                sizes,
-                turn: 0,
-            }
-        }
-    }
-
-    impl std::io::Read for Chunks<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            let size = self.sizes[self.turn % self.sizes.len()].min(buffer.len());
-            self.turn += 1;
-            std::io::Read::read(&mut self.left, &mut buffer[..size])
-        }
-    }
-
-    fn sizes() -> Gen<Vec<usize>> {
-        gens::vec(gens::usize_range(1..=40), 1..=6)
-    }
-
     #[tear_pbt::test]
     fn tear_tunneld_request_reader_takes_any_bytes() {
-        property(inputs(specs()), |cx, input| {
+        property(inputs(specs(), 400), |cx, input| {
             let read = |bytes: &[u8]| decode_request(bytes).map(|request| control(&request));
             check_reader(cx, &input, Spec::encode, read, true);
         })
         .check();
     }
 
-    #[tear_pbt::test]
-    fn tear_tunneld_response_reader_takes_any_bytes() {
-        #[derive(Clone, Debug)]
-        enum Reply {
-            Version(u32),
-            Prepared(Option<u8>),
-            CleanupStatus(CleanupState),
-            NetworkReady(u8, u32, Vec<(u8, u8)>),
-            Status(State),
-            Error(ErrorCode),
+    /// A valid response in plain values: `Response` is neither `Clone` nor
+    /// comparable, and the generated values are what the decoder must return.
+    /// `Prepared` carries a generation on the v2 shape and none on v1.
+    #[derive(Clone, Debug)]
+    enum Reply {
+        Version(u32),
+        Prepared(Option<u8>),
+        CleanupStatus(CleanupState),
+        NetworkReady(u8, u32, Vec<(u8, u8)>),
+        Status(State),
+        Error(ErrorCode),
+    }
+
+    const REPLY_CODES: [ErrorCode; 13] = [
+        ErrorCode::BadRequest,
+        ErrorCode::UnsupportedVersion,
+        ErrorCode::PermissionDenied,
+        ErrorCode::Busy,
+        ErrorCode::MissingProgram,
+        ErrorCode::Timeout,
+        ErrorCode::Backend,
+        ErrorCode::CleanupPending,
+        ErrorCode::PolicyReapprovalRequired,
+        ErrorCode::FortinetLocalAddressDenied,
+        ErrorCode::FortinetRouteConflict,
+        ErrorCode::TunnelLeasePresent,
+        ErrorCode::CredentialsRejected,
+    ];
+
+    impl Reply {
+        fn label(&self) -> String {
+            match self {
+                Self::Version(_) => "version".to_owned(),
+                Self::Prepared(Some(_)) => "prepared:present".to_owned(),
+                Self::Prepared(None) => "prepared:absent".to_owned(),
+                Self::CleanupStatus(state) => format!("cleanup:{state:?}"),
+                Self::NetworkReady(..) => "network_ready".to_owned(),
+                Self::Status(state) => format!("status:{state:?}"),
+                Self::Error(code) => format!("error:{code:?}"),
+            }
         }
-        fn encode(reply: &Reply) -> Vec<u8> {
-            control(&match reply {
-                Reply::Version(version) => Response::Version { version: *version },
-                Reply::Prepared(byte) => Response::Prepared {
+
+        fn encode(&self) -> Vec<u8> {
+            control(&match self {
+                Self::Version(version) => Response::Version { version: *version },
+                Self::Prepared(byte) => Response::Prepared {
                     generation: byte.map(generation),
                 },
-                Reply::CleanupStatus(state) => Response::CleanupStatus { state: *state },
-                Reply::NetworkReady(byte, ifindex, routes) => Response::NetworkReady {
+                Self::CleanupStatus(state) => Response::CleanupStatus { state: *state },
+                Self::NetworkReady(byte, ifindex, routes) => Response::NetworkReady {
                     binding: ProbeBinding::new(
                         generation(*byte),
                         *ifindex,
@@ -1110,27 +954,213 @@ mod tear {
                     )
                     .unwrap(),
                 },
-                Reply::Status(state) => Response::Status { state: *state },
-                Reply::Error(code) => Response::Error { code: *code },
+                Self::Status(state) => Response::Status { state: *state },
+                Self::Error(code) => Response::Error { code: *code },
             })
         }
-        let replies = gens::one_of([
-            gens::u32_range(0..=3).map(Reply::Version),
-            gens::option(gens::u8_range(0..=255)).map(Reply::Prepared),
-            gens::constant_from([CleanupState::Pending, CleanupState::Unknown])
+
+        /// Every decoded field against the generated value. The binding's
+        /// local address and routes have no accessors, so the re-encoded
+        /// bytes below prove those two.
+        fn check(&self, response: &Response) {
+            match (self, response) {
+                (Self::Version(sent), Response::Version { version }) => {
+                    prop_assert_eq!(version, sent, "round-trip-version");
+                }
+                (
+                    Self::Prepared(Some(byte)),
+                    Response::Prepared {
+                        generation: Some(got),
+                    },
+                ) => prop_assert_eq!(got, &generation(*byte), "round-trip-generation"),
+                (Self::Prepared(None), Response::Prepared { generation: None }) => {}
+                (Self::CleanupStatus(sent), Response::CleanupStatus { state }) => {
+                    prop_assert_eq!(state, sent, "round-trip-state")
+                }
+                (Self::NetworkReady(byte, ifindex, _), Response::NetworkReady { binding }) => {
+                    prop_assert_eq!(
+                        binding.generation(),
+                        &generation(*byte),
+                        "round-trip-generation"
+                    );
+                    prop_assert_eq!(binding.ifindex().get(), *ifindex, "round-trip-ifindex");
+                }
+                (Self::Status(sent), Response::Status { state }) => {
+                    prop_assert_eq!(state, sent, "round-trip-state");
+                }
+                (Self::Error(sent), Response::Error { code }) => {
+                    prop_assert_eq!(code, sent, "round-trip-error");
+                }
+                _ => prop_assert!(false, "round-trip-kind: {self:?} came back as {response:?}"),
+            }
+        }
+    }
+
+    fn replies() -> Gen<Reply> {
+        gens::frequency([
+            (1, gens::u32_range(0..=u32::MAX).map(Reply::Version)),
+            (
+                1,
+                gens::option(gens::u8_range(0..=255)).map(Reply::Prepared),
+            ),
+            (
+                1,
+                gens::constant_from([
+                    CleanupState::Pending,
+                    CleanupState::Stopped,
+                    CleanupState::Unknown,
+                ])
                 .map(Reply::CleanupStatus),
-            gens::tuple((
-                gens::u8_range(0..=255),
-                gens::u32_range(1..=99),
-                networks(0),
-            ))
-            .map(|(byte, ifindex, routes)| Reply::NetworkReady(byte, ifindex, routes)),
-            gens::constant_from([State::Prepared, State::Stopped]).map(Reply::Status),
-            gens::constant_from([ErrorCode::Busy, ErrorCode::Timeout]).map(Reply::Error),
-        ]);
-        property(inputs(replies), |cx, input| {
+            ),
+            (
+                1,
+                gens::tuple((
+                    gens::u8_range(0..=255),
+                    gens::u32_range(1..=u32::MAX),
+                    networks(0),
+                ))
+                .map(|(byte, ifindex, routes)| Reply::NetworkReady(byte, ifindex, routes)),
+            ),
+            (
+                1,
+                gens::constant_from([
+                    State::Prepared,
+                    State::Starting,
+                    State::NetworkReady,
+                    State::Stopping,
+                    State::Stopped,
+                    State::CleanupPending,
+                ])
+                .map(Reply::Status),
+            ),
+            (1, gens::constant_from(REPLY_CODES).map(Reply::Error)),
+        ])
+    }
+
+    #[tear_pbt::test]
+    fn tear_tunneld_response_reader_takes_any_bytes() {
+        property(inputs(replies(), 400), |cx, input| {
             let read = |bytes: &[u8]| decode_response(bytes).map(|reply| control(&reply));
-            check_reader(cx, &input, encode, read, false);
+            check_reader(cx, &input, Reply::encode, read, false);
+        })
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_tunneld_response_round_trips() {
+        property(replies(), |cx, reply| {
+            cx.collect(reply.label());
+            let line = reply.encode();
+            let response = decode_response(&line);
+            prop_assert!(response.is_ok(), "round-trip-accepted: {response:?}");
+            let response = response.unwrap();
+            reply.check(&response);
+            prop_assert_eq!(control(&response), line, "round-trip-bytes");
+        })
+        .cover("version", 0.0)
+        .cover("prepared:present", 0.0)
+        .cover("prepared:absent", 0.0)
+        .cover("cleanup:Pending", 0.0)
+        .cover("cleanup:Stopped", 0.0)
+        .cover("cleanup:Unknown", 0.0)
+        .cover("network_ready", 0.0)
+        .cover("status:Prepared", 0.0)
+        .cover("status:Starting", 0.0)
+        .cover("status:NetworkReady", 0.0)
+        .cover("status:Stopping", 0.0)
+        .cover("status:Stopped", 0.0)
+        .cover("status:CleanupPending", 0.0)
+        .cover("error:BadRequest", 0.0)
+        .cover("error:UnsupportedVersion", 0.0)
+        .cover("error:PermissionDenied", 0.0)
+        .cover("error:Busy", 0.0)
+        .cover("error:MissingProgram", 0.0)
+        .cover("error:Timeout", 0.0)
+        .cover("error:Backend", 0.0)
+        .cover("error:CleanupPending", 0.0)
+        .cover("error:PolicyReapprovalRequired", 0.0)
+        .cover("error:FortinetLocalAddressDenied", 0.0)
+        .cover("error:FortinetRouteConflict", 0.0)
+        .cover("error:TunnelLeasePresent", 0.0)
+        .cover("error:CredentialsRejected", 0.0)
+        .check();
+    }
+
+    #[tear_pbt::test]
+    fn tear_tunneld_response_form_is_closed() {
+        property((replies(), unknown_values()), |cx, (reply, value)| {
+            cx.collect(reply.label());
+            let line = reply.encode();
+            prop_assert!(decode_response(&line).is_ok(), "closed-form-control");
+            let text = std::str::from_utf8(&line).unwrap().trim_end();
+            let result = decode_response(text.as_bytes()).err();
+            prop_assert_eq!(result, Some(ErrorCode::BadRequest), "missing-lf: {text}");
+            // A blank for JSON, so only the framing rule can refuse it.
+            let result = decode_response(format!("{{\n{}\n", &text[1..]).as_bytes()).err();
+            prop_assert_eq!(result, Some(ErrorCode::BadRequest), "inner-lf: {text}");
+            // An object replaced by a list, and text after the object.
+            let array = format!("[{}]", &text[1..text.len() - 1]);
+            let result = decode_response(format!("{array}\n").as_bytes()).err();
+            prop_assert_eq!(
+                result,
+                Some(ErrorCode::BadRequest),
+                "array-not-object: {array}"
+            );
+            let result = decode_response(format!("{text} x\n").as_bytes()).err();
+            prop_assert_eq!(
+                result,
+                Some(ErrorCode::BadRequest),
+                "text-after-object: {text}"
+            );
+            for (rule, text) in opened_forms(text, value) {
+                let result = decode_response(format!("{text}\n").as_bytes()).err();
+                prop_assert_eq!(result, Some(ErrorCode::BadRequest), "{rule}: {text}");
+            }
+        })
+        .check();
+    }
+
+    /// A response frame, then the bytes that follow it on the same stream.
+    #[tear_pbt::test]
+    fn tear_tunneld_response_frame_survives_chunks() {
+        let frame = gens::frequency([
+            (1, replies().map(|from| Input::Padded { from, over: 0 })),
+            (3, inputs(replies(), 400)),
+        ]);
+        let tail = gens::vec(gens::u8_range(0..=255), 0..=8);
+        property((frame, tail, sizes()), |cx, (input, tail, sizes)| {
+            let mut stream = input.bytes(MAX_LINE, Reply::encode);
+            stream.extend(&tail);
+            let read = |reader: &mut dyn Read| {
+                read_control(&mut { reader }, decode_response).map(|response| control(&response))
+            };
+            let mut left = &stream[..];
+            let whole = read(&mut left);
+            let mut chunks = Chunks::new(&stream, sizes);
+            let chunked = read(&mut chunks);
+            prop_assert_eq!(chunked, whole, "chunks-same-result");
+            prop_assert_eq!(chunks.left, left, "chunks-same-position");
+
+            let end = stream.iter().position(|&byte| byte == b'\n');
+            let (label, expected) = match end {
+                Some(end) if end < MAX_LINE => {
+                    prop_assert_eq!(left, &stream[end + 1..], "bytes-after-lf-stay");
+                    let line = &stream[..=end];
+                    let direct = decode_response(line).map(|response| control(&response));
+                    let label = if direct.is_ok() {
+                        "accepted"
+                    } else {
+                        "refused"
+                    };
+                    (label, direct.map_err(FrameError::from))
+                }
+                None if stream.len() < MAX_LINE => {
+                    ("no LF", Err(FrameError::Io(io::ErrorKind::UnexpectedEof)))
+                }
+                _ => ("too long", Err(ErrorCode::BadRequest.into())),
+            };
+            cx.collect(label);
+            prop_assert_eq!(whole, expected, "frame-result");
         })
         .check();
     }
@@ -1174,7 +1204,7 @@ mod tear {
     fn tear_tunneld_control_frame_survives_chunks() {
         let frame = gens::frequency([
             (1, specs().map(|from| Input::Padded { from, over: 0 })),
-            (3, inputs(specs())),
+            (3, inputs(specs(), 400)),
         ]);
         let tail = gens::vec(gens::u8_range(0..=255), 0..=8);
         property((frame, tail, sizes()), |cx, (input, tail, sizes)| {
