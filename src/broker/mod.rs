@@ -142,6 +142,9 @@ pub struct Broker<S: SecretStore> {
     sent_interval: Option<crate::preferences::ProbeInterval>,
     cleanup_capable: bool,
     cleanup_probe: Option<BTreeMap<String, u64>>,
+    /// The open `cleanup_probe` follows a refusal: some cleanup has not ended,
+    /// and the answer says which.
+    cleanup_refused: bool,
     cleanup_verify: Option<CleanupVerify>,
     /// The helper answered `FAILURE_NOTE_PROBE_SNAPSHOT_ID` with its ack.
     failure_capable: bool,
@@ -328,6 +331,7 @@ impl<S: SecretStore> Broker<S> {
             sent_interval: None,
             cleanup_capable: false,
             cleanup_probe: None,
+            cleanup_refused: false,
             cleanup_verify: None,
             failure_capable: false,
             failure_probe: None,
@@ -730,7 +734,7 @@ impl<S: SecretStore> Broker<S> {
                     self.refresh_actions();
                 }
                 if rejected && error == protocol::ErrorCode::ProfileBusy && self.cleanup_capable {
-                    self.request_cleanup_snapshot();
+                    self.request_cleanup_snapshot(true);
                 }
                 #[cfg(feature = "desktop")]
                 if let Some(id) = not_returned {

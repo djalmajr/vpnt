@@ -140,7 +140,7 @@ impl Desk {
     /// The helper says again what it knows about every profile.
     fn ask_again(&mut self) {
         self.broker.cleanup_probe = None;
-        self.broker.request_cleanup_snapshot();
+        self.broker.request_cleanup_snapshot(true);
         assert_eq!(self.pump(), 0);
     }
 

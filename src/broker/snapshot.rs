@@ -1,10 +1,14 @@
 use super::*;
 use crate::{helper::protocol::TunnelStatus, model::Profile};
 impl<S: SecretStore> Broker<S> {
-    pub(super) fn request_cleanup_snapshot(&mut self) {
+    /// `refused`: the helper has just refused to connect a VPN because one of
+    /// its cleanups has not ended.
+    pub(super) fn request_cleanup_snapshot(&mut self, refused: bool) {
         if self.cleanup_probe.is_some() {
+            self.cleanup_refused |= refused;
             return;
         }
+        self.cleanup_refused = refused;
         if let Some(client) = &self.client {
             let observed = self
                 .connections
@@ -270,7 +274,7 @@ impl<S: SecretStore> Broker<S> {
             if let Some(retry) = &mut self.retry {
                 retry.ready();
             }
-            self.request_cleanup_snapshot();
+            self.request_cleanup_snapshot(false);
             self.request_failure_snapshot();
             #[cfg(target_os = "linux")]
             self.request_route_evidence_snapshot();

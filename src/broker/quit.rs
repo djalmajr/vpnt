@@ -5,7 +5,8 @@
 //! active session on exact confirmation, and waits for every expected
 //! generation to reach `Off` with cleaning finished. Pending quits are not
 //! concluded by `Accepted` messages, the deadline, helper loss, generation
-//! changes or `CleanupUnconfirmed` states.
+//! changes, `CleanupUnconfirmed` states or while the helper still has to say
+//! which cleanups are pending.
 
 use super::*;
 
@@ -19,7 +20,8 @@ pub struct QuitTarget {
 /// The outcome of a quit attempt, recomputed after each poll.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QuitProgress {
-    /// No active session or pending teardown: the consumer may finalize.
+    /// No active session, pending teardown or open question about one: the
+    /// consumer may finalize.
     Ready,
     /// The current selection must be confirmed before anything is sent.
     NeedsConfirmation(Vec<QuitTarget>),
@@ -54,8 +56,9 @@ impl<S: SecretStore> Broker<S> {
     /// Begins a quit attempt. The selection is recomputed after each poll:
     /// without exact confirmation of that selection this only recalculates it
     /// and returns no work to do; with exact confirmation one disconnect is
-    /// sent per active session. An empty selection with a pending teardown is
-    /// awaited, never confirmed; an expired deadline always errors, even on
+    /// sent per active session. An empty selection with a pending teardown, or
+    /// with the helper still to say whether there is one, is awaited, never
+    /// confirmed; an expired deadline always errors, even on
     /// the no-VPN path. A missing `quit_needs_snapshot` proof (helper lost
     /// with a session, teardown or a previous session finishing) errors even
     /// when no actives appear, until a complete, compatible, accepted initial
@@ -69,7 +72,8 @@ impl<S: SecretStore> Broker<S> {
             return Ok(QuitProgress::Ready);
         };
         if selection.targets.is_empty() {
-            // A pending teardown is awaited without confirmation. Neither the
+            // A pending teardown, or the answer that would show one, is
+            // awaited without confirmation. Neither the
             // initial unconfirmed request nor a stale confirmation of a
             // selection that vanished sends anything and never returns an
             // empty confirmation list.
@@ -109,7 +113,8 @@ impl<S: SecretStore> Broker<S> {
     /// The shared proof gate behind both quit entries: the deadline, the
     /// snapshot proof and the current selection. `None` is the direct no-VPN
     /// path: a valid deadline, no helper required, nothing to confirm or
-    /// await.
+    /// await. A selection with nothing in it means that the helper still has to
+    /// say which cleanups are pending.
     pub(super) fn quit_gate(
         &mut self,
         expires: Instant,
@@ -126,7 +131,7 @@ impl<S: SecretStore> Broker<S> {
         }
         let targets = self.quit_targets();
         let teardown = self.pending_teardowns();
-        if targets.is_empty() && teardown.is_empty() {
+        if targets.is_empty() && teardown.is_empty() && !self.cleanup_unanswered() {
             return Ok(None);
         }
         self.quit_guard(self.epoch, expires)?;
@@ -186,8 +191,8 @@ impl<S: SecretStore> Broker<S> {
     }
 
     /// Reports whether the pending quit has concluded. Pending stops keep the
-    /// quit alive; a new active session or a new teardown during the wait keeps
-    /// the app open instead of concluding.
+    /// quit alive; a new active session, a new teardown or an open question
+    /// about one during the wait keeps the app open instead of concluding.
     pub fn poll_quit(
         &mut self,
         pending: &PendingQuit,
@@ -209,7 +214,7 @@ impl<S: SecretStore> Broker<S> {
         if self.connections.values().any(|c| c.view.state.active()) {
             return Ok(false);
         }
-        if !self.pending_teardowns().is_empty() {
+        if self.cleanup_unanswered() || !self.pending_teardowns().is_empty() {
             return Ok(false);
         }
         Ok(true)
@@ -241,6 +246,14 @@ impl<S: SecretStore> Broker<S> {
             })
             .map(|(id, connection)| (id.clone(), connection.generation))
             .collect()
+    }
+
+    /// The helper refused to connect a VPN because a cleanup has not ended, and
+    /// still has to say which. Until then that VPN reads as off. The question
+    /// asked when the channel opens is not one of these: the initial snapshot is
+    /// already the proof.
+    fn cleanup_unanswered(&self) -> bool {
+        self.cleanup_refused && self.cleanup_probe.is_some()
     }
 
     /// The shared deadline and epoch check behind both quit paths.
@@ -971,6 +984,130 @@ mod tests {
             f.broker.poll_quit(&pending, past).unwrap_err(),
             "backend_unavailable"
         );
+    }
+
+    /// The helper refuses to connect "one" because its cleanup has not ended:
+    /// the card is back to `Off`, and the question about it is still open.
+    fn busy_refusal() -> Fixture {
+        let mut f = fixture(vec![("one", "One")]);
+        let expires = Instant::now() + Duration::from_secs(2);
+        f.broker
+            .dispatch(Command::Connect { id: "one".into() }, expires)
+            .unwrap();
+        let connect = f.requests.recv().unwrap();
+        assert!(matches!(connect.command, protocol::Command::Connect { .. }));
+        f.send_failed(&connect.id, protocol::ErrorCode::ProfileBusy);
+        assert_eq!(f.broker.connections["one"].view.state, State::Off);
+        assert!(!f.broker.connections["one"].view.cleaning);
+        let question = f.requests.recv().unwrap();
+        assert_eq!(question.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
+        f
+    }
+
+    /// The answer to that question: whether the cleanup of "one" still runs.
+    fn answer(f: &mut Fixture, cleaning: bool) {
+        f.replies
+            .send(Message::Snapshot {
+                id: protocol::CLEANUP_ACK_SNAPSHOT_ID.into(),
+                protocol_version: protocol::VERSION,
+                version: crate::identifiers::COMPONENT_VERSION.into(),
+                build: None,
+                profiles: vec![profile("one", "One")],
+                connections: vec![protocol::TunnelStatus {
+                    id: "one".into(),
+                    generation: 0,
+                    state: State::Off,
+                    failures: 0,
+                    cleaning,
+                    failure: None,
+                }],
+            })
+            .unwrap();
+        f.broker.poll();
+    }
+
+    #[test]
+    fn quit_waits_for_the_answer_about_a_cleanup_after_a_busy_refusal() {
+        for external in [false, true] {
+            for cleaning in [false, true] {
+                let case = format!("external {external}, cleaning {cleaning}");
+                let mut f = busy_refusal();
+                let expires = Instant::now() + Duration::from_secs(20);
+                let progress = if external {
+                    f.broker.begin_external_quit(expires)
+                } else {
+                    f.broker.begin_quit(None, expires)
+                };
+                let QuitProgress::Waiting(pending) = progress.unwrap() else {
+                    panic!("{case}: the quit did not wait for the answer");
+                };
+                assert!(!f.broker.poll_quit(&pending, expires).unwrap(), "{case}");
+                answer(&mut f, cleaning);
+                if cleaning {
+                    assert!(!f.broker.poll_quit(&pending, expires).unwrap(), "{case}");
+                    f.send_changed("one", 0, State::Off, false);
+                }
+                assert!(f.broker.poll_quit(&pending, expires).unwrap(), "{case}");
+                assert!(f.requests.try_recv().is_err(), "{case}: a command was sent");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_quit_waits_for_a_question_that_opens_after_it() {
+        let mut f = fixture(vec![("one", "One"), ("two", "Two")]);
+        f.send_changed("one", 0, State::Connected, false);
+        let expires = Instant::now() + Duration::from_secs(20);
+        let progress = f.broker.begin_quit(Some(&["one".into()]), expires).unwrap();
+        let QuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        f.send_changed("one", 1, State::Off, false);
+        f.broker.request_cleanup_snapshot(true);
+        assert!(!f.broker.poll_quit(&pending, expires).unwrap());
+        // A helper that cannot answer closes the question.
+        f.send_failed(
+            protocol::CLEANUP_PROBE_SNAPSHOT_ID,
+            protocol::ErrorCode::Unavailable,
+        );
+        assert!(f.broker.poll_quit(&pending, expires).unwrap());
+    }
+
+    #[test]
+    fn quit_without_the_answer_about_a_cleanup_ends_at_the_deadline() {
+        let mut f = busy_refusal();
+        let expires = Instant::now() + Duration::from_secs(20);
+        let progress = f.broker.begin_quit(None, expires).unwrap();
+        let QuitProgress::Waiting(pending) = progress else {
+            panic!("expected Waiting, got {progress:?}");
+        };
+        let past = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            f.broker.poll_quit(&pending, past).unwrap_err(),
+            "backend_unavailable"
+        );
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn an_update_waits_for_the_answer_about_a_cleanup_after_a_busy_refusal() {
+        use crate::broker::update::UpdateStop;
+        for cleaning in [false, true] {
+            let mut f = busy_refusal();
+            let expires = Instant::now() + Duration::from_secs(20);
+            let UpdateStop::Waiting { pending, .. } = f.broker.begin_update(&[], expires).unwrap()
+            else {
+                panic!("cleaning {cleaning}: the update did not wait");
+            };
+            let mut proved = |f: &mut Fixture| f.broker.poll_update(pending.as_ref(), expires);
+            assert!(!proved(&mut f).unwrap(), "cleaning {cleaning}");
+            answer(&mut f, cleaning);
+            if cleaning {
+                assert!(!proved(&mut f).unwrap());
+                f.send_changed("one", 0, State::Off, false);
+            }
+            assert!(proved(&mut f).unwrap(), "cleaning {cleaning}");
+        }
     }
 
     #[test]
