@@ -15,6 +15,7 @@ import {
   Select,
   type T,
 } from "../components/common";
+import { useDraft } from "../draft";
 import type {
   Command,
   TokenCertificate,
@@ -171,6 +172,8 @@ export function Profile({
       (kind) => kind !== initial.kind && ports[kind] !== defaultPorts[kind],
     ) ||
     dnsDomains !== (initial.dnsDomains ?? []).join(", ");
+  // A form with unsaved edits holds the app from updating by itself.
+  useDraft(dirty);
   const set = <K extends keyof VpnProfile>(key: K, next: VpnProfile[K]) => {
     touch(String(key));
     setValue((profile) => ({ ...profile, [key]: next }));

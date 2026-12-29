@@ -21,6 +21,7 @@ import {
   UpdateNotice,
 } from "./components/Updates";
 import { VpnCard } from "./components/VpnCard";
+import { DraftProvider } from "./draft";
 import { states } from "./model";
 import {
   type Navigate,
@@ -34,6 +35,14 @@ import { Profile } from "./screens/Profile";
 import { componentBlocked, updateErrorFrom, useAppState } from "./useAppState";
 
 export function App() {
+  return (
+    <DraftProvider>
+      <AppInner />
+    </DraftProvider>
+  );
+}
+
+function AppInner() {
   const {
     settings,
     updateSettings,

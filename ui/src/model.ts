@@ -108,7 +108,7 @@ export type OvpnRouteDiagnostic = {
 };
 /** What the app knows about a new version. The host decides everything here,
  * `notice` included: the UI only shows it. */
-export type UpdateMode = "notify" | "off";
+export type UpdateMode = "notify" | "auto" | "off";
 export type UpdateView = {
   mode: UpdateMode;
   status: "idle" | "checking" | "current" | "available" | "failed";
@@ -121,6 +121,9 @@ export type UpdateView = {
   /** This app can bring and install `latest` by itself; otherwise the way is
    * the page of the release. */
   installable?: boolean;
+  /** This installation can offer the `auto` mode: an installer is present
+   * and it does not ask for a password. Absent when false. */
+  automatic?: boolean;
   /** The installation under way or the one that failed. */
   install?: InstallView;
 };
@@ -240,6 +243,7 @@ export type Command =
   // `update_changed` and the snapshot has the new list.
   | { type: "confirm_update"; version: string; confirmed_ids: string[] }
   | { type: "set_update_mode"; mode: UpdateMode }
+  | { type: "set_draft"; open: boolean }
   | { type: "set_demo_state"; id: string; state: ConnectionState }
   | { type: "resize"; height: number }
   | {

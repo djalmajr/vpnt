@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { Group, Header, Icon, Row, type T } from "../components/common";
+import { useDraft } from "../draft";
 import type { OvpnRouteDiagnostic, Snapshot } from "../model";
 import type { Navigate, Run } from "../navigation";
 
@@ -63,6 +64,8 @@ export function Log({
   const [selected, setSelected] = useState(id ?? snapshot.vpns[0]?.profile.id);
   const [copied, setCopied] = useState(false);
   const [destination, setDestination] = useState("");
+  // A typed destination is unsaved work until it is sent.
+  useDraft(destination.trim() !== "");
   const [request, setRequest] = useState<RouteRequest | null>(null);
   const [inFlight, setInFlight] = useState(false);
   const requestSeq = useRef(0);
