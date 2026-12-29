@@ -159,7 +159,44 @@ impl Fixture {
     }
 
     pub fn server_with_address(&self, ports: (u16, u16), address: Ipv4Addr) -> Server {
-        let mut command = Command::new(&self.openvpn);
+        self.server_on(
+            Ipv4Addr::LOCALHOST,
+            "udp4",
+            ports.0,
+            Some((Ipv4Addr::LOCALHOST, ports.1)),
+            address,
+            None,
+            None,
+        )
+    }
+
+    /// A server bound to `local` on the given protocol, listening on
+    /// `server_port`. With `remote`, only that peer is accepted (the
+    /// loopback fixtures); without it, any peer is accepted, which a
+    /// route-swap test needs because the client's source changes. With
+    /// `nsenter_pid`, the process runs inside that PID's network
+    /// namespace; with `log`, its lines go to that file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn server_on(
+        &self,
+        local: Ipv4Addr,
+        proto: &str,
+        server_port: u16,
+        remote: Option<(Ipv4Addr, u16)>,
+        address: Ipv4Addr,
+        log: Option<&std::path::Path>,
+        nsenter_pid: Option<u32>,
+    ) -> Server {
+        let mut command = match nsenter_pid {
+            Some(pid) => {
+                let mut command = Command::new("/usr/bin/nsenter");
+                command
+                    .args(["-t", &pid.to_string(), "-n"])
+                    .arg(&self.openvpn);
+                command
+            }
+            None => Command::new(&self.openvpn),
+        };
         command
             .current_dir(&self.directory)
             .args([
@@ -169,24 +206,19 @@ impl Fixture {
                 "--dh",
                 "none",
                 "--proto",
-                "udp4",
+                proto,
             ])
             .args([
                 "--local",
-                "127.0.0.1",
+                &local.to_string(),
                 "--ca",
                 "ca.crt",
                 "--cert",
                 "server.crt",
             ])
-            .args(["--key", "server.key", "--verb", "1"])
-            .args([
-                "--lport",
-                &ports.0.to_string(),
-                "--remote",
-                "127.0.0.1",
-                &ports.1.to_string(),
-            ])
+            .args(["--key", "server.key", "--verb", "4"])
+            .arg("--lport")
+            .arg(server_port.to_string())
             .args([
                 "--push",
                 "topology subnet",
@@ -209,6 +241,20 @@ impl Fixture {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some((remote_addr, remote_port)) = remote {
+            command
+                .arg("--remote")
+                .arg(remote_addr.to_string())
+                .arg(remote_port.to_string());
+        } else {
+            // A multi-client server, like a real one: a point-to-point
+            // server keeps the first peer's session and cannot take a
+            // second source address, which would hide the recovery.
+            command.args(["--mode", "server"]);
+        }
+        if let Some(log) = log {
+            command.arg("--log").arg(log);
+        }
         Server(command.spawn().unwrap())
     }
 
@@ -246,6 +292,29 @@ impl Fixture {
                 fs::read_to_string(self.path("ca.crt")).unwrap()
             )
         };
+        fs::write(&path, config).unwrap();
+        path
+    }
+
+    /// A Linux client for a server at `server:server_port`, on the given
+    /// protocol, with no local bind: the kernel picks the source address
+    /// from the route, so a route swap changes the source the server
+    /// sees. Only used by the netns route-swap test.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn client_config_for(
+        &self,
+        server: Ipv4Addr,
+        server_port: u16,
+        proto: &str,
+        extra: &str,
+    ) -> PathBuf {
+        let path = self.path("client.ovpn");
+        let config = format!(
+            "tls-client\npull\ndev null\nproto {proto}\n\
+             remote {server} {server_port}\nnobind\nca {}\nremote-cert-tls server\nverb 4\n{extra}",
+            self.path("ca.crt").display()
+        );
         fs::write(&path, config).unwrap();
         path
     }

@@ -270,6 +270,7 @@ clippy roda também no Linux, no job `linux-desktop`, nas variantes
 
 ```sh
 VPNT_TEST_NETNS=1 cargo test --locked --test netd_netns
+VPNT_TEST_NETNS=1 VPNT_TEST_OPENVPN=/usr/bin/openvpn cargo test --locked --test ovpn_reconnect_netns
 VPNT_TEST_OPENVPN=/usr/bin/openvpn cargo test --locked --test ovpn_session
 VPNT_TEST_SECRET_SERVICE=1 cargo test --locked --test secret_service
 VPNT_TEST_SOFTHSM=/caminho/absoluto/do/modulo.so cargo test --locked --test ovpn_token
