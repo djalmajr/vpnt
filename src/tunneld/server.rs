@@ -372,7 +372,7 @@ fn serve(
             .authorize(uid, &offer)
             .map(|grant| (snapshot, grant))
     }) else {
-        return decoder.reject(ErrorCode::PermissionDenied, prepare_deadline);
+        return decoder.reject(ErrorCode::PolicyReapprovalRequired, prepare_deadline);
     };
     let mut reservation = if v2 {
         match cleanup.map(|store| store.reserve(uid)) {
@@ -405,7 +405,7 @@ fn serve(
         .then_some(lock))
     })();
     let Ok(Some(authorization)) = current else {
-        return decoder.reject(ErrorCode::PermissionDenied, credential_deadline);
+        return decoder.reject(ErrorCode::PolicyReapprovalRequired, credential_deadline);
     };
     let (completion, done) = UnixStream::pair()?;
     let cancel = Arc::new(SetupCancellation::default());
@@ -1640,7 +1640,7 @@ mod policy_dialogue_tests {
             run(&fixture, 500, "10.20.0.0", || panic!(
                 "reached Prepared without a lock"
             )),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert!(!fixture.lock_path().exists());
     }
@@ -1709,7 +1709,7 @@ mod policy_dialogue_tests {
             run(&fixture, 500, "10.20.0.0", || panic!(
                 "reached Prepared with a contended lock"
             )),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         drop(lock);
         let directory = fixture.store.open().unwrap();
@@ -1718,7 +1718,7 @@ mod policy_dialogue_tests {
             run(&fixture, 500, "10.20.0.0", || {
                 fs::set_permissions(fixture.lock_path(), Permissions::from_mode(0o640)).unwrap();
             }),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
     }
 
@@ -1728,13 +1728,13 @@ mod policy_dialogue_tests {
         let denied = || panic!("an unauthorized request reached Prepared");
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         fixture.install();
         std::fs::write(fixture.path(), b"invalid").unwrap();
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         std::fs::remove_file(fixture.path()).unwrap();
         fixture.install();
@@ -1742,11 +1742,11 @@ mod policy_dialogue_tests {
         drop(acquire_eventually(|| directory.lock_shared()).unwrap());
         assert_eq!(
             run(&fixture, 501, "10.20.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(
             run(&fixture, 500, "10.22.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(run(&fixture, 500, "10.20.0.0", || {}), ErrorCode::Backend);
         assert_eq!(
@@ -1755,14 +1755,14 @@ mod policy_dialogue_tests {
                 fixture.install();
                 drop(acquire_eventually(|| directory.lock_shared()).unwrap());
             }),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", || {
                 fixture.revoke();
                 drop(acquire_eventually(|| directory.lock_shared()).unwrap());
             }),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
     }
     #[derive(Clone, Default)]
@@ -2106,7 +2106,7 @@ mod policy_dialogue_tests {
         assert!(matches!(
             tests_receive(&client),
             Response::Error {
-                code: ErrorCode::PermissionDenied
+                code: ErrorCode::PolicyReapprovalRequired
             }
         ));
         worker.join().unwrap();

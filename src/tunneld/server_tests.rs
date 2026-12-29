@@ -131,7 +131,7 @@ fn valid_preparations_are_denied_before_any_prepared_response() {
         ));
         let (mut client, worker) = session();
         client.write_all(frame.as_bytes()).unwrap();
-        expect_error(&client, ErrorCode::PermissionDenied);
+        expect_error(&client, ErrorCode::PolicyReapprovalRequired);
         worker.join().unwrap();
     }
 }

@@ -207,7 +207,7 @@ fn wire_failure(error: FrameError, step: Step) -> Failure {
         | FrameError::Io(io::ErrorKind::PermissionDenied) => (
             ConnectionState::Dropped,
             ErrorCode::PermissionDenied,
-            Step::Profile,
+            step,
         ),
         FrameError::Protocol(WireError::MissingProgram) => (
             ConnectionState::MissingProgram,
