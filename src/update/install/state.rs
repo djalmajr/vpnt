@@ -139,13 +139,23 @@ impl Installation {
     }
 
     /// Starts the installation the automatic mode started: hidden until it
-    /// disconnects.
+    /// disconnects. Any installation already present — the person's, in
+    /// any phase, including `Failed` — refuses it: the automatic mode
+    /// never takes over or replaces one.
     pub fn install_quiet(
         &mut self,
         version: &str,
         latest: Option<&Package>,
     ) -> Result<(), &'static str> {
+        if self.current.is_some() {
+            return Err("unavailable");
+        }
         self.start(version, latest, true)
+    }
+
+    /// Whether any installation is present, quiet or not.
+    pub fn has_current(&self) -> bool {
+        self.current.is_some()
     }
 
     fn start(

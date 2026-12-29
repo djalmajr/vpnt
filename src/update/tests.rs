@@ -1529,6 +1529,80 @@ mod services {
                     11 if quiet_version(&updates).is_some() && job.is_none() => {
                         job = updates.inner().install.begin();
                     }
+                    12 => {
+                        // The person's installation is a barrier:
+                        // with it present, `automatic` changes
+                        // nothing, writes nothing and wakes nothing.
+                        store.set_fail_auto(false);
+                        store.set_fail_record(false);
+                        let _ = updates.dispatch(&Command::SetUpdateMode { mode: Mode::Auto });
+                        prop_assert_eq!(updates.publisher().view().mode, Mode::Auto);
+                        let version = versions[usize::from(*value) % versions.len()];
+                        announce(&mut updates, &version.to_string());
+                        let _ = updates.dispatch(&Command::InstallUpdate {
+                            version: version.to_string(),
+                        });
+                        if updates.inner().install.has_current()
+                            && quiet_version(&updates).is_none()
+                        {
+                            if let Some(old) = job.take() {
+                                stale_ticket = Some(old.ticket);
+                            }
+                            let snapshot = |updates: &Updates| {
+                                (
+                                    updates.publisher().view().install.clone(),
+                                    updates.wakes.load(Ordering::SeqCst),
+                                    store.auto_text(),
+                                    store.record_text(),
+                                )
+                            };
+                            // Drain a quiet failure an earlier step left
+                            // pending: recording it is not this call's
+                            // business with the person's installation.
+                            let _ = updates.automatic(true);
+                            let before = snapshot(&updates);
+                            assert_eq!(updates.automatic(true), None);
+                            assert_eq!(updates.automatic(true), None);
+                            prop_assert_eq!(
+                                snapshot(&updates),
+                                before,
+                                "automatic changed the person's installation"
+                            );
+                            let tried_before = store.clone().load_auto().tried;
+                            let taken = updates.inner().install.begin();
+                            if let Some(person_job) = taken {
+                                stale_ticket = Some(person_job.ticket);
+                                updates.inner().install.failed(
+                                    person_job.ticket,
+                                    Some(InstallFailure::Download),
+                                    "",
+                                );
+                                let before_failed = snapshot(&updates);
+                                prop_assert_eq!(
+                                    store.clone().load_auto().tried,
+                                    tried_before,
+                                    "the person's failure recorded tried"
+                                );
+                                assert_eq!(updates.automatic(true), None);
+                                assert_eq!(updates.automatic(true), None);
+                                prop_assert_eq!(
+                                    snapshot(&updates),
+                                    before_failed,
+                                    "automatic changed a failed person's installation"
+                                );
+                                // Closing the dialog lets `automatic`
+                                // try that version once.
+                                let _ = updates.dispatch(&Command::CancelUpdate {});
+                                prop_assert!(!updates.inner().install.has_current());
+                                let _ = updates.automatic(true);
+                                prop_assert!(
+                                    quiet_version(&updates)
+                                        .is_none_or(|started| started == version),
+                                    "automatic started another version after the cancel"
+                                );
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 if quiet_version(&updates).is_none() && job.is_some() {
@@ -1566,11 +1640,12 @@ mod services {
         /// Any sequence of mode changes, "Depois", new versions,
         /// `automatic(idle)`, download ends with and without a component
         /// or a password, failures, person commands, save failures,
-        /// restarts and stale tickets never confirms a version twice,
-        /// with `idle` false, with a component, or outside `auto`.
+        /// restarts, stale tickets and a person's installation with
+        /// its failure and cancel never confirms a version twice, with
+        /// `idle` false, with a component, or outside `auto`.
         #[test]
         fn tear_automatic_never_confirms_twice_or_without_idle() {
-            let action = gens::u16_range(0..=11 * 64 - 1).map(|n| (n % 12, n / 12));
+            let action = gens::u16_range(0..=12 * 64 - 1).map(|n| (n % 13, n / 12));
             property(
                 (gens::u16_range(0..=1), gens::vec(action, 0..=40)),
                 |_cx, (initial, actions)| {
@@ -1588,6 +1663,7 @@ mod services {
             returned: bool,
             tried: Option<Version>,
             notice: bool,
+            opened: bool,
         }
 
         fn play(initial_auto: bool, actions: &[(u16, u16)]) -> End {
@@ -1652,6 +1728,21 @@ mod services {
                             );
                         }
                     }
+                    7 => {
+                        // The thread swaps after the proof, then the
+                        // new app is up: `opened` hands over.
+                        if let Some(taken) = job.take() {
+                            assert_eq!(
+                                updates.inner().install.decision(taken.ticket),
+                                Decision::Swap {
+                                    again: vec![],
+                                    component: false,
+                                }
+                            );
+                            updates.inner().install.opened(taken.ticket);
+                            job = Some(taken);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1660,6 +1751,7 @@ mod services {
                 returned,
                 tried: store.clone().load_auto().tried,
                 notice: updates.publisher().view().notice,
+                opened: updates.take_opened(),
             }
         }
 
@@ -1671,6 +1763,7 @@ mod services {
                 returned: true,
                 tried: Some(version),
                 notice: true,
+                opened: false,
             };
             // Returned and refused: the next `automatic` discards it.
             assert_eq!(
@@ -1680,6 +1773,7 @@ mod services {
                     returned: true,
                     tried: Some(version),
                     notice: true,
+                    opened: false,
                 }
             );
             // Returned and still in `Ready`.
@@ -1696,6 +1790,7 @@ mod services {
                         returned: false,
                         tried: Some(version),
                         notice: true,
+                        opened: false,
                     }
                 );
             }
@@ -1707,6 +1802,7 @@ mod services {
                     returned: false,
                     tried: Some(version),
                     notice: true,
+                    opened: false,
                 }
             );
             // After `Disconnecting`, a failed proof stays visible.
@@ -1717,6 +1813,7 @@ mod services {
                     returned: true,
                     tried: Some(version),
                     notice: true,
+                    opened: false,
                 }
             );
             // And a failed swap stays visible too.
@@ -1730,8 +1827,82 @@ mod services {
                     returned: true,
                     tried: Some(version),
                     notice: true,
+                    opened: false,
                 }
             );
+            // Returned, disconnected, proved off, swapped and opened:
+            // the thread takes `Decision::Swap` and hands over.
+            assert_eq!(
+                play(
+                    true,
+                    &[(0, 0), (1, 0), (2, 0), (3, 2), (0, 0), (5, 0), (7, 0)]
+                ),
+                End {
+                    phase: Some(InstallPhase::Installing),
+                    returned: true,
+                    tried: Some(version),
+                    notice: true,
+                    opened: true,
+                }
+            );
+        }
+
+        #[test]
+        fn automatic_does_nothing_while_a_person_installation_is_present() {
+            let store = Memory::default();
+            let mut updates = harness(store.clone());
+            assert_eq!(
+                updates.dispatch(&Command::SetUpdateMode { mode: Mode::Auto }),
+                Some(Ok(()))
+            );
+            announce(&mut updates, &next().to_string());
+            assert_eq!(
+                updates.dispatch(&Command::InstallUpdate {
+                    version: next().to_string(),
+                }),
+                Some(Ok(()))
+            );
+            assert_eq!(
+                updates.publisher().view().install.unwrap().phase,
+                InstallPhase::Downloading
+            );
+            let (wakes, auto, record) = (
+                updates.wakes.load(Ordering::SeqCst),
+                store.auto_text(),
+                store.record_text(),
+            );
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(updates.wakes.load(Ordering::SeqCst), wakes);
+            assert_eq!(store.auto_text(), auto);
+            assert_eq!(store.record_text(), record);
+            assert_eq!(quiet_version(&updates), None);
+            assert!(updates.inner().install.has_current());
+            // The person's failure stays visible and records nothing.
+            let taken = updates.inner().install.begin();
+            let job = taken.unwrap();
+            updates
+                .inner()
+                .install
+                .failed(job.ticket, Some(InstallFailure::Download), "");
+            assert_eq!(
+                updates.publisher().view().install.unwrap().phase,
+                InstallPhase::Failed
+            );
+            assert_eq!(store.clone().load_auto().tried, None);
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(
+                updates.publisher().view().install.unwrap().phase,
+                InstallPhase::Failed
+            );
+            assert_eq!(store.clone().load_auto().tried, None);
+            assert_eq!(updates.wakes.load(Ordering::SeqCst), wakes);
+            // Closing the dialog lets the automatic mode try it once.
+            assert_eq!(updates.dispatch(&Command::CancelUpdate {}), Some(Ok(())));
+            assert!(!updates.inner().install.has_current());
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(quiet_version(&updates), Some(next()));
         }
     }
 
@@ -1794,6 +1965,14 @@ mod services {
                         let mut updates = updates;
                         let outcome = set_mode(&mut updates, requested);
                         let memory = updates.publisher().view().mode;
+                        // The schedule follows the mode in force, even
+                        // after a failed second write: a next check
+                        // exists exactly when the mode is not `off`.
+                        assert_eq!(
+                            updates.inner().check.wake_at().is_some(),
+                            memory != Mode::Off,
+                            "stored={stored:?} on={on} requested={requested:?} failure={failure}: outcome={outcome:?}"
+                        );
                         drop(updates);
                         store.set_fail_record(false);
                         store.set_fail_auto(false);

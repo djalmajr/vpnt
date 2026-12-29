@@ -342,6 +342,12 @@ impl Updates {
             let changed = inner.install.discard_quiet();
             return (None, changed);
         }
+        // A non-quiet installation in course — the person's, in any
+        // phase, including `Failed` on the screen — is a barrier:
+        // nothing is started, written or woken while it is present.
+        if inner.install.quiet().is_none() && inner.install.has_current() {
+            return (None, false);
+        }
         match inner.install.quiet() {
             Some((_, InstallPhase::Downloading | InstallPhase::Checking)) => {
                 // An idle turn does not cancel a download.
@@ -473,7 +479,8 @@ impl Updates {
         }
         let old = inner.check.clone();
         let mut changed = old.clone();
-        changed.set_mode(mode, Instant::now());
+        let now = Instant::now();
+        changed.set_mode(mode, now);
         let entering = changed.auto().on && !old.auto().on;
         let leaving = old.auto().on && !changed.auto().on;
         if entering {
@@ -483,7 +490,7 @@ impl Updates {
             if self.store.save_auto(&changed.auto()).is_err() {
                 // The disk now has the stored record and the old auto
                 // record: that is what the next start would read.
-                changed.restore_persisted(changed.record(), old.auto());
+                changed.restore_persisted(changed.record(), old.auto(), now);
                 inner.check = changed;
                 self.shared.wake.notify_all();
                 return Err("preferences_unavailable");
@@ -495,7 +502,7 @@ impl Updates {
             if self.store.save(&changed.record()).is_err() {
                 // The disk now has the old stored record and the new
                 // auto record: that is what the next start would read.
-                changed.restore_persisted(old.record(), changed.auto());
+                changed.restore_persisted(old.record(), changed.auto(), now);
                 inner.check = changed;
                 self.shared.wake.notify_all();
                 return Err("preferences_unavailable");

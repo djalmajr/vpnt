@@ -152,6 +152,46 @@ fn a_quiet_failure_from_disconnecting_stays_visible() {
 }
 
 #[test]
+fn install_quiet_refuses_while_the_persons_installation_is_present() {
+    let (mut installation, _) = enabled();
+    let package = pkg("0.6.1");
+    assert_eq!(installation.install("0.6.1", Some(&package)), Ok(()));
+    assert_eq!(
+        installation.install_quiet("0.6.1", Some(&package)),
+        Err("unavailable")
+    );
+    assert_eq!(
+        installation.view().unwrap().phase,
+        InstallPhase::Downloading
+    );
+    let job = installation.begin().unwrap();
+    installation.failed(job.ticket, Some(InstallFailure::Download), "");
+    assert_eq!(installation.view().unwrap().phase, InstallPhase::Failed);
+    assert_eq!(
+        installation.install_quiet("0.6.1", Some(&package)),
+        Err("unavailable")
+    );
+    assert_eq!(installation.view().unwrap().phase, InstallPhase::Failed);
+}
+
+#[test]
+fn install_quiet_refuses_while_a_failed_quiet_one_is_still_visible() {
+    let (mut installation, _) = enabled();
+    start_quiet(&mut installation, "0.6.1");
+    let job = installation.begin().unwrap();
+    installation.prepared(job.ticket, false, false);
+    installation.disconnecting(vec![]);
+    installation.proved(false);
+    assert_eq!(installation.view().unwrap().phase, InstallPhase::Failed);
+    let package = pkg("0.6.1");
+    assert_eq!(
+        installation.install_quiet("0.6.1", Some(&package)),
+        Err("unavailable")
+    );
+    assert_eq!(installation.view().unwrap().phase, InstallPhase::Failed);
+}
+
+#[test]
 fn discard_quiet_drops_only_a_hidden_one() {
     let (mut installation, _) = enabled();
     start_quiet(&mut installation, "0.6.1");

@@ -97,10 +97,14 @@ impl State {
         self.auto.tried = self.auto.tried.max(Some(version));
     }
 
-    /// Restores both records to what the disk says, after a failed write.
-    pub(crate) fn restore_persisted(&mut self, record: Record, auto: AutoRecord) {
+    /// Restores both records to what the disk says, after a failed write,
+    /// and recalculates `due` from the restored mode: `None` with `off`,
+    /// a time with the others, so the schedule follows the mode that
+    /// is in force, not the one that was asked for.
+    pub(crate) fn restore_persisted(&mut self, record: Record, auto: AutoRecord, now: Instant) {
         self.record = record;
         self.auto = auto;
+        self.due = (self.effective_mode() != Mode::Off).then_some(now);
     }
 
     /// Asks for a check, or joins the one already there.
