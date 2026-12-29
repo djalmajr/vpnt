@@ -499,7 +499,7 @@ VPT-113).
 Os mesmos da seção Linux anterior. A CI roda também:
 
 - o job `linux-openfortivpn`: `scripts/linux/build-openfortivpn.sh` compila o
-  openfortivpn 1.24.1 com os nove patches, na ordem do `PKGBUILD`, e roda
+  openfortivpn 1.24.1 com os dez patches, na ordem do `PKGBUILD`, e roda
   `check-openfortivpn-pin.sh`, `check-openfortivpn-pinentry.sh`,
   `check-openfortivpn-login.sh` e `check-openfortivpn-local-cidr.sh` contra
   fixtures TLS em loopback;
