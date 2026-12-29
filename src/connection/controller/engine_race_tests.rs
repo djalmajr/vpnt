@@ -544,17 +544,22 @@ fn run_case(scripts: (Vec<ScriptCommand>, Vec<ScriptCommand>), violations: &mut 
             .filter(|message| matches!(message, Message::Accepted { .. }))
             .count();
         if accepted > 1 {
-            violations.push(format!("command {id} accepted {accepted} times"));
+            violations.push(format!(
+                "command {id} accepted {accepted} times; global order:\n{}",
+                dump(&log)
+            ));
         }
         if list.len() > 2 {
             violations.push(format!(
-                "command {id} answered {} times, more than dispatch + outcome",
-                list.len()
+                "command {id} answered {} times, more than dispatch + outcome; global order:\n{}",
+                list.len(),
+                dump(&log)
             ));
         }
         if matches!(list[0], Message::Failed { .. }) && list.len() > 1 {
             violations.push(format!(
-                "rejected command {id} got a second answer after its dispatch failure"
+                "rejected command {id} got a second answer after its dispatch failure; global order:\n{}",
+                dump(&log)
             ));
         }
     }
