@@ -925,6 +925,11 @@ mod tear {
         ErrorCode::CredentialsRejected,
     ];
 
+    fn probe_binding(byte: u8, ifindex: u32, routes: &[(u8, u8)]) -> ProbeBinding {
+        let local = Ipv4Addr::new(10, 9, 0, 2);
+        ProbeBinding::new(generation(byte), ifindex, local, cidrs(routes)).unwrap()
+    }
+
     impl Reply {
         fn label(&self) -> String {
             match self {
@@ -946,22 +951,16 @@ mod tear {
                 },
                 Self::CleanupStatus(state) => Response::CleanupStatus { state: *state },
                 Self::NetworkReady(byte, ifindex, routes) => Response::NetworkReady {
-                    binding: ProbeBinding::new(
-                        generation(*byte),
-                        *ifindex,
-                        Ipv4Addr::new(10, 9, 0, 2),
-                        cidrs(routes),
-                    )
-                    .unwrap(),
+                    binding: probe_binding(*byte, *ifindex, routes),
                 },
                 Self::Status(state) => Response::Status { state: *state },
                 Self::Error(code) => Response::Error { code: *code },
             })
         }
 
-        /// Every decoded field against the generated value. The binding's
-        /// local address and routes have no accessors, so the re-encoded
-        /// bytes below prove those two.
+        /// Every decoded field against the generated value. The binding is
+        /// compared whole, with one that never went through the encoder: a
+        /// route lost in both directions still re-encodes to the same bytes.
         fn check(&self, response: &Response) {
             match (self, response) {
                 (Self::Version(sent), Response::Version { version }) => {
@@ -977,13 +976,12 @@ mod tear {
                 (Self::CleanupStatus(sent), Response::CleanupStatus { state }) => {
                     prop_assert_eq!(state, sent, "round-trip-state")
                 }
-                (Self::NetworkReady(byte, ifindex, _), Response::NetworkReady { binding }) => {
+                (Self::NetworkReady(byte, ifindex, routes), Response::NetworkReady { binding }) => {
                     prop_assert_eq!(
-                        binding.generation(),
-                        &generation(*byte),
-                        "round-trip-generation"
+                        binding,
+                        &probe_binding(*byte, *ifindex, routes),
+                        "round-trip-binding"
                     );
-                    prop_assert_eq!(binding.ifindex().get(), *ifindex, "round-trip-ifindex");
                 }
                 (Self::Status(sent), Response::Status { state }) => {
                     prop_assert_eq!(state, sent, "round-trip-state");

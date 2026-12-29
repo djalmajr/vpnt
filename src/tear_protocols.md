@@ -1,7 +1,7 @@
-# Propriedades Tear dos leitores de pedidos
+# Propriedades Tear dos protocolos
 
-Propriedades `tear-pbt` sobre os três protocolos que os serviços com
-privilégio leem de um cliente local:
+Propriedades `tear-pbt` sobre os pedidos e as respostas dos três protocolos
+entre os serviços com privilégio e um cliente local:
 
 - `src/netd/protocol_tests.rs`, módulo `tear`;
 - `src/tunneld/protocol_tests.rs`, módulo `tear`;
