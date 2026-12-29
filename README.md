@@ -720,8 +720,9 @@ a senha de administrador uma vez e o `pacman` faz a troca. Com o app aberto:
   do app. O JSON traz `version`, `status`, `latest`, `url` e `mode`; sem versão
   nova, `latest` e `url` são `null`. A saída é 0 com resposta, 1 se a consulta
   falhou e 5 se o prazo acabou.
-- `vpnt ctl update mode [notify|off] [--json]` mostra ou muda o modo. Com `off`
-  o app não pergunta sozinho; `update check` continua funcionando.
+- `vpnt ctl update mode [notify|auto|off] [--json]` mostra ou muda o modo. Com `off`
+  o app não pergunta sozinho; `update check` continua funcionando. Com `auto`, o
+  app instala sozinho quando está ocioso, sem pedir senha; esse modo não existe no Linux.
 - `vpnt ctl update install [--json]` baixa, confere e instala a versão nova, e
   espera até 90 s, depois da confirmação, que ela abra e responda. No Linux,
   enquanto o app espera a senha do sistema, os 90 s não correm: contam a partir

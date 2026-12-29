@@ -22,10 +22,13 @@ struct Current {
     /// Asks the preparation to stop.
     stop: Arc<AtomicBool>,
     started: bool,
+    /// Started by the automatic mode: hidden until it disconnects.
+    quiet: bool,
 }
 
 /// What the thread has to prepare.
-pub(super) struct Job {
+#[derive(Clone)]
+pub(crate) struct Job {
     pub ticket: u64,
     pub package: Package,
     pub stop: Arc<AtomicBool>,
@@ -33,7 +36,7 @@ pub(super) struct Job {
 
 /// What the thread does with a checked copy.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum Decision {
+pub(crate) enum Decision {
     Wait,
     /// Canceled or failed: the copy goes away.
     Discard,
@@ -45,7 +48,7 @@ pub(super) enum Decision {
 }
 
 #[derive(Default)]
-pub(in crate::update) struct Installation {
+pub(crate) struct Installation {
     /// `None` in an app that cannot replace itself.
     log: Option<Log>,
     current: Option<Current>,
@@ -54,15 +57,25 @@ pub(in crate::update) struct Installation {
     opened: bool,
     /// The thread holds a job or its copy.
     working: bool,
+    /// An installer is present and it does not ask for a password.
+    automatic: bool,
+    /// A quiet installation failed before `Disconnecting`: its version,
+    /// for the service to record as `tried` and drop silently.
+    quiet_failed: Option<Version>,
 }
 
 impl Installation {
-    pub fn enable(&mut self, log: Log) {
+    pub fn enable(&mut self, log: Log, automatic: bool) {
         self.log = Some(log);
+        self.automatic = automatic;
     }
 
     pub fn is_enabled(&self) -> bool {
         self.log.is_some()
+    }
+
+    pub fn is_automatic(&self) -> bool {
+        self.automatic
     }
 
     fn phase(&self) -> Option<InstallPhase> {
@@ -79,7 +92,16 @@ impl Installation {
     }
 
     pub fn view(&self) -> Option<InstallView> {
-        self.current.as_ref().map(|current| InstallView {
+        // A quiet installation is invisible until it disconnects, installs
+        // or fails from there on.
+        let current = self.current.as_ref().filter(|current| {
+            !(current.quiet
+                && matches!(
+                    current.phase,
+                    InstallPhase::Downloading | InstallPhase::Checking | InstallPhase::Ready
+                ))
+        })?;
+        Some(InstallView {
             version: current.package.version().to_string(),
             phase: current.phase,
             received: current.received,
@@ -113,18 +135,47 @@ impl Installation {
     /// Starts the installation of `latest`, the package of the present latest
     /// version. The one under way does not change.
     pub fn install(&mut self, version: &str, latest: Option<&Package>) -> Result<(), &'static str> {
+        self.start(version, latest, false)
+    }
+
+    /// Starts the installation the automatic mode started: hidden until it
+    /// disconnects.
+    pub fn install_quiet(
+        &mut self,
+        version: &str,
+        latest: Option<&Package>,
+    ) -> Result<(), &'static str> {
+        self.start(version, latest, true)
+    }
+
+    fn start(
+        &mut self,
+        version: &str,
+        latest: Option<&Package>,
+        quiet: bool,
+    ) -> Result<(), &'static str> {
         if !self.is_enabled() {
             return Err("unsupported");
         }
         let wanted = Version::parse(version).ok_or("unavailable")?;
-        if let Some(current) = &self.current
-            && current.phase != InstallPhase::Failed
-        {
-            return if current.package.version() == wanted {
-                Ok(())
-            } else {
-                Err("unavailable")
-            };
+        if let Some(current) = &self.current {
+            if current.quiet && current.phase != InstallPhase::Failed && !self.is_busy() {
+                // The person adopts the quiet installation of the same
+                // version, or replaces it with another one.
+                if current.package.version() == wanted {
+                    if let Some(current) = &mut self.current {
+                        current.quiet = false;
+                    }
+                    return Ok(());
+                }
+                self.discard();
+            } else if current.phase != InstallPhase::Failed {
+                return if current.package.version() == wanted {
+                    Ok(())
+                } else {
+                    Err("unavailable")
+                };
+            }
         }
         let package = latest
             .filter(|package| package.version() == wanted)
@@ -141,9 +192,55 @@ impl Installation {
             again: Vec::new(),
             stop: Arc::default(),
             started: false,
+            quiet,
         });
         self.record(wanted, "phase=downloading");
         Ok(())
+    }
+
+    /// The quiet installation under way, if any.
+    pub fn quiet(&self) -> Option<(Version, InstallPhase)> {
+        self.current
+            .as_ref()
+            .filter(|current| current.quiet)
+            .map(|current| (current.package.version(), current.phase))
+    }
+
+    /// The quiet installation in `Ready`, with what it needs.
+    pub fn quiet_ready(&self) -> Option<(Version, bool, bool)> {
+        self.current
+            .as_ref()
+            .filter(|current| current.quiet && current.phase == InstallPhase::Ready)?;
+        self.current.as_ref().map(|current| {
+            (
+                current.package.version(),
+                current.component,
+                current.password,
+            )
+        })
+    }
+
+    /// Takes the version of a quiet installation that failed before
+    /// `Disconnecting`, once.
+    pub fn take_quiet_failed(&mut self) -> Option<Version> {
+        self.quiet_failed.take()
+    }
+
+    /// Discards the quiet installation while it has disconnected nothing.
+    /// A `Failed` installation from `Disconnecting` on stays visible.
+    /// True when one was discarded.
+    pub fn discard_quiet(&mut self) -> bool {
+        let discard = self.current.as_ref().is_some_and(|current| {
+            current.quiet
+                && matches!(
+                    current.phase,
+                    InstallPhase::Downloading | InstallPhase::Checking | InstallPhase::Ready
+                )
+        });
+        if discard {
+            self.discard();
+        }
+        discard
     }
 
     /// Goes back to the notice, while nothing was turned off.
@@ -153,6 +250,15 @@ impl Installation {
         }
         if self.is_busy() {
             return Err("unavailable");
+        }
+        // The person does not see a quiet installation, so cancelling it
+        // does nothing: it goes on by itself.
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.quiet && current.phase != InstallPhase::Failed)
+        {
+            return Ok(());
         }
         self.discard();
         Ok(())
@@ -192,8 +298,23 @@ impl Installation {
         swapping
     }
 
-    /// Whether `version` waits for its confirmation.
+    /// Whether `version` waits for its confirmation, as asked by the
+    /// person. A quiet installation is never confirmed by the person.
     pub fn confirmable(&self, version: &str) -> Result<(), &'static str> {
+        if !self.is_enabled() {
+            return Err("unsupported");
+        }
+        self.current
+            .as_ref()
+            .filter(|current| current.phase == InstallPhase::Ready && !current.quiet)
+            .filter(|current| Version::parse(version) == Some(current.package.version()))
+            .map(|_| ())
+            .ok_or("unavailable")
+    }
+
+    /// Whether `version` waits for its confirmation, as called by the app
+    /// itself. A quiet installation is confirmed only from here.
+    pub fn confirmable_by_app(&self, version: &str) -> Result<(), &'static str> {
         if !self.is_enabled() {
             return Err("unsupported");
         }
@@ -246,13 +367,29 @@ impl Installation {
         let Some(reason) = reason else {
             return self.discard();
         };
+        let before_disconnecting = matches!(
+            current.phase,
+            InstallPhase::Downloading | InstallPhase::Checking | InstallPhase::Ready
+        );
         current.phase = InstallPhase::Failed;
         current.reason = Some(reason);
         let version = current.package.version();
+        let quiet = current.quiet;
         self.record(
             version,
             &format!("phase=failed reason={}{detail}", reason.name()),
         );
+        // A quiet failure before anything was disconnected is dropped
+        // silently, with the failure line above: the service records it
+        // as `tried` when it next decides. From `Disconnecting` on, it
+        // stays visible like a common failure.
+        if before_disconnecting && quiet {
+            self.quiet_failed = Some(version);
+            let Some(current) = self.current.take() else {
+                return;
+            };
+            current.stop.store(true, Ordering::Release);
+        }
     }
 
     // From here on, the calls of the thread. A canceled job says nothing.
@@ -261,7 +398,7 @@ impl Installation {
         self.working
     }
 
-    pub(super) fn begin(&mut self) -> Option<Job> {
+    pub(crate) fn begin(&mut self) -> Option<Job> {
         let current = self.current.as_mut().filter(|current| !current.started)?;
         current.started = true;
         self.working = true;
@@ -272,7 +409,7 @@ impl Installation {
         })
     }
 
-    pub(super) fn rest(&mut self) {
+    pub(crate) fn rest(&mut self) {
         self.working = false;
     }
 
@@ -282,7 +419,7 @@ impl Installation {
             .filter(|current| current.ticket == ticket)
     }
 
-    pub(super) fn arrived(&mut self, ticket: u64, bytes: u64) {
+    pub(crate) fn arrived(&mut self, ticket: u64, bytes: u64) {
         let Some(current) = self.of(ticket) else {
             return;
         };
@@ -293,7 +430,7 @@ impl Installation {
         }
     }
 
-    pub(super) fn prepared(&mut self, ticket: u64, component: bool, password: bool) {
+    pub(crate) fn prepared(&mut self, ticket: u64, component: bool, password: bool) {
         if let Some(current) = self.of(ticket) {
             current.received = current.package.size();
             current.component = component;
@@ -302,7 +439,7 @@ impl Installation {
         }
     }
 
-    pub(super) fn decision(&mut self, ticket: u64) -> Decision {
+    pub(crate) fn decision(&mut self, ticket: u64) -> Decision {
         match self.of(ticket) {
             Some(current) => match current.phase {
                 InstallPhase::Installing => Decision::Swap {
@@ -316,13 +453,13 @@ impl Installation {
         }
     }
 
-    pub(super) fn failed(&mut self, ticket: u64, reason: Option<InstallFailure>, detail: &str) {
+    pub(crate) fn failed(&mut self, ticket: u64, reason: Option<InstallFailure>, detail: &str) {
         if self.of(ticket).is_some() {
             self.fail(reason, detail);
         }
     }
 
-    pub(super) fn opened(&mut self, ticket: u64) {
+    pub(crate) fn opened(&mut self, ticket: u64) {
         self.opened = self.of(ticket).is_some();
     }
 }

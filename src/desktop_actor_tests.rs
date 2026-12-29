@@ -1573,7 +1573,7 @@ fn a_selection_query_without_confirmation_does_not_suspend_the_automatic() {
 
 mod updates {
     use super::*;
-    use crate::update::{Failed, Fetch, Mode, Record, Release, Store, Version};
+    use crate::update::{AutoRecord, Failed, Fetch, Mode, Record, Release, Store, Version};
     use std::sync::atomic::AtomicBool;
 
     struct NoStore;
@@ -1582,6 +1582,12 @@ mod updates {
             None
         }
         fn save(&mut self, _: &Record) -> Result<(), Failed> {
+            Ok(())
+        }
+        fn load_auto(&mut self) -> AutoRecord {
+            AutoRecord::default()
+        }
+        fn save_auto(&mut self, _: &AutoRecord) -> Result<(), Failed> {
             Ok(())
         }
     }
