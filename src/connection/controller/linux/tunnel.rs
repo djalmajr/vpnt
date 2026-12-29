@@ -204,11 +204,9 @@ fn profile_failure() -> Failure {
 fn wire_failure(error: FrameError, step: Step) -> Failure {
     let (state, error, step) = match error {
         FrameError::Protocol(WireError::PermissionDenied)
-        | FrameError::Io(io::ErrorKind::PermissionDenied) => (
-            ConnectionState::Dropped,
-            ErrorCode::PermissionDenied,
-            step,
-        ),
+        | FrameError::Io(io::ErrorKind::PermissionDenied) => {
+            (ConnectionState::Dropped, ErrorCode::PermissionDenied, step)
+        }
         FrameError::Protocol(WireError::MissingProgram) => (
             ConnectionState::MissingProgram,
             ErrorCode::MissingProgram,

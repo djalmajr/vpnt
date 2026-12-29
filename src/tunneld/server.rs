@@ -298,6 +298,19 @@ fn reconcile(
     }
 }
 
+/// A policy that was never written is approved with `policy apply`. Any other
+/// read error is not: the same command refuses a damaged or insecure store.
+fn policy_read_refusal(error: &io::Error) -> ErrorCode {
+    if error.kind() == io::ErrorKind::NotFound {
+        return ErrorCode::PolicyReapprovalRequired;
+    }
+    eprintln!(
+        "vpnt-tunneld: network policy could not be read: {}",
+        error.kind()
+    );
+    ErrorCode::PermissionDenied
+}
+
 fn serve(
     stream: UnixStream,
     admission: &Admission,
@@ -365,13 +378,11 @@ fn serve(
         let _lock = directory.lock_shared()?;
         directory.read()
     };
-    let previous = read_policy().ok();
-    let Some((previous, grant)) = previous.as_ref().and_then(|snapshot| {
-        snapshot
-            .policy()
-            .authorize(uid, &offer)
-            .map(|grant| (snapshot, grant))
-    }) else {
+    let previous = match read_policy() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return decoder.reject(policy_read_refusal(&error), prepare_deadline),
+    };
+    let Some(grant) = previous.policy().authorize(uid, &offer) else {
         return decoder.reject(ErrorCode::PolicyReapprovalRequired, prepare_deadline);
     };
     let mut reservation = if v2 {
@@ -404,8 +415,12 @@ fn serve(
             && current.policy().authorize(uid, &offer) == Some(grant))
         .then_some(lock))
     })();
-    let Ok(Some(authorization)) = current else {
-        return decoder.reject(ErrorCode::PolicyReapprovalRequired, credential_deadline);
+    let authorization = match current {
+        Ok(Some(authorization)) => authorization,
+        Ok(None) => {
+            return decoder.reject(ErrorCode::PolicyReapprovalRequired, credential_deadline);
+        }
+        Err(error) => return decoder.reject(policy_read_refusal(&error), credential_deadline),
     };
     let (completion, done) = UnixStream::pair()?;
     let cancel = Arc::new(SetupCancellation::default());
@@ -1709,7 +1724,7 @@ mod policy_dialogue_tests {
             run(&fixture, 500, "10.20.0.0", || panic!(
                 "reached Prepared with a contended lock"
             )),
-            ErrorCode::PolicyReapprovalRequired
+            ErrorCode::PermissionDenied
         );
         drop(lock);
         let directory = fixture.store.open().unwrap();
@@ -1718,7 +1733,7 @@ mod policy_dialogue_tests {
             run(&fixture, 500, "10.20.0.0", || {
                 fs::set_permissions(fixture.lock_path(), Permissions::from_mode(0o640)).unwrap();
             }),
-            ErrorCode::PolicyReapprovalRequired
+            ErrorCode::PermissionDenied
         );
     }
 
@@ -1734,7 +1749,7 @@ mod policy_dialogue_tests {
         std::fs::write(fixture.path(), b"invalid").unwrap();
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", denied),
-            ErrorCode::PolicyReapprovalRequired
+            ErrorCode::PermissionDenied
         );
         std::fs::remove_file(fixture.path()).unwrap();
         fixture.install();
