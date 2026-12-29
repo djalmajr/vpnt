@@ -9,8 +9,9 @@ As ações são conectar, abrir, configurar, fechar, desconectar e armar a
 falha ao apagar (`ArmDeleteFailure`, o `fail_delete` de uso único do `Fake`).
 Configurar e fechar miram qualquer nome já entregue, inclusive os de outro
 cliente e os já fechados. Cada passo espera a resposta, ou o fim da thread da
-sessão, então a sequência é serial. O estado esperado vem só do que o
-servidor já respondeu.
+sessão, então a sequência é serial. O estado esperado vem do que o servidor já
+respondeu. Só na falha ao apagar o teste lê também a fila de limpeza e os nomes
+reservados do servidor, para saber quais remoções esperar no `Fake`.
 
 ## Falha ao apagar
 
@@ -59,8 +60,10 @@ só pelas suas próprias respostas `Opened`: configurar ou fechar um nome
 que não é dela responde `NotOwned`, e a terceira abertura da sessão
 responde `Limit`. Um registro compartilhado de nomes vivos, retirado
 antes de um fechar e ao desligar, prova `nome-unico` também quando um
-nome volta a ser entregue depois de uma limpeza. A sobreposição é medida
-no tempo: cada pedido da fase de sequência guarda o instante do envio e
+nome volta a ser entregue depois de uma limpeza. O nome sai do registro
+antes da resposta do fechar; uma entrega nesse intervalo só é pega pelo
+`Fake`, que recusa criar uma interface que ainda existe. A sobreposição é
+medida no tempo: cada pedido da fase de sequência guarda o instante do envio e
 o da resposta, e o rótulo `overlap` só é coletado quando os intervalos
 de dois clientes diferentes se cruzam; `.cover("overlap", 0.0)` exige ao
 menos um caso cruzado na corrida. Nenhum erro vira rótulo: toda resposta
@@ -83,7 +86,7 @@ PBT_PROFILE=nightly cargo test --locked --lib tear_netd
 PBT_STATS=1 cargo test --locked --lib tear_netd -- --nocapture
 ```
 
-## Defeito plantado e replay
+## Defeito plantado
 
 O defeito é retirar a checagem `!self.owned.contains(&name)` de
 `Request::CloseTun`, em `server.rs`. A propriedade falha em `so-o-dono` com o
@@ -99,11 +102,4 @@ O segundo `.example(...)` pega uma vaga de cota que não volta depois da queda
 O terceiro pega a queda de uma conexão que libera todas as vagas do usuário, e o
 quarto mira o quinto nome entregue, raro em 12 ações.
 
-Com o defeito plantado, esta linha reproduz a falha:
-
-```sh
-PBT_REPLAY=tpbt2_VFBCVAIAmI5KVvMSaIUBAwFAbmV0ZDo6c2VydmVyOjp0ZXN0czo6bW9kZWxfdGVzdHM6OnRlYXJfbmV0ZF9jbGllbnRzX2luX2FueV9vcmRlcgIec3JjL25ldGQvc2VydmVyX21vZGVsX3Rlc3RzLnJzAxCxGorFpHVZaJ_XfF0A4Jx1CAECAAEFAAAEAAECAAMFAAEEAAAIAAACAAcAAAgBAAgCAAMDAQICAwQDBAMEBQJnTdZl cargo test -p vpnt netd::server::tests::model_tests::tear_netd_clients_in_any_order -- --exact
-```
-
-O token vale enquanto os geradores não mudarem. `.tear-failures/` é local e
-ignorado pelo git; o contraexemplo que importa fica fixado no teste.
+`.tear-failures/` é local e ignorado pelo git; o contraexemplo que importa fica fixado no teste.
