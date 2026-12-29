@@ -450,12 +450,25 @@ impl Observer {
 pub(super) struct ProofTracker {
     generation: String,
     last_valid_proof: Option<Instant>,
-    /// Rounds that have not converged since the last valid proof.
-    nonconclusive_rounds: u32,
+    /// Rounds that finished and proved the scope wrong, or whose process
+    /// died without answering, since the last valid proof. Only these count
+    /// toward `MAX_NONCONCLUSIVE_ROUNDS`.
+    failed_rounds: u32,
+    /// Rounds discarded without a verdict on the scope: crossed by a network
+    /// event, by a loss or by an incomplete batch, for another generation,
+    /// or completed after the window. They never count toward the cap and
+    /// never renew the window.
+    stale_rounds: u32,
     /// Capacity losses since the last valid proof.
     capacity_losses: u32,
     /// At most one reopen per no-proof period.
     reopen_used: bool,
+    /// When the most recent round was launched, for the minimum spacing.
+    last_launch: Option<Instant>,
+    /// A stale round (or a launch deferred by the spacing) wants a fresh
+    /// round as soon as the spacing allows, without waiting for the quiet
+    /// fallback cadence.
+    restart_pending: bool,
 }
 
 /// A bounded round gets this much absolute time.
@@ -466,8 +479,12 @@ pub(super) const WINDOW: Duration = Duration::from_secs(30);
 pub(super) const PEND_RECHECK: Duration = Duration::from_secs(2);
 /// The fallback cadence in a quiet session.
 pub(super) const QUIET_FALLBACK: Duration = Duration::from_secs(8);
-/// At most this many non-conclusive rounds per window.
+/// At most this many negative (failed or unanswered) rounds per window.
+/// Stale rounds never count toward this cap.
 pub(super) const MAX_NONCONCLUSIVE_ROUNDS: u32 = 8;
+/// Minimum spacing between two proof launches, however the launches are
+/// triggered: a burst of network events may not open unbounded processes.
+pub(super) const PROOF_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The absolute deadline of one proof round, bounded by the round timeout.
 pub(super) fn round_deadline(now: Instant) -> Instant {
@@ -479,9 +496,12 @@ impl ProofTracker {
         Self {
             generation: generation.to_owned(),
             last_valid_proof: Some(now),
-            nonconclusive_rounds: 0,
+            failed_rounds: 0,
+            stale_rounds: 0,
             capacity_losses: 0,
             reopen_used: false,
+            last_launch: None,
+            restart_pending: false,
         }
     }
 
@@ -490,8 +510,62 @@ impl ProofTracker {
     }
 
     #[cfg(test)]
-    pub(super) fn nonconclusive_rounds(&self) -> u32 {
-        self.nonconclusive_rounds
+    pub(super) fn failed_rounds(&self) -> u32 {
+        self.failed_rounds
+    }
+
+    #[cfg(test)]
+    pub(super) fn stale_rounds(&self) -> u32 {
+        self.stale_rounds
+    }
+
+    /// Whether the negative-round cap has been reached.
+    pub(super) fn cap_reached(&self) -> bool {
+        self.failed_rounds >= MAX_NONCONCLUSIVE_ROUNDS
+    }
+
+    /// (failed, stale, seconds since the last valid proof) for the session
+    /// ended line. The last valid proof always exists in practice; the
+    /// fallback of 0 keeps the line total without inventing an anchor.
+    pub(super) fn proof_counts(&self, now: Instant) -> (u32, u32, u64) {
+        let since_valid = self
+            .last_valid_proof
+            .map(|last| now.saturating_duration_since(last).as_secs())
+            .unwrap_or(0);
+        (self.failed_rounds, self.stale_rounds, since_valid)
+    }
+
+    /// Whether a fresh round is wanted without waiting for the quiet
+    /// fallback cadence: the last round was stale, or a launch was
+    /// deferred by the minimum spacing.
+    pub(super) fn restart_pending(&self) -> bool {
+        self.restart_pending
+    }
+
+    /// Record a launch: it clears the restart request and anchors the
+    /// minimum spacing for the next one.
+    pub(super) fn record_launch(&mut self, now: Instant) {
+        self.last_launch = Some(now);
+        self.restart_pending = false;
+    }
+
+    /// When the most recent round was launched, if any.
+    pub(super) fn last_launch(&self) -> Option<Instant> {
+        self.last_launch
+    }
+
+    /// Whether launching now would break the minimum spacing since the
+    /// most recent launch.
+    pub(super) fn launch_too_soon(&self, now: Instant) -> bool {
+        self.last_launch
+            .is_some_and(|last| now.saturating_duration_since(last) < PROOF_MIN_INTERVAL)
+    }
+
+    /// Mark a launch deferred by the spacing as a restart request, so the
+    /// dialogue schedules the retry instead of waiting for the quiet
+    /// fallback cadence.
+    pub(super) fn mark_restart_pending(&mut self) {
+        self.restart_pending = true;
     }
 
     pub(super) fn capacity_losses(&self) -> u32 {
@@ -520,20 +594,34 @@ impl ProofTracker {
     /// Record a valid proof: reset the no-proof period.
     pub(super) fn mark_valid_proof(&mut self, now: Instant) {
         self.last_valid_proof = Some(now);
-        self.nonconclusive_rounds = 0;
+        self.failed_rounds = 0;
+        self.stale_rounds = 0;
         self.capacity_losses = 0;
         self.reopen_used = false;
+        self.restart_pending = false;
     }
 
-    /// Record one non-conclusive round. Returns `true` when the round cap or
-    /// the window expired and teardown must follow.
-    ///
-    /// Callers must reject stale verdicts first (`verdict_current`).
-    pub(super) fn note_nonconclusive(&mut self, now: Instant) -> bool {
-        self.nonconclusive_rounds += 1;
-        if self.nonconclusive_rounds >= MAX_NONCONCLUSIVE_ROUNDS {
+    /// Record one negative round: it finished and proved the scope wrong,
+    /// or its process died without answering. Returns `true` when the
+    /// negative-round cap or the window expired and teardown must follow.
+    /// A negative round never renews the window.
+    pub(super) fn note_negative(&mut self, now: Instant) -> bool {
+        self.failed_rounds += 1;
+        self.restart_pending = false;
+        if self.cap_reached() {
             return true;
         }
+        self.window_expired(now)
+    }
+
+    /// Record one stale round: discarded without a verdict on the scope
+    /// (crossed by an event, by a loss or by an incomplete batch, for
+    /// another generation, or completed after the window). It never counts
+    /// toward the cap and never renews the window; it only asks for a fresh
+    /// round. Returns `true` only when the window already expired.
+    pub(super) fn note_stale(&mut self, now: Instant) -> bool {
+        self.stale_rounds += 1;
+        self.restart_pending = true;
         self.window_expired(now)
     }
 
@@ -742,12 +830,12 @@ mod tests {
         let mut tracker = ProofTracker::new("g", now());
         tracker.note_loss(true);
         tracker.note_loss(true);
-        tracker.note_nonconclusive(now());
+        tracker.note_negative(now());
         assert_eq!(tracker.capacity_losses(), 2);
-        assert_eq!(tracker.nonconclusive_rounds(), 1);
+        assert_eq!(tracker.failed_rounds(), 1);
         tracker.mark_valid_proof(now().checked_add(Duration::from_secs(1)).unwrap());
         assert_eq!(tracker.capacity_losses(), 0);
-        assert_eq!(tracker.nonconclusive_rounds(), 0);
+        assert_eq!(tracker.failed_rounds(), 0);
         assert!(!tracker.reopen_used());
     }
 
@@ -793,23 +881,107 @@ mod tests {
         let mut tracker = ProofTracker::new("g", now());
         let mut torn = false;
         for _ in 0..MAX_NONCONCLUSIVE_ROUNDS {
-            torn = tracker.note_nonconclusive(now());
+            torn = tracker.note_negative(now());
         }
         assert!(torn, "round cap must trigger teardown");
     }
 
     #[test]
-    fn stale_verdict_counts_toward_nonconvergence_and_never_resets_the_window() {
+    fn repro_vpt202_eight_event_crossed_rounds_must_not_tear_down() {
+        // VPT-202 reproduction: every round below is crossed by a network
+        // event, so its verdict is stale. Eight of them must not tear the
+        // session down; only the 30 s window may do that.
+        let anchor = now();
+        let mut tracker = ProofTracker::new("g", anchor);
+        for round in 1..=MAX_NONCONCLUSIVE_ROUNDS {
+            assert!(
+                !tracker.note_stale(anchor),
+                "stale round {round} of {MAX_NONCONCLUSIVE_ROUNDS} must not tear down"
+            );
+        }
+        assert_eq!(
+            tracker.failed_rounds(),
+            0,
+            "stale rounds never count toward the negative cap"
+        );
+        assert_eq!(tracker.stale_rounds(), MAX_NONCONCLUSIVE_ROUNDS);
+        assert!(
+            tracker.restart_pending(),
+            "stale rounds ask for a fresh round"
+        );
+        // The window is still anchored at the last valid proof.
+        assert!(!tracker.window_expired(anchor + WINDOW - Duration::from_secs(1)));
+        assert!(tracker.window_expired(anchor + WINDOW));
+    }
+
+    #[test]
+    fn stale_rounds_neither_count_nor_reset_the_negative_cap() {
+        // [E2] Seven negatives, many stale rounds in between, then one more
+        // negative: the eighth negative tears down. Stale rounds neither
+        // add to nor clear the negative count.
+        let anchor = now();
+        let mut tracker = ProofTracker::new("g", anchor);
+        for _ in 0..7 {
+            assert!(!tracker.note_negative(anchor));
+            assert!(!tracker.note_stale(anchor));
+        }
+        assert_eq!(tracker.failed_rounds(), 7);
+        assert_eq!(tracker.stale_rounds(), 7);
+        assert!(
+            tracker.note_negative(anchor),
+            "the eighth negative must tear down despite the stale rounds"
+        );
+        // A valid proof clears both counters.
+        tracker.mark_valid_proof(anchor);
+        assert_eq!(tracker.failed_rounds(), 0);
+        assert_eq!(tracker.stale_rounds(), 0);
+        assert!(!tracker.restart_pending());
+    }
+
+    #[test]
+    fn stale_verdict_is_discarded_and_never_resets_the_window() {
         let now = now();
         let mut tracker = ProofTracker::new("g", now);
         // A verdict from a round whose sequence changed is discarded; it
-        // counts toward non-convergence and must never reset the window.
+        // counts neither toward the negative cap nor as a renewal.
         assert!(!tracker.verdict_current(3, 4));
         assert!(!tracker.window_expired(now));
-        let torn = tracker.note_nonconclusive(now);
-        assert!(!torn, "one stale verdict is below the cap");
-        assert_eq!(tracker.nonconclusive_rounds(), 1);
+        let torn = tracker.note_stale(now);
+        assert!(!torn, "one stale verdict is below every deadline");
+        assert_eq!(tracker.failed_rounds(), 0);
+        assert_eq!(tracker.stale_rounds(), 1);
         assert!(tracker.window_expired(now + WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn launches_are_spaced_by_the_minimum_interval() {
+        // [E4] At most one launch per PROOF_MIN_INTERVAL, however triggered:
+        // a launch deferred by the spacing asks for a restart instead.
+        let anchor = now();
+        let mut tracker = ProofTracker::new("g", anchor);
+        assert!(!tracker.launch_too_soon(anchor));
+        tracker.record_launch(anchor);
+        assert!(
+            tracker.launch_too_soon(anchor + PROOF_MIN_INTERVAL - Duration::from_millis(1)),
+            "a launch inside the spacing must be deferred"
+        );
+        assert!(
+            !tracker.launch_too_soon(anchor + PROOF_MIN_INTERVAL),
+            "a launch exactly at the spacing is allowed"
+        );
+        tracker.mark_restart_pending();
+        assert!(tracker.restart_pending());
+        tracker.record_launch(anchor + PROOF_MIN_INTERVAL);
+        assert!(
+            !tracker.restart_pending(),
+            "a recorded launch clears the restart request"
+        );
+        // proof_counts reports the counters the ended line carries.
+        let _ = tracker.note_stale(anchor);
+        assert_eq!(
+            tracker.proof_counts(anchor + Duration::from_secs(7)),
+            (0, 1, 7)
+        );
     }
 
     #[test]
@@ -889,5 +1061,93 @@ mod tests {
             0,
             "a refused reopen leaves the sequence unchanged"
         );
+    }
+
+    /// Generated sequences of events, rounds and time against a simple
+    /// independent model: only eight negatives since the last valid proof
+    /// end the session for the cap, and only 30 s without a valid proof
+    /// end it for the window. Stale rounds do neither.
+    mod tear {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tear_pbt::{gens, prop_assert, prop_assert_eq, property};
+
+        static MIXED_SEQUENCES: AtomicUsize = AtomicUsize::new(0);
+
+        fn steps() -> tear_pbt::gens::Gen<Vec<(u8, u8)>> {
+            // (advance in seconds, kind): 0 valid, 1 negative, 2 stale.
+            gens::vec(
+                gens::tuple((gens::u8_range(0..=12), gens::u8_range(0..=2))),
+                1..=40,
+            )
+        }
+
+        #[tear_pbt::test]
+        fn tear_proof_tracker_ends_only_on_eight_negatives_or_the_window() {
+            property(steps(), |_cx, steps| {
+                let has_negative = steps.iter().any(|(_, kind)| *kind == 1);
+                let has_stale = steps.iter().any(|(_, kind)| *kind == 2);
+                if has_negative && has_stale {
+                    MIXED_SEQUENCES.fetch_add(1, Ordering::SeqCst);
+                }
+                let anchor = now();
+                let mut tracker = ProofTracker::new("g", anchor);
+                let mut at = anchor;
+                let mut last_valid = anchor;
+                let mut failed = 0u32;
+                let mut stale = 0u32;
+                for (advance, kind) in steps {
+                    at += Duration::from_secs(u64::from(advance));
+                    let window_expired = at.saturating_duration_since(last_valid) >= WINDOW;
+                    match kind {
+                        0 => {
+                            tracker.mark_valid_proof(at);
+                            last_valid = at;
+                            failed = 0;
+                            stale = 0;
+                            prop_assert_eq!(tracker.failed_rounds(), 0, "valid-clears-failed");
+                            prop_assert_eq!(tracker.stale_rounds(), 0, "valid-clears-stale");
+                        }
+                        1 => {
+                            let torn = tracker.note_negative(at);
+                            failed += 1;
+                            let expected = failed >= MAX_NONCONCLUSIVE_ROUNDS || window_expired;
+                            prop_assert_eq!(torn, expected, "negative-teardown");
+                            prop_assert_eq!(tracker.failed_rounds(), failed, "negative-count");
+                            prop_assert_eq!(tracker.stale_rounds(), stale, "negative-keeps-stale");
+                            if torn {
+                                break;
+                            }
+                        }
+                        _ => {
+                            let torn = tracker.note_stale(at);
+                            stale += 1;
+                            prop_assert_eq!(torn, window_expired, "stale-teardown");
+                            prop_assert_eq!(tracker.failed_rounds(), failed, "stale-keeps-failed");
+                            prop_assert_eq!(tracker.stale_rounds(), stale, "stale-count");
+                            if torn {
+                                break;
+                            }
+                        }
+                    }
+                    prop_assert_eq!(
+                        tracker.window_expired(at),
+                        at.saturating_duration_since(last_valid) >= WINDOW,
+                        "window-from-last-valid"
+                    );
+                    prop_assert!(
+                        !tracker.cap_reached() || failed >= MAX_NONCONCLUSIVE_ROUNDS,
+                        "cap-only-on-negatives"
+                    );
+                }
+            })
+            .check();
+            let mixed = MIXED_SEQUENCES.load(Ordering::SeqCst);
+            eprintln!("tear proof sequences with stale and negatives together: {mixed}");
+            assert!(
+                mixed > 0,
+                "the generator must produce stale+negative sequences"
+            );
+        }
     }
 }
