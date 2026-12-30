@@ -295,3 +295,47 @@ fn losing_the_helper_forgets_v4() {
     wire.broker.lost(false);
     assert!(!wire.broker.test_capable);
 }
+
+#[test]
+fn leaving_the_testable_states_ends_the_test_at_once() {
+    use crate::model::TunnelTest;
+    for (answer, shown) in [
+        (None, TunnelTest::Running),
+        (Some(TestResult::Passed), TunnelTest::Passed),
+        (Some(TestResult::NoResponse), TunnelTest::NoResponse),
+    ] {
+        for state in [State::Reconnecting, State::Dropped, State::Off] {
+            let mut wire = Wire::new(true);
+            let generation = wire.connect();
+            wire.set_state(generation, State::Connected, 0);
+            wire.probe_request();
+            if answer.is_some() {
+                wire.send(changed(generation, State::Connected, 0, answer));
+            }
+            assert_eq!(wire.view().test, Some(shown), "precondition");
+            wire.set_state(generation, state, 0);
+            assert_eq!(wire.view().test, None, "{shown:?} after {state:?}");
+        }
+    }
+}
+
+#[test]
+fn the_log_keeps_sixty_lines_with_test_results() {
+    let mut wire = Wire::new(true);
+    let generation = wire.connect();
+    wire.set_state(generation, State::Connected, 0);
+    for _ in 0..61 {
+        wire.send(changed(
+            generation,
+            State::Connected,
+            0,
+            Some(TestResult::Passed),
+        ));
+    }
+    let log = wire.view().log;
+    assert_eq!(log.len(), 60);
+    assert!(
+        log.iter().all(|entry| entry.test.is_some()),
+        "the oldest lines go first"
+    );
+}

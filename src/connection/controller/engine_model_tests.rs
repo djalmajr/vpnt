@@ -266,7 +266,19 @@ fn a_status_without_a_result_keeps_an_unsent_one() {
 #[test]
 fn a_generation_change_discards_an_unsent_test_result() {
     use crate::helper::protocol::TestResult;
-    thread::scope(|scope| {
+    let commands = [
+        Command::Disconnect {
+            id: "one".into(),
+            generation: 2,
+        },
+        Command::Connect {
+            id: "one".into(),
+            generation: 2,
+            interval: ProbeInterval::TEN,
+            credentials: credentials(),
+        },
+    ];
+    for command in commands {
         let mut slots: BTreeMap<String, Slot<'_>> = BTreeMap::from([("one".into(), {
             let mut slot = test_slot();
             slot.apply_progress(test_progress(Some(TestResult::Passed)));
@@ -278,10 +290,7 @@ fn a_generation_change_discards_an_unsent_test_result() {
         dispatch_with_diagnostics(
             Request {
                 id: "one".into(),
-                command: Command::Disconnect {
-                    id: "one".into(),
-                    generation: 2,
-                },
+                command,
             },
             &InertFactory,
             &mut slots,
@@ -292,7 +301,7 @@ fn a_generation_change_discards_an_unsent_test_result() {
             false,
             &mut Memory(&mut diagnostics),
         );
-        // The disconnect's own `Changed` must not carry the old result:
+        // The `Changed` of the command must not carry the old result:
         // the generation moved before it was emitted.
         assert!(
             outgoing.iter().any(|message| matches!(
@@ -307,8 +316,7 @@ fn a_generation_change_discards_an_unsent_test_result() {
                 .any(|message| matches!(message, Message::Changed { test: Some(_), .. })),
             "no emitted Changed carries the old result"
         );
-        let _ = scope;
-    });
+    }
 }
 
 #[derive(Clone, Debug)]
