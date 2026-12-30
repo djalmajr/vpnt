@@ -298,6 +298,19 @@ fn reconcile(
     }
 }
 
+/// A policy that was never written is approved with `policy apply`. Any other
+/// read error is not: the same command refuses a damaged or insecure store.
+fn policy_read_refusal(error: &io::Error) -> ErrorCode {
+    if error.kind() == io::ErrorKind::NotFound {
+        return ErrorCode::PolicyReapprovalRequired;
+    }
+    eprintln!(
+        "vpnt-tunneld: network policy could not be read: {}",
+        error.kind()
+    );
+    ErrorCode::PermissionDenied
+}
+
 fn serve(
     stream: UnixStream,
     admission: &Admission,
@@ -365,14 +378,12 @@ fn serve(
         let _lock = directory.lock_shared()?;
         directory.read()
     };
-    let previous = read_policy().ok();
-    let Some((previous, grant)) = previous.as_ref().and_then(|snapshot| {
-        snapshot
-            .policy()
-            .authorize(uid, &offer)
-            .map(|grant| (snapshot, grant))
-    }) else {
-        return decoder.reject(ErrorCode::PermissionDenied, prepare_deadline);
+    let previous = match read_policy() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return decoder.reject(policy_read_refusal(&error), prepare_deadline),
+    };
+    let Some(grant) = previous.policy().authorize(uid, &offer) else {
+        return decoder.reject(ErrorCode::PolicyReapprovalRequired, prepare_deadline);
     };
     let mut reservation = if v2 {
         match cleanup.map(|store| store.reserve(uid)) {
@@ -404,8 +415,12 @@ fn serve(
             && current.policy().authorize(uid, &offer) == Some(grant))
         .then_some(lock))
     })();
-    let Ok(Some(authorization)) = current else {
-        return decoder.reject(ErrorCode::PermissionDenied, credential_deadline);
+    let authorization = match current {
+        Ok(Some(authorization)) => authorization,
+        Ok(None) => {
+            return decoder.reject(ErrorCode::PolicyReapprovalRequired, credential_deadline);
+        }
+        Err(error) => return decoder.reject(policy_read_refusal(&error), credential_deadline),
     };
     let (completion, done) = UnixStream::pair()?;
     let cancel = Arc::new(SetupCancellation::default());
@@ -684,6 +699,69 @@ fn fallback_launch_due(
     tick_left.is_zero() && !proof_pending && !completion_wake && !observer_wake
 }
 
+/// When the next proof round may be launched, from the scheduling state
+/// alone. A pending restart — a stale round, or a launch deferred by the
+/// minimum spacing — is due at the minimum interval after the last
+/// launch, however long ago that was; anything else waits for the quiet
+/// fallback cadence. `PEND_RECHECK` is not used here: it only bounds
+/// how often an in-flight round is re-evaluated (`poll_timeout`).
+fn next_proof_due(
+    now: Instant,
+    last_launch: Option<Instant>,
+    restart_pending: bool,
+    fallback_tick: Duration,
+) -> Instant {
+    if restart_pending {
+        match last_launch {
+            Some(last) => last
+                .checked_add(super::observer::PROOF_MIN_INTERVAL)
+                .unwrap_or(now),
+            None => now,
+        }
+    } else {
+        now.checked_add(fallback_tick).unwrap_or(now)
+    }
+}
+
+/// The one session-ended line the v2 dialogue writes, once per session, on
+/// a teardown the service itself decides. It carries only the reason tag
+/// and the counters that decided it: no address, profile name, user or
+/// generation. A stop requested by the app, or an app that went away, writes
+/// nothing. `observer` includes a round that could not start on an event,
+/// and `binding` is a tunnel that no longer matches what was approved.
+fn session_ended_line(reason: &str, counts: (u32, u32, u64)) -> String {
+    format!(
+        "vpnt-tunneld: session ended: reason={reason} failed={} stale={} since_valid={}",
+        counts.0, counts.1, counts.2
+    )
+}
+
+fn log_session_ended(session: &dyn Running, reason: &str, now: Instant) {
+    eprintln!("{}", session_ended_line(reason, session.proof_counts(now)));
+}
+
+/// Whether the backend ended before a command could be answered. It logs the
+/// ending, because the caller tears the session down on `true` and on an error.
+fn backend_gone(session: &dyn Running, deadline: Instant) -> io::Result<bool> {
+    let ended = probe_session_ended(session, deadline)
+        .inspect_err(|_| log_session_ended(session, "poll", Instant::now()))?;
+    let gone = ended || session.state() != State::NetworkReady;
+    if gone {
+        log_session_ended(session, "backend_ended", Instant::now());
+    }
+    Ok(gone)
+}
+
+/// The reason for a completion teardown: the negative cap when it was
+/// reached, the proof window otherwise.
+fn completion_reason(session: &dyn Running) -> &'static str {
+    if session.proof_cap_reached() {
+        "proof_failed"
+    } else {
+        "proof_window"
+    }
+}
+
 /// Answer the client's commands for one admitted session. A stop, a closed
 /// client, a malformed command or a failed reply all end in the same teardown,
 /// which dropping the session runs when no stop already did.
@@ -799,21 +877,38 @@ fn dialogue_with_budget(
         }
         // The command was serviced first; the observation below runs in the
         // same wake, and the tick is never re-anchored by the command.
-        if (result.observer_ready || result.observer_bad)
-            && session.process_observer_wake(now, result.observer_bad)
-        {
-            session.stop();
-            return Ok(());
+        if result.observer_ready || result.observer_bad {
+            if session.process_observer_wake(now, result.observer_bad) {
+                session.stop();
+                return Ok(());
+            }
+            // A launch deferred by the minimum spacing retries at the
+            // minimum interval after the last launch, never later than
+            // already scheduled.
+            if session.proof_restart_pending() {
+                fallback_due = fallback_due.min(next_proof_due(
+                    now,
+                    session.proof_last_launch(),
+                    true,
+                    fallback_tick,
+                ));
+            }
         }
         if result.completion_ready {
             if session.process_completion_wake(now) {
                 session.stop();
                 return Ok(());
             }
-            // A completed round is judged here, not re-launched; the tick
-            // re-anchors from now and no periodic proof is launched on this
-            // wake.
-            fallback_due = now + fallback_tick;
+            // A completed round is judged here, not re-launched; no
+            // periodic proof is launched on this wake. A stale round
+            // retries at the minimum interval after the last launch,
+            // not on the quiet cadence.
+            fallback_due = next_proof_due(
+                now,
+                session.proof_last_launch(),
+                session.proof_restart_pending(),
+                fallback_tick,
+            );
         }
         // Only the due tick launches a fallback round: a command wake, a
         // still-pending wake or a wake that just judged a completion never
@@ -826,11 +921,20 @@ fn dialogue_with_budget(
             result.completion_ready,
             result.observer_ready || result.observer_bad,
         ) {
-            if session.launch_proof(now).is_err() {
-                session.stop();
-                return Ok(());
+            match session.launch_proof(now) {
+                Err(_) => {
+                    session.stop();
+                    return Ok(());
+                }
+                Ok(_) => {
+                    fallback_due = next_proof_due(
+                        now,
+                        session.proof_last_launch(),
+                        session.proof_restart_pending(),
+                        fallback_tick,
+                    );
+                }
             }
-            fallback_due = now + fallback_tick;
         }
     }
 }
@@ -883,7 +987,9 @@ fn dialogue_v2_with_budget(
             // heavy client traffic.
             let now = Instant::now();
             if now >= idle_deadline {
-                // Idle expiry: the quiet contract of v2 is unchanged.
+                // Idle expiry: the quiet contract of v2 is unchanged,
+                // except for the session-ended line.
+                log_session_ended(&*session, "idle", now);
                 return Ok(());
             }
             if session.proof_window_expired(now) {
@@ -897,6 +1003,7 @@ fn dialogue_v2_with_budget(
                 let teardown = session.proof_pending() && session.process_completion_wake(now);
                 if teardown || session.proof_window_expired(now) {
                     // Teardown without authorization and without an unsolicited frame.
+                    log_session_ended(&*session, completion_reason(&*session), now);
                     session.stop();
                     return Ok(());
                 }
@@ -904,10 +1011,14 @@ fn dialogue_v2_with_budget(
             let idle_left = idle_deadline.saturating_duration_since(now);
             let fallback_left = fallback_due.saturating_duration_since(now);
             let timeout = poll_timeout(session.proof_pending(), idle_left, fallback_left);
-            let result = poll_session(Some(stream), &*session, timeout, None)?;
+            let result =
+                poll_session(Some(stream), &*session, timeout, None).inspect_err(|_| {
+                    log_session_ended(&*session, "poll", Instant::now());
+                })?;
             // A backend end ends the session immediately, with any queued
             // command discarded as before.
             if result.ended {
+                log_session_ended(&*session, "backend_ended", Instant::now());
                 session.stop();
                 return Ok(());
             }
@@ -931,9 +1042,7 @@ fn dialogue_v2_with_budget(
                         let remaining =
                             Duration::from_millis(expires_ms.saturating_sub(monotonic_ms()?));
                         let confirm_by = now + remaining.min(MAX_CONFIRMATION);
-                        if probe_session_ended(&*session, deadline)?
-                            || session.state() != State::NetworkReady
-                        {
+                        if backend_gone(&*session, deadline)? {
                             return decoder
                                 .reply_status(State::Stopping, Instant::now() + FRAME_TIMEOUT);
                         }
@@ -943,7 +1052,7 @@ fn dialogue_v2_with_budget(
                             session.probe_binding(confirm_by)
                         };
                         let write_by = Instant::now() + FRAME_TIMEOUT;
-                        if probe_session_ended(&*session, write_by)? {
+                        if backend_gone(&*session, write_by)? {
                             return decoder.reply_status(State::Stopping, write_by);
                         }
                         match binding {
@@ -957,7 +1066,10 @@ fn dialogue_v2_with_budget(
                             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                                 decoder.reply_unconfirmed(write_by)?;
                             }
-                            _ => return decoder.reject(ErrorCode::Backend, write_by),
+                            _ => {
+                                log_session_ended(&*session, "binding", Instant::now());
+                                return decoder.reject(ErrorCode::Backend, write_by);
+                            }
                         }
                     }
                     Command::Status if session.state() == State::NetworkReady => {
@@ -966,11 +1078,12 @@ fn dialogue_v2_with_budget(
                         let binding = match session.probe_binding(deadline) {
                             Ok(binding) if binding.generation() == record.generation() => binding,
                             _ => {
+                                log_session_ended(&*session, "binding", Instant::now());
                                 let _ = decoder.reject(ErrorCode::Backend, deadline);
                                 return Ok(());
                             }
                         };
-                        if probe_session_ended(&*session, deadline)? {
+                        if backend_gone(&*session, deadline)? {
                             return decoder.reply_status(State::Stopping, deadline);
                         }
                         decoder.reply_ready(binding, deadline)?;
@@ -993,21 +1106,40 @@ fn dialogue_v2_with_budget(
             // completion and the tick.
             let now = Instant::now();
             // Only then observation: an already-pending wake keeps its queue.
-            if (result.observer_ready || result.observer_bad)
-                && session.process_observer_wake(now, result.observer_bad)
-            {
-                session.stop();
-                return Ok(());
-            }
-            if result.completion_ready {
-                if session.process_completion_wake(now) {
+            if result.observer_ready || result.observer_bad {
+                if session.process_observer_wake(now, result.observer_bad) {
+                    log_session_ended(&*session, "observer", now);
                     session.stop();
                     return Ok(());
                 }
-                // A completed round is judged here, not re-launched; the tick
-                // re-anchors from now and no periodic proof is launched on
-                // the same wake.
-                fallback_due = now + fallback_tick;
+                // A launch deferred by the minimum spacing retries at
+                // the minimum interval after the last launch, never
+                // later than already scheduled.
+                if session.proof_restart_pending() {
+                    fallback_due = fallback_due.min(next_proof_due(
+                        now,
+                        session.proof_last_launch(),
+                        true,
+                        fallback_tick,
+                    ));
+                }
+            }
+            if result.completion_ready {
+                if session.process_completion_wake(now) {
+                    log_session_ended(&*session, completion_reason(&*session), now);
+                    session.stop();
+                    return Ok(());
+                }
+                // A completed round is judged here, not re-launched; no
+                // periodic proof is launched on the same wake. A stale
+                // round retries at the minimum interval after the last
+                // launch, not on the quiet cadence.
+                fallback_due = next_proof_due(
+                    now,
+                    session.proof_last_launch(),
+                    session.proof_restart_pending(),
+                    fallback_tick,
+                );
             }
             // Only the due tick launches a fallback round: a command wake, a
             // still-pending wake or a wake that just judged a completion never
@@ -1020,11 +1152,21 @@ fn dialogue_v2_with_budget(
                 result.completion_ready,
                 result.observer_ready || result.observer_bad,
             ) {
-                if session.launch_proof(now).is_err() {
-                    session.stop();
-                    return Ok(());
+                match session.launch_proof(now) {
+                    Err(_) => {
+                        log_session_ended(&*session, "proof_launch", now);
+                        session.stop();
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        fallback_due = next_proof_due(
+                            now,
+                            session.proof_last_launch(),
+                            session.proof_restart_pending(),
+                            fallback_tick,
+                        );
+                    }
                 }
-                fallback_due = now + fallback_tick;
             }
         }
     })();
@@ -1513,7 +1655,7 @@ mod policy_dialogue_tests {
             run(&fixture, 500, "10.20.0.0", || panic!(
                 "reached Prepared without a lock"
             )),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert!(!fixture.lock_path().exists());
     }
@@ -1601,7 +1743,7 @@ mod policy_dialogue_tests {
         let denied = || panic!("an unauthorized request reached Prepared");
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         fixture.install();
         std::fs::write(fixture.path(), b"invalid").unwrap();
@@ -1615,11 +1757,11 @@ mod policy_dialogue_tests {
         drop(acquire_eventually(|| directory.lock_shared()).unwrap());
         assert_eq!(
             run(&fixture, 501, "10.20.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(
             run(&fixture, 500, "10.22.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(run(&fixture, 500, "10.20.0.0", || {}), ErrorCode::Backend);
         assert_eq!(
@@ -1628,14 +1770,14 @@ mod policy_dialogue_tests {
                 fixture.install();
                 drop(acquire_eventually(|| directory.lock_shared()).unwrap());
             }),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", || {
                 fixture.revoke();
                 drop(acquire_eventually(|| directory.lock_shared()).unwrap());
             }),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
     }
     #[derive(Clone, Default)]
@@ -1979,7 +2121,7 @@ mod policy_dialogue_tests {
         assert!(matches!(
             tests_receive(&client),
             Response::Error {
-                code: ErrorCode::PermissionDenied
+                code: ErrorCode::PolicyReapprovalRequired
             }
         ));
         worker.join().unwrap();
@@ -2848,9 +2990,42 @@ mod cadence_fixture_tests {
         events: mpsc::SyncSender<DialogueEvent>,
         completion_teardown: bool,
         launch_error: bool,
+        /// Completions judged stale by the backend: no teardown, but a
+        /// restart request at the minimum interval after the last launch.
+        stale_completion: bool,
+        restart_pending: Arc<AtomicBool>,
+        observer_teardown: bool,
+        /// The channel of the instance that runs the tunnel.
+        channel: Option<UnixStream>,
+        proof_counts_override: Option<(u32, u32, u64)>,
+        cap_reached: bool,
+        last_launch: Option<Instant>,
     }
 
     impl DialogueFake {
+        /// Judge every completion stale: the dialogue must retry at the
+        /// minimum interval after the last launch, not on the quiet
+        /// fallback cadence.
+        fn with_stale_completion(mut self) -> Self {
+            self.stale_completion = true;
+            self
+        }
+
+        fn with_observer_teardown(mut self) -> Self {
+            self.observer_teardown = true;
+            self
+        }
+
+        fn with_channel(mut self, channel: UnixStream) -> Self {
+            self.channel = Some(channel);
+            self
+        }
+
+        fn with_proof_counts(mut self, counts: (u32, u32, u64), cap_reached: bool) -> Self {
+            self.proof_counts_override = Some(counts);
+            self.cap_reached = cap_reached;
+            self
+        }
         #[allow(
             clippy::too_many_arguments,
             reason = "the test fixture constructor mirrors the fake's fields"
@@ -2884,6 +3059,13 @@ mod cadence_fixture_tests {
                 events,
                 completion_teardown,
                 launch_error,
+                stale_completion: false,
+                restart_pending: Arc::new(AtomicBool::new(false)),
+                observer_teardown: false,
+                channel: None,
+                proof_counts_override: None,
+                cap_reached: false,
+                last_launch: None,
             }
         }
 
@@ -2909,6 +3091,10 @@ mod cadence_fixture_tests {
                 .expect("probe_binding requires a binding"))
         }
 
+        fn channel_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.channel.as_ref().map(|stream| stream.as_fd())
+        }
+
         fn watch_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
             self.watch.as_ref().map(|stream| stream.as_fd())
         }
@@ -2931,8 +3117,26 @@ mod cadence_fixture_tests {
             if self.launch_error {
                 return Err(io::Error::other("fixture launch failure"));
             }
+            self.last_launch = Some(now);
+            self.restart_pending.store(false, Ordering::SeqCst);
             self.proof_pending.store(true, Ordering::SeqCst);
             Ok(true)
+        }
+
+        fn proof_restart_pending(&self) -> bool {
+            self.restart_pending.load(Ordering::SeqCst)
+        }
+
+        fn proof_last_launch(&self) -> Option<Instant> {
+            self.last_launch
+        }
+
+        fn proof_cap_reached(&self) -> bool {
+            self.cap_reached
+        }
+
+        fn proof_counts(&self, _now: Instant) -> (u32, u32, u64) {
+            self.proof_counts_override.unwrap_or((0, 0, 0))
         }
 
         fn process_observer_wake(&mut self, now: Instant, _bad_revents: bool) -> bool {
@@ -2950,7 +3154,7 @@ mod cadence_fixture_tests {
                 let mut sink = [0u8; 256];
                 let _ = watch.read(&mut sink);
             }
-            false
+            self.observer_teardown
         }
 
         fn process_completion_wake(&mut self, now: Instant) -> bool {
@@ -2962,6 +3166,17 @@ mod cadence_fixture_tests {
                 .completion_processed
                 .fetch_add(1, Ordering::SeqCst);
             self.send_event(DialogueEvent::CompletionProcessed(now));
+            if self.stale_completion {
+                // Consume the verdict byte, as the real backend does, so
+                // the poll does not re-fire on the unconsumed byte.
+                if let Some(completion) = self.completion.as_mut() {
+                    let mut sink = [0u8; 1];
+                    let _ = completion.read(&mut sink);
+                }
+                self.restart_pending.store(true, Ordering::SeqCst);
+                self.proof_pending.store(false, Ordering::SeqCst);
+                return false;
+            }
             if let Some(completion) = self.completion.as_mut() {
                 // Mirror the backend's decision: a valid verdict (byte 1)
                 // renews the window; any other byte — or no byte at all —
@@ -3509,6 +3724,236 @@ mod cadence_fixture_tests {
         cleanup_root(&root);
     }
 
+    /// [E4] A stale completion does not wait for the quiet cadence: the
+    /// next round starts at the minimum interval after the last launch,
+    /// not 2 s later. The first launch comes from the tick; the retry
+    /// must land at the first launch plus `PROOF_MIN_INTERVAL`.
+    #[test]
+    fn a_stale_completion_retries_at_the_minimum_interval_in_v2() {
+        let tick = Duration::from_millis(100);
+        let budget = Duration::from_secs(10);
+        let root = test_root("v2-stale-min-interval");
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (completion_read, mut completion_write) = UnixStream::pair().unwrap();
+        let (event_tx, event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let proof_pending = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let session = Box::new(
+                DialogueFake::new(
+                    State::NetworkReady,
+                    Some(v2_binding(record_ref.generation())),
+                    None,
+                    Some(completion_read),
+                    proof_pending.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                    counters.clone(),
+                    event_tx,
+                    false,
+                    false,
+                )
+                .with_stale_completion(),
+            );
+            let (worker, active_rx, _done_rx) =
+                v2_worker_result!(scope, stream, record_ref, session, budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            let first = expect_launched(&event_rx);
+            completion_write.write_all(b"x").unwrap();
+            let _processed_at = expect_completion_processed(&event_rx);
+            let launched = expect_launched(&event_rx);
+            let interval = crate::tunneld::observer::PROOF_MIN_INTERVAL;
+            assert!(
+                launched >= first + interval - Duration::from_millis(100),
+                "the retry after a stale round must respect the minimum interval: launched {launched:?} after first launch {first:?}"
+            );
+            assert!(
+                launched <= first + interval + Duration::from_secs(1),
+                "the retry after a stale round must come at the minimum interval, not 2 s later: launched {launched:?} after first launch {first:?}"
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// [E1] The real 29/12 burst pattern (event offsets in ms from the
+    /// first event, copied from `.tmp/vpt202-ritmo/ev.txt`), repeated
+    /// every 5 s for 60 simulated seconds, against the real
+    /// `ProofTracker` and the real `next_proof_due` scheduling rule.
+    /// Every round takes `round_ms`; a round crossed by an event is
+    /// stale, otherwise it is valid. The session must survive and the
+    /// longest gap without a valid proof must stay below 10 s. With a
+    /// 2 s restart the 300 ms case must fail.
+    const BURST_OFFSETS_MS: &[u32] = &[
+        0, 0, 0, 0, 1, 18, 18, 18, 18, 18, 80, 80, 94, 112, 112, 112, 112, 2139, 2140, 2140, 2140,
+        2140, 2151, 2151, 2151, 2151, 2151, 2211, 2211, 2231, 2245, 2246, 2246, 2246, 2910, 2910,
+        2910, 2910, 2910, 2919, 2919, 2920, 2921, 2921, 2970, 2970, 2983, 2999, 3000, 3000, 3000,
+        3684, 3685, 3685, 3685, 3685, 3696, 3696, 3696, 3696, 3697, 3750, 3750, 3765, 3784, 3785,
+        3785, 3785, 3892, 4000, 4251, 4480, 4481, 4480, 4482, 4482, 4492, 4492, 4492, 4493, 4493,
+        4566, 4570, 4586, 4605, 4605, 4605, 4605,
+    ];
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum RestartMode {
+        MinimumInterval,
+        TwoSeconds,
+    }
+
+    struct BurstResult {
+        ended: bool,
+        max_valid_gap: Duration,
+    }
+
+    fn simulate_burst(round_ms: u64, mode: RestartMode) -> BurstResult {
+        use crate::tunneld::observer::{PEND_RECHECK, ProofTracker, QUIET_FALLBACK};
+        let anchor = Instant::now();
+        let at = |offset: Duration| anchor + offset;
+        let mut tracker = ProofTracker::new("g", anchor);
+        let events: Vec<Duration> = (0..12u64)
+            .flat_map(|rep| {
+                BURST_OFFSETS_MS.iter().map(move |offset| {
+                    Duration::from_secs(5 * rep) + Duration::from_millis(u64::from(*offset))
+                })
+            })
+            .collect();
+        let round = Duration::from_millis(round_ms);
+        let restart_due = |now: Duration, tracker: &ProofTracker| -> Duration {
+            match mode {
+                RestartMode::MinimumInterval => {
+                    super::next_proof_due(at(now), tracker.last_launch(), true, QUIET_FALLBACK)
+                        - anchor
+                }
+                RestartMode::TwoSeconds => now + PEND_RECHECK,
+            }
+        };
+        let mut ei = 0usize;
+        let mut now = Duration::ZERO;
+        let mut last_valid = Duration::ZERO;
+        let mut max_valid_gap = Duration::ZERO;
+        let mut pending: Option<(Duration, Duration)> = None;
+        let mut next_due = QUIET_FALLBACK;
+        let mut ended = false;
+        loop {
+            if now >= Duration::from_secs(60) {
+                break;
+            }
+            let event_due = ei < events.len() && events[ei] <= now;
+            let completion_due = pending
+                .map(|(_, completion)| completion <= now)
+                .unwrap_or(false);
+            if !event_due && !completion_due && pending.is_none() && next_due <= now {
+                // Fallback tick: launch, or defer on the minimum spacing.
+                if tracker.launch_too_soon(at(now)) {
+                    tracker.mark_restart_pending();
+                    next_due = restart_due(now, &tracker);
+                } else {
+                    pending = Some((now, now + round));
+                    tracker.record_launch(at(now));
+                    next_due = now + QUIET_FALLBACK;
+                }
+                continue;
+            }
+            while ei < events.len() && events[ei] <= now {
+                // Observer wake: launch only when no round is in flight.
+                if pending.is_none() {
+                    if tracker.launch_too_soon(at(now)) {
+                        tracker.mark_restart_pending();
+                        next_due = next_due.min(restart_due(now, &tracker));
+                    } else {
+                        pending = Some((now, now + round));
+                        tracker.record_launch(at(now));
+                    }
+                }
+                ei += 1;
+            }
+            if let Some((launch, completion)) = pending
+                && completion <= now
+            {
+                pending = None;
+                let crossed = events
+                    .iter()
+                    .any(|event| *event > launch && *event <= completion);
+                if crossed {
+                    if tracker.note_stale(at(now)) {
+                        ended = true;
+                        break;
+                    }
+                    next_due = restart_due(now, &tracker);
+                } else {
+                    tracker.mark_valid_proof(at(now));
+                    max_valid_gap = max_valid_gap.max(now.saturating_sub(last_valid));
+                    last_valid = now;
+                    next_due = now + QUIET_FALLBACK;
+                }
+            }
+            if tracker.window_expired(at(now)) {
+                ended = true;
+                break;
+            }
+            // A restart due at or before now (the last launch is already
+            // 250 ms behind) fires on the next loop turn, not on the
+            // next event.
+            if pending.is_none() && next_due <= now {
+                continue;
+            }
+            let next = [
+                events.get(ei).copied(),
+                pending.map(|(_, completion)| completion),
+                Some(next_due),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|candidate| *candidate > now)
+            .min();
+            match next {
+                Some(next) => now = next,
+                None => break,
+            }
+        }
+        BurstResult {
+            ended,
+            max_valid_gap,
+        }
+    }
+
+    #[test]
+    fn burst_pattern_keeps_the_session_for_sixty_simulated_seconds() {
+        assert_eq!(BURST_OFFSETS_MS.len(), 88);
+        for round_ms in [20u64, 100, 300] {
+            let result = simulate_burst(round_ms, RestartMode::MinimumInterval);
+            assert!(
+                !result.ended,
+                "round {round_ms} ms: the burst must not end the session"
+            );
+            assert!(
+                result.max_valid_gap < Duration::from_secs(10),
+                "round {round_ms} ms: longest gap without a valid proof was {:?}",
+                result.max_valid_gap
+            );
+        }
+        // The 2 s restart this amendment replaces must fail the 300 ms
+        // case: the window expires, or the gap reaches 10 s.
+        let result = simulate_burst(300, RestartMode::TwoSeconds);
+        assert!(
+            result.ended || result.max_valid_gap >= Duration::from_secs(10),
+            "a 2 s restart must fail the 300 ms burst case, got ended={} gap={:?}",
+            result.ended,
+            result.max_valid_gap
+        );
+        // The 30 s window the simulation relies on is the real one.
+        assert_eq!(crate::tunneld::observer::WINDOW, Duration::from_secs(30));
+        assert_eq!(
+            crate::tunneld::observer::PROOF_MIN_INTERVAL,
+            Duration::from_millis(250)
+        );
+    }
+
     /// The same real re-anchoring control over the v1 dialogue.
     #[test]
     fn a_completion_wake_re_anchors_the_tick_from_the_completion_in_v1() {
@@ -4002,5 +4447,219 @@ mod cadence_fixture_tests {
         });
         drop(record);
         cleanup_root(&root);
+    }
+
+    #[test]
+    fn session_ended_line_carries_only_the_reason_and_the_counters() {
+        assert_eq!(
+            super::session_ended_line("proof_failed", (8, 3, 12)),
+            "vpnt-tunneld: session ended: reason=proof_failed failed=8 stale=3 since_valid=12"
+        );
+        assert_eq!(
+            super::session_ended_line("idle", (0, 0, 0)),
+            "vpnt-tunneld: session ended: reason=idle failed=0 stale=0 since_valid=0"
+        );
+    }
+
+    /// Child-process harness for [E5]: runs one v2 dialogue ending and
+    /// lets the parent test read the stderr the dialogue wrote. With no
+    /// `VPNT_SESSION_ENDED_SCENARIO` it is a no-op, so the normal suite
+    /// runs it harmlessly.
+    #[test]
+    fn session_ended_log_harness() {
+        let Some(scenario) = std::env::var("VPNT_SESSION_ENDED_SCENARIO").ok() else {
+            return;
+        };
+        let (budget, tick) = match scenario.as_str() {
+            "idle" => (Duration::from_millis(200), Duration::from_secs(10)),
+            "proof_launch" => (Duration::from_secs(5), Duration::from_millis(20)),
+            _ => (Duration::from_secs(5), Duration::from_secs(10)),
+        };
+        let root = test_root(&format!("vpt202-log-{scenario}"));
+        let store = Store::open(&root).unwrap();
+        let record = store.reserve(1000).unwrap();
+        let (client, stream) = UnixStream::pair().unwrap();
+        let mut client = client;
+        let (watch, mut watch_write) = if scenario == "observer" {
+            let (read, write) = UnixStream::pair().unwrap();
+            (Some(read), Some(write))
+        } else {
+            (None, None)
+        };
+        let (completion, mut completion_write) = if scenario == "proof_failed" {
+            let (read, write) = UnixStream::pair().unwrap();
+            (Some(read), Some(write))
+        } else {
+            (None, None)
+        };
+        let (event_tx, _event_rx) = mpsc::sync_channel::<DialogueEvent>(EVENT_CAPACITY);
+        let counters = Arc::new(DialogueCounters::new());
+        let proof_pending = Arc::new(AtomicBool::new(scenario == "proof_failed"));
+        let window_expired = Arc::new(AtomicBool::new(scenario == "proof_window"));
+        thread::scope(|scope| {
+            let record_ref = &record;
+            let other = Generation::parse("0".repeat(32)).unwrap();
+            let generation = if scenario.ends_with("_binding") {
+                &other
+            } else {
+                record_ref.generation()
+            };
+            let state = if scenario == "confirm_gone" {
+                State::Stopping
+            } else {
+                State::NetworkReady
+            };
+            let mut session = DialogueFake::new(
+                state,
+                Some(v2_binding(generation)),
+                watch,
+                completion,
+                proof_pending.clone(),
+                window_expired.clone(),
+                counters.clone(),
+                event_tx,
+                scenario == "proof_failed",
+                scenario == "proof_launch",
+            );
+            if scenario == "proof_failed" {
+                session = session.with_proof_counts((8, 3, 12), true);
+            }
+            if scenario == "observer" {
+                session = session.with_observer_teardown();
+            }
+            let (channel, instance) = UnixStream::pair().unwrap();
+            session = session.with_channel(channel);
+            let (worker, active_rx, done_rx) =
+                v2_worker_result!(scope, stream, record_ref, Box::new(session), budget, tick);
+            v2_handshake_client(&mut client);
+            active_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            match scenario.as_str() {
+                "backend_ended" => instance.shutdown(Shutdown::Both).unwrap(),
+                "proof_failed" => completion_write
+                    .as_mut()
+                    .expect("completion write")
+                    .write_all(b"x")
+                    .unwrap(),
+                "observer" => watch_write
+                    .as_mut()
+                    .expect("watch write")
+                    .write_all(b"x")
+                    .unwrap(),
+                "status_binding" => {
+                    write_control(&mut client, &Request::Status {}).unwrap();
+                }
+                "confirm_binding" | "confirm_gone" => {
+                    let expires_ms = monotonic_ms().unwrap() + 5_000;
+                    write_control(&mut client, &Request::Confirm { expires_ms }).unwrap();
+                }
+                "closed" => client.shutdown(Shutdown::Both).unwrap(),
+                "stop" => {
+                    write_control(&mut client, &Request::Stop {}).unwrap();
+                    assert!(matches!(
+                        receive_response(&client, Instant::now() + FRAME_TIMEOUT),
+                        Response::Status {
+                            state: State::Stopping
+                        }
+                    ));
+                }
+                _ => {}
+            }
+            let done = done_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+            assert_eq!(
+                done.is_ok(),
+                scenario != "closed",
+                "scenario {scenario} dialogue result: {done:?}"
+            );
+            drop(client);
+            worker.join().unwrap();
+        });
+        drop(record);
+        cleanup_root(&root);
+    }
+
+    /// [E5] Each service-decided ending writes its session-ended line
+    /// exactly once; a stop requested by the app writes nothing.
+    #[test]
+    fn session_ended_lines_appear_once_per_reason_in_v2() {
+        for (scenario, expected) in [
+            (
+                "idle",
+                Some("vpnt-tunneld: session ended: reason=idle failed=0 stale=0 since_valid=0"),
+            ),
+            (
+                "proof_window",
+                Some(
+                    "vpnt-tunneld: session ended: reason=proof_window failed=0 stale=0 since_valid=0",
+                ),
+            ),
+            (
+                "proof_failed",
+                Some(
+                    "vpnt-tunneld: session ended: reason=proof_failed failed=8 stale=3 since_valid=12",
+                ),
+            ),
+            (
+                "observer",
+                Some("vpnt-tunneld: session ended: reason=observer failed=0 stale=0 since_valid=0"),
+            ),
+            (
+                "proof_launch",
+                Some(
+                    "vpnt-tunneld: session ended: reason=proof_launch failed=0 stale=0 since_valid=0",
+                ),
+            ),
+            (
+                "backend_ended",
+                Some(
+                    "vpnt-tunneld: session ended: reason=backend_ended failed=0 stale=0 since_valid=0",
+                ),
+            ),
+            (
+                "status_binding",
+                Some("vpnt-tunneld: session ended: reason=binding failed=0 stale=0 since_valid=0"),
+            ),
+            (
+                "confirm_binding",
+                Some("vpnt-tunneld: session ended: reason=binding failed=0 stale=0 since_valid=0"),
+            ),
+            (
+                "confirm_gone",
+                Some(
+                    "vpnt-tunneld: session ended: reason=backend_ended failed=0 stale=0 since_valid=0",
+                ),
+            ),
+            ("closed", None),
+            ("stop", None),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("tunneld::server::cadence_fixture_tests::session_ended_log_harness")
+                .arg("--nocapture")
+                .arg("--test-threads=1")
+                .env("VPNT_SESSION_ENDED_SCENARIO", scenario)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "scenario {scenario} harness failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lines: Vec<&str> = stderr
+                .lines()
+                .filter(|line| line.starts_with("vpnt-tunneld: session ended:"))
+                .collect();
+            match expected {
+                Some(expected_line) => assert_eq!(
+                    lines,
+                    vec![expected_line],
+                    "scenario {scenario} must write exactly one session-ended line"
+                ),
+                None => assert!(
+                    lines.is_empty(),
+                    "scenario {scenario} (app-requested stop) must write nothing, got {lines:?}"
+                ),
+            }
+        }
     }
 }

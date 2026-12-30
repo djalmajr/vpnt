@@ -143,6 +143,7 @@ mod tests {
                     timestamp,
                     state,
                     failure: None,
+                    restored: false,
                 })
                 .collect(),
         }

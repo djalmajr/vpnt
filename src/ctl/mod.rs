@@ -1093,6 +1093,42 @@ fn execute_with(
     exchange: &Exchange<'_>,
     inputs: &Inputs<'_>,
 ) -> Result<String, Failure> {
+    // Every JSON document the client prints passes through the escape
+    // below, whatever the subcommand: text forms already escape control
+    // characters field by field, and the escape leaves them untouched.
+    match execute_inner(action, exchange, inputs) {
+        Ok(output) => Ok(escape_json_controls(&output)),
+        Err(Failure::Attempt { exit, code, output }) => Err(Failure::Attempt {
+            exit,
+            code,
+            output: escape_json_controls(&output),
+        }),
+        Err(failure) => Err(failure),
+    }
+}
+
+/// Replaces the control characters JSON serializers leave raw, U+007F
+/// through U+009F, with `\u00xx` in the serialized text, so a value read
+/// from the app cannot put a raw control character on the terminal. The
+/// parsed value is unchanged, and characters above U+009F, accents and
+/// emoji included, print as they were.
+fn escape_json_controls(serialized: &str) -> String {
+    let mut escaped = String::with_capacity(serialized.len());
+    for character in serialized.chars() {
+        if ('\u{7f}'..='\u{9f}').contains(&character) {
+            escaped.push_str(&format!("\\u{:04x}", character as u32));
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
+fn execute_inner(
+    action: Action,
+    exchange: &Exchange<'_>,
+    inputs: &Inputs<'_>,
+) -> Result<String, Failure> {
     match action {
         Action::Status { json } => {
             let mut snapshot = snapshot_value(exchange, SHORT_TIMEOUT)?;

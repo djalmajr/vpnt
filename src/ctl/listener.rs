@@ -709,10 +709,18 @@ mod tests {
         )
         .unwrap();
         let stream = connect(listener.path());
-        send(
-            &stream,
+        let mut writer = &stream;
+        // The server may close before the request is fully written.
+        if let Err(error) = crate::ctl::write_line(
+            &mut writer,
             &request("ctl-test-2", r#"{"type":"get_snapshot"}"#),
-        );
+        ) {
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe,
+                "unexpected error: {error}"
+            );
+        }
         let mut reader = &stream;
         let mut buffer = [0u8; 64];
         // A close with unread bytes still buffered arrives as a reset; either

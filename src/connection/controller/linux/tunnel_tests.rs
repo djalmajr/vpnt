@@ -528,7 +528,7 @@ fn daemon_refusals_keep_their_typed_failure() {
             WireError::PermissionDenied,
             ConnectionState::Dropped,
             ErrorCode::PermissionDenied,
-            Step::Profile,
+            Step::Tunnel,
         ),
         (
             "missing",
@@ -674,6 +674,39 @@ fn daemon_refusals_keep_their_typed_failure() {
         assert!(attempt.cleanup());
         server.join().unwrap();
     });
+}
+
+#[test]
+fn wire_permission_denied_keeps_the_received_step() {
+    // Only the app's vault refusal writes PermissionDenied at Step::Profile.
+    // A wire or socket refusal keeps the step it arrived on, for either
+    // transport, so the card never reads it as a saved-password denial.
+    for step in [Step::Runtime, Step::Tunnel, Step::Verify, Step::Health] {
+        for error in [
+            FrameError::Protocol(WireError::PermissionDenied),
+            FrameError::Io(io::ErrorKind::PermissionDenied),
+        ] {
+            let failure = wire_failure(error, step);
+            assert_eq!(
+                (failure.state, failure.error, failure.step),
+                (ConnectionState::Dropped, ErrorCode::PermissionDenied, step),
+                "{error:?} at {step:?}"
+            );
+        }
+    }
+    // The typed policy refusal keeps its step too.
+    let failure = wire_failure(
+        FrameError::Protocol(WireError::PolicyReapprovalRequired),
+        Step::Tunnel,
+    );
+    assert_eq!(
+        (failure.state, failure.error, failure.step),
+        (
+            ConnectionState::Dropped,
+            ErrorCode::PolicyReapprovalRequired,
+            Step::Tunnel
+        )
+    );
 }
 
 #[test]

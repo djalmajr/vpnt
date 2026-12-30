@@ -1,5 +1,5 @@
 pkgname=vpnt
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='A menu bar app for configurable VPN connections'
 arch=('x86_64')
@@ -37,6 +37,7 @@ prepare() {
         packaging/linux/patches/openfortivpn-defer-password.patch
         packaging/linux/patches/openfortivpn-local-cidr.patch
         packaging/linux/patches/openfortivpn-login-failure.patch
+        packaging/linux/patches/openfortivpn-ipcp-naks.patch
     )
 
     cd "$srcdir/openfortivpn-$_openfortivpn_version" || return

@@ -11,7 +11,12 @@ const JOURNAL_PREFIX: &str = "vpnt-tunneld: fortinet client: ";
 
 /// Lines recognized whole, with their label. The `INFO:` and `ERROR:` ones are
 /// printed by `openfortivpn`; the others by `pppd` through `logfd`.
-const LINES: [(&str, &str); 21] = [
+///
+/// Only the client patched for Linux gives the reason of a failed login. Those
+/// lines stay out of the macOS build: a table that nothing reads there would
+/// still change the administrator component, and the update would ask for the
+/// password.
+const LINES: [(&str, &str); LINE_COUNT] = [
     ("INFO:   Connected to gateway.", "Connected to gateway."),
     ("INFO:   Authenticated.", "Authenticated."),
     (
@@ -30,26 +35,32 @@ const LINES: [(&str, &str); 21] = [
         "ERROR:  VPN establishment deadline expired or unavailable.",
         "VPN establishment deadline expired or unavailable.",
     ),
+    #[cfg(any(target_os = "linux", test))]
     (
         "ERROR:  VPN login refused: no session cookie.",
         "VPN login refused: no session cookie.",
     ),
+    #[cfg(any(target_os = "linux", test))]
     (
         "ERROR:  VPN login refused: HTTP client error.",
         "VPN login refused: HTTP client error.",
     ),
+    #[cfg(any(target_os = "linux", test))]
     (
         "ERROR:  VPN login refused: other reason.",
         "VPN login refused: other reason.",
     ),
+    #[cfg(any(target_os = "linux", test))]
     (
         "ERROR:  VPN login interrupted: TLS error.",
         "VPN login interrupted: TLS error.",
     ),
+    #[cfg(any(target_os = "linux", test))]
     (
         "ERROR:  VPN login interrupted: bad HTTP response.",
         "VPN login interrupted: bad HTTP response.",
     ),
+    #[cfg(any(target_os = "linux", test))]
     (
         "ERROR:  VPN login interrupted: HTTP server error.",
         "VPN login interrupted: HTTP server error.",
@@ -85,6 +96,12 @@ const LINES: [(&str, &str); 21] = [
     ("Modem hangup", "Modem hangup"),
     ("Connection terminated.", "Connection terminated."),
 ];
+
+const LINE_COUNT: usize = if cfg!(any(target_os = "linux", test)) {
+    21
+} else {
+    15
+};
 
 /// Lines recognized by their start, with their label. What follows is never
 /// copied.

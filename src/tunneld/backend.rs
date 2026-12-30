@@ -139,9 +139,32 @@ pub(super) trait Running: Send {
         false
     }
     /// Launch a fresh proof round when none is in flight. Returns true when
-    /// a round was launched.
+    /// a round was launched. Returns `Ok(false)` when a launch is deferred
+    /// by the minimum spacing: the session then reports
+    /// `proof_restart_pending` so the dialogue retries on the short
+    /// re-check instead of the quiet fallback cadence.
     fn launch_proof(&mut self, _now: Instant) -> io::Result<bool> {
         Ok(false)
+    }
+    /// Whether a fresh round is wanted without waiting for the quiet
+    /// fallback cadence: the last round was stale, or a launch was
+    /// deferred by the minimum spacing.
+    fn proof_restart_pending(&self) -> bool {
+        false
+    }
+    /// When the most recent proof round was launched, if any. A pending
+    /// restart is due at the minimum interval after this instant.
+    fn proof_last_launch(&self) -> Option<Instant> {
+        None
+    }
+    /// Whether the negative-round cap has been reached.
+    fn proof_cap_reached(&self) -> bool {
+        false
+    }
+    /// (failed, stale, seconds since the last valid proof) for the session
+    /// ended line.
+    fn proof_counts(&self, _now: Instant) -> (u32, u32, u64) {
+        (0, 0, 0)
     }
     /// Read the round's verdict and apply it. Returns true when the session
     /// must tear down (window or round cap elapsed).
@@ -2866,13 +2889,55 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
         self.current_proof.is_some()
     }
 
+    fn proof_restart_pending(&self) -> bool {
+        self.proof_tracker
+            .as_ref()
+            .is_some_and(ProofTracker::restart_pending)
+    }
+
+    fn proof_last_launch(&self) -> Option<Instant> {
+        self.proof_tracker
+            .as_ref()
+            .and_then(ProofTracker::last_launch)
+    }
+
+    fn proof_cap_reached(&self) -> bool {
+        self.proof_tracker
+            .as_ref()
+            .is_some_and(ProofTracker::cap_reached)
+    }
+
+    fn proof_counts(&self, now: Instant) -> (u32, u32, u64) {
+        self.proof_tracker
+            .as_ref()
+            .map(|tracker| tracker.proof_counts(now))
+            .unwrap_or((0, 0, 0))
+    }
+
     fn launch_proof(&mut self, now: Instant) -> io::Result<bool> {
         let Some(observer) = self.observer.as_ref() else {
             return Ok(false);
         };
+        // At most one launch per minimum interval, however triggered: a
+        // burst of events defers instead of opening unbounded processes,
+        // and the dialogue retries at the minimum interval.
+        if self
+            .proof_tracker
+            .as_ref()
+            .is_some_and(|tracker| tracker.launch_too_soon(now))
+        {
+            if let Some(tracker) = self.proof_tracker.as_mut() {
+                tracker.mark_restart_pending();
+            }
+            return Ok(false);
+        }
         let generation = observer.generation().to_owned();
         let sequence_at_spawn = observer.sequence();
-        self.spawn_proof(generation, sequence_at_spawn, now)
+        let launched = self.spawn_proof(generation, sequence_at_spawn, now)?;
+        if launched && let Some(tracker) = self.proof_tracker.as_mut() {
+            tracker.record_launch(now);
+        }
+        Ok(launched)
     }
 
     fn process_observer_wake(&mut self, now: Instant, bad_revents: bool) -> bool {
@@ -2977,7 +3042,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
         // Drain before applying any result: only an exhausted queue with the
         // recorded generation and sequence qualifies as a fresh proof. An
         // event, loss or incomplete batch crossing the round discards the
-        // verdict and counts toward non-convergence.
+        // verdict as stale: no negative-cap count, no window renewal.
         let drain = match self.observer.as_mut() {
             Some(observer) => observer.drain(),
             None => DrainOutcome {
@@ -3002,10 +3067,11 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
             generation != tracker_generation.unwrap_or_default() || !exhausted || !tracker_current;
         let verdict = if read >= 1 { buffer[0] } else { 0 };
         if stale {
-            // Discard the stale verdict: it counts toward non-convergence and
-            // never resets the window.
+            // Discard the stale verdict: it proves nothing about the scope,
+            // so it never counts toward the negative cap and never resets
+            // the window. It only asks for a fresh round.
             if let Some(tracker) = self.proof_tracker.as_mut() {
-                return tracker.note_nonconclusive(now);
+                return tracker.note_stale(now);
             }
             return false;
         }
@@ -3027,8 +3093,9 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
                         false
                     }
                     // Outside the window, or no completion instant published:
-                    // the same path a stale verdict follows today.
-                    _ => tracker.note_nonconclusive(now),
+                    // a late positive verdict proves nothing, so it follows
+                    // the stale path: no cap count, no window renewal.
+                    _ => tracker.note_stale(now),
                 }
             }
             2 => {
@@ -3038,7 +3105,7 @@ impl<N: NetworkBackend, A: UnitAttestor + Send + Sync> Running for Session<'_, N
             _ => {
                 // Failed round, including a silently dead worker.
                 if let Some(tracker) = self.proof_tracker.as_mut() {
-                    return tracker.note_nonconclusive(now);
+                    return tracker.note_negative(now);
                 }
                 false
             }
@@ -4995,6 +5062,8 @@ mod tests {
                 let writer =
                     NetworkLock::acquire_test(&runtime, Instant::now() + Duration::from_secs(2))
                         .unwrap();
+                // Past the minimum spacing since the previous round.
+                thread::sleep(crate::tunneld::observer::PROOF_MIN_INTERVAL);
                 let round = Instant::now();
                 let horizon = round + crate::tunneld::observer::WINDOW;
                 assert!(running.launch_proof(round).unwrap());
@@ -5031,6 +5100,8 @@ mod tests {
                 &format!("vpnt:{CLUSTER_SECOND}"),
             );
             let pending = NetworkLock::peek_with(&runtime, |_view| {
+                // Past the minimum spacing since the previous round.
+                thread::sleep(crate::tunneld::observer::PROOF_MIN_INTERVAL);
                 let round = Instant::now();
                 let horizon = round + crate::tunneld::observer::WINDOW;
                 assert!(running.launch_proof(round).unwrap());
@@ -5064,6 +5135,8 @@ mod tests {
             }
             cluster_receipt(&runtime, CLUSTER_SECOND, 2, 11, fixture::LOCAL, true, false);
             let returned = NetworkLock::peek_with(&runtime, |_view| {
+                // Past the minimum spacing since the previous round.
+                thread::sleep(crate::tunneld::observer::PROOF_MIN_INTERVAL);
                 let round = Instant::now();
                 let horizon = round + crate::tunneld::observer::WINDOW;
                 assert!(running.launch_proof(round).unwrap());
@@ -5429,6 +5502,9 @@ mod tests {
         /// the registry read shared and non-blocking. A round that proves keeps
         /// the session and renews its window.
         fn prove_round(runtime: &Path, running: &mut dyn Running, state: &str) {
+            // Successive rounds in one test would otherwise launch inside
+            // the minimum spacing between proof launches.
+            thread::sleep(crate::tunneld::observer::PROOF_MIN_INTERVAL);
             let proven = NetworkLock::peek_with(runtime, |_view| {
                 let round = Instant::now();
                 let horizon = round + crate::tunneld::observer::WINDOW;
@@ -10920,7 +10996,7 @@ mod tests {
                     matches!(
                         reply,
                         Response::Error {
-                            code: ErrorCode::PermissionDenied
+                            code: ErrorCode::PolicyReapprovalRequired
                         }
                     ),
                     "{reply:?}"
@@ -11450,10 +11526,10 @@ printf '%s\n' "$*" >> '{log}'
         }
 
         #[test]
-        fn a_stale_completion_verdict_is_discarded_and_counts_toward_nonconvergence() {
+        fn a_stale_completion_verdict_is_discarded_without_counting() {
             // A worker writes a verdict for a round that already crossed an
             // invalidation: the stale verdict must be discarded, count toward
-            // non-convergence, reset nothing and be reaped.
+            // neither the negative cap nor the window, and be reaped.
             let root = std::env::temp_dir()
                 .join(format!("vpt44-proof-stale-{}", &generation().unwrap()[..8]));
             let launcher = Launcher::for_test(
@@ -11504,9 +11580,14 @@ printf '%s\n' "$*" >> '{log}'
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
-                1,
-                "a stale verdict must count toward non-convergence"
+                tracker.failed_rounds(),
+                0,
+                "a stale verdict must not count toward the negative cap"
+            );
+            assert_eq!(tracker.stale_rounds(), 1);
+            assert!(
+                tracker.restart_pending(),
+                "a stale verdict asks for a fresh round"
             );
             assert!(
                 !tracker.window_expired(Instant::now()),
@@ -11572,7 +11653,7 @@ printf '%s\n' "$*" >> '{log}'
             );
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
-            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(tracker.failed_rounds(), 0);
             assert_eq!(tracker.capacity_losses(), 0);
             assert!(
                 !tracker.window_expired(Instant::now()),
@@ -11631,9 +11712,9 @@ printf '%s\n' "$*" >> '{log}'
         fn a_verdict_completed_after_the_window_never_renews_the_window() {
             // VPT-54 (a): a positive verdict whose worker completion instant
             // falls after the window edge is treated like a stale verdict —
-            // it counts toward non-convergence, the window stays expired and
-            // the session tears down. The post-command clock alone never
-            // renews the window.
+            // it counts neither toward the negative cap nor as a renewal,
+            // the window stays expired and the session tears down. The
+            // post-command clock alone never renews the window.
             let root = std::env::temp_dir().join(format!(
                 "vpt54-proof-after-window-{}",
                 &generation().unwrap()[..8]
@@ -11657,10 +11738,11 @@ printf '%s\n' "$*" >> '{log}'
             );
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
-                1,
-                "the outside-window verdict must count toward non-convergence"
+                tracker.failed_rounds(),
+                0,
+                "a late positive verdict is stale, not a negative round"
             );
+            assert_eq!(tracker.stale_rounds(), 1);
             assert!(
                 tracker.window_expired(completed),
                 "the window must stay expired: a late completion never renews it"
@@ -11698,7 +11780,7 @@ printf '%s\n' "$*" >> '{log}'
             );
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 0,
                 "an accepted verdict is not non-convergence"
             );
@@ -11740,10 +11822,11 @@ printf '%s\n' "$*" >> '{log}'
             );
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
-                1,
-                "the edge verdict must count toward non-convergence"
+                tracker.failed_rounds(),
+                0,
+                "the edge verdict is stale, not a negative round"
             );
+            assert_eq!(tracker.stale_rounds(), 1);
             // One nanosecond inside the edge: the same round shape accepts.
             let (mut session, completed_at) = scripted_round(&launcher, anchor, 1);
             let proof = session.current_proof.as_ref().expect("round in flight");
@@ -11758,7 +11841,7 @@ printf '%s\n' "$*" >> '{log}'
             );
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 0,
                 "the inside-edge verdict must not count toward non-convergence"
             );
@@ -11833,7 +11916,7 @@ printf '%s\n' "$*" >> '{log}'
             );
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 0,
                 "a no-data wake must not advance the tracker"
             );
@@ -11850,7 +11933,7 @@ printf '%s\n' "$*" >> '{log}'
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 0,
                 "a valid verdict is not counted as non-convergence"
             );
@@ -12002,7 +12085,7 @@ printf '%s\n' "$*" >> '{log}'
             assert!(!session.process_completion_wake(started + window / 2));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 0,
                 "a current verdict is not non-convergence"
             );
@@ -12186,7 +12269,7 @@ printf '%s\n' "$*" >> '{log}'
                 "the worker must carry the bounded round deadline"
             );
             let tracker = session.proof_tracker.as_ref().expect("tracker");
-            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(tracker.failed_rounds(), 0);
             assert_eq!(tracker.capacity_losses(), 0);
             assert!(
                 !tracker.window_expired(Instant::now()),
@@ -12203,7 +12286,7 @@ printf '%s\n' "$*" >> '{log}'
         }
 
         #[test]
-        fn an_event_crossing_the_round_discards_the_verdict_and_counts_nonconvergence() {
+        fn an_event_crossing_the_round_discards_the_verdict_without_counting() {
             let generation = generation().unwrap();
             let admissible = admissible_fixture(
                 &generation,
@@ -12239,10 +12322,11 @@ printf '%s\n' "$*" >> '{log}'
             assert!(!session.process_completion_wake(started + window / 2));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
-                1,
-                "a stale verdict counts toward non-convergence"
+                tracker.failed_rounds(),
+                0,
+                "a stale verdict must not count toward the negative cap"
             );
+            assert_eq!(tracker.stale_rounds(), 1);
             assert!(
                 tracker.window_expired(original_expiry),
                 "a stale verdict must preserve the original expiry"
@@ -12253,6 +12337,221 @@ printf '%s\n' "$*" >> '{log}'
                 1,
                 "the post-round drain bumped the sequence, so the verdict is not current"
             );
+        }
+
+        #[test]
+        fn many_event_crossed_rounds_keep_the_session_until_a_clean_round() {
+            // [E1] 200 events in 10 s, distilled: every round is crossed by
+            // one scripted frame. Eight stale rounds in a row keep the
+            // session; a following clean round renews the window.
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let root =
+                std::env::temp_dir().join(format!("vpt202-proof-many-stale-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::new(),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            let started = Instant::now();
+            let window = crate::tunneld::observer::WINDOW;
+            session.proof_tracker = Some(ProofTracker::new(&generation, started));
+            let original_expiry = started + window;
+            for round in 1..=8u32 {
+                // One scripted frame per round: a drain consumes the whole
+                // queue, so the observer is refilled before each launch,
+                // keeping its sequence. Spaced launches, as the minimum
+                // interval requires.
+                let sequence = session
+                    .observer
+                    .as_ref()
+                    .map(|observer| observer.sequence())
+                    .unwrap_or(0);
+                session.observer = Some(
+                    Observer::for_test(
+                        admissible.netns,
+                        &generation,
+                        sequence,
+                        std::collections::VecDeque::from(vec![framed(8, 0)]),
+                    )
+                    .unwrap(),
+                );
+                let at = started + Duration::from_millis(300 * u64::from(round));
+                assert!(
+                    session.launch_proof(at).unwrap(),
+                    "stale round {round} must launch"
+                );
+                let proof = session.current_proof.as_ref().expect("round in flight");
+                assert!(
+                    wait_for_verdict(proof, Duration::from_secs(5)),
+                    "stale round {round} never wrote the verdict"
+                );
+                assert!(
+                    !session.process_completion_wake(at),
+                    "stale round {round} must not tear the session down"
+                );
+            }
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(tracker.failed_rounds(), 0);
+            assert_eq!(tracker.stale_rounds(), 8);
+            assert!(
+                tracker.window_expired(original_expiry),
+                "stale rounds preserve the original expiry"
+            );
+            // The script is exhausted: the next round drains quiet and
+            // renews the window.
+            assert!(
+                session
+                    .launch_proof(started + Duration::from_millis(300 * 9))
+                    .unwrap()
+            );
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(wait_for_verdict(proof, Duration::from_secs(5)));
+            assert!(!session.process_completion_wake(started + window / 2));
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(
+                tracker.stale_rounds(),
+                0,
+                "a valid proof clears the stale count"
+            );
+            assert!(
+                !tracker.window_expired(original_expiry),
+                "a clean round renews the window beyond the original expiry"
+            );
+        }
+
+        #[test]
+        fn stale_rounds_do_not_reset_eight_negatives() {
+            // [E2] Two stale rounds, then eight negative rounds through the
+            // production launch/completion path: the session ends on the
+            // eighth negative, not before and not on a stale round.
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, true);
+            let root =
+                std::env::temp_dir().join(format!("vpt202-proof-negatives-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::new(),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            let started = Instant::now();
+            let window = crate::tunneld::observer::WINDOW;
+            session.proof_tracker = Some(ProofTracker::new(&generation, started));
+            // 10 rounds: 2 stale (a frame crosses them, refilled per
+            // round), then 8 negative with a quiet drain.
+            for round in 1..=10u32 {
+                let sequence = session
+                    .observer
+                    .as_ref()
+                    .map(|observer| observer.sequence())
+                    .unwrap_or(0);
+                let script = if round <= 2 {
+                    std::collections::VecDeque::from(vec![framed(8, 0)])
+                } else {
+                    std::collections::VecDeque::new()
+                };
+                session.observer = Some(
+                    Observer::for_test(admissible.netns, &generation, sequence, script).unwrap(),
+                );
+                let at = started + Duration::from_millis(300 * u64::from(round));
+                assert!(
+                    session.launch_proof(at).unwrap(),
+                    "round {round} must launch"
+                );
+                let proof = session.current_proof.as_ref().expect("round in flight");
+                assert!(
+                    wait_for_verdict(proof, Duration::from_secs(5)),
+                    "round {round} never wrote the verdict"
+                );
+                let torn = session.process_completion_wake(at);
+                if round < 10 {
+                    assert!(!torn, "round {round} must not tear the session down");
+                } else {
+                    assert!(torn, "the eighth negative round must tear the session down");
+                }
+            }
+            let tracker = session.proof_tracker.as_ref().expect("tracker");
+            assert_eq!(tracker.failed_rounds(), 8);
+            assert_eq!(tracker.stale_rounds(), 2);
+            assert!(tracker.cap_reached());
+            assert!(tracker.window_expired(started + window / 2 + window));
+        }
+
+        #[test]
+        fn a_launch_inside_the_minimum_interval_is_deferred() {
+            // [E4] The second launch, inside PROOF_MIN_INTERVAL of the
+            // first, is deferred with a restart request; once the interval
+            // passes, the launch goes through.
+            let generation = generation().unwrap();
+            let admissible = admissible_fixture(
+                &generation,
+                Ipv4Addr::new(192, 0, 2, 20),
+                Ipv4Addr::new(10, 99, 0, 2),
+            )
+            .unwrap();
+            let fixture = fixture_network(&admissible.receipt, false);
+            let root =
+                std::env::temp_dir().join(format!("vpt202-proof-spacing-{}", &generation[..8]));
+            let launcher = inert_launcher(root);
+            let mut session = fixture_session(
+                &generation,
+                admissible.receipt,
+                admissible.netns,
+                std::collections::VecDeque::new(),
+                &generation,
+                &launcher,
+                Some(fixture.run),
+            );
+            let first = Instant::now();
+            assert!(session.launch_proof(first).unwrap());
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(wait_for_verdict(proof, Duration::from_secs(5)));
+            assert!(!session.process_completion_wake(first));
+            assert!(
+                !session
+                    .launch_proof(first + Duration::from_millis(100))
+                    .unwrap(),
+                "a launch inside the minimum interval must be deferred"
+            );
+            assert!(
+                session.proof_restart_pending(),
+                "a deferred launch asks for a restart on the short re-check"
+            );
+            assert!(
+                session
+                    .launch_proof(first + crate::tunneld::observer::PROOF_MIN_INTERVAL)
+                    .unwrap(),
+                "a launch at the minimum interval must go through"
+            );
+            assert!(
+                !session.proof_restart_pending(),
+                "a launched round clears the restart request"
+            );
+            let proof = session.current_proof.as_ref().expect("round in flight");
+            assert!(wait_for_verdict(proof, Duration::from_secs(5)));
+            assert!(!session.process_completion_wake(Instant::now()));
         }
 
         #[test]
@@ -12408,10 +12707,11 @@ printf '%s\n' "$*" >> '{log}'
             assert!(!session.process_completion_wake(started + window / 2));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
-                1,
-                "a generation-mismatched verdict is discarded"
+                tracker.failed_rounds(),
+                0,
+                "a generation-mismatched verdict is stale, not a negative round"
             );
+            assert_eq!(tracker.stale_rounds(), 1);
             assert!(
                 tracker.window_expired(original_expiry),
                 "a generation-mismatched verdict must preserve the original expiry"
@@ -12451,7 +12751,7 @@ printf '%s\n' "$*" >> '{log}'
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 1,
                 "a failed round counts toward non-convergence"
             );
@@ -12532,7 +12832,7 @@ printf '%s\n' "$*" >> '{log}'
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 1,
                 "a refused round counts toward non-convergence"
             );
@@ -12569,7 +12869,7 @@ printf '%s\n' "$*" >> '{log}'
             );
             let tracker = session.proof_tracker.as_ref().expect("tracker");
             assert_eq!(
-                tracker.nonconclusive_rounds(),
+                tracker.failed_rounds(),
                 1,
                 "a failed round must count toward non-convergence"
             );
@@ -12676,7 +12976,7 @@ printf '%s\n' "$*" >> '{log}'
                 !tracker.reopen_used(),
                 "a valid proof re-arms the reopen for the next period"
             );
-            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(tracker.failed_rounds(), 0);
             assert!(
                 !tracker.window_expired(Instant::now()),
                 "a valid proof anchors the window"
@@ -12823,7 +13123,7 @@ printf '%s\n' "$*" >> '{log}'
                 "a valid proof re-arms the reopen for the next period"
             );
             assert_eq!(tracker.capacity_losses(), 0);
-            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(tracker.failed_rounds(), 0);
         }
 
         #[test]
@@ -12870,7 +13170,7 @@ printf '%s\n' "$*" >> '{log}'
             );
             assert!(!session.process_completion_wake(Instant::now()));
             let tracker = session.proof_tracker.as_ref().expect("tracker");
-            assert_eq!(tracker.nonconclusive_rounds(), 0);
+            assert_eq!(tracker.failed_rounds(), 0);
             assert_eq!(
                 tracker.capacity_losses(),
                 0,

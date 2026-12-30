@@ -413,11 +413,25 @@ impl<S: SecretStore> Broker<S> {
                 "vpnt: broker: command={command} event=submitted id={id} generation={generation}"
             ));
         }
+        // A request replaced while still unanswered joins the queue behind
+        // the new one, so its refusal still restores the state from before
+        // the first request of the chain. An accepted request is not
+        // queued: the service already moved to its state.
+        let superseded = match c.pending.take() {
+            Some(mut old) if !old.accepted => {
+                let mut chain = std::mem::take(&mut old.superseded);
+                chain.push(old);
+                chain
+            }
+            Some(old) => old.superseded,
+            None => Vec::new(),
+        };
         c.pending = Some(Pending {
             id: request,
             diagnostic_command,
             previous: (c.generation, c.view.state, c.view.failure.clone()),
             accepted: false,
+            superseded,
             #[cfg(feature = "desktop")]
             is_return: false,
         });
