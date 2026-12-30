@@ -1174,15 +1174,17 @@ fn the_table_of_this_mac_answers_the_current_path_like_the_kernel() {
     // Without such rows this test would not cover what a real table has.
     assert!(table.values().any(Result::is_err));
     let server: std::net::Ipv4Addr = "203.0.113.10".parse().unwrap();
-    let kernel = Reader::open()
-        .unwrap()
-        .lookup(
-            Address::unscoped(server.into()),
-            0,
-            std::time::Duration::from_secs(1),
-            &AtomicBool::new(false),
-        )
-        .ok()
-        .map(|route| route.key.network.prefix());
+    let answer = Reader::open().unwrap().lookup(
+        Address::unscoped(server.into()),
+        0,
+        std::time::Duration::from_secs(5),
+        &AtomicBool::new(false),
+    );
+    let kernel = match answer {
+        Ok(route) => Some(route.key.network.prefix()),
+        // The kernel has no route to that address.
+        Err(Error::Changed) => None,
+        Err(error) => panic!("the kernel did not answer: {error:?}"),
+    };
     assert_eq!(longest_unscoped_prefix(&table, server), kernel);
 }
