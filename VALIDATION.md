@@ -93,7 +93,9 @@ qualquer dúvida roda o grupo de novo. A comparação usa a chave de
 árvore, o workflow e os scripts entram), o grupo, a imagem e a
 arquitetura. O passo antes dos oráculos remove `docs/` do checkout, e
 só um push que mexe fora dele muda a chave. O registro vale por 14
-dias. O rótulo `ci-full` no PR ignora o registro e roda tudo. Prova
+dias. O rótulo `ci-full` no PR ignora o registro e roda tudo: ponha o
+rótulo, feche e reabra o PR, porque o rótulo sozinho não inicia uma
+rodada, e repetir uma antiga ainda vê os rótulos de antes. Prova
 feita fora do GitHub não entra no registro: é exceção só com o OK do
 Djalma, anotado no PR. O job `macos` e os demais checks continuam
 rodando sempre: os testes sensíveis a porta e concorrência ficam nele.
