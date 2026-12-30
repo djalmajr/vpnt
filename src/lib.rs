@@ -5,6 +5,7 @@ pub mod app;
 pub mod assets;
 pub mod bridge;
 pub mod cli;
+pub mod coexistence;
 #[cfg(unix)]
 pub mod connection;
 #[cfg(unix)]
