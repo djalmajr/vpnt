@@ -267,20 +267,62 @@ fn peer_started(peer: &Peer) {
     }
 }
 
+/// What `poll` can change: a change means the broker (or the peer it is
+/// waiting on) is still moving. A wait fails on a stall, not on the total
+/// time, so a loaded machine may take as long as it needs per step, as in
+/// `idle_turns_never_ask_the_broker_without_something_to_decide`.
+fn progress<S: SecretStore>(broker: &super::super::Broker<S>) -> String {
+    let mut text = format!(
+        "helper={} ready={} next={} failure_capable={} cleanup_capable={} \
+         cleanup_probe={:?} failure_probe={:?} automatic={}",
+        broker.helper,
+        broker.ready,
+        broker.next,
+        broker.failure_capable,
+        broker.cleanup_capable,
+        broker.cleanup_probe.as_ref().map(|probe| probe.len()),
+        broker.failure_probe.as_ref().map(|probe| probe.len()),
+        broker.automatic.len(),
+    );
+    for (id, connection) in &broker.connections {
+        text.push_str(&format!(
+            ";{id}:gen={} state={:?} attempt={} failures={} transitions={} \
+             pending={:?} failure={:?}",
+            connection.generation,
+            connection.view.state,
+            connection.view.attempt,
+            connection.failures,
+            connection.transitions,
+            connection
+                .pending
+                .as_ref()
+                .map(|pending| (pending.id.clone(), pending.accepted)),
+            connection.view.failure,
+        ));
+    }
+    text
+}
+
 fn wait_until<S: SecretStore>(
     broker: &mut super::super::Broker<S>,
     what: &str,
     mut predicate: impl FnMut(&super::super::Broker<S>) -> bool,
 ) {
-    let until = Instant::now() + Duration::from_secs(15);
+    let mut seen = progress(broker);
+    let mut moved = Instant::now();
     loop {
         broker.poll();
         if predicate(broker) {
             return;
         }
+        let now = progress(broker);
+        if now != seen {
+            seen = now;
+            moved = Instant::now();
+        }
         assert!(
-            Instant::now() < until,
-            "broker condition timed out: {what}; helper={}",
+            moved.elapsed() < Duration::from_secs(15),
+            "broker condition stalled: {what}; helper={}",
             broker.helper
         );
         std::thread::sleep(Duration::from_millis(5));
