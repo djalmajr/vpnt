@@ -591,6 +591,8 @@ mod tests {
                         state: State::Unresponsive,
                         failure: None,
                         notice_dismissed: false,
+                        retry_at: None,
+                        test: None,
                         has_password: true,
                         has_psk: false,
                         log: vec![],

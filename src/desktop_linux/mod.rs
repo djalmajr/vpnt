@@ -1123,6 +1123,8 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
             state: Dropped,
             failure: None,
             notice_dismissed: false,
+            retry_at: None,
+            test: None,
             has_password: true,
             has_psk: true,
             log: vec![crate::model::LogEntry {
@@ -1130,6 +1132,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
                 state: Dropped,
                 failure: None,
                 restored: false,
+                test: None,
             }],
         }],
         ovpn_route_diagnostics_available: None,

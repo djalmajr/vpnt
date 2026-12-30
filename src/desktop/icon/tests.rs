@@ -53,6 +53,8 @@ fn view_with_log(
         state,
         failure: None,
         notice_dismissed: false,
+        retry_at: None,
+        test: None,
         has_password: true,
         has_psk: kind == VpnKind::Ipsec,
         log: log
@@ -62,6 +64,7 @@ fn view_with_log(
                 state,
                 failure: None,
                 restored: false,
+                test: None,
             })
             .collect(),
     }

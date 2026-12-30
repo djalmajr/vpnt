@@ -253,6 +253,8 @@ impl<S: SecretStore> Broker<S> {
                             },
                             failure: status.failure.map(FailureView::from),
                             notice_dismissed: false,
+                            retry_at: None,
+                            test: None,
                             log: vec![],
                         },
                         generation: status.generation,

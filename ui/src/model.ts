@@ -67,6 +67,7 @@ export type FailureView = {
    * another interface; absent on every other failure. */
   conflict?: { address: string; interface: string };
 };
+export type TunnelTest = "running" | "passed" | "no_response";
 export type VpnView = {
   cleaning: boolean;
   cleanupVerifying: boolean;
@@ -77,9 +78,21 @@ export type VpnView = {
   state: ConnectionState;
   failure?: FailureView;
   noticeDismissed?: boolean;
+  /** Unix seconds of the next automatic attempt of a dropped VPN; absent
+   * when nothing is waiting. */
+  retryAt?: number;
+  /** The tunnel test the person asked for: running, or its result for a
+   * short time. */
+  test?: TunnelTest;
   hasPassword: boolean;
   hasPsk: boolean;
-  log: { timestamp: number; state: ConnectionState; failure?: FailureView }[];
+  log: {
+    timestamp: number;
+    state: ConnectionState;
+    failure?: FailureView;
+    /** The result of a test the person asked for, not a change of state. */
+    test?: Exclude<TunnelTest, "running">;
+  }[];
 };
 export type NativePreferences = {
   interval: 10 | 30 | 60;

@@ -972,6 +972,7 @@ fn transition_with(c: &mut Connection, state: State, failure: Option<FailureView
         state,
         failure,
         restored,
+        test: None,
     });
     if c.view.log.len() > 60 {
         c.view.log.remove(0);

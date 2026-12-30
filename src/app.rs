@@ -236,6 +236,8 @@ impl App {
                     // The demo schedule simulates states; it carries no helper note.
                     failure: None,
                     notice_dismissed: false,
+                    retry_at: None,
+                    test: None,
                     has_password: connection.has_password,
                     has_psk: connection.has_psk,
                     log: connection.log.clone(),
@@ -878,6 +880,7 @@ impl App {
             state: connection.session.state(),
             failure: None,
             restored: false,
+            test: None,
         });
         if connection.log.len() > 60 {
             connection.log.remove(0);
