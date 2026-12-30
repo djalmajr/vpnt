@@ -365,10 +365,11 @@ impl App {
                     && connection.session.state() != before
                 {
                     Self::log(connection);
-                } else if before == ConnectionState::Connected {
-                    // "Test now" on a Connected demo VPN passes at once, with
-                    // no Running: the result shows for 10 seconds and the
-                    // Log gains one test line, as the real card does.
+                }
+                if connection.session.state() == ConnectionState::Connected {
+                    // "Test now" passes at once in the demo, with no Running:
+                    // the result shows for 10 seconds and the Log gains one
+                    // test line, as the real card does.
                     connection.test = Some(TunnelTest::Passed);
                     connection.test_since = Some(now);
                     connection.log.push(LogEntry {
@@ -1910,31 +1911,39 @@ mod demo_guard_tests {
         assert_eq!(later.vpns[0].log.len(), length);
     }
 
+    /// From the other two states the new state comes first, then the test.
     #[test]
-    fn probe_on_verifying_profile_appends_one_entry() {
-        let mut app = App::demo();
-        let now = Instant::now();
-        app.dispatch_at(
-            Command::SetDemoState {
-                id: "cluster".into(),
-                state: ConnectionState::Verifying,
-            },
-            now,
-        )
-        .unwrap();
-        let before = app.snapshot_at(now);
-        let length = before.vpns[0].log.len();
-        app.dispatch_at(
-            Command::Probe {
-                id: "cluster".into(),
-            },
-            now,
-        )
-        .unwrap();
-        let after = app.snapshot_at(now);
-        assert_eq!(after.vpns[0].state, ConnectionState::Connected);
-        assert_eq!(after.vpns[0].log.len(), length + 1);
-        assert_eq!(after.vpns[0].log[length].state, ConnectionState::Connected);
+    fn probe_that_connects_logs_the_state_and_then_the_test() {
+        for state in [ConnectionState::Verifying, ConnectionState::Unresponsive] {
+            let mut app = App::demo();
+            let now = Instant::now();
+            let id = "cluster".to_owned();
+            app.dispatch_at(
+                Command::SetDemoState {
+                    id: id.clone(),
+                    state,
+                },
+                now,
+            )
+            .unwrap();
+            let length = app.snapshot_at(now).vpns[0].log.len();
+            app.dispatch_at(Command::Probe { id }, now).unwrap();
+            let vpn = app.snapshot_at(now).vpns.remove(0);
+            assert_eq!(vpn.state, ConnectionState::Connected);
+            assert_eq!(vpn.test, Some(TunnelTest::Passed));
+            let added: Vec<_> = vpn.log[length..]
+                .iter()
+                .map(|entry| (entry.state, entry.test))
+                .collect();
+            assert_eq!(
+                added,
+                [
+                    (ConnectionState::Connected, None),
+                    (ConnectionState::Connected, Some(TunnelTest::Passed)),
+                ],
+                "{state:?}"
+            );
+        }
     }
 
     // Mutation captured: dropping the `Self::log` call in `tick` leaves the

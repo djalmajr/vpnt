@@ -670,8 +670,14 @@ impl<S: SecretStore> Broker<S> {
                             restored: false,
                             test: Some(tunnel_test),
                         });
-                        if c.view.log.len() > 60 {
-                            c.view.log.remove(0);
+                        let last = c.view.log.len() - 1;
+                        if last >= 60 {
+                            // Repeated tests push out each other, not the
+                            // history of the connection.
+                            let oldest = c.view.log[..last]
+                                .iter()
+                                .position(|entry| entry.test.is_some());
+                            c.view.log.remove(oldest.unwrap_or(0));
                         }
                     }
                 }
@@ -785,8 +791,9 @@ impl<S: SecretStore> Broker<S> {
                         // so its refusal has nothing to put back: what the
                         // helper said meanwhile is the state.
                         let moved = pending.previous.0 != generation;
-                        if !moved {
-                            // A refused Probe ends its Running card.
+                        if !moved && c.view.test == Some(TunnelTest::Running) {
+                            // A refused Probe ends its Running card, never
+                            // the result of an earlier one.
                             c.view.test = None;
                             c.test_since = None;
                         }
