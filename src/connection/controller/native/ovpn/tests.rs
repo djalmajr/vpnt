@@ -2447,7 +2447,18 @@ fn publish_dns_annotates_the_journal_before_publishing_and_close_waits_for_the_k
         // The key retained after close (another program's) blocks concluding.
         set_fixture_dns_key_present(Some(true));
         assert!(network.close_dns().is_err());
-        assert!(network.dns.is_some());
+        // The lease itself is closed: it can publish nothing more, and the
+        // other program's key stays as it is.
+        let lease = network.dns.as_ref().expect("the lease stays to be retried");
+        assert!(
+            lease
+                .publish(&["10.90.0.53".parse().unwrap()], &["corp.example".into()])
+                .is_err()
+        );
+        assert_eq!(
+            fixture_dns_state().unwrap().lock().unwrap().as_deref(),
+            Some(expected_key.as_str())
+        );
         set_fixture_dns_key_present(Some(false));
         network.close_dns().unwrap();
         assert!(network.dns.is_none());
