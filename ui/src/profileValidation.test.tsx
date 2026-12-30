@@ -810,6 +810,65 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     expect(document.body.textContent).toContain("imported.example.test");
   });
 
+  test(`${locale}: sair pergunta quando outro tipo guarda um gateway digitado`, async () => {
+    let guard: NavigationGuard | undefined;
+    await mountScreen(locale, {
+      vpn: savedOvpn(),
+      registerNavigationGuard: (next?: NavigationGuard) => {
+        guard = next;
+      },
+    });
+    await setKind("ssl");
+    await edit(locale, "gateway", "fortinet.example.test");
+    await setKind("ovpn");
+    let left = false;
+    await act(async () => guard?.request(() => (left = true)));
+    expect(left).toBe(false);
+  });
+
+  test(`${locale}: o tipo fica bloqueado até a lista de certificados chegar`, async () => {
+    let answer: (() => void) | undefined;
+    globalThis.fetch = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const { id } = JSON.parse(String(init?.body)) as { id: string };
+      return new Promise<Response>((resolve) => {
+        answer = () =>
+          resolve(new Response(JSON.stringify({ id, certificates: [] })));
+      });
+    }) as typeof fetch;
+    await mountScreen(locale, { vpn: savedOvpn() });
+    const type = () =>
+      document.querySelector<HTMLSelectElement>(".profile-form select");
+    expect(type()?.disabled).toBe(false);
+    const list = [...document.querySelectorAll("button")].find(
+      (button) =>
+        button.textContent === translate(locale, "ovpnListCertificates"),
+    );
+    await act(async () => list?.click());
+    expect(answer).toBeDefined();
+    expect(type()?.disabled).toBe(true);
+    await act(async () => {
+      answer?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(type()?.disabled).toBe(false);
+  });
+
+  test(`${locale}: porta zero aparece como campo vazio e entra na linha`, async () => {
+    await mountScreen(locale, { kind: "ipsec" });
+    await edit(locale, "name", "Example");
+    await edit(locale, "gateway", "vpn.example.test");
+    await edit(locale, "probeHost", "192.0.2.1");
+    for (const key of ["port", "tcpPort"] as const) {
+      await edit(locale, key, "0");
+      expect(field(locale, key).value).toBe("");
+      expectMissing(locale, [key]);
+      await edit(locale, key, "443");
+    }
+  });
+
   test(`${locale}: IPsec e Fortinet compartilham o gateway digitado`, async () => {
     await mountScreen(locale, { kind: "ipsec" });
     await edit(locale, "gateway", "typed.example.test");
