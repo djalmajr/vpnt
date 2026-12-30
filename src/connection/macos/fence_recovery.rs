@@ -16,6 +16,15 @@ use std::{
 
 trait Observer {
     fn process_absent(&mut self, process: &ProcessIdentity) -> Result<bool, ()>;
+    fn boot_session(&mut self) -> Result<String, ()> {
+        Err(())
+    }
+    fn boottime(&mut self) -> Result<(u64, u64), ()> {
+        Ok((0, 0))
+    }
+    fn launchd_start(&mut self) -> Result<(u64, u64), ()> {
+        Ok((0, 0))
+    }
     fn service_absent(&mut self, service: &str) -> Result<bool, ()>;
     fn dns_absent(&mut self, key: &str) -> Result<bool, ()>;
     fn interface_absent(&mut self, name: &str, index: u32) -> Result<bool, ()>;
@@ -38,6 +47,15 @@ fn different_or_exited(process: &ProcessIdentity, running: bool, start: (u64, u6
     !running || start != (process.start_sec as u64, process.start_usec as u64)
 }
 impl Observer for NativeObserver {
+    fn boot_session(&mut self) -> Result<String, ()> {
+        super::boot::boot_session().map_err(|_| ())
+    }
+    fn boottime(&mut self) -> Result<(u64, u64), ()> {
+        super::boot::boottime().map_err(|_| ())
+    }
+    fn launchd_start(&mut self) -> Result<(u64, u64), ()> {
+        super::boot::launchd_start().map_err(|_| ())
+    }
     fn process_absent(&mut self, process: &ProcessIdentity) -> Result<bool, ()> {
         if process.pid == 0
             || process.pid > i32::MAX as u32
@@ -88,6 +106,30 @@ impl Observer for NativeObserver {
         route_absent_in(&Snapshot::read().map_err(|_| ())?, route)
     }
 }
+struct ObserverBoot<'a>(&'a mut dyn Observer);
+impl super::boot::BootReads for ObserverBoot<'_> {
+    fn boot_session(&mut self) -> Result<String, ()> {
+        self.0.boot_session()
+    }
+    fn boottime(&mut self) -> Result<(u64, u64), ()> {
+        self.0.boottime()
+    }
+    fn launchd_start(&mut self) -> Result<(u64, u64), ()> {
+        self.0.launchd_start()
+    }
+}
+impl super::boot::BootAndProcess for ObserverBoot<'_> {
+    fn process_absent(&mut self, process: &ProcessIdentity) -> Result<bool, ()> {
+        self.0.process_absent(process)
+    }
+}
+
+/// One privacy-safe line per retired fence: no profile, server or path.
+fn log_retired() {
+    // SAFETY: fixed format with no conversion specifiers.
+    unsafe { libc::syslog(libc::LOG_INFO, c"vpnt: fence retired after reboot".as_ptr()) };
+}
+
 fn route_absent_in(table: &Snapshot, route: Route) -> Result<bool, ()> {
     match table.exact(route.key).map_err(|_| ())? {
         None => Ok(true),
@@ -235,15 +277,38 @@ impl Recovery {
                 blocked.insert(profile);
                 continue;
             }
-            let verified = record.as_ref().is_ok_and(|record| {
-                // Startup recovery also proves the private directory was
-                // removed. Observation of network state alone can't do so.
-                record.kind != fence::Kind::Ovpn && absent(record, observer).unwrap_or(false)
-            });
+            // A fence from a previous boot is retired even when it is
+            // incomplete or another program reused its interface or route.
+            // OVPN fences stay with startup recovery, which removes the
+            // private session directory before the fence. A legacy record
+            // whose proof cannot be read is kept without any other check.
+            let verdict = match &record {
+                Ok(record) if record.kind != fence::Kind::Ovpn => {
+                    Some(super::boot::prior_boot(record, &mut ObserverBoot(observer)))
+                }
+                _ => None,
+            };
+            let retired = verdict == Some(super::boot::BootVerdict::Prior);
+            let unknown_legacy = verdict == Some(super::boot::BootVerdict::Unknown)
+                && record
+                    .as_ref()
+                    .is_ok_and(|record| record.boot_session.is_none());
+            if unknown_legacy {
+                blocked.insert(profile);
+                continue;
+            }
+            let verified = retired
+                || record.as_ref().is_ok_and(|record| {
+                    // Startup recovery also proves the private directory was
+                    // removed. Observation of network state alone can't do so.
+                    record.kind != fence::Kind::Ovpn && absent(record, observer).unwrap_or(false)
+                });
             if !verified
                 || fence::remove(&self.root, self.owner, self.uid, &profile, generation).is_err()
             {
                 blocked.insert(profile);
+            } else if retired {
+                log_retired();
             }
         }
         self.global = false;
@@ -279,8 +344,23 @@ pub(crate) mod tests {
         snapshot: Option<Snapshot>,
         calls: RefCell<Vec<&'static str>>,
         destructive: RefCell<Vec<&'static str>>,
+        session: Result<&'static str, ()>,
+        boot: Result<(u64, u64), ()>,
+        launchd: Result<(u64, u64), ()>,
     }
     impl Observer for Fake {
+        fn boot_session(&mut self) -> Result<String, ()> {
+            self.calls.borrow_mut().push("boot_session");
+            self.session.map(str::to_owned)
+        }
+        fn boottime(&mut self) -> Result<(u64, u64), ()> {
+            self.calls.borrow_mut().push("boottime");
+            self.boot
+        }
+        fn launchd_start(&mut self) -> Result<(u64, u64), ()> {
+            self.calls.borrow_mut().push("launchd");
+            self.launchd
+        }
         fn process_absent(&mut self, p: &ProcessIdentity) -> Result<bool, ()> {
             self.calls.borrow_mut().push("process");
             if self.fail {
@@ -338,6 +418,9 @@ pub(crate) mod tests {
             snapshot: None,
             calls: RefCell::new(vec![]),
             destructive: RefCell::new(vec![]),
+            session: Ok("CE2DD70F-0000-4000-8000-000000000001"),
+            boot: Ok((0, 0)),
+            launchd: Ok((0, 0)),
         }
     }
     fn profile(id: &str) -> Profile {
@@ -353,6 +436,7 @@ pub(crate) mod tests {
             reason: "route_owner_pending".into(),
             incomplete: false,
             written_unix_ms: 1,
+            boot_session: None,
             service_id: Some("12345678-1234-4123-8123-123456789ABC".into()),
             dns_key: None,
             session_dir: None,
@@ -417,6 +501,14 @@ pub(crate) mod tests {
         };
         assert_eq!(state.lock().unwrap().as_deref(), Some(expected_key));
         let mut observer = fake();
+        // The fence was stamped with the real current boot session; the
+        // fake must report that same session, or the fence is (correctly)
+        // retired as a previous-boot record before the DNS check runs.
+        if let Ok(Some(written)) = fence::read(root, uid, uid, &profile.id, 1)
+            && let Some(session) = written.boot_session
+        {
+            observer.session = Ok(Box::leak(session.into_boxed_str()));
+        }
         observer.dns_present = state.lock().unwrap().is_some();
         recovery.reconcile(None, &BTreeSet::new(), &mut observer);
         assert!(recovery.blocked(profile));
@@ -734,5 +826,171 @@ pub(crate) mod tests {
             "a different generation must not exempt this fence"
         );
         assert!(path.exists());
+    }
+
+    const SESSION: &str = "CE2DD70F-0000-4000-8000-000000000001";
+    const OTHER: &str = "CE2DD70F-0000-4000-8000-000000000002";
+
+    #[test]
+    fn stamped_fence_from_another_boot_retires_even_when_incomplete_and_live() {
+        let (root, uid) = root();
+        let mut item = record(uid, "one");
+        item.boot_session = Some(SESSION.into());
+        item.incomplete = true;
+        fence::write(&root.0, uid, &item).unwrap();
+        let mut observer = fake();
+        observer.session = Ok(OTHER);
+        // Live process, route and interface: today's rule would keep it.
+        observer.process = Some((true, (123, 456)));
+        observer.route_present = true;
+        let mut recovery = Recovery {
+            root: root.0.clone(),
+            owner: uid,
+            uid,
+            global: false,
+            blocked: BTreeSet::new(),
+        };
+        recovery.reconcile(None, &BTreeSet::new(), &mut observer);
+        assert!(!recovery.blocked(&profile("one")));
+        assert!(fence::read(&root.0, uid, uid, "one", 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn stamped_fence_from_the_current_boot_stays() {
+        let (root, uid) = root();
+        let mut item = record(uid, "one");
+        item.boot_session = Some(SESSION.into());
+        item.incomplete = true;
+        fence::write(&root.0, uid, &item).unwrap();
+        let mut observer = fake();
+        observer.session = Ok(SESSION);
+        let mut recovery = Recovery {
+            root: root.0.clone(),
+            owner: uid,
+            uid,
+            global: false,
+            blocked: BTreeSet::new(),
+        };
+        recovery.reconcile(None, &BTreeSet::new(), &mut observer);
+        assert!(recovery.blocked(&profile("one")));
+        assert!(fence::read(&root.0, uid, uid, "one", 1).unwrap().is_some());
+    }
+
+    #[test]
+    fn stamped_fence_with_an_unreadable_current_session_stays() {
+        let (root, uid) = root();
+        let mut item = record(uid, "one");
+        item.boot_session = Some(SESSION.into());
+        item.incomplete = true;
+        fence::write(&root.0, uid, &item).unwrap();
+        let mut observer = fake();
+        observer.session = Err(());
+        let mut recovery = Recovery {
+            root: root.0.clone(),
+            owner: uid,
+            uid,
+            global: false,
+            blocked: BTreeSet::new(),
+        };
+        recovery.reconcile(None, &BTreeSet::new(), &mut observer);
+        assert!(recovery.blocked(&profile("one")));
+        assert!(fence::read(&root.0, uid, uid, "one", 1).unwrap().is_some());
+    }
+
+    #[test]
+    fn legacy_fence_retires_only_before_both_anchors_with_processes_absent() {
+        // Written at 1 s, boot at 2 s, launchd at 1.9 s, process absent.
+        let (first, uid) = root();
+        let mut item = record(uid, "one");
+        item.written_unix_ms = 1000;
+        item.incomplete = true;
+        fence::write(&first.0, uid, &item).unwrap();
+        let mut observer = fake();
+        observer.boot = Ok((2, 0));
+        observer.launchd = Ok((1, 900_000));
+        let mut recovery = Recovery {
+            root: first.0.clone(),
+            owner: uid,
+            uid,
+            global: false,
+            blocked: BTreeSet::new(),
+        };
+        recovery.reconcile(None, &BTreeSet::new(), &mut observer);
+        assert!(!recovery.blocked(&profile("one")));
+        assert!(fence::read(&first.0, uid, uid, "one", 1).unwrap().is_none());
+        // Control: a live recorded process keeps the same anchors.
+        let (root, uid) = root();
+        fence::write(&root.0, uid, &item).unwrap();
+        let mut observer = fake();
+        observer.boot = Ok((2, 0));
+        observer.launchd = Ok((1, 900_000));
+        observer.process = Some((true, (123, 456)));
+        let mut recovery = Recovery {
+            root: root.0.clone(),
+            owner: uid,
+            uid,
+            global: false,
+            blocked: BTreeSet::new(),
+        };
+        recovery.reconcile(None, &BTreeSet::new(), &mut observer);
+        assert!(recovery.blocked(&profile("one")));
+        assert!(fence::read(&root.0, uid, uid, "one", 1).unwrap().is_some());
+    }
+
+    #[test]
+    fn legacy_fence_keeps_on_equal_anchor_forward_step_and_failed_reads() {
+        struct Case {
+            label: &'static str,
+            boot: Option<(u64, u64)>,
+            launchd: Option<(u64, u64)>,
+        }
+        let cases = [
+            Case {
+                label: "equal to launchd",
+                boot: Some((2, 0)),
+                launchd: Some((1, 0)),
+            },
+            Case {
+                label: "forward step moves only boottime",
+                boot: Some((3, 0)),
+                launchd: Some((1, 0)),
+            },
+            Case {
+                label: "boottime unreadable",
+                boot: None,
+                launchd: Some((1, 900_000)),
+            },
+            Case {
+                label: "launchd unreadable",
+                boot: Some((2, 0)),
+                launchd: None,
+            },
+        ];
+        for case in cases {
+            let label = case.label;
+            let boot = case.boot;
+            let launchd = case.launchd;
+            let (root, uid) = root();
+            let mut item = record(uid, "one");
+            item.written_unix_ms = 1000;
+            item.incomplete = true;
+            fence::write(&root.0, uid, &item).unwrap();
+            let mut observer = fake();
+            observer.boot = boot.map(Ok).unwrap_or(Err(()));
+            observer.launchd = launchd.map(Ok).unwrap_or(Err(()));
+            let mut recovery = Recovery {
+                root: root.0.clone(),
+                owner: uid,
+                uid,
+                global: false,
+                blocked: BTreeSet::new(),
+            };
+            recovery.reconcile(None, &BTreeSet::new(), &mut observer);
+            assert!(recovery.blocked(&profile("one")), "{label}");
+            assert!(
+                fence::read(&root.0, uid, uid, "one", 1).unwrap().is_some(),
+                "{label}"
+            );
+        }
     }
 }

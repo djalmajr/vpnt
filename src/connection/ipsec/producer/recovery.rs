@@ -1,7 +1,7 @@
 //! Startup observer. It never attaches to or terminates an orphaned daemon.
 use super::{
     Error, NativeContext, Process,
-    record::{self, Birth, Record},
+    record::{Birth, Record},
     state::{ObserveOrphan, Store},
 };
 use crate::{
@@ -52,35 +52,11 @@ impl OrphanReads for NativeReads<'_> {
     }
 
     fn boot(&mut self) -> Result<(u64, u64), RouteError> {
-        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-        let mut value = std::mem::MaybeUninit::<libc::timeval>::zeroed();
-        let mut size = std::mem::size_of::<libc::timeval>();
-        // SAFETY: the MIB and the output buffer are valid for the sizes given;
-        // the result is used only when the kernel filled the whole timeval.
-        let result = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                value.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if result != 0 || size != std::mem::size_of::<libc::timeval>() {
-            return Err(RouteError::Unavailable);
-        }
-        // SAFETY: the kernel wrote a complete timeval (checked above).
-        let value = unsafe { value.assume_init() };
-        let seconds = u64::try_from(value.tv_sec).map_err(|_| RouteError::Unavailable)?;
-        let micros = u64::try_from(value.tv_usec).map_err(|_| RouteError::Unavailable)?;
-        Ok((seconds, micros))
+        crate::connection::macos::boot::boottime().map_err(|_| RouteError::Unavailable)
     }
 
     fn launchd_start(&mut self) -> Result<(u64, u64), RouteError> {
-        Process::read(1)
-            .map(|process| process.identity.start)
-            .map_err(|_| RouteError::Unavailable)
+        crate::connection::macos::boot::launchd_start().map_err(|_| RouteError::Unavailable)
     }
 
     fn boot_session(&mut self) -> Result<String, RouteError> {
@@ -101,30 +77,7 @@ impl OrphanReads for NativeReads<'_> {
 /// The current `kern.bootsessionuuid`, read without privileges. Only the
 /// canonical UUID form is accepted.
 pub(super) fn boot_session() -> Result<String, RouteError> {
-    let mut bytes = [0u8; 64];
-    let mut size = bytes.len();
-    // SAFETY: the name is NUL-terminated and the buffer is valid for `size`
-    // bytes; the kernel reports the length it wrote.
-    let result = unsafe {
-        libc::sysctlbyname(
-            c"kern.bootsessionuuid".as_ptr(),
-            bytes.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if result != 0 || size > bytes.len() {
-        return Err(RouteError::Unavailable);
-    }
-    let text = std::ffi::CStr::from_bytes_until_nul(&bytes[..size])
-        .map_err(|_| RouteError::Unavailable)?
-        .to_str()
-        .map_err(|_| RouteError::Unavailable)?;
-    if !record::boot_session_valid(text) {
-        return Err(RouteError::Unavailable);
-    }
-    Ok(text.to_owned())
+    crate::connection::macos::boot::boot_session().map_err(|_| RouteError::Unavailable)
 }
 
 /// A boot after the recorded controller started destroys every UTUN, VIP and
@@ -723,7 +676,7 @@ mod tests {
         }
         // The host's own session reads without privileges and validates.
         let current = boot_session().unwrap();
-        assert!(record::boot_session_valid(&current), "{current}");
+        assert!(super::super::record::boot_session_valid(&current), "{current}");
     }
 
     #[test]

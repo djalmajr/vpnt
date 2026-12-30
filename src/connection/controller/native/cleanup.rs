@@ -111,6 +111,7 @@ impl<'a> NativeAttempt<'a> {
             reason: reason.id().to_owned(),
             incomplete,
             written_unix_ms,
+            boot_session: crate::connection::macos::boot::boot_session().ok(),
             service_id,
             dns_key: self.dns.as_ref().map(|dns| dns.key()),
             session_dir: None,
@@ -841,6 +842,7 @@ mod abandon_tests {
             reason: "observation_failed".into(),
             incomplete: false,
             written_unix_ms: 1,
+            boot_session: None,
             service_id: None,
             dns_key: None,
             session_dir: None,
@@ -978,6 +980,14 @@ mod abandon_tests {
         let record = fence::read(&root.0, uid, uid, "example", 1)
             .unwrap()
             .expect("fence persisted");
+        assert_eq!(
+            record.boot_session.as_deref(),
+            crate::connection::macos::boot::boot_session()
+                .ok()
+                .as_deref(),
+            "the abandon constructor must stamp the current boot session"
+        );
+        assert!(record.boot_session.is_some());
         assert_eq!(record.routes.len(), 1);
         assert_eq!(record.routes[0].route, route);
         assert_eq!(record.retired.len(), 1);
@@ -1121,6 +1131,7 @@ mod abandon_tests {
             reason: Reason::RouteOwner.id().into(),
             incomplete: false,
             written_unix_ms: 123,
+            boot_session: None,
             service_id: Some("12345678-1234-4123-8123-123456789ABC".into()),
             dns_key: None,
             session_dir: None,
