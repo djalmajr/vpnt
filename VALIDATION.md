@@ -267,6 +267,31 @@ runtime, serviço de notarização e grampo do ticket não existe neste ambiente
 autorizar B, atualizar, remover A mantendo B, remover B limpando o componente),
 com VPN real e Gatekeeper offline, continua pendente.
 
+## Linux: uma só cópia do app (VPT-196)
+
+Roteiro manual no app instalado. Rode somente no host autorizado, com o
+pacote instalado, e anote o resultado com o SHA do head testado. Não prova
+uma VPN; prova que só uma cópia abre e que ela volta depois de uma queda
+ou de uma atualização.
+
+1. Abra o app pelo ícone. Confira que há um único processo do app:
+   `pgrep -a vpnt` (sem `pkill`).
+2. Abra de novo pelo ícone, e depois pelo terminal: `vpnt` e
+   `vpnt --show`. Em cada caso, a janela já aberta deve vir para frente,
+   o comando deve terminar com código 0 e deve continuar havendo um
+   único processo. Se a janela estava escondida, ela abre; se já estava
+   aberta, ela só ganha foco, nunca fecha.
+3. Abra duas vezes seguidas, sem esperar: deve ficar uma só cópia.
+4. Abra o app com `--demo` ao lado do app normal: as duas cópias devem
+   rodar juntas (a demo não usa a trava).
+5. Mate o processo do app com `SIGKILL` (escolha o PID na saída do
+   `pgrep` do passo 1) e abra de novo, sem limpar nada: o app deve
+   abrir normalmente.
+6. Atualize o app pelo instalador do pacote e abra de novo: o app deve
+   voltar aberto, com a trava e o canal de comandos de volta. Depois da
+   atualização, não deve restar processo morto (`<defunct>`) do app na
+   lista de processos.
+
 ## Linux: helper de rede, OVPN e pacote do Arch
 
 ### Gates
