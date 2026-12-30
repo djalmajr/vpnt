@@ -707,8 +707,8 @@ fn fixture_dns_state() -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>
 }
 
 /// Test-only switch for the DNS close observation: when set, `close_dns`
-/// observes the key as present/absent instead of querying the system store,
-/// mirroring `DnsLease::close_and_observe_using`. Production always queries.
+/// closes the lease for real and then sees the key as present or absent
+/// instead of querying the system store. Production always queries.
 #[cfg(test)]
 fn set_fixture_dns_key_present(present: Option<bool>) {
     DNS_KEY_PRESENT.with(|slot| slot.set(present));
@@ -734,7 +734,7 @@ fn close_dns_lease(
 ) -> Result<bool, crate::connection::macos::store::Unavailable> {
     #[cfg(test)]
     if let Some(present) = DNS_KEY_PRESENT.with(std::cell::Cell::get) {
-        return Ok(!present);
+        return lease.fixture_close_and_observe(present);
     }
     lease.close_and_observe()
 }
