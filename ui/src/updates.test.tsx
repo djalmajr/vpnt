@@ -617,23 +617,58 @@ describe("Updates group", () => {
     );
   });
 
-  test("Preferences from the Options menu returns to the Options button", async () => {
-    await mount(current);
-    expect(document.activeElement).toBe(document.body);
-    await act(async () => {
+  const openOptions = () =>
+    act(async () => {
       const trigger = button("Options");
       trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
       // The click that follows the press is what names the opener.
       trigger.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
+  const chooseItem = async (label: string) => {
     const item = all<HTMLElement>('[role="menuitem"]').find(
-      (element) => element.textContent?.trim() === "Preferences",
+      (element) => element.textContent?.trim() === label,
     );
     if (!item) throw new Error("no menu item");
     await click(item);
+  };
+
+  for (const [label, from] of [
+    ["Preferences", "panel"],
+    ["Preferences", "profile"],
+    ["View log", "profile"],
+    ["About", "profile"],
+  ] as const) {
+    test(`${label} from the Options menu, on the ${from}, returns to the Options button`, async () => {
+      await mount(current);
+      expect(document.activeElement).toBe(document.body);
+      if (from === "profile") {
+        await click(button("Preferences"));
+        const row = all<HTMLButtonElement>("button.profile-row")[0];
+        if (!row) throw new Error("no profile row");
+        await click(row);
+      }
+      await openOptions();
+      await chooseItem(label);
+      expect(document.activeElement).toBe(button("Back"));
+      await click(button("Back"));
+      expect(document.activeElement).toBe(button("Options"));
+    });
+  }
+
+  test("the tray event ignores an Options menu that opened nothing", async () => {
+    await mount(current);
+    await openOptions();
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("vpnt:preferences"));
+    });
     expect(document.activeElement).toBe(button("Back"));
     await click(button("Back"));
-    expect(document.activeElement).toBe(button("Options"));
+    expect(document.activeElement).toBe(button("Preferences"));
   });
 
   test("the mode is busy while it is saved and then shows the snapshot", async () => {

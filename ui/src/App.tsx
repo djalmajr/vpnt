@@ -238,7 +238,6 @@ function AppInner() {
     if (found >= 0 && (arrival.back || !arrival.has)) {
       const entry = stack[found];
       stack.length = found;
-      if (route.page === "panel") stack.length = 0;
       if (
         route.page === "panel" ||
         route.page === "preferences" ||
@@ -250,15 +249,6 @@ function AppInner() {
       }
       return;
     }
-    if (found >= 0 && arrival.has) {
-      // A non-return navigation (the tray event) to a screen already in
-      // the stack: drop the old entries and open it fresh.
-      stack.length = 0;
-      if (route.page === "preferences")
-        stack.push({ key: keyOf({ page: "panel" }), originKey: undefined });
-      focusHeader();
-      return;
-    }
     if (route.page === "panel") {
       // A non-return arrival at the panel (saved profile, install flow,
       // tray round-trip) leaves no old entry behind.
@@ -266,16 +256,17 @@ function AppInner() {
       focusFirstControl();
       return;
     }
-    if (["panel", "preferences", "new"].includes(previous.page)) {
-      stack.push({ key: keyOf(previous), originKey: arrival.key });
-    } else if (arrival.has) {
-      // A non-return navigation from a leaf screen (the tray event):
-      // the Back of the destination goes to the panel with no opener.
+    if (
+      found >= 0 ||
+      !["panel", "preferences", "new"].includes(previous.page)
+    ) {
+      // The Options menu or the tray left an inner screen without going back.
+      // The Back of the destination goes to the panel: only the Options
+      // button is there to take the focus; the tray has no opener.
       stack.length = 0;
-      if (route.page === "preferences")
-        stack.push({ key: keyOf({ page: "panel" }), originKey: undefined });
+      stack.push({ key: keyOf({ page: "panel" }), originKey: arrival.key });
     } else {
-      stack.length = 0;
+      stack.push({ key: keyOf(previous), originKey: arrival.key });
     }
     // Opening a screen focuses its Back button, pointer or keyboard.
     focusHeader();
@@ -288,7 +279,12 @@ function AppInner() {
   // a rota fica registrada e a tela aparece quando ele chega
   // (`reconcileRoute` preserva rotas explícitas).
   useLayoutEffect(() => {
-    const onTrayPreferences = () => navigate({ page: "preferences" });
+    const onTrayPreferences = () => {
+      // No control of the panel opened it, not even one clicked before.
+      pendingOriginRef.current = undefined;
+      pendingBackRef.current = false;
+      navigate({ page: "preferences" });
+    };
     window.addEventListener("vpnt:preferences", onTrayPreferences);
     return () =>
       window.removeEventListener("vpnt:preferences", onTrayPreferences);
