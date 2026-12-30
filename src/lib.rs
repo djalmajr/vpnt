@@ -6,6 +6,8 @@ pub mod assets;
 pub mod bridge;
 pub mod cli;
 pub mod coexistence;
+#[cfg(all(test, unix))]
+mod coexistence_systems_tests;
 #[cfg(unix)]
 pub mod connection;
 #[cfg(unix)]
