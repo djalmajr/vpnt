@@ -31,6 +31,11 @@ pub struct Fence {
     #[serde(default = "incomplete_by_default")]
     pub incomplete: bool,
     pub written_unix_ms: u64,
+    /// `kern.bootsessionuuid` when the record was written; absent in legacy
+    /// records or when the read failed. A different current session proves
+    /// the Mac rebooted since the record was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_session: Option<String>,
     pub service_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_key: Option<String>,
@@ -45,6 +50,16 @@ pub struct Fence {
 }
 fn incomplete_by_default() -> bool {
     true
+}
+
+/// Canonical UUID text (`8-4-4-4-12` hex digits, either case), the form the
+/// kernel reports for `kern.bootsessionuuid`.
+pub(crate) fn boot_session_valid(value: &str) -> bool {
+    let groups: Vec<&str> = value.split('-').collect();
+    groups.len() == 5
+        && groups.iter().zip([8, 4, 4, 4, 12]).all(|(group, length)| {
+            group.len() == length && group.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,6 +163,10 @@ fn validate_fence(fence: &Fence, uid: u32, profile: &str, generation: u64) -> Re
         || fence.uid != uid
         || fence.profile != profile
         || fence.generation != generation
+        || fence
+            .boot_session
+            .as_deref()
+            .is_some_and(|session| !boot_session_valid(session))
         || name(profile, generation).is_err()
         || fence
             .session_dir
@@ -520,6 +539,12 @@ pub(crate) fn scan(
     };
     let mut result = Vec::new();
     for entry in names(&dir)? {
+        // A leftover temporary from an interrupted write is not a fence.
+        // Only the exact writer pattern is skipped; every other strange
+        // name still fails the scan closed below.
+        if entry.to_str().ok().is_some_and(is_fence_temp_name) {
+            continue;
+        }
         let (profile, generation) = match parse_name(&entry) {
             Ok(value) => value,
             Err(_) => {
@@ -551,6 +576,66 @@ pub(crate) fn scan(
     }
     Ok(result)
 }
+/// Exactly the temporary names `write` creates: `.fence-<pid>-<counter>.tmp`
+/// with both parts decimal. Anything else is not a temporary.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_fence_temp_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix(".fence-")
+        .and_then(|text| text.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, counter)) = stem.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !counter.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && counter.bytes().all(|b| b.is_ascii_digit())
+        && !counter.contains('-')
+}
+
+/// Delete leftover write temporaries for one uid. Called at startup under
+/// the controller lock, before any recovery, when no writer can be live.
+/// Only an entry matching [`is_fence_temp_name`] that opens as a regular
+/// file owned by `owner`, mode 0600, with one link is unlinked, anchored
+/// on the validated directory descriptor. Every other entry is left in
+/// place for the scan to decide.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn remove_stale_temps(state_root: &Path, owner: u32, uid: u32) -> io::Result<()> {
+    let Some(dir) = directory(state_root, owner, uid, false)? else {
+        return Ok(());
+    };
+    for entry in names(&dir)? {
+        let Ok(text) = entry.to_str() else {
+            continue;
+        };
+        if !is_fence_temp_name(text) {
+            continue;
+        }
+        let Ok(file) = open_at(
+            &dir,
+            &entry,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0,
+        ) else {
+            continue;
+        };
+        if valid_file(&file, owner).is_err() {
+            continue;
+        }
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+    }
+    dir.sync_all()?;
+    Ok(())
+}
+
 pub fn remove(
     state_root: &Path,
     owner: u32,
@@ -624,6 +709,7 @@ mod tests {
                 reason: "route_owner_pending".into(),
                 incomplete: false,
                 written_unix_ms: 123456,
+                boot_session: None,
                 service_id: Some("12345678-1234-4123-8123-123456789ABC".into()),
                 dns_key: None,
                 session_dir: None,
@@ -928,5 +1014,84 @@ mod tests {
         fs::remove_file(f.target()).unwrap();
         fs::create_dir(f.target()).unwrap();
         assert!(matches!(f.read(), Err(Error::Untrusted)));
+    }
+
+    #[test]
+    fn scan_skips_exact_write_temporaries_but_not_other_names() {
+        let f = Fixture::new();
+        f.write();
+        for name in [".fence-123-0.tmp", ".fence-999999-42.tmp", ".fence-1-2.tmp"] {
+            fs::write(f.dir().join(name), b"partial").unwrap();
+        }
+        let scanned = scan(&f.root, f.owner, f.uid, &std::collections::BTreeSet::new()).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!((scanned[0].0.as_str(), scanned[0].1), ("a-b", 3));
+        for name in [
+            ".fence-1.tmp",
+            ".fence-x-2.tmp",
+            ".fence-1-2-3.tmp",
+            ".fence--2.tmp",
+            ".fence-1-.tmp",
+            "foo.tmp",
+            ".fence-1-2.json.tmp",
+            ".fence-1-2",
+        ] {
+            fs::write(f.dir().join(name), b"partial").unwrap();
+            assert!(
+                scan(&f.root, f.owner, f.uid, &std::collections::BTreeSet::new()).is_err(),
+                "{name} must still fail the scan closed"
+            );
+            fs::remove_file(f.dir().join(name)).unwrap();
+        }
+        assert!(is_fence_temp_name(".fence-123-0.tmp"));
+        assert!(!is_fence_temp_name(".fence-123.tmp"));
+        assert!(!is_fence_temp_name("a-b-3.json"));
+    }
+
+    #[test]
+    fn remove_stale_temps_deletes_only_safe_temporaries() {
+        let f = Fixture::new();
+        f.write();
+        let safe = f.dir().join(".fence-123-0.tmp");
+        fs::write(&safe, b"partial").unwrap();
+        fs::set_permissions(&safe, fs::Permissions::from_mode(0o600)).unwrap();
+        let wide = f.dir().join(".fence-123-1.tmp");
+        fs::write(&wide, b"partial").unwrap();
+        fs::set_permissions(&wide, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = f.dir().join(".fence-123-2.tmp");
+        symlink(&safe, &link).unwrap();
+        let other = f.dir().join("other.tmp");
+        fs::write(&other, b"partial").unwrap();
+        remove_stale_temps(&f.root, f.owner, f.uid).unwrap();
+        assert!(!safe.exists(), "safe temporary must be deleted");
+        assert!(wide.exists(), "temporary with the wrong mode must stay");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "symlink temporary must stay"
+        );
+        assert!(other.exists(), "other names must stay");
+        assert!(f.target().exists(), "the fence itself must stay");
+    }
+
+    #[test]
+    fn boot_session_roundtrips_and_is_rejected_when_not_canonical() {
+        let f = Fixture::new();
+        let mut item = f.fence();
+        assert!(
+            serde_json::to_value(&item)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("boot_session")
+                .is_none()
+        );
+        item.boot_session = Some("CE2DD70F-0000-4000-8000-000000000001".into());
+        write(&f.root, f.owner, &item).unwrap();
+        assert_eq!(f.read().unwrap().unwrap().boot_session, item.boot_session);
+        for bad in ["", "not-a-uuid", "CE2DD70F00004000800000000000000A"] {
+            let mut bad_item = item.clone();
+            bad_item.boot_session = Some(bad.into());
+            assert!(write(&f.root, f.owner, &bad_item).is_err(), "{bad}");
+        }
     }
 }

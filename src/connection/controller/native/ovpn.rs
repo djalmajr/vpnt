@@ -4,7 +4,11 @@ use super::*;
 use crate::{
     connection::{
         fence::{self, Fence, Interface, ProcessIdentity},
-        macos::{process::Process, routing::ResourceFence, vip::ovpn_link::OvpnUtun},
+        macos::{
+            process::Process,
+            routing::ResourceFence,
+            vip::ovpn_link::{OvpnUtun, read_interfaces},
+        },
         ovpn::{
             management::Reason as OvpnReason,
             network::{NetworkConfig, NetworkError},
@@ -594,6 +598,7 @@ impl Journal {
             reason: crate::helper::runtime::cleanup::Reason::Journal.id().into(),
             incomplete: true,
             written_unix_ms: u64::try_from(written_unix_ms.as_millis()).map_err(|_| invalid())?,
+            boot_session: crate::connection::macos::boot::boot_session().ok(),
             service_id: None,
             dns_key: None,
             session_dir: Some(directory.to_str().ok_or_else(invalid)?.into()),
@@ -661,6 +666,80 @@ fn route_guard(expires: Instant, canceled: &AtomicBool) -> Result<(), RouteError
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_SNAPSHOT: std::cell::RefCell<
+        Option<Vec<crate::connection::macos::routing::Record>>,
+    > = const { std::cell::RefCell::new(None) };
+    static DNS_USE_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DNS_FIXTURE_STATE: std::cell::RefCell<
+        Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    > = const { std::cell::RefCell::new(None) };
+    static DNS_KEY_PRESENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test-only seam: substitute the kernel route table for `withdraw_routes`,
+/// like the interface fixture in `ovpn_link`. Production always reads the
+/// kernel. The value lives on the calling test thread and dies with it.
+#[cfg(test)]
+fn set_fixture_snapshot(records: Option<Vec<crate::connection::macos::routing::Record>>) {
+    FIXTURE_SNAPSHOT.with(|slot| *slot.borrow_mut() = records);
+}
+
+fn read_snapshot() -> Result<Snapshot, RouteError> {
+    #[cfg(test)]
+    if let Some(records) = FIXTURE_SNAPSHOT.with(|slot| slot.borrow().clone()) {
+        return Ok(Snapshot { records });
+    }
+    Snapshot::read()
+}
+
+/// Test-only switch for the DNS lease creation seam: when set, `publish_dns`
+/// builds `DnsLease::fixture` instead of the real lease and records the
+/// fixture state for the test. Production always builds the real lease.
+#[cfg(test)]
+fn use_fixture_dns_lease(use_fixture: bool) {
+    DNS_USE_FIXTURE.with(|slot| slot.set(use_fixture));
+}
+
+#[cfg(test)]
+fn fixture_dns_state() -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
+    DNS_FIXTURE_STATE.with(|slot| slot.borrow().clone())
+}
+
+/// Test-only switch for the DNS close observation: when set, `close_dns`
+/// closes the lease for real and then sees the key as present or absent
+/// instead of querying the system store. Production always queries.
+#[cfg(test)]
+fn set_fixture_dns_key_present(present: Option<bool>) {
+    DNS_KEY_PRESENT.with(|slot| slot.set(present));
+}
+
+fn create_dns_lease(
+    service: &ServiceId,
+) -> Result<DnsLease, crate::connection::macos::store::Unavailable> {
+    #[cfg(test)]
+    if DNS_USE_FIXTURE.with(std::cell::Cell::get) {
+        let (lease, state) = DnsLease::fixture(service.clone());
+        DNS_FIXTURE_STATE.with(|slot| *slot.borrow_mut() = Some(state));
+        return Ok(lease);
+    }
+    DnsLease::new(service.clone())
+}
+
+/// Close the lease and observe whether its key is still present. The
+/// observation only ever clears the lease's own values; a key retained by
+/// another program is left untouched, so the close does not conclude.
+fn close_dns_lease(
+    lease: &mut DnsLease,
+) -> Result<bool, crate::connection::macos::store::Unavailable> {
+    #[cfg(test)]
+    if let Some(present) = DNS_KEY_PRESENT.with(std::cell::Cell::get) {
+        return lease.fixture_close_and_observe(present);
+    }
+    lease.close_and_observe()
+}
+
 impl NativeNetwork<'_> {
     fn journal_spawn(&mut self, directory: &Path, identity: &Process) -> Result<(), Failure> {
         self.journal
@@ -693,7 +772,7 @@ impl Network for NativeNetwork<'_> {
     }
 
     fn interfaces(&mut self) -> std::io::Result<Interfaces> {
-        Interfaces::read()
+        read_interfaces()
     }
 
     fn address(
@@ -846,7 +925,7 @@ impl Network for NativeNetwork<'_> {
         }
         let lease = self
             .dns
-            .insert(DnsLease::new(service.clone()).map_err(|_| at())?);
+            .insert(create_dns_lease(service).map_err(|_| at())?);
         self.journal
             .update(|record| {
                 record.service_id = Some(service.as_str().into());
@@ -858,10 +937,7 @@ impl Network for NativeNetwork<'_> {
 
     fn close_dns(&mut self) -> Result<(), Failure> {
         if let Some(lease) = &mut self.dns {
-            if !lease
-                .close_and_observe()
-                .map_err(|_| Failure::at(Step::Dns))?
-            {
+            if !close_dns_lease(lease).map_err(|_| Failure::at(Step::Dns))? {
                 return Err(Failure::at(Step::Dns));
             }
             self.dns = None;
@@ -871,7 +947,7 @@ impl Network for NativeNetwork<'_> {
 
     fn withdraw_routes(&mut self, diagnostics: &Diagnostics) -> Result<bool, Failure> {
         if let Some((link, _, _)) = &self.address
-            && Snapshot::read()
+            && read_snapshot()
                 .map_err(|error| route_result(diagnostics, "snapshot_read", error))?
                 .records
                 .iter()
@@ -929,7 +1005,7 @@ impl Network for NativeNetwork<'_> {
 
     fn finish(&mut self, diagnostics: &Diagnostics) -> Result<(), Failure> {
         if let Some((link, _, _)) = &self.address
-            && link.matches(&Interfaces::read().map_err(|error| {
+            && link.matches(&read_interfaces().map_err(|error| {
                 log_routes_failure(diagnostics, "interfaces_read", &error);
                 Failure::at(Step::Routes)
             })?)
@@ -1585,5 +1661,54 @@ mod lifecycle_sink {
             "the sink must hold exactly the lifecycle line"
         );
         assert_privacy_safe(&text);
+    }
+}
+
+#[cfg(test)]
+mod journal_boot_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn journal_begin_stamps_the_current_boot_session() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!(".ovpn-journal-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let owner = Owner {
+            uid,
+            profile: "ovpn".into(),
+            generation: 1,
+        };
+        let process = Process {
+            identity: crate::connection::macos::process::Identity {
+                pid: 321,
+                start: (123, 456),
+            },
+            parent: 111,
+            uid: 0,
+            real_uid: 0,
+            running: true,
+            executable: PathBuf::from("/fixture/runtime/bin/openvpn"),
+        };
+        let directory = paths::ovpn_sessions_directory().join("vpnt-ovpn-111-a-0");
+        let mut journal = Journal::new((root.clone(), uid));
+        journal.begin(&owner, &directory, &process).unwrap();
+        let written = fence::read(&root, uid, uid, "ovpn", 1).unwrap().unwrap();
+        assert_eq!(
+            written.boot_session.as_deref(),
+            crate::connection::macos::boot::boot_session()
+                .ok()
+                .as_deref(),
+            "constructor must stamp the current boot session"
+        );
+        assert!(written.boot_session.is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
