@@ -519,6 +519,121 @@ fn reconnect_ipsec_connected_restarts_the_refusal_count() {
     assert_eq!(fx.notices("drop-gave-up"), 1);
 }
 
+/// Um login Fortinet interrompido, no fim de uma tentativa automática.
+fn interrupted(fx: &mut Fx) {
+    fx.helper(
+        0,
+        State::Dropped,
+        false,
+        note(Code::FortinetLoginInterrupted, Step::Tunnel),
+    );
+}
+
+/// Uma queda comum do túnel Fortinet: sem o código de interrupção.
+fn tunnel_drop(fx: &mut Fx) {
+    fx.helper(
+        0,
+        State::Dropped,
+        false,
+        note(Code::BackendFailure, Step::Tunnel),
+    );
+}
+
+/// [E1] Três logins interrompidos em tentativas automáticas param a
+/// religação, com o aviso de desistência: a queda inicial não conta, como na
+/// senha ambígua do IPsec, e a terceira tentativa não sai.
+#[test]
+fn reconnect_fortinet_login_interrupted_stops_at_the_third() {
+    let mut fx = Fx::new(&[("alpha", "ssl")]);
+    fx.up(0);
+    interrupted(&mut fx);
+    for wait in [15, 30, 60] {
+        assert_eq!(fx.notices("drop-gave-up"), 0, "ainda tentando");
+        fx.expect_attempt_after(0, secs(wait));
+        fx.reply(0, None);
+        interrupted(&mut fx);
+    }
+    fx.expect_silence("três logins interrompidos");
+    assert_eq!(fx.notices("drop-gave-up"), 1);
+    assert_eq!(fx.base.notifier.sent().len(), 1, "um aviso só");
+}
+
+/// [E2] Quedas comuns do túnel Fortinet continuam com dez tentativas, mesmo
+/// com duas interrupções misturadas: nem a queda comum nem a interrupção
+/// inicial esgotam o limite baixo.
+#[test]
+fn reconnect_fortinet_common_drops_keep_the_ten_attempt_limit() {
+    let mut fx = Fx::new(&[("alpha", "ssl")]);
+    fx.up(0);
+    interrupted(&mut fx);
+    let ends = [
+        Some(true),
+        Some(false),
+        Some(true),
+        Some(false),
+        Some(false),
+        Some(false),
+        Some(false),
+        Some(false),
+        Some(false),
+        Some(false),
+    ];
+    for (wait, interrupted_end) in WAITS.into_iter().zip(ends) {
+        assert_eq!(fx.notices("drop-gave-up"), 0, "ainda tentando");
+        fx.expect_attempt_after(0, secs(wait));
+        fx.reply(0, None);
+        if interrupted_end == Some(true) {
+            interrupted(&mut fx);
+        } else {
+            tunnel_drop(&mut fx);
+        }
+    }
+    fx.expect_silence("limite de dez tentativas");
+    assert_eq!(fx.notices("drop-gave-up"), 1);
+    assert_eq!(fx.base.notifier.sent().len(), 1, "um aviso só");
+}
+
+/// [E3] `Connected` recomeça a conta das interrupções Fortinet.
+#[test]
+fn reconnect_fortinet_connected_restarts_the_interruption_count() {
+    let mut fx = Fx::new(&[("alpha", "ssl")]);
+    fx.up(0);
+    interrupted(&mut fx);
+    for wait in [15, 30] {
+        fx.expect_attempt_after(0, secs(wait));
+        fx.reply(0, None);
+        interrupted(&mut fx);
+    }
+    fx.expect_attempt_after(0, secs(60));
+    fx.helper(0, State::Connected, false, None);
+    interrupted(&mut fx);
+    for wait in [15, 30] {
+        fx.expect_attempt_after(0, secs(wait));
+        fx.reply(0, None);
+        interrupted(&mut fx);
+    }
+    assert_eq!(fx.notices("drop-gave-up"), 0);
+    fx.expect_attempt_after(0, secs(60));
+    fx.reply(0, None);
+    interrupted(&mut fx);
+    fx.expect_silence("terceira depois do Connected");
+    assert_eq!(fx.notices("drop-gave-up"), 1);
+}
+
+/// Uma interrupção num perfil que não é Fortinet não entra na conta.
+#[test]
+fn reconnect_login_interrupted_on_ipsec_does_not_spend_the_refusal_count() {
+    let mut fx = Fx::new(&[("office", "ipsec")]);
+    fx.up(0);
+    interrupted(&mut fx);
+    for wait in [15, 30, 60, 120] {
+        fx.expect_attempt_after(0, secs(wait));
+        fx.reply(0, None);
+        interrupted(&mut fx);
+    }
+    assert_eq!(fx.notices("drop-gave-up"), 0);
+}
+
 /// [A4] VPN com token caída: um aviso e nenhum Connect, em nenhum fim.
 #[test]
 fn reconnect_token_vpn_drop_only_notifies_once() {

@@ -76,6 +76,7 @@ const ErrorCode = z.enum([
   "tunnel_lease_present",
   "fortinet_route_conflict",
   "vpn_path_conflict",
+  "fortinet_login_interrupted",
 ]);
 
 const FailureView = z.object({
@@ -473,6 +474,28 @@ describe("demo API", () => {
       snapshot.vpns[0].failure = { code, step: "tunnel" };
       expect(Reply.safeParse(value).success).toBe(true);
     }
+  });
+
+  test("accepts the Fortinet login-interrupted failure code", async ({
+    request,
+  }) => {
+    const response = await request.post("/api/command", {
+      json: {
+        id: "schema-fortinet-login-interrupted",
+        command: { type: "get_snapshot" },
+      },
+    });
+    expect(response).toBeOK();
+    const value = (await response.json()) as {
+      snapshot?: { vpns: { failure?: unknown }[] };
+    };
+    const snapshot = value.snapshot;
+    if (!snapshot) throw new Error("snapshot missing from reply");
+    snapshot.vpns[0].failure = {
+      code: "fortinet_login_interrupted",
+      step: "tunnel",
+    };
+    expect(Reply.safeParse(value).success).toBe(true);
   });
 
   test("accepts the vpn path-conflict failure code", async ({ request }) => {

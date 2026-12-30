@@ -513,6 +513,65 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     });
   }
 
+  test(`${locale} dropped fortinet_login_interrupted: names the interrupted login and keeps the actions`, () => {
+    const html = renderDropped({
+      code: "fortinet_login_interrupted",
+      step: "tunnel",
+    });
+    expect(html).toContain(t("fortinetLoginInterrupted"));
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.tunnel") }));
+    expect(html).not.toContain(t("droppedHint"));
+    const actions = html.split('class="actions"').slice(1)[0] ?? "";
+    expect(actions.match(/<button/g) ?? []).toHaveLength(2);
+    expect(actions).toContain(t("reconnect"));
+    expect(actions).toContain(t("viewLog"));
+  });
+
+  test(`${locale}: the Log line names the interrupted Fortinet login`, async () => {
+    const { Log } = await import("./screens/Log");
+    const vpn: VpnView = {
+      profile: { ...fixtures.profile, kind: "ssl" as const, port: 443 },
+      state: "dropped",
+      cleaning: false,
+      cleanupVerifying: false,
+      hasPassword: true,
+      hasPsk: true,
+      log: [
+        {
+          timestamp: 1,
+          state: "dropped",
+          failure: { code: "fortinet_login_interrupted", step: "tunnel" },
+        },
+      ],
+    };
+    const html = renderToStaticMarkup(
+      createElement(Log, {
+        snapshot: {
+          version: "test",
+          componentVersion: "1.0.0",
+          demo: false,
+          helper: "installed",
+          preferences: {
+            interval: 10,
+            notify: false,
+            reconnect: false,
+            startup: false,
+          },
+          vpns: [vpn],
+        },
+        id: "fixture",
+        navigate: () => {},
+        run: async () => true,
+        t,
+        locale,
+      }),
+    );
+    expect(html).toContain(
+      `${t("state.dropped")} · ${t("step.tunnel")} · ${t("fortinetLoginInterrupted")}`,
+    );
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.tunnel") }));
+  });
+
   test(`${locale}: the Log line names which token-module reason dropped it`, async () => {
     const { Log } = await import("./screens/Log");
     const vpn: VpnView = {

@@ -110,6 +110,9 @@ pub enum Failure {
     CredentialsRejected,
     GatewayTimeout,
     LocalAddressDenied,
+    /// A fixed `VPN login interrupted:` line, seen before the tunnel came
+    /// up and without any other failure reason.
+    LoginInterrupted,
 }
 
 /// Parser of the client output. The production implementation is the
@@ -1324,10 +1327,17 @@ impl Observer for crate::connection::ssl_output::Output {
             // The parser was told the configured name: only it is ever confirmed.
             candidate: seen.confirmed_interface,
             interface_mismatch: seen.interface_mismatch,
-            failure: seen.failure.map(|failure| match failure {
-                SslFailure::CredentialsRejected => Failure::CredentialsRejected,
-                SslFailure::GatewayTimeout => Failure::GatewayTimeout,
-            }),
+            failure: seen
+                .failure
+                .map(|failure| match failure {
+                    SslFailure::CredentialsRejected => Failure::CredentialsRejected,
+                    SslFailure::GatewayTimeout => Failure::GatewayTimeout,
+                })
+                .or_else(|| {
+                    // Only when the client gave no other reason: a refusal or a
+                    // gateway timeout always wins over the interruption.
+                    seen.login_interrupted.then_some(Failure::LoginInterrupted)
+                }),
             split: seen.split,
             split_count: seen.split_count,
             split_invalid: seen.split_invalid,

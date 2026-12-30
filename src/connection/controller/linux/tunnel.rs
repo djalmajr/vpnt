@@ -249,6 +249,11 @@ fn wire_failure(error: FrameError, step: Step) -> Failure {
             ErrorCode::FortinetRouteConflict,
             step,
         ),
+        FrameError::Protocol(WireError::FortinetLoginInterrupted) => (
+            ConnectionState::Dropped,
+            ErrorCode::FortinetLoginInterrupted,
+            step,
+        ),
         FrameError::Protocol(WireError::Timeout) | FrameError::Io(io::ErrorKind::TimedOut) => (
             ConnectionState::GatewayTimeout,
             ErrorCode::BackendFailure,
