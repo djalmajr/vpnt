@@ -695,6 +695,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_recorded_process_counts_as_absent_only_when_it_is_gone_or_another() {
+        // A real child, so the kernel is the one that answers.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let live = Process::read(child.id()).unwrap();
+        let recorded = ProcessIdentity {
+            pid: child.id(),
+            start_sec: live.identity.start.0 as _,
+            start_usec: live.identity.start.1 as _,
+            program: live.executable.to_str().unwrap().into(),
+        };
+        let mut other_start = recorded.clone();
+        other_start.start_usec = if recorded.start_usec == 0 { 1 } else { 0 };
+        let mut other_program = recorded.clone();
+        other_program.program = RUNTIME.into();
+        let answers = [&recorded, &other_start, &other_program].map(process_absent_readonly);
+        // Not reaped yet: the system still lists the pid but no longer says
+        // what it ran, so there is no answer and the record is kept.
+        child.kill().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut exited = process_absent_readonly(&recorded);
+        while exited != Err(()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            exited = process_absent_readonly(&recorded);
+        }
+        child.wait().unwrap();
+        assert_eq!(answers, [Ok(false), Ok(true), Ok(true)]);
+        assert_eq!(exited, Err(()), "an exited process still not reaped");
+        assert_eq!(process_absent_readonly(&recorded), Ok(true), "a reaped one");
+    }
+
     fn ample_deadline() -> Instant {
         Instant::now() + Duration::from_secs(30)
     }

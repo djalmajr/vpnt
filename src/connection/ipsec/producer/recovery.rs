@@ -676,7 +676,10 @@ mod tests {
         }
         // The host's own session reads without privileges and validates.
         let current = boot_session().unwrap();
-        assert!(super::super::record::boot_session_valid(&current), "{current}");
+        assert!(
+            super::super::record::boot_session_valid(&current),
+            "{current}"
+        );
     }
 
     #[test]
