@@ -319,10 +319,13 @@ export function Profile({
   const certificateIdError = message("certificateId");
   const domainsError = message("domains");
   const probePortError = message("probePort");
+  // The gateway and the port come from the .ovpn: without it there is nothing
+  // to show in their rows, and nothing the person could fix there.
+  const fileMissing = isOvpn && requiresImport && !importedFile;
   const canSave =
     !Object.values(errors).some(Boolean) &&
     (!isOvpn ||
-      ((!requiresImport || !!importedFile) &&
+      (!fileMissing &&
         moduleValid &&
         validCertificateId(ovpn.certificateId) &&
         validHost(value.probeHost) &&
@@ -341,7 +344,7 @@ export function Profile({
   if (!vpn) {
     if (!value.name.trim()) missing.push("name");
     if (isOvpn) {
-      if (requiresImport && !importedFile) missing.push("ovpnConfiguration");
+      if (fileMissing) missing.push("ovpnConfiguration");
       if (!ovpn.certificateId) missing.push("ovpnCertificates");
       if (!ovpn.module) missing.push("ovpnModule");
     } else {
@@ -489,6 +492,14 @@ export function Profile({
                 >
                   {t(importing ? "loading" : "ovpnImport")}
                 </button>
+                {/* A saved profile switched to OpenVPN: the file is what is
+                    missing. A new form says it in its own list below. */}
+                {vpn && fileMissing && (
+                  <FieldError
+                    id={fieldErrorId("ovpnConfiguration")}
+                    text={t("ovpnFileRequired")}
+                  />
+                )}
               </Row>
               {importError && (
                 <Notice tone="error">
@@ -502,7 +513,7 @@ export function Profile({
               {/* Read-only rows of the import. They also show when the host
                   would refuse the stored value, so a disabled Save always
                   names the reason. */}
-              {(!!value.gateway || !!message("gateway")) && (
+              {!fileMissing && (!!value.gateway || !!message("gateway")) && (
                 <Row label={t("gateway")} hint={value.gateway}>
                   {message("gateway") && (
                     <FieldError
@@ -512,7 +523,7 @@ export function Profile({
                   )}
                 </Row>
               )}
-              {(!!value.gateway || !!portError) && (
+              {!fileMissing && (!!value.gateway || !!portError) && (
                 <Row label={t("port")} hint={String(value.port)}>
                   {portError && (
                     <FieldError id={fieldErrorId("port")} text={t(portError)} />

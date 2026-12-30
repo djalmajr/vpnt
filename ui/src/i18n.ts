@@ -361,6 +361,7 @@ const en = {
   startupUnavailable: "Opening at login is not available in this version.",
   invalidName: "Enter a name.",
   invalidGateway: "Enter a valid gateway.",
+  ovpnFileRequired: "Import the .ovpn file of this VPN.",
   invalidNetwork: "Invalid network. Example: 10.20.0.0/24",
   invalidProbe: "Enter a destination and a port from 1 to 65535, except 22.",
   // The host's catch-all for the profile fields it will not name: the id, the
@@ -794,6 +795,7 @@ const pt: Record<MessageKey, string> = {
     "Abrir ao iniciar a sessão ainda não está disponível nesta versão.",
   invalidName: "Informe um nome.",
   invalidGateway: "Informe um gateway válido.",
+  ovpnFileRequired: "Importe o arquivo .ovpn desta VPN.",
   invalidNetwork: "Rede inválida. Exemplo: 10.20.0.0/24",
   invalidProbe: "Informe um destino e uma porta de 1 a 65535, exceto 22.",
   // O residual do host para os campos de perfil que ele não nomeia: o id, o
