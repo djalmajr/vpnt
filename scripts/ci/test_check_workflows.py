@@ -480,6 +480,16 @@ class CheckWorkflowsTests(unittest.TestCase):
         self.assertIn("if: success() && steps.oracle-lookup.outputs.reused "
                       "!= 'true'", record)
         self.assertIn("oracle_pass.py record", record)
+        # Every ORACLE_ variable `record` reads is given to its own step.
+        script = (ROOT / "scripts/ci/oracle_pass.py").read_text("utf-8")
+        body = script.split("def do_record(")[1].split("\ndef ")[0]
+        needed = set(re.findall(r'_env\("(ORACLE_\w+)"\)', body))
+        self.assertEqual(needed, {"ORACLE_PR_SHA", "ORACLE_RUN_URL"})
+        for name in needed:
+            self.assertRegex(record, rf"(?m)^          {name}: \S")
+        restore = block.split("actions/cache/restore@")[1] \
+            .split("      - ")[0]
+        self.assertIn("continue-on-error: true", restore)
         # Losing the reuse never fails a group whose oracles passed.
         for step in ("Compute the oracle pass key",
                      "Decide whether the oracle group can be reused",

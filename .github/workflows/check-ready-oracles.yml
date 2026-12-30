@@ -11,7 +11,9 @@ name: Checks ready oracles
 # A group that already passed with the same content outside docs/, the same
 # runner image and architecture is reused from the cache instead of running
 # again (scripts/ci/oracle_pass.py). The job `macos` and every other job keep
-# running always. The `ci-full` label on the PR forces a full run.
+# running always. The `ci-full` label on the PR forces a full run; adding it
+# starts nothing by itself, so close and reopen the PR (a rerun of an old run
+# still sees the old labels).
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
@@ -82,7 +84,6 @@ jobs:
         continue-on-error: true
         env:
           ORACLE_RECORD: ${{ runner.temp }}/oracle-pass-${{ matrix.group }}/record.json
-          ORACLE_PR_SHA: ${{ github.event.pull_request.head.sha }}
           ORACLE_CI_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}
         run: python3 scripts/ci/oracle_pass.py lookup --group "${{ matrix.group }}" --record "$ORACLE_RECORD"
       - name: Remove docs from the checkout and name the journal
@@ -193,6 +194,7 @@ jobs:
         if: success() && steps.oracle-lookup.outputs.reused != 'true'
         continue-on-error: true
         env:
+          ORACLE_PR_SHA: ${{ github.event.pull_request.head.sha }}
           ORACLE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/ci/oracle_pass.py record --group "${{ matrix.group }}" --journal "$ORACLE_JOURNAL" --record-out "${{ runner.temp }}/oracle-pass-${{ matrix.group }}/record.json"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

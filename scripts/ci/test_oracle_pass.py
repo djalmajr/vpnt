@@ -8,6 +8,7 @@ one-second race cannot hide it.
 """
 import datetime
 import importlib.util
+import contextlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 ORACLE_PASS = Path(__file__).with_name("oracle_pass.py")
@@ -214,6 +216,15 @@ class OraclePassTests(unittest.TestCase):
         git(repo, "add", "-A")
         git(repo, "commit", "-q", "-m", "change docs file")
 
+    def test_key_changes_with_the_record_format(self):
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                contextlib.chdir(self.repo):
+            first = oracle_pass.compute_key("installation")
+            with mock.patch.object(oracle_pass, "FORMAT", "oracle-pass-v2"):
+                self.assertNotEqual(first,
+                                    oracle_pass.compute_key("installation"))
+        self.assertIsNotNone(first)
+
     def test_key_changes_with_image_arch_and_group(self):
         self.assertNotEqual(
             key_for(self.repo, env_for(self.repo, self.output, self.summary,
@@ -347,6 +358,17 @@ class OraclePassTests(unittest.TestCase):
                 run_url="https://github.com/other/vpnt/actions/runs/12345"),
             "expired": tampered(recorded_at=_days_ago(15)),
             "from the future": tampered(recorded_at=_days_ago(-1)),
+            "attempt zero": tampered(attempt=0),
+            "negative receipt count": tampered(receipt_counts={"x": -1}),
+            "duration not a number": tampered(commands=[
+                {**original["commands"][0], "duration_seconds": float("nan")},
+                *original["commands"][1:]]),
+            "duration infinite": tampered(commands=[
+                {**original["commands"][0], "duration_seconds": float("inf")},
+                *original["commands"][1:]]),
+            "duration beyond a float": tampered(commands=[
+                {**original["commands"][0], "duration_seconds": 10 ** 400},
+                *original["commands"][1:]]),
             "commands out of order": tampered(
                 commands=list(reversed(original["commands"]))),
         }
@@ -377,10 +399,14 @@ class OraclePassTests(unittest.TestCase):
         with self.subTest(name="ci-full label"):
             self.output.write_text("", encoding="utf-8")
             env = dict(self.env)
-            env["ORACLE_CI_FULL"] = "1"
+            # What GitHub writes for the `contains(...)` of the workflow.
+            env["ORACLE_CI_FULL"] = "true"
             result = lookup(self.repo, env, "installation", record)
             self.assertIn("reused=false", result.stdout)
             self.assertIn("label-ci-full", result.stdout)
+            env["ORACLE_CI_FULL"] = "false"
+            result = lookup(self.repo, env, "installation", record)
+            self.assertIn("reused=true", result.stdout)
 
     def test_record_refuses_incomplete_duplicate_and_out_of_order(self):
         scratch = Path(self.tmp.name)
