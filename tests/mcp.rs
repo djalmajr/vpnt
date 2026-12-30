@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver},
     },
@@ -26,6 +26,19 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const VERSIONS: [&str; 3] = [MODERN, LEGACY[0], LEGACY[1]];
+
+/// Serializes only the spawn calls. On macOS std creates each pipe with
+/// `pipe()` and marks it close-on-exec afterwards, so a child forked by
+/// another test in that interval inherits the read end of a stdout pipe
+/// and the server never sees the closed stdout. The lock covers the
+/// spawn, not the test.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const TOOLS: [&str; 7] = [
     "vpn_status",
@@ -76,7 +89,18 @@ impl Home {
     }
 
     fn ctl(&self, args: &[&str]) -> Output {
-        self.command().arg("ctl").args(args).output().unwrap()
+        let mut command = self.command();
+        command
+            .arg("ctl")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = {
+            let _spawn = spawn_lock();
+            command.spawn().unwrap()
+        };
+        child.wait_with_output().unwrap()
     }
 }
 
@@ -274,6 +298,7 @@ impl Client {
 
     /// A client that keeps stdout open and does not read it.
     fn unread(home: &Home, version: &'static str) -> Self {
+        let spawn = spawn_lock();
         let mut child = home
             .command()
             .arg("mcp")
@@ -282,6 +307,7 @@ impl Client {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(spawn);
         Self {
             stdin: child.stdin.take(),
             stdout: child.stdout.take(),
