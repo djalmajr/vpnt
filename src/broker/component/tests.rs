@@ -227,23 +227,30 @@ fn an_unconfirmed_cleanup_never_locks_the_component() {
         observed.fetch_add(1, Ordering::Relaxed);
         Err(ComponentError::Unavailable)
     });
-    broker.connections.get_mut("one").unwrap().view.state = State::CleanupUnconfirmed;
-    // Some fences survive a restart of the Mac. A refusal here would leave the
-    // person without a way to change or remove the component, so both requests
-    // reach the admission; the fixture answers it with an error.
-    for (count, command) in [Command::InstallHelper {}, Command::RemoveHelper {}]
-        .into_iter()
-        .enumerate()
-    {
-        assert_eq!(
-            broker.begin_component(
-                command,
-                Locale::EnUs,
-                Instant::now() + Duration::from_millis(3500)
-            ),
-            Err("component_unconfirmed")
-        );
-        assert_eq!(calls.load(Ordering::Relaxed), count + 1);
+    // Some fences survive a restart of the Mac, and a stalled helper never
+    // says which cleanup is pending. A refusal here would leave the person
+    // without a way to change or remove the component, so every request
+    // reaches the admission; the fixture answers it with an error.
+    let mut admissions = 0;
+    for (state, unanswered) in [(State::CleanupUnconfirmed, false), (State::Off, true)] {
+        broker.connections.get_mut("one").unwrap().view.state = state;
+        if unanswered {
+            broker.cleanup_refused = true;
+            broker.cleanup_probe = Some(Default::default());
+        }
+        assert_eq!(broker.cleanup_unanswered(), unanswered);
+        for command in [Command::InstallHelper {}, Command::RemoveHelper {}] {
+            assert_eq!(
+                broker.begin_component(
+                    command,
+                    Locale::EnUs,
+                    Instant::now() + Duration::from_millis(3500)
+                ),
+                Err("component_unconfirmed")
+            );
+            admissions += 1;
+            assert_eq!(calls.load(Ordering::Relaxed), admissions);
+        }
     }
     drop(broker);
     wait_stage("runtime worker cleanup", || peer.cleaned());

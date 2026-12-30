@@ -101,7 +101,7 @@ export function ComponentDialogBody({
   /** A refusal of the removal, shown inside the dialog. */
   error?: MessageKey;
   /** A VPN has a cleanup that was not confirmed; without the component,
-      only a restart of the Mac clears what it left. */
+      only a restart of the Mac clears the routes and the DNS it left. */
   leftovers?: boolean;
 }) {
   return (
@@ -111,7 +111,7 @@ export function ComponentDialogBody({
       </p>
       {leftovers && (
         <Notice tone="warn">
-          <p>{t("componentRemoveLeftovers")}</p>
+          <p role="status">{t("componentRemoveLeftovers")}</p>
         </Notice>
       )}
       {error && (

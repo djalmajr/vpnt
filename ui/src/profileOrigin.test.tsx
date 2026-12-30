@@ -1288,11 +1288,12 @@ for (const locale of ["en-US", "pt-BR"] as const) {
       const confirmation = dialog(locale, "componentRemoveTitle");
       if (!confirmation) throw new Error("Removal dialog missing");
       // The warning never takes the action away.
-      expect(
-        confirmation.textContent?.includes(
-          t(locale, "componentRemoveLeftovers"),
-        ),
-      ).toBe(state === "cleanup_unconfirmed");
+      const announced = [
+        ...confirmation.querySelectorAll('[role="status"]'),
+      ].map((region) => region.textContent);
+      expect(announced.includes(t(locale, "componentRemoveLeftovers"))).toBe(
+        state === "cleanup_unconfirmed",
+      );
       await click(byText(t(locale, "remove"), confirmation));
       expect(actions()).toEqual([{ type: "remove_helper" }]);
     });
