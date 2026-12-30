@@ -559,6 +559,48 @@ mod abandon_tests {
         });
     }
 
+    /// The real driver reads the phrase the client printed before it ended.
+    /// Only an interrupted login gets its own code: a refusal keeps its state,
+    /// and a client that ends without a reason stays a common drop.
+    #[test]
+    fn an_interrupted_fortinet_login_reaches_ready_with_its_own_code() {
+        use ConnectionState::{CredentialsRejected, Dropped};
+        use ErrorCode::{BackendFailure, FortinetLoginInterrupted};
+        // The fixture must outlive the driver, including during unwind.
+        let fixture = crate::connection::ssl::tests::Fixture::new();
+        for (gateway, state, error) in [
+            ("tls.fixture.invalid", Dropped, FortinetLoginInterrupted),
+            ("reply.fixture.invalid", Dropped, FortinetLoginInterrupted),
+            ("server.fixture.invalid", Dropped, FortinetLoginInterrupted),
+            ("silent.fixture.invalid", Dropped, BackendFailure),
+            ("auth.fixture.invalid", CredentialsRejected, BackendFailure),
+        ] {
+            with_ssl_attempt("login-interrupted", |attempt, profiles, profile| {
+                attempt.profile_use = Some(profiles.begin(profile, 1).unwrap());
+                attempt.client = Some(fixture.start(gateway));
+                attempt.spawn_attempted = true;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let failure = loop {
+                    match attempt.client_health(Step::Tunnel) {
+                        Err(failure) => break failure,
+                        Ok(()) => assert!(Instant::now() < deadline, "{gateway}: still running"),
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                assert_eq!(failure.step, Step::Tunnel, "{gateway}");
+                assert_eq!(failure.state, state, "{gateway}");
+                assert_eq!(failure.error, error, "{gateway}");
+                assert_eq!(failure.conflict, None, "{gateway}");
+                // After the VPN was on, the end of the client is a drop.
+                if state == Dropped {
+                    let late = attempt.client_health(Step::Health).unwrap_err();
+                    assert_eq!(late.step, Step::Health, "{gateway}");
+                    assert_eq!(late.error, BackendFailure, "{gateway}");
+                }
+            });
+        }
+    }
+
     /// `Egress::select` failing in the real SSL start maps to `egress`. The
     /// test seam skips the installed runtime checks and injects the error.
     /// The IPsec call site (`IpsecEgress::select` in `ipsec/start.rs`) needs a
