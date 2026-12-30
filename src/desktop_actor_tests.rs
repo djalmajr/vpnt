@@ -1774,16 +1774,23 @@ mod updates {
                 Updates::with_state_no_threads(state, Box::new(NoStore), |_| {}).ok()
             });
             fixture.claim_presence();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while fixture
-                .actor
-                .as_ref()
-                .unwrap()
-                .idle_cycles
-                .load(Ordering::Acquire)
-                < 200
-            {
-                assert!(Instant::now() < deadline, "the actor stopped turning");
+            // The limit is on a turn that never comes, not on the speed of
+            // the machine: 200 turns take 4 s at best, and more under load.
+            let (mut seen, mut moved) = (0, Instant::now());
+            while seen < 200 {
+                let turns = fixture
+                    .actor
+                    .as_ref()
+                    .unwrap()
+                    .idle_cycles
+                    .load(Ordering::Acquire);
+                if turns != seen {
+                    (seen, moved) = (turns, Instant::now());
+                }
+                assert!(
+                    moved.elapsed() < Duration::from_secs(10),
+                    "the actor stopped turning after {seen} turns"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(fixture.idle_calls(), 0, "on={on}");
