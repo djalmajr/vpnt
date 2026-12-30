@@ -1003,6 +1003,7 @@ impl Reply {
             (Self::Fatal(sent), Message::Fatal { error }) => {
                 prop_assert_eq!(error, sent, "round-trip-error");
             }
+            #[cfg(target_os = "linux")]
             (
                 Self::OvpnRouteEvidence {
                     id,
