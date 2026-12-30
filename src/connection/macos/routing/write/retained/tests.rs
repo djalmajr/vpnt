@@ -180,9 +180,13 @@ fn timeout_and_cancellation_preserve_dispatch_state() {
         .unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let notify = cancel.clone();
+    // The worker hands `server` back instead of dropping it: a drop between
+    // the cancellation read and the next poll would surface as `Unavailable`
+    // (the closed peer wakes the poll) instead of `Canceled`.
     let worker = thread::spawn(move || {
         assert!(server.recv(&mut [0; 1024]).unwrap() > 0);
         notify.store(true, Ordering::Release);
+        server
     });
     let mut writer = fixture.writer(client.into());
     let receipt = writer
@@ -193,7 +197,7 @@ fn timeout_and_cancellation_preserve_dispatch_state() {
             &cancel,
         )
         .unwrap();
-    worker.join().unwrap();
+    let _server = worker.join().unwrap();
     assert_eq!(receipt.confirmation(), Err(Error::Canceled));
 }
 
