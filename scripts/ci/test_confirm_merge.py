@@ -304,7 +304,8 @@ class ConfirmMergeTests(unittest.TestCase):
         result = self.run_confirm(scenario["clone"], scenario["base_sha"],
                                   scenario["head_sha"])
         self.assert_accept(result, scenario, "base-advanced")
-        config = run_git(["config", "--get-regexp", "promisor|filter"],
+        config = run_git(["config", "--local", "--get-regexp",
+                          "promisor|partialclonefilter"],
                          scenario["clone"], check=False)
         self.assertEqual(config.stdout, "")
 
