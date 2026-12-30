@@ -2562,7 +2562,17 @@ fn journal_withdrawn_clears_routes_service_and_dns_key() {
         assert!(before.interface.is_some() && before.routes.len() == 1);
         assert!(before.service_id.is_some() && before.dns_key.is_some());
         network.journal_withdrawn(&Diagnostics::Engine).unwrap();
-        let after = network.journal.record.as_ref().unwrap();
+        // Recovery reads the file, not this memory: both must say the same.
+        let after = fence::read(
+            &network.journal.root,
+            network.journal.owner,
+            network.owner.uid,
+            &network.owner.profile,
+            1,
+        )
+        .unwrap()
+        .expect("the journal stays until the interface is gone");
+        assert_eq!(network.journal.record.as_ref(), Some(&after));
         assert_eq!(after.interface, None);
         assert!(after.routes.is_empty());
         assert_eq!(after.service_id, None);
