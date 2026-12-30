@@ -195,25 +195,59 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     failure: linuxFailure(code),
   });
 
-  test(`${locale} dropped policy_reapproval_required: replaces the generic reason with the command line`, () => {
+  test(`${locale} dropped policy_reapproval_required on ipsec: shows the ipsec command without a range`, () => {
     const t: T = (key, values) => translate(locale, key, values);
     const html = renderLinux(droppedCard("policy_reapproval_required"));
     expect(html).toContain(escaped(t("reaprovalHint")));
+    expect(html).toContain(
+      escaped(
+        locale === "pt-BR"
+          ? "A política de rede desta VPN ainda não foi aprovada, ou o perfil mudou depois. Rode no terminal"
+          : "This VPN's network policy is not approved yet, or the profile changed since. Run in a terminal",
+      ),
+    );
     expect(html).not.toContain(t("failedAtHint", { step: t("step.routes") }));
     expect(html).not.toContain(t("droppedHint"));
     expect(html).toMatch(/<code>[^<]*<\/code>/);
-    // The command shows the placeholder only — never the profile's data.
-    expect(html).toContain(escaped(t("reaprovalCommand")));
-    expect(html).toContain("&lt;id&gt;");
+    // The ipsec command shows the placeholder only — never the profile's
+    // data — and never mentions a Fortinet range.
+    expect(html).toContain(escaped(t("reaprovalCommandIpsec")));
     expect(html).toContain(
-      locale === "pt-BR" ? "&lt;faixa&gt;" : "&lt;range&gt;",
+      "&lt;id&gt; | sudo /usr/lib/vpnt/vpnt-tunneld policy apply",
     );
+    expect(html).not.toContain("--fortinet-local-cidr");
+    expect(html).not.toContain("&lt;range&gt;");
+    expect(html).not.toContain("&lt;faixa&gt;");
+    expect(html).not.toContain(t("reaprovalCommand"));
     expect(html).not.toContain("vpn.example.test");
     // Cleanup blocks the action exactly like any other dropped notice.
     const cleaning = renderLinux(
       droppedCard("policy_reapproval_required", true),
     );
     expect(cleaning).toContain(t("cleanupHint"));
+  });
+
+  test(`${locale} dropped policy_reapproval_required on ssl: shows the fortinet command`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const html = renderLinux({
+      ...droppedCard("policy_reapproval_required"),
+      profile: { ...fixtures.profile, kind: "ssl", port: 443 },
+    });
+    expect(html).toContain(escaped(t("reaprovalHint")));
+    expect(html).toContain(
+      escaped(
+        locale === "pt-BR"
+          ? "A política de rede desta VPN ainda não foi aprovada, ou o perfil mudou depois. Rode no terminal"
+          : "This VPN's network policy is not approved yet, or the profile changed since. Run in a terminal",
+      ),
+    );
+    expect(html).toContain(escaped(t("reaprovalCommand")));
+    expect(html).toContain("&lt;id&gt;");
+    expect(html).toContain(
+      locale === "pt-BR" ? "&lt;faixa&gt;" : "&lt;range&gt;",
+    );
+    expect(html).not.toContain(t("reaprovalCommandIpsec"));
+    expect(html).not.toContain("vpn.example.test");
   });
 
   test(`${locale} dropped fortinet_local_address_denied: specific reason only`, () => {

@@ -298,6 +298,19 @@ fn reconcile(
     }
 }
 
+/// A policy that was never written is approved with `policy apply`. Any other
+/// read error is not: the same command refuses a damaged or insecure store.
+fn policy_read_refusal(error: &io::Error) -> ErrorCode {
+    if error.kind() == io::ErrorKind::NotFound {
+        return ErrorCode::PolicyReapprovalRequired;
+    }
+    eprintln!(
+        "vpnt-tunneld: network policy could not be read: {}",
+        error.kind()
+    );
+    ErrorCode::PermissionDenied
+}
+
 fn serve(
     stream: UnixStream,
     admission: &Admission,
@@ -365,14 +378,12 @@ fn serve(
         let _lock = directory.lock_shared()?;
         directory.read()
     };
-    let previous = read_policy().ok();
-    let Some((previous, grant)) = previous.as_ref().and_then(|snapshot| {
-        snapshot
-            .policy()
-            .authorize(uid, &offer)
-            .map(|grant| (snapshot, grant))
-    }) else {
-        return decoder.reject(ErrorCode::PermissionDenied, prepare_deadline);
+    let previous = match read_policy() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return decoder.reject(policy_read_refusal(&error), prepare_deadline),
+    };
+    let Some(grant) = previous.policy().authorize(uid, &offer) else {
+        return decoder.reject(ErrorCode::PolicyReapprovalRequired, prepare_deadline);
     };
     let mut reservation = if v2 {
         match cleanup.map(|store| store.reserve(uid)) {
@@ -404,8 +415,12 @@ fn serve(
             && current.policy().authorize(uid, &offer) == Some(grant))
         .then_some(lock))
     })();
-    let Ok(Some(authorization)) = current else {
-        return decoder.reject(ErrorCode::PermissionDenied, credential_deadline);
+    let authorization = match current {
+        Ok(Some(authorization)) => authorization,
+        Ok(None) => {
+            return decoder.reject(ErrorCode::PolicyReapprovalRequired, credential_deadline);
+        }
+        Err(error) => return decoder.reject(policy_read_refusal(&error), credential_deadline),
     };
     let (completion, done) = UnixStream::pair()?;
     let cancel = Arc::new(SetupCancellation::default());
@@ -1640,7 +1655,7 @@ mod policy_dialogue_tests {
             run(&fixture, 500, "10.20.0.0", || panic!(
                 "reached Prepared without a lock"
             )),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert!(!fixture.lock_path().exists());
     }
@@ -1728,7 +1743,7 @@ mod policy_dialogue_tests {
         let denied = || panic!("an unauthorized request reached Prepared");
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         fixture.install();
         std::fs::write(fixture.path(), b"invalid").unwrap();
@@ -1742,11 +1757,11 @@ mod policy_dialogue_tests {
         drop(acquire_eventually(|| directory.lock_shared()).unwrap());
         assert_eq!(
             run(&fixture, 501, "10.20.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(
             run(&fixture, 500, "10.22.0.0", denied),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(run(&fixture, 500, "10.20.0.0", || {}), ErrorCode::Backend);
         assert_eq!(
@@ -1755,14 +1770,14 @@ mod policy_dialogue_tests {
                 fixture.install();
                 drop(acquire_eventually(|| directory.lock_shared()).unwrap());
             }),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
         assert_eq!(
             run(&fixture, 500, "10.20.0.0", || {
                 fixture.revoke();
                 drop(acquire_eventually(|| directory.lock_shared()).unwrap());
             }),
-            ErrorCode::PermissionDenied
+            ErrorCode::PolicyReapprovalRequired
         );
     }
     #[derive(Clone, Default)]
@@ -2106,7 +2121,7 @@ mod policy_dialogue_tests {
         assert!(matches!(
             tests_receive(&client),
             Response::Error {
-                code: ErrorCode::PermissionDenied
+                code: ErrorCode::PolicyReapprovalRequired
             }
         ));
         worker.join().unwrap();

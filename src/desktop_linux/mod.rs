@@ -1073,6 +1073,7 @@ fn ctl_request_note_records_a_dismiss_before_the_actor_sees_it() {
                 timestamp: 7,
                 state: Dropped,
                 failure: None,
+                restored: false,
             }],
         }],
         ovpn_route_diagnostics_available: None,

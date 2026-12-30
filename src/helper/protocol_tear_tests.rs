@@ -1,7 +1,8 @@
 //! VPT-148: generated input against the readers. See `src/tear_protocols.md`.
 use super::*;
 use crate::model::{OvpnSettings, OvpnTls, Profile};
-use std::{io::BufReader, ops::Range};
+use crate::tear_support::*;
+use std::io::BufReader;
 use tear_pbt::prelude::*;
 
 const NAMES: [&str; 3] = ["one", "b-2", "Z9"];
@@ -371,51 +372,7 @@ fn ovpn_settings() -> Gen<OvpnSettings> {
 }
 
 fn profiles() -> Gen<Profile> {
-    let kind = gens::constant_from([VpnKind::Ssl, VpnKind::Ipsec, VpnKind::Ovpn]);
-    let networks = gens::vec(gens::constant_from(["10.1.0.0/16", "192.0.2.0/24"]), 0..=2);
-    let domains = gens::unique_vec(gens::constant_from(["corp.example", "x-1.test"]), 0..=2);
-    let port = || gens::u16_range(23..=u16::MAX);
-    let method = gens::constant_from(["tcp", "ping_tcp"]);
-    // 64 hexadecimal digits in both cases, or none.
-    let certificate = gens::option(gens::u8_range(0..=255)).map(|byte| {
-        byte.map_or_else(String::new, |byte| {
-            format!("{byte:02x}{byte:02X}").repeat(16)
-        })
-    });
-    let names = gens::tuple((kind, names(), text(1..=6), networks, domains));
-    let gateway = gens::tuple((hosts(), port(), certificate, ovpn_settings()));
-    let probe = gens::tuple((hosts(), port(), method));
-    gens::tuple((names, gateway, probe)).map(
-        |(
-            (kind, id, label, networks, domains),
-            (gateway, port, certificate, settings),
-            (probe_host, probe_port, probe_method),
-        )| {
-            // Each kind takes only some of the fields.
-            let ovpn = kind == VpnKind::Ovpn;
-            let owned = |list: Vec<&str>| list.into_iter().map(str::to_owned).collect();
-            Profile {
-                id: id.to_owned(),
-                // A name of blanks alone is invalid.
-                name: format!("n{label}"),
-                kind,
-                gateway: gateway.to_owned(),
-                username: if ovpn { String::new() } else { label },
-                networks: owned(networks),
-                dns_domains: if kind == VpnKind::Ipsec {
-                    vec![]
-                } else {
-                    owned(domains)
-                },
-                port,
-                certificate: if ovpn { String::new() } else { certificate },
-                probe_host: probe_host.to_owned(),
-                probe_port,
-                probe_method: probe_method.to_owned(),
-                ovpn: ovpn.then_some(settings),
-            }
-        },
-    )
+    profile_with(names())
 }
 
 #[derive(Clone, Debug)]
@@ -448,193 +405,6 @@ fn encode_admin(sent: &Admin) -> Vec<u8> {
         },
     };
     encoded(|line| write_admin_request(line, &request))
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Edit {
-    Replace(u8),
-    Insert(u8),
-    Remove,
-    Cut,
-}
-
-/// Input for a reader. `Edited` and `Padded` start from a valid line,
-/// since pure bytes almost never get past the JSON parser.
-#[derive(Clone, Debug)]
-enum Input<S> {
-    Raw(Vec<u8>),
-    Edited {
-        from: S,
-        at: usize,
-        edit: Edit,
-    },
-    /// Spaces before the LF up to `over` bytes past the limit: still
-    /// valid JSON, so only the size can refuse it.
-    Padded {
-        from: S,
-        over: isize,
-    },
-}
-
-fn inputs<S: Clone + std::fmt::Debug + 'static>(valid: Gen<S>) -> Gen<Input<S>> {
-    // Blanks and digits often keep the line valid, so both sides are reached.
-    let byte = || {
-        gens::frequency([
-            (3, gens::constant(b' ')),
-            (2, gens::u8_range(b'0'..=b'9')),
-            (2, gens::constant_from(*b"a\"{}[],:\\\n")),
-            (1, gens::u8_range(0..=255)),
-        ])
-    };
-    let edit = gens::frequency([
-        (3, byte().map(Edit::Replace)),
-        (3, byte().map(Edit::Insert)),
-        (2, gens::constant(Edit::Remove)),
-        (1, gens::constant(Edit::Cut)),
-    ]);
-    gens::frequency([
-        (2, gens::vec(byte(), 0..=64).map(Input::Raw)),
-        (
-            6,
-            gens::tuple((valid.clone(), gens::usize_range(0..=600), edit))
-                .map(|(from, at, edit)| Input::Edited { from, at, edit }),
-        ),
-        (
-            2,
-            gens::tuple((valid, gens::isize_range(-2..=2)))
-                .map(|(from, over)| Input::Padded { from, over }),
-        ),
-    ])
-}
-
-impl<S> Input<S> {
-    /// `limit` counts the whole line, LF included.
-    fn bytes(&self, limit: usize, encode: impl Fn(&S) -> Vec<u8>) -> Vec<u8> {
-        match self {
-            Self::Raw(bytes) => bytes.clone(),
-            Self::Edited { from, at, edit } => {
-                let mut line = encode(from);
-                let at = at % line.len();
-                match edit {
-                    Edit::Replace(byte) => line[at] = *byte,
-                    Edit::Insert(byte) => line.insert(at, *byte),
-                    Edit::Remove => drop(line.remove(at)),
-                    Edit::Cut => line.truncate(at),
-                }
-                line
-            }
-            Self::Padded { from, over } => {
-                let mut line = encode(from);
-                line.pop();
-                line.resize(limit.strict_add_signed(*over) - 1, b' ');
-                line.push(b'\n');
-                line
-            }
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Raw(_) => "raw",
-            Self::Edited { .. } => "edited",
-            Self::Padded { over: 1.., .. } => "too long",
-            Self::Padded { .. } => "at the limit",
-        }
-    }
-}
-
-/// Where each object of a well-formed JSON text opens, and the span of
-/// each `"key":value` member. Textual, because a map cannot repeat a key.
-fn members(text: &str) -> (Vec<usize>, Vec<Range<usize>>) {
-    let bytes = text.as_bytes();
-    let (mut opens, mut spans, mut stack) = (vec![], vec![], vec![]);
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while bytes[i] != b'"' {
-                    i += 1 + usize::from(bytes[i] == b'\\');
-                }
-            }
-            b'{' => {
-                opens.push(i + 1);
-                stack.push(Some(i + 1));
-            }
-            b'[' => stack.push(None),
-            b',' => {
-                if let Some(Some(start)) = stack.last_mut() {
-                    spans.push(*start..i);
-                    *start = i + 1;
-                }
-            }
-            b'}' | b']' => {
-                if let Some(Some(start)) = stack.pop() {
-                    spans.push(start..i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    (opens, spans)
-}
-
-/// Every way of opening a closed form, one at a time: an unknown field in
-/// each object, each field repeated, and each proper prefix.
-/// No object of these requests is empty.
-fn opened_forms(text: &str, value: &str) -> Vec<(&'static str, String)> {
-    let spliced = |at: usize, piece: String| format!("{}{piece}{}", &text[..at], &text[at..]);
-    let (opens, spans) = members(text);
-    let unknown = opens.into_iter().map(|at| {
-        (
-            "unknown-field",
-            spliced(at, format!("\"unknown_field\":{value},")),
-        )
-    });
-    let repeated = spans.into_iter().map(|span| {
-        (
-            "repeated-field",
-            spliced(span.end, format!(",{}", &text[span])),
-        )
-    });
-    let truncated = (0..text.len())
-        .filter(|end| text.is_char_boundary(*end))
-        .map(|end| ("truncated", text[..end].to_owned()));
-    unknown.chain(repeated).chain(truncated).collect()
-}
-
-fn unknown_values() -> Gen<&'static str> {
-    gens::constant_from(["0", "null", "\"x\"", "{}", "[]"])
-}
-
-/// A stream that hands over at most the next generated size per read.
-struct Chunks<'a> {
-    left: &'a [u8],
-    sizes: Vec<usize>,
-    turn: usize,
-}
-
-impl<'a> Chunks<'a> {
-    fn new(left: &'a [u8], sizes: Vec<usize>) -> Self {
-        Self {
-            left,
-            sizes,
-            turn: 0,
-        }
-    }
-}
-
-impl std::io::Read for Chunks<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let size = self.sizes[self.turn % self.sizes.len()].min(buffer.len());
-        self.turn += 1;
-        std::io::Read::read(&mut self.left, &mut buffer[..size])
-    }
-}
-
-fn sizes() -> Gen<Vec<usize>> {
-    gens::vec(gens::usize_range(1..=40), 1..=6)
 }
 
 type Frame = Result<Option<Vec<u8>>, ProtocolError>;
@@ -709,7 +479,7 @@ fn next_request(reader: &mut impl BufRead) -> Frame {
 
 #[tear_pbt::test]
 fn tear_helper_request_parser_takes_any_bytes() {
-    property(inputs(requests()), |cx, input| {
+    property(inputs(requests(), 600), |cx, input| {
         let bytes = input.bytes(MAX_REQUEST_BYTES, encode_request);
         let result = parse_request(&bytes);
         let side = if result.is_ok() {
@@ -741,7 +511,7 @@ fn tear_helper_request_parser_takes_any_bytes() {
 
 #[tear_pbt::test]
 fn tear_helper_request_reader_takes_any_bytes() {
-    property(inputs(requests()), |cx, input| {
+    property(inputs(requests(), 600), |cx, input| {
         let read = |mut bytes: &[u8]| next_request(&mut bytes);
         check_reader(
             cx,
@@ -758,7 +528,7 @@ fn tear_helper_request_reader_takes_any_bytes() {
 
 #[tear_pbt::test]
 fn tear_helper_admin_reader_takes_any_bytes() {
-    property(inputs(admins()), |cx, input| {
+    property(inputs(admins(), 600), |cx, input| {
         let read = |mut bytes: &[u8]| {
             let request = read_admin_request(&mut bytes)?;
             Ok(Some(encoded(|line| write_admin_request(line, &request))))
@@ -777,108 +547,937 @@ fn tear_helper_admin_reader_takes_any_bytes() {
     .check();
 }
 
-#[tear_pbt::test]
-fn tear_helper_message_reader_takes_any_bytes() {
-    #[derive(Clone, Debug)]
-    enum Reply {
-        AdminReady,
-        Snapshot(Box<Profile>, u64),
-        Accepted(&'static str),
-        Failed(&'static str),
-        Changed(&'static str, u64, u32),
-        Fatal,
-        #[cfg(target_os = "linux")]
-        OvpnRouteEvidence(&'static str, u64),
-        #[cfg(unix)]
-        SignRequest(&'static str, u64, u8),
-    }
-    fn encode(reply: &Reply) -> Vec<u8> {
-        let version = "0.0.0".to_owned();
-        let message = match reply {
-            Reply::AdminReady => Message::AdminReady {
-                protocol_version: VERSION,
-                version,
-            },
-            Reply::Snapshot(profile, generation) => Message::Snapshot {
-                id: "snapshot-1".to_owned(),
-                protocol_version: VERSION,
-                version,
-                build: None,
-                profiles: vec![Profile::clone(profile)],
-                connections: vec![TunnelStatus {
-                    id: profile.id.clone(),
-                    generation: *generation,
-                    state: ConnectionState::Connected,
-                    failures: 0,
-                    cleaning: false,
-                    failure: None,
-                }],
-            },
-            Reply::Accepted(id) => Message::Accepted { id: id.to_string() },
-            Reply::Failed(id) => Message::Failed {
-                id: id.to_string(),
-                error: ErrorCode::ProfileBusy,
-            },
-            Reply::Changed(id, generation, failures) => Message::Changed {
-                profile_id: id.to_string(),
-                generation: *generation,
-                state: ConnectionState::Unresponsive,
-                failures: *failures,
+/// A valid message in plain values: `Message` is neither `Clone` nor
+/// comparable, and the generated values are what the reader must return.
+/// The optional fields (`build`, `failure`, `cleaning`, `interface`)
+/// are drawn present and absent.
+#[derive(Clone, Debug)]
+enum Reply {
+    AdminReady(String),
+    PreviousSessionFinishing(String),
+    Snapshot {
+        id: String,
+        version: String,
+        build: Option<String>,
+        profiles: Vec<Profile>,
+        connections: Vec<StatusSpec>,
+    },
+    #[cfg(unix)]
+    Diagnostics {
+        id: &'static str,
+        status: DiagnosticsStatus,
+    },
+    Accepted(&'static str),
+    Failed(&'static str, ErrorCode),
+    Changed {
+        profile_id: &'static str,
+        generation: u64,
+        progress: Progress,
+    },
+    Fatal(ErrorCode),
+    #[cfg(target_os = "linux")]
+    OvpnRouteEvidence {
+        id: &'static str,
+        profile: &'static str,
+        generation: u64,
+        host: u8,
+        interface: Option<String>,
+        coverage: RouteCoverage,
+        configuration: RouteConfiguration,
+    },
+    #[cfg(unix)]
+    SignRequest {
+        id: u64,
+        profile: &'static str,
+        generation: u64,
+        epoch: u64,
+        op: OpSpec,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct StatusSpec {
+    id: String,
+    generation: u64,
+    progress: Progress,
+}
+
+#[derive(Clone, Debug)]
+struct Progress {
+    state: ConnectionState,
+    failures: u32,
+    cleaning: bool,
+    failure: Option<FailureNote>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+enum OpSpec {
+    Certificate,
+    Pkcs1(Vec<u8>),
+    Pss(PssHashName, Vec<u8>),
+}
+
+const MESSAGE_CODES: [ErrorCode; 16] = [
+    ErrorCode::InvalidRequest,
+    ErrorCode::UntrustedConfiguration,
+    ErrorCode::ProfileNotFound,
+    ErrorCode::ProfileBusy,
+    ErrorCode::InvalidSecret,
+    ErrorCode::ApprovalNotReceived,
+    ErrorCode::TokenModuleMissing,
+    ErrorCode::TokenModuleRefused,
+    ErrorCode::MissingProgram,
+    ErrorCode::PermissionDenied,
+    ErrorCode::Unavailable,
+    ErrorCode::BackendFailure,
+    ErrorCode::PolicyReapprovalRequired,
+    ErrorCode::FortinetLocalAddressDenied,
+    ErrorCode::TunnelLeasePresent,
+    ErrorCode::FortinetRouteConflict,
+];
+
+const STEPS: [Step; 9] = [
+    Step::Profile,
+    Step::Runtime,
+    Step::Egress,
+    Step::Spawn,
+    Step::Tunnel,
+    Step::Routes,
+    Step::Dns,
+    Step::Verify,
+    Step::Health,
+];
+
+fn failure_notes() -> Gen<FailureNote> {
+    gens::tuple((
+        gens::constant_from(MESSAGE_CODES),
+        gens::constant_from(STEPS),
+        gens::option(gens::tuple((
+            gens::constant_from(["192.0.2.9", "10.1.0.1"]),
+            gens::constant_from(["tun0", "eth0"]),
+        ))),
+    ))
+    .map(|(code, step, conflict)| FailureNote {
+        code,
+        step,
+        conflict: conflict.map(|(address, interface)| AddressConflict {
+            address: address.to_owned(),
+            interface: interface.to_owned(),
+        }),
+    })
+}
+
+/// Progress coherent with `read_message`: `Unresponsive` carries 1..=3
+/// failures, every other state carries none, and cleanup or a failure
+/// note only end a failed attempt.
+fn progress() -> Gen<Progress> {
+    gens::frequency([
+        (
+            3,
+            gens::constant_from([
+                ConnectionState::Off,
+                ConnectionState::Connecting,
+                ConnectionState::AwaitingApproval,
+                ConnectionState::Verifying,
+                ConnectionState::Connected,
+                ConnectionState::Reconnecting,
+                ConnectionState::Disconnecting,
+                ConnectionState::MissingSecret,
+                ConnectionState::Offline,
+                ConnectionState::HelperMissing,
+                ConnectionState::CleanupUnconfirmed,
+            ])
+            .map(|state| Progress {
+                state,
+                failures: 0,
                 cleaning: false,
                 failure: None,
+            }),
+        ),
+        (
+            1,
+            gens::u32_range(1..=3).map(|failures| Progress {
+                state: ConnectionState::Unresponsive,
+                failures,
+                cleaning: false,
+                failure: None,
+            }),
+        ),
+        (
+            2,
+            gens::tuple((
+                gens::constant_from([
+                    ConnectionState::Dropped,
+                    ConnectionState::CredentialsRejected,
+                    ConnectionState::GatewayTimeout,
+                    ConnectionState::MissingProgram,
+                ]),
+                gens::constant_from([false, true]),
+                gens::option(failure_notes()),
+            ))
+            .map(|(state, cleaning, failure)| Progress {
+                state,
+                failures: 0,
+                cleaning,
+                failure,
+            }),
+        ),
+    ])
+}
+
+impl Reply {
+    fn label(&self) -> String {
+        match self {
+            Self::AdminReady(_) => "admin_ready".to_owned(),
+            Self::PreviousSessionFinishing(_) => "previous_session_finishing".to_owned(),
+            Self::Snapshot { build, .. } => {
+                format!(
+                    "snapshot:{}",
+                    if build.is_some() { "build" } else { "no-build" }
+                )
+            }
+            #[cfg(unix)]
+            Self::Diagnostics { status, .. } => format!("diagnostics:{status:?}"),
+            Self::Accepted(_) => "accepted".to_owned(),
+            Self::Failed(_, _) => "failed".to_owned(),
+            Self::Changed { progress, .. } => match (progress.cleaning, &progress.failure) {
+                (true, _) => "changed:cleaning".to_owned(),
+                (false, Some(_)) => "changed:failure".to_owned(),
+                _ => "changed:plain".to_owned(),
             },
-            Reply::Fatal => Message::Fatal {
-                error: ErrorCode::Unavailable,
-            },
+            Self::Fatal(_) => "fatal".to_owned(),
             #[cfg(target_os = "linux")]
-            Reply::OvpnRouteEvidence(profile, generation) => Message::OvpnRouteEvidence {
-                id: "route-1".to_owned(),
-                profile: profile.to_string(),
-                generation: *generation,
-                destination: Ipv4Addr::new(192, 0, 2, 9),
-                interface: Some("tun0".to_owned()),
-                coverage: RouteCoverage::Covered,
-                configuration: RouteConfiguration::Applied,
+            Self::OvpnRouteEvidence { interface, .. } => {
+                format!(
+                    "ovpn_route_evidence:{}",
+                    if interface.is_some() {
+                        "interface"
+                    } else {
+                        "no-interface"
+                    }
+                )
+            }
+            #[cfg(unix)]
+            Self::SignRequest { op, .. } => match op {
+                OpSpec::Certificate => "sign:certificate".to_owned(),
+                OpSpec::Pkcs1(_) => "sign:pkcs1".to_owned(),
+                OpSpec::Pss(hash, _) => format!("sign:pss:{hash:?}"),
+            },
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let message = match self {
+            Self::AdminReady(version) => Message::AdminReady {
+                protocol_version: VERSION,
+                version: version.clone(),
+            },
+            Self::PreviousSessionFinishing(version) => Message::PreviousSessionFinishing {
+                protocol_version: VERSION,
+                version: version.clone(),
+            },
+            Self::Snapshot {
+                id,
+                version,
+                build,
+                profiles,
+                connections,
+            } => Message::Snapshot {
+                id: id.clone(),
+                protocol_version: VERSION,
+                version: version.clone(),
+                build: build.clone(),
+                profiles: profiles.clone(),
+                connections: connections
+                    .iter()
+                    .map(|status| TunnelStatus {
+                        id: status.id.clone(),
+                        generation: status.generation,
+                        state: status.progress.state,
+                        failures: status.progress.failures,
+                        cleaning: status.progress.cleaning,
+                        failure: status.progress.failure.clone(),
+                    })
+                    .collect(),
             },
             #[cfg(unix)]
-            Reply::SignRequest(profile, generation, byte) => Message::SignRequest {
-                id: 7,
+            Self::Diagnostics { id, status } => Message::Diagnostics {
+                id: id.to_string(),
+                status: *status,
+                logs: if *status == DiagnosticsStatus::Ready {
+                    crate::helper::diagnostics::LOG_NAMES
+                        .iter()
+                        .map(|name| crate::helper::diagnostics::Log {
+                            name: (*name).to_owned(),
+                            status: crate::helper::diagnostics::Status::Present,
+                            modified: Some(1),
+                            lines: 1,
+                            text: "safe\n".to_owned(),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            },
+            Self::Accepted(id) => Message::Accepted { id: id.to_string() },
+            Self::Failed(id, error) => Message::Failed {
+                id: id.to_string(),
+                error: *error,
+            },
+            Self::Changed {
+                profile_id,
+                generation,
+                progress,
+            } => Message::Changed {
+                profile_id: profile_id.to_string(),
+                generation: *generation,
+                state: progress.state,
+                failures: progress.failures,
+                cleaning: progress.cleaning,
+                failure: progress.failure.clone(),
+            },
+            Self::Fatal(error) => Message::Fatal { error: *error },
+            #[cfg(target_os = "linux")]
+            Self::OvpnRouteEvidence {
+                id,
+                profile,
+                generation,
+                host,
+                interface,
+                coverage,
+                configuration,
+            } => Message::OvpnRouteEvidence {
+                id: id.to_string(),
                 profile: profile.to_string(),
                 generation: *generation,
-                epoch: 1,
-                op: SignOperation::Sign(SignFields::Pss(PssOperation {
-                    op: SignOperationName::Sign,
-                    padding: PssPaddingName::Pss,
-                    hash: PssHashName::Sha256,
-                    data: WireBase64(strict_base64().encode([*byte; 32])),
-                })),
+                destination: Ipv4Addr::new(192, 0, 2, *host),
+                interface: interface.clone(),
+                coverage: *coverage,
+                configuration: *configuration,
+            },
+            #[cfg(unix)]
+            Self::SignRequest {
+                id,
+                profile,
+                generation,
+                epoch,
+                op,
+            } => Message::SignRequest {
+                id: *id,
+                profile: profile.to_string(),
+                generation: *generation,
+                epoch: *epoch,
+                op: match op {
+                    OpSpec::Certificate => SignOperation::Certificate(CertificateOperation {
+                        op: CertificateOperationName::Certificate,
+                    }),
+                    OpSpec::Pkcs1(data) => SignOperation::Sign(SignFields::Pkcs1(Pkcs1Operation {
+                        op: SignOperationName::Sign,
+                        padding: Pkcs1PaddingName::Pkcs1,
+                        data: WireBase64(strict_base64().encode(data)),
+                    })),
+                    OpSpec::Pss(hash, data) => SignOperation::Sign(SignFields::Pss(PssOperation {
+                        op: SignOperationName::Sign,
+                        padding: PssPaddingName::Pss,
+                        hash: *hash,
+                        data: WireBase64(strict_base64().encode(data)),
+                    })),
+                },
             },
         };
         encoded(|line| write_message(line, &message))
     }
-    let named = || gens::tuple((names(), gens::u64_range(1..=3)));
-    let replies = gens::one_of([
-        gens::constant(Reply::AdminReady),
-        gens::tuple((profiles(), gens::u64_range(0..=3)))
-            .map(|(profile, generation)| Reply::Snapshot(Box::new(profile), generation)),
-        names().map(Reply::Accepted),
-        names().map(Reply::Failed),
-        gens::tuple((named(), gens::u32_range(1..=3)))
-            .map(|((id, generation), failures)| Reply::Changed(id, generation, failures)),
-        gens::constant(Reply::Fatal),
-        #[cfg(target_os = "linux")]
-        named().map(|(id, generation)| Reply::OvpnRouteEvidence(id, generation)),
-        #[cfg(unix)]
-        gens::tuple((named(), gens::u8_range(0..=255)))
-            .map(|((id, generation), byte)| Reply::SignRequest(id, generation, byte)),
+
+    /// Every decoded field against the generated value.
+    fn check(&self, message: &Message) {
+        match (self, message) {
+            (
+                Self::AdminReady(sent),
+                Message::AdminReady {
+                    protocol_version,
+                    version,
+                },
+            )
+            | (
+                Self::PreviousSessionFinishing(sent),
+                Message::PreviousSessionFinishing {
+                    protocol_version,
+                    version,
+                },
+            ) => {
+                prop_assert_eq!(protocol_version, &VERSION, "round-trip-protocol-version");
+                prop_assert_eq!(version, sent, "round-trip-version");
+            }
+            (
+                Self::Snapshot {
+                    id,
+                    version,
+                    build,
+                    profiles,
+                    connections,
+                },
+                Message::Snapshot {
+                    id: got_id,
+                    protocol_version,
+                    version: got_version,
+                    build: got_build,
+                    profiles: got_profiles,
+                    connections: got_connections,
+                },
+            ) => {
+                prop_assert_eq!(got_id, id, "round-trip-id");
+                prop_assert_eq!(protocol_version, &VERSION, "round-trip-protocol-version");
+                prop_assert_eq!(got_version, version, "round-trip-version");
+                prop_assert_eq!(got_build, build, "round-trip-build");
+                prop_assert_eq!(got_profiles, profiles, "round-trip-profiles");
+                prop_assert_eq!(
+                    got_connections.len(),
+                    connections.len(),
+                    "round-trip-connections"
+                );
+                for (sent, got) in connections.iter().zip(got_connections) {
+                    prop_assert_eq!(got.id, sent.id, "round-trip-connection-id");
+                    prop_assert_eq!(got.generation, sent.generation, "round-trip-generation");
+                    check_progress(&sent.progress, got);
+                }
+            }
+            (
+                Self::Diagnostics { id, status },
+                Message::Diagnostics {
+                    id: got_id,
+                    status: got_status,
+                    logs,
+                },
+            ) => {
+                prop_assert_eq!(got_id, id, "round-trip-id");
+                prop_assert_eq!(got_status, status, "round-trip-status");
+                prop_assert_eq!(
+                    logs.len(),
+                    if *status == DiagnosticsStatus::Ready {
+                        8
+                    } else {
+                        0
+                    },
+                    "round-trip-logs"
+                );
+                for (log, name) in logs.iter().zip(crate::helper::diagnostics::LOG_NAMES) {
+                    prop_assert_eq!(log.name, name, "round-trip-log-name");
+                    prop_assert_eq!(
+                        log.status,
+                        crate::helper::diagnostics::Status::Present,
+                        "round-trip-log-status"
+                    );
+                    prop_assert_eq!(log.modified, Some(1), "round-trip-log-modified");
+                    prop_assert_eq!(log.lines, 1, "round-trip-log-lines");
+                    prop_assert_eq!(log.text, "safe\n", "round-trip-log-text");
+                }
+            }
+            (Self::Accepted(sent), Message::Accepted { id }) => {
+                prop_assert_eq!(id, sent, "round-trip-id");
+            }
+            (Self::Failed(sent, code), Message::Failed { id, error }) => {
+                prop_assert_eq!(id, sent, "round-trip-id");
+                prop_assert_eq!(error, code, "round-trip-error");
+            }
+            (
+                Self::Changed {
+                    profile_id,
+                    generation,
+                    progress,
+                },
+                Message::Changed {
+                    profile_id: got_id,
+                    generation: got_generation,
+                    state,
+                    failures,
+                    cleaning,
+                    failure,
+                },
+            ) => {
+                prop_assert_eq!(got_id, profile_id, "round-trip-profile");
+                prop_assert_eq!(got_generation, generation, "round-trip-generation");
+                prop_assert_eq!(state, &progress.state, "round-trip-state");
+                prop_assert_eq!(failures, &progress.failures, "round-trip-failures");
+                prop_assert_eq!(cleaning, &progress.cleaning, "round-trip-cleaning");
+                prop_assert_eq!(failure, &progress.failure, "round-trip-failure");
+            }
+            (Self::Fatal(sent), Message::Fatal { error }) => {
+                prop_assert_eq!(error, sent, "round-trip-error");
+            }
+            #[cfg(target_os = "linux")]
+            (
+                Self::OvpnRouteEvidence {
+                    id,
+                    profile,
+                    generation,
+                    host,
+                    interface,
+                    coverage,
+                    configuration,
+                },
+                Message::OvpnRouteEvidence {
+                    id: got_id,
+                    profile: got_profile,
+                    generation: got_generation,
+                    destination,
+                    interface: got_interface,
+                    coverage: got_coverage,
+                    configuration: got_configuration,
+                },
+            ) => {
+                prop_assert_eq!(got_id, id, "round-trip-id");
+                prop_assert_eq!(got_profile, profile, "round-trip-profile");
+                prop_assert_eq!(got_generation, generation, "round-trip-generation");
+                prop_assert_eq!(destination.octets(), [192, 0, 2, *host], "round-trip-host");
+                prop_assert_eq!(got_interface, interface, "round-trip-interface");
+                prop_assert_eq!(got_coverage, coverage, "round-trip-coverage");
+                prop_assert_eq!(got_configuration, configuration, "round-trip-configuration");
+            }
+            (
+                Self::SignRequest {
+                    id,
+                    profile,
+                    generation,
+                    epoch,
+                    op,
+                },
+                Message::SignRequest {
+                    id: got_id,
+                    profile: got_profile,
+                    generation: got_generation,
+                    epoch: got_epoch,
+                    op: got,
+                },
+            ) => {
+                prop_assert_eq!(got_id, id, "round-trip-id");
+                prop_assert_eq!(got_profile, profile, "round-trip-profile");
+                prop_assert_eq!(got_generation, generation, "round-trip-generation");
+                prop_assert_eq!(got_epoch, epoch, "round-trip-epoch");
+                match (op, got) {
+                    (OpSpec::Certificate, SignOperation::Certificate(operation)) => {
+                        prop_assert!(
+                            matches!(operation.op, CertificateOperationName::Certificate),
+                            "round-trip-operation"
+                        );
+                    }
+                    (OpSpec::Pkcs1(sent), SignOperation::Sign(SignFields::Pkcs1(got))) => {
+                        prop_assert!(
+                            matches!(got.op, SignOperationName::Sign),
+                            "round-trip-operation"
+                        );
+                        prop_assert!(
+                            matches!(got.padding, Pkcs1PaddingName::Pkcs1),
+                            "round-trip-padding"
+                        );
+                        prop_assert_eq!(got.data.decode().as_ref(), Ok(sent), "round-trip-data");
+                    }
+                    (OpSpec::Pss(sent_hash, sent), SignOperation::Sign(SignFields::Pss(got))) => {
+                        prop_assert!(
+                            matches!(got.op, SignOperationName::Sign),
+                            "round-trip-operation"
+                        );
+                        prop_assert!(
+                            matches!(got.padding, PssPaddingName::Pss),
+                            "round-trip-padding"
+                        );
+                        prop_assert!(
+                            std::mem::discriminant(&got.hash) == std::mem::discriminant(sent_hash),
+                            "round-trip-hash"
+                        );
+                        prop_assert_eq!(got.data.decode().as_ref(), Ok(sent), "round-trip-data");
+                    }
+                    _ => prop_assert!(false, "round-trip-op: {op:?} came back as {got:?}"),
+                }
+            }
+            _ => prop_assert!(false, "round-trip-kind: {self:?} came back as {message:?}"),
+        }
+    }
+}
+
+fn check_progress(sent: &Progress, got: &TunnelStatus) {
+    prop_assert_eq!(got.state, sent.state, "round-trip-state");
+    prop_assert_eq!(got.failures, sent.failures, "round-trip-failures");
+    prop_assert_eq!(got.cleaning, sent.cleaning, "round-trip-cleaning");
+    prop_assert_eq!(got.failure, sent.failure, "round-trip-failure");
+}
+
+/// The `profile_with` generator with a drawn ID, for snapshots whose
+/// connection IDs must match the profiles they name.
+fn profile_with(id: Gen<&'static str>) -> Gen<Profile> {
+    let kind = gens::constant_from([VpnKind::Ssl, VpnKind::Ipsec, VpnKind::Ovpn]);
+    let networks = gens::vec(gens::constant_from(["10.1.0.0/16", "192.0.2.0/24"]), 0..=2);
+    let domains = gens::unique_vec(gens::constant_from(["corp.example", "x-1.test"]), 0..=2);
+    let port = || gens::u16_range(23..=u16::MAX);
+    let method = gens::constant_from(["tcp", "ping_tcp"]);
+    let certificate = gens::option(gens::u8_range(0..=255)).map(|byte| {
+        byte.map_or_else(String::new, |byte| {
+            format!("{byte:02x}{byte:02X}").repeat(16)
+        })
+    });
+    let names = gens::tuple((kind, id, text(1..=6), networks, domains));
+    let gateway = gens::tuple((hosts(), port(), certificate, ovpn_settings()));
+    let probe = gens::tuple((hosts(), port(), method));
+    gens::tuple((names, gateway, probe)).map(
+        |(
+            (kind, id, label, networks, domains),
+            (gateway, port, certificate, settings),
+            (probe_host, probe_port, probe_method),
+        )| {
+            let ovpn = kind == VpnKind::Ovpn;
+            let owned = |list: Vec<&str>| list.into_iter().map(str::to_owned).collect();
+            Profile {
+                id: id.to_owned(),
+                name: format!("n{label}"),
+                kind,
+                gateway: gateway.to_owned(),
+                username: if ovpn { String::new() } else { label },
+                networks: owned(networks),
+                dns_domains: if kind == VpnKind::Ipsec {
+                    vec![]
+                } else {
+                    owned(domains)
+                },
+                port,
+                certificate: if ovpn { String::new() } else { certificate },
+                probe_host: probe_host.to_owned(),
+                probe_port,
+                probe_method: probe_method.to_owned(),
+                ovpn: ovpn.then_some(settings),
+            }
+        },
+    )
+}
+
+fn snapshots() -> Gen<Reply> {
+    gens::unique_vec(names(), 0..=2).flat_map(|ids| {
+        let build = gens::option(gens::u8_range(0..=255))
+            .map(|byte| byte.map(|byte| format!("{byte:02x}").repeat(32)));
+        // Connections name a profile, so they are drawn from the
+        // profiles actually generated, not from the candidate IDs.
+        let rest: Gen<(Vec<Profile>, Vec<StatusSpec>)> = if ids.is_empty() {
+            gens::constant((Vec::new(), Vec::new()))
+        } else {
+            let profile =
+                gens::constant_from(ids.clone()).flat_map(|id| profile_with(gens::constant(id)));
+            let profiles = gens::unique_vec_by(profile, 0..=ids.len(), |profile: &Profile| {
+                profile.id.clone()
+            });
+            profiles.flat_map(|profiles| {
+                let ids: Vec<String> = profiles.iter().map(|profile| profile.id.clone()).collect();
+                if ids.is_empty() {
+                    return gens::constant((profiles, Vec::new()));
+                }
+                let connection =
+                    gens::tuple((gens::constant_from(ids.clone()), numbers(1), progress())).map(
+                        |(id, generation, progress)| StatusSpec {
+                            id: id.to_owned(),
+                            generation,
+                            progress,
+                        },
+                    );
+                let connections =
+                    gens::unique_vec_by(connection, 0..=ids.len(), |status: &StatusSpec| {
+                        status.id.clone()
+                    });
+                connections.map(move |connections| (profiles.clone(), connections))
+            })
+        };
+        gens::tuple((build, rest)).map(|(build, (profiles, connections))| Reply::Snapshot {
+            id: "snapshot-1".to_owned(),
+            version: "0.0.0".to_owned(),
+            build,
+            profiles,
+            connections,
+        })
+    })
+}
+
+#[cfg(unix)]
+fn diagnostics() -> Gen<Reply> {
+    gens::constant_from([
+        DiagnosticsStatus::Ready,
+        DiagnosticsStatus::Shared,
+        DiagnosticsStatus::Unavailable,
+    ])
+    .map(|status| Reply::Diagnostics {
+        id: "diag-1",
+        status,
+    })
+}
+
+/// The SHA-256 DigestInfo header (RFC 8017 §9.2) a PKCS#1 DigestInfo
+/// input starts with; the digest itself is generated after it.
+const SHA256_DIGEST_INFO: &[u8] = &[
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+    0x00, 0x04, 0x20,
+];
+
+#[cfg(unix)]
+fn sign_requests() -> Gen<Reply> {
+    let bytes = |length: usize| gens::vec(gens::u8_range(0..=255), length..=length);
+    let pss = gens::constant_from([
+        PssHashName::Sha256,
+        PssHashName::Sha384,
+        PssHashName::Sha512,
+    ])
+    .flat_map(move |hash| {
+        let length = match hash {
+            PssHashName::Sha256 => 32,
+            PssHashName::Sha384 => 48,
+            PssHashName::Sha512 => 64,
+        };
+        bytes(length).map(move |data| OpSpec::Pss(hash, data))
+    });
+    let pkcs1 = bytes(32).map(|digest| {
+        let mut data = SHA256_DIGEST_INFO.to_vec();
+        data.extend(digest);
+        OpSpec::Pkcs1(data)
+    });
+    let op = gens::frequency([
+        (1, gens::constant(OpSpec::Certificate)),
+        (1, pkcs1),
+        (2, pss),
     ]);
-    property(inputs(replies), |cx, input| {
+    gens::tuple((numbers(0), names(), numbers(1), numbers(0), op)).map(
+        |(id, profile, generation, epoch, op)| Reply::SignRequest {
+            id,
+            profile,
+            generation,
+            epoch,
+            op,
+        },
+    )
+}
+
+fn messages() -> Gen<Reply> {
+    gens::frequency([
+        (1, text(1..=8).map(Reply::AdminReady)),
+        (1, text(1..=8).map(Reply::PreviousSessionFinishing)),
+        (2, snapshots()),
+        #[cfg(unix)]
+        (1, diagnostics()),
+        (1, names().map(Reply::Accepted)),
+        (
+            1,
+            gens::tuple((names(), gens::constant_from(MESSAGE_CODES)))
+                .map(|(id, error)| Reply::Failed(id, error)),
+        ),
+        (
+            2,
+            gens::tuple((names(), numbers(1), progress())).map(
+                |(profile_id, generation, progress)| Reply::Changed {
+                    profile_id,
+                    generation,
+                    progress,
+                },
+            ),
+        ),
+        (1, gens::constant_from(MESSAGE_CODES).map(Reply::Fatal)),
+        #[cfg(target_os = "linux")]
+        (
+            1,
+            gens::tuple((
+                names(),
+                names(),
+                numbers(0),
+                gens::u8_range(1..=254),
+                gens::option(gens::constant_from(["tun0", "eth0"])),
+                gens::constant_from([
+                    RouteCoverage::Unknown,
+                    RouteCoverage::NotObserved,
+                    RouteCoverage::Covered,
+                    RouteCoverage::NotCovered,
+                ]),
+                gens::constant_from([
+                    RouteConfiguration::Unknown,
+                    RouteConfiguration::NotAttempted,
+                    RouteConfiguration::ParserRejected,
+                    RouteConfiguration::LocalRejected,
+                    RouteConfiguration::HelperRejected,
+                    RouteConfiguration::Applied,
+                    RouteConfiguration::Withdrawn,
+                ]),
+            ))
+            .map(
+                |(id, profile, generation, host, interface, coverage, configuration)| {
+                    Reply::OvpnRouteEvidence {
+                        id,
+                        profile,
+                        generation,
+                        host,
+                        interface: interface.map(str::to_owned),
+                        coverage,
+                        configuration,
+                    }
+                },
+            ),
+        ),
+        #[cfg(unix)]
+        (2, sign_requests()),
+    ])
+}
+
+#[tear_pbt::test]
+fn tear_helper_message_reader_takes_any_bytes() {
+    property(inputs(messages(), 600), |cx, input| {
         let read = |mut bytes: &[u8]| {
             let message = read_message(&mut bytes)?;
             Ok(message.map(|message| encoded(|line| write_message(line, &message))))
         };
-        check_reader(cx, &input, MAX_MESSAGE_BYTES, encode, read, Ok(None), true);
+        check_reader(
+            cx,
+            &input,
+            MAX_MESSAGE_BYTES,
+            Reply::encode,
+            read,
+            Ok(None),
+            true,
+        );
     })
+    .check();
+}
+
+#[tear_pbt::test]
+fn tear_helper_message_round_trips() {
+    let mut property = property(messages(), |cx, reply| {
+        cx.collect(reply.label());
+        if let Reply::Snapshot { connections, .. } = &reply {
+            if connections
+                .iter()
+                .any(|status| status.progress.failure.is_some())
+            {
+                cx.collect("snapshot:failure-note");
+            }
+            if connections.iter().any(|status| status.progress.cleaning) {
+                cx.collect("snapshot:cleaning");
+            }
+        }
+        let line = reply.encode();
+        let message = read_message(&mut &line[..]);
+        prop_assert!(
+            matches!(message, Ok(Some(_))),
+            "round-trip-accepted: {message:?}"
+        );
+        let message = message.unwrap().unwrap();
+        reply.check(&message);
+        let again = encoded(|line| write_message(line, &message));
+        prop_assert_eq!(again, line, "round-trip-bytes");
+    });
+    // Every variant and every optional field, present and absent.
+    let mut covers = vec![
+        "admin_ready",
+        "previous_session_finishing",
+        "snapshot:build",
+        "snapshot:no-build",
+        "snapshot:failure-note",
+        "snapshot:cleaning",
+        "accepted",
+        "failed",
+        "changed:plain",
+        "changed:cleaning",
+        "changed:failure",
+        "fatal",
+    ];
+    #[cfg(unix)]
+    covers.extend([
+        "diagnostics:Ready",
+        "diagnostics:Shared",
+        "diagnostics:Unavailable",
+        "sign:certificate",
+        "sign:pkcs1",
+        "sign:pss:Sha256",
+        "sign:pss:Sha384",
+        "sign:pss:Sha512",
+    ]);
+    #[cfg(target_os = "linux")]
+    covers.extend([
+        "ovpn_route_evidence:interface",
+        "ovpn_route_evidence:no-interface",
+    ]);
+    for label in covers {
+        property = property.cover(label, 0.0);
+    }
+    property.check();
+}
+
+#[tear_pbt::test]
+fn tear_helper_message_form_is_closed() {
+    property((messages(), unknown_values()), |cx, (reply, value)| {
+        cx.collect(reply.label());
+        check_closed(&reply.encode(), value, |mut bytes| {
+            read_message(&mut bytes).err()
+        });
+        // An object replaced by a list, and text after the object.
+        let line = reply.encode();
+        let text = std::str::from_utf8(&line).unwrap().trim_end();
+        let array = format!("[{}]", &text[1..text.len() - 1]);
+        prop_assert_eq!(
+            read_message(&mut format!("{array}\n").as_bytes()).err(),
+            Some(ProtocolError::InvalidRequest),
+            "array-not-object: {array}"
+        );
+        prop_assert_eq!(
+            read_message(&mut format!("{text} x\n").as_bytes()).err(),
+            Some(ProtocolError::InvalidRequest),
+            "text-after-object: {text}"
+        );
+    })
+    .check();
+}
+
+fn next_message(reader: &mut impl BufRead) -> Frame {
+    let message = read_message(reader)?;
+    Ok(message.map(|message| encoded(|line| write_message(line, &message))))
+}
+
+/// Two message frames on one stream, read until the stream ends or a
+/// frame cannot go on.
+#[tear_pbt::test]
+fn tear_helper_message_frames_survive_chunks() {
+    fn frames(mut reader: impl BufRead) -> Vec<Frame> {
+        let mut seen = vec![];
+        loop {
+            seen.push(next_message(&mut reader));
+            if !matches!(
+                seen.last(),
+                Some(
+                    Ok(Some(_))
+                        | Err(ProtocolError::InvalidRequest)
+                        | Err(ProtocolError::UnsupportedVersion)
+                )
+            ) {
+                return seen;
+            }
+        }
+    }
+    let buffer = gens::usize_range(1..=32);
+    property(
+        (inputs(messages(), 600), messages(), sizes(), buffer),
+        |cx, (first, second, sizes, buffer)| {
+            let mut stream = first.bytes(MAX_MESSAGE_BYTES + 1, Reply::encode);
+            let end = stream.iter().position(|&byte| byte == b'\n');
+            let one_line = end.map(|end| end + 1) == Some(stream.len());
+            stream.extend(Reply::encode(&second));
+            let whole = frames(&stream[..]);
+            let chunked = frames(BufReader::with_capacity(
+                buffer,
+                Chunks::new(&stream, sizes),
+            ));
+            prop_assert_eq!(&chunked, &whole, "chunks-same-result");
+            let too_long = matches!(first, Input::Padded { over: 1.., .. });
+            cx.collect(match &whole[0] {
+                Ok(_) => "first accepted",
+                Err(_) if too_long => "first too long",
+                Err(_) => "first refused",
+            });
+            if one_line && !too_long {
+                // Accepted or refused, a complete frame leaves the next intact.
+                let rest = [Ok(Some(Reply::encode(&second))), Ok(None)];
+                prop_assert_eq!(&whole[1..], &rest[..], "next-frame-intact");
+            }
+        },
+    )
     .check();
 }
 
@@ -1014,7 +1613,7 @@ fn tear_helper_request_frames_survive_chunks() {
     }
     let buffer = gens::usize_range(1..=32);
     property(
-        (inputs(requests()), requests(), sizes(), buffer),
+        (inputs(requests(), 600), requests(), sizes(), buffer),
         |cx, (first, second, sizes, buffer)| {
             let mut stream = first.bytes(MAX_REQUEST_BYTES + 1, encode_request);
             let end = stream.iter().position(|&byte| byte == b'\n');

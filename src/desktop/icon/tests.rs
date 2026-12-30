@@ -61,6 +61,7 @@ fn view_with_log(
                 timestamp,
                 state,
                 failure: None,
+                restored: false,
             })
             .collect(),
     }

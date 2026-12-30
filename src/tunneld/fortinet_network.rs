@@ -356,10 +356,7 @@ impl NestedRoute {
         published: &RouteRange,
         candidate: &RouteRange,
     ) -> Option<Self> {
-        if claim.kind != LeaseKind::Openvpn
-            || published.prefix() >= candidate.prefix()
-            || !published.contains(candidate.network())
-        {
+        if claim.kind != LeaseKind::Openvpn || !published.nests(candidate) {
             return None;
         }
         Some(Self {
@@ -522,8 +519,7 @@ impl Grant {
             nested.destination == (theirs.network().into(), theirs.prefix())
                 && nested.owner == sibling.name
                 && sibling.scope.tun_ifindex == Some(nested.ifindex)
-                && theirs.prefix() < mine.prefix()
-                && theirs.contains(mine.network())
+                && theirs.nests(mine)
         })
     }
 

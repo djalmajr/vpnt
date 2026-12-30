@@ -252,7 +252,8 @@ fn fixture_profile_passes_inspection_and_reaches_spawn() {
                 .expect("/usr/bin/true cannot negotiate a management connection");
         assert!(
             error.to_string().contains("exited before connecting")
-                || error.to_string().contains("version check failed"),
+                || error.to_string().contains("version check failed")
+                || error.to_string().contains("could not read OpenVPN version"),
             "the fixture must pass inspection and reach spawn: {error}"
         );
         return;

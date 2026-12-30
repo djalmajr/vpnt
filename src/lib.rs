@@ -5,6 +5,7 @@ pub mod app;
 pub mod assets;
 pub mod bridge;
 pub mod cli;
+pub mod coexistence;
 #[cfg(unix)]
 pub mod connection;
 #[cfg(unix)]
@@ -57,3 +58,9 @@ mod test_support;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod broker;
+
+// Shared generated-input support for the protocol property tests.
+// Declared last: the macOS component is compared byte for byte, so a
+// new line in the middle of this file would move its saved line numbers.
+#[cfg(test)]
+mod tear_support;

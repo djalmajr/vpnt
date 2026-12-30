@@ -29,11 +29,15 @@ enum Action {
     /// Connect pelo dispatch real (`Command::Connect`), com os guards de
     /// produção; o teste só confere o resultado por fora.
     Connect { profile: usize },
+    /// Reconnect pelo dispatch real (`Command::Reconnect`), que sai mesmo
+    /// com um pedido ainda sem resposta: o segundo pedido entra na fila.
+    Reconnect { profile: usize },
     /// Disconnect pelo dispatch real (`Command::Disconnect`).
     Disconnect { profile: usize },
-    /// `Accepted` para o pedido que o perfil tem pendente agora.
+    /// `Accepted` para o pedido sem resposta mais antigo do perfil.
     Accept { profile: usize },
-    /// `Failed` para o pedido pendente agora; `busy` escolhe o erro.
+    /// `Failed` para o pedido sem resposta mais antigo do perfil; `busy`
+    /// escolhe o erro.
     Fail { profile: usize, busy: bool },
     /// `Accepted`/`Failed` com um id nunca submetido: deve ser ignorado.
     Unknown { accept: bool },
@@ -72,6 +76,8 @@ struct ViewObs {
     failures: u32,
     generation: u64,
     pending: Option<PendingObs>,
+    /// The unanswered requests the current one replaced, oldest first.
+    queue: Vec<PendingObs>,
     transitions: u64,
     log: Vec<(u64, State, Option<FailureView>)>,
     /// Episódio da política de reconexão (`behavior.rs`, `Policy::snapshot`):
@@ -93,6 +99,17 @@ fn observe(fx: &PendingFixture) -> [ViewObs; 2] {
                 diagnostic_command: p.diagnostic_command,
                 previous: (p.previous.0, p.previous.1, p.previous.2.clone()),
                 accepted: p.accepted,
+            }),
+            queue: c.pending.as_ref().map_or(Vec::new(), |p| {
+                p.superseded
+                    .iter()
+                    .map(|q| PendingObs {
+                        id: q.id.clone(),
+                        diagnostic_command: q.diagnostic_command,
+                        previous: (q.previous.0, q.previous.1, q.previous.2.clone()),
+                        accepted: q.accepted,
+                    })
+                    .collect()
             }),
             transitions: c.transitions,
             log: c
@@ -117,6 +134,7 @@ struct Core {
     failures: u32,
     generation: u64,
     pending: Option<PendingObs>,
+    queue: Vec<PendingObs>,
 }
 
 fn core(view: &ViewObs) -> Core {
@@ -127,7 +145,26 @@ fn core(view: &ViewObs) -> Core {
         failures: view.failures,
         generation: view.generation,
         pending: view.pending.clone(),
+        queue: view.queue.clone(),
     }
+}
+
+/// The queue a new submit leaves behind: the unanswered requests the
+/// previous submit left queued, plus the previous current request when
+/// it was not accepted. An accepted request never enters the queue.
+fn queued_after_submit(before: &ViewObs) -> Vec<PendingObs> {
+    let mut queue: Vec<PendingObs> = before
+        .queue
+        .iter()
+        .filter(|pending| !pending.accepted)
+        .cloned()
+        .collect();
+    if let Some(current) = &before.pending
+        && !current.accepted
+    {
+        queue.push(current.clone());
+    }
+    queue
 }
 
 fn core_all(views: &[ViewObs; 2]) -> [Core; 2] {
@@ -255,6 +292,10 @@ fn action_gen() -> Gen<Action> {
     gens::frequency([
         (4, profile_gen().map(|profile| Action::Connect { profile })),
         (
+            4,
+            profile_gen().map(|profile| Action::Reconnect { profile }),
+        ),
+        (
             3,
             profile_gen().map(|profile| Action::Disconnect { profile }),
         ),
@@ -343,9 +384,11 @@ struct PendingFixture {
     /// A outra ponta do canal de mensagens vive aqui: se caísse, o
     /// `Client::send` do bootstrap falharia.
     _messages: SyncSender<Message>,
-    /// O pendente esperado por perfil, dado o que a sequência já fez: o
-    /// broker nunca pode guardar outro, nem um que a sequência não abriu.
-    expected_pending: [Option<String>; 2],
+    /// Os pedidos sem resposta esperados por perfil, do mais antigo ao
+    /// atual: um pedido some só com a resposta do próprio id, e um submit
+    /// novo acrescenta o id dele ao fim, mantendo os anteriores que não
+    /// foram aceitos.
+    expected_queue: [Vec<String>; 2],
     /// O connect ainda em andamento por perfil (enviado, sem `Failed` do id
     /// e sem veredito inativo do helper na geração atual): dois connects
     /// em andamento no mesmo perfil reprovam.
@@ -363,7 +406,7 @@ impl PendingFixture {
             ),
             requests: rx,
             _messages: messages,
-            expected_pending: [None, None],
+            expected_queue: [Vec::new(), Vec::new()],
             open_connect: [None, None],
         };
         fixture.bootstrap();
@@ -426,20 +469,22 @@ fn submitted_profile(command: &protocol::Command) -> Option<&str> {
     }
 }
 
-/// Um único pendente por perfil, e ele é exatamente o que a sequência abriu
-/// e nenhuma resposta desconhecida tirou: `(None, _)` não é sucesso
-/// automático — um pendente some só com a ação que o tira (`Failed` do id
-/// dele, ou um submit novo que o substitui).
+/// Um pedido por perfil no fim da fila, e ele é exatamente o que a
+/// sequência abriu e nenhuma resposta do próprio id tirou: `(None, _)`
+/// não é sucesso automático — um pedido some só com a resposta dele.
 fn check_expected_pending(fx: &PendingFixture) {
     for (index, id) in PROFILES.iter().enumerate() {
-        let actual = fx.broker.connections[*id]
-            .pending
-            .as_ref()
-            .map(|p| p.id.clone());
+        let connection = &fx.broker.connections[*id];
+        let mut actual: Vec<String> = connection.pending.as_ref().map_or(Vec::new(), |p| {
+            p.superseded.iter().map(|q| q.id.clone()).collect()
+        });
+        if let Some(current) = &connection.pending {
+            actual.push(current.id.clone());
+        }
         prop_assert_eq!(
             &actual,
-            &fx.expected_pending[index],
-            "um-unico-pendente-por-perfil: {id}"
+            &fx.expected_queue[index],
+            "fila-dos-pedidos-sem-resposta: {id}"
         );
     }
 }
@@ -535,19 +580,16 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                         (old.generation, old.state, &old.failure),
                         "connect-registra-previous"
                     );
-                    // Nunca dois connects em andamento: um segundo Connect só
-                    // sai depois que o anterior foi concluído (Failed do id,
-                    // ou veredito inativo do helper na geração atual) — e
-                    // nunca durante um teardown em curso (Disconnecting),
-                    // que disputa a limpeza com a nova tentativa.
-                    prop_assert!(
-                        !was_open,
-                        "dois-connects-em-andamento: {id} já tinha connect em andamento"
-                    );
+                    // Um segundo Connect só sai de um perfil inativo; um
+                    // pedido anterior ainda sem resposta entra na fila.
                     prop_assert!(
                         !was_teardown,
                         "connect-nao-enviado-em-teardown: {id} está em Disconnecting"
                     );
+                    let queue = queued_after_submit(&old);
+                    if !queue.is_empty() {
+                        cx.collect("dois-pendentes");
+                    }
                     let mut expected = core_all(&before);
                     expected[index] = Core {
                         state: State::Connecting,
@@ -561,9 +603,15 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                             previous: (old.generation, old.state, old.failure.clone()),
                             accepted: false,
                         }),
+                        queue,
                     };
                     prop_assert_eq!(core_all(&observe(fx)), expected, "connect-transicao-exata");
-                    fx.expected_pending[index] = Some(request.id.clone());
+                    fx.expected_queue[index] = expected[index]
+                        .queue
+                        .iter()
+                        .map(|pending| pending.id.clone())
+                        .chain([request.id.clone()])
+                        .collect();
                     if !was_open {
                         fx.open_connect[index] = Some(request.id.clone());
                     }
@@ -605,6 +653,93 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     "connect-saida-inesperada: ok={} connect_requests={}",
                     res.is_ok(),
                     connects.len()
+                ),
+            }
+        }
+        Action::Reconnect { profile } => {
+            let index = *profile;
+            let id = PROFILES[index];
+            let before = observe(fx);
+            let old = before[index].clone();
+            let res = fx.dispatch(Command::Reconnect { id: id.into() });
+            let sent = fx.drain();
+            let reconnects: Vec<&protocol::Request> = sent
+                .iter()
+                .filter(|request| {
+                    matches!(request.command, protocol::Command::Connect { .. })
+                        && submitted_profile(&request.command) == Some(id)
+                })
+                .collect();
+            // Na fixture, um Reconnect sai sempre, salvo com a limpeza não
+            // confirmada (`profile_busy` em `connect_guarded`).
+            let must_send = old.state != State::CleanupUnconfirmed;
+            match (res.is_ok(), reconnects.as_slice()) {
+                (true, [request]) => {
+                    cx.collect("reconnect-enviado");
+                    prop_assert!(
+                        must_send,
+                        "reconnect-so-sai-fora-da-limpeza: {:?}",
+                        old.state
+                    );
+                    if let protocol::Command::Connect {
+                        id: sent_id,
+                        generation,
+                        ..
+                    } = &request.command
+                    {
+                        prop_assert_eq!(sent_id.as_str(), id, "reconnect-pedido-do-perfil");
+                        prop_assert_eq!(*generation, old.generation + 1, "reconnect-geracao");
+                    }
+                    let queue = queued_after_submit(&old);
+                    if !queue.is_empty() {
+                        cx.collect("dois-pendentes");
+                    }
+                    let mut expected = core_all(&before);
+                    expected[index] = Core {
+                        state: State::Reconnecting,
+                        failure: None,
+                        cleaning: false,
+                        failures: 0,
+                        generation: old.generation + 1,
+                        pending: Some(PendingObs {
+                            id: request.id.clone(),
+                            diagnostic_command: Some("connect"),
+                            previous: (old.generation, old.state, old.failure.clone()),
+                            accepted: false,
+                        }),
+                        queue,
+                    };
+                    prop_assert_eq!(
+                        core_all(&observe(fx)),
+                        expected,
+                        "reconnect-transicao-exata"
+                    );
+                    fx.expected_queue[index] = expected[index]
+                        .queue
+                        .iter()
+                        .map(|pending| pending.id.clone())
+                        .chain([request.id.clone()])
+                        .collect();
+                }
+                (true, []) | (false, []) => {
+                    cx.collect("reconnect-recusado");
+                    prop_assert!(
+                        !must_send,
+                        "reconnect-de-perfil-livre-sai-sempre: {:?}",
+                        old.state
+                    );
+                    check_refused_manual(
+                        &before,
+                        &observe(fx),
+                        index,
+                        "reconnect-recusado-nada-mudou",
+                    );
+                }
+                _ => prop_assert!(
+                    false,
+                    "reconnect-saida-inesperada: ok={} requests={}",
+                    res.is_ok(),
+                    reconnects.len()
                 ),
             }
         }
@@ -655,6 +790,10 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                         (old.generation, old.state, &old.failure),
                         "disconnect-registra-previous"
                     );
+                    let queue = queued_after_submit(&old);
+                    if !queue.is_empty() {
+                        cx.collect("dois-pendentes");
+                    }
                     let mut expected = core_all(&before);
                     expected[index] = Core {
                         state: State::Disconnecting,
@@ -668,13 +807,19 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                             previous: (old.generation, old.state, old.failure.clone()),
                             accepted: false,
                         }),
+                        queue,
                     };
                     prop_assert_eq!(
                         core_all(&observe(fx)),
                         expected,
                         "disconnect-transicao-exata"
                     );
-                    fx.expected_pending[index] = Some(request.id.clone());
+                    fx.expected_queue[index] = expected[index]
+                        .queue
+                        .iter()
+                        .map(|pending| pending.id.clone())
+                        .chain([request.id.clone()])
+                        .collect();
                 }
                 (true, []) | (false, []) => {
                     // O dispatch não tem guarda de estado para Disconnect: na
@@ -704,21 +849,35 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
         Action::Accept { profile } => {
             let index = *profile;
             let before = observe(fx);
-            let Some(pending) = before[index].pending.clone() else {
+            // O serviço responde na ordem: o mais antigo sem resposta.
+            let Some(target) = before[index]
+                .queue
+                .first()
+                .cloned()
+                .or_else(|| before[index].pending.clone())
+            else {
                 cx.collect("accept-sem-pendente");
                 prop_assert_eq!(observe(fx), before, "accept-sem-pendente-nada-mudou");
                 return;
             };
-            let res = fx.broker.receive(Message::Accepted { id: pending.id });
+            let res = fx.broker.receive(Message::Accepted {
+                id: target.id.clone(),
+            });
             prop_assert_eq!(res, Ok(()), "accept-receive-ok");
             cx.collect("accept");
-            // Exato: só `accepted` vira true; o resto da visão não muda.
             let mut expected = core_all(&before);
-            expected[index]
-                .pending
-                .as_mut()
-                .expect("pendente afirmado acima")
-                .accepted = true;
+            if !before[index].queue.is_empty() {
+                // Aceito da fila: só sai da fila; estado e pendente ficam.
+                expected[index].queue.remove(0);
+                fx.expected_queue[index].remove(0);
+            } else {
+                expected[index]
+                    .pending
+                    .as_mut()
+                    .expect("pendente afirmado acima")
+                    .accepted = true;
+                // O pendente aceito continua guardado até o `Failed` dele.
+            }
             prop_assert_eq!(
                 core_all(&observe(fx)),
                 expected,
@@ -729,7 +888,12 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
             let index = *profile;
             let id = PROFILES[index];
             let before = observe(fx);
-            let Some(pending) = before[index].pending.clone() else {
+            let Some(target) = before[index]
+                .queue
+                .first()
+                .cloned()
+                .or_else(|| before[index].pending.clone())
+            else {
                 cx.collect("fail-sem-pendente");
                 prop_assert_eq!(observe(fx), before, "fail-sem-pendente-nada-mudou");
                 return;
@@ -741,22 +905,29 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
             };
             let start = unix_now();
             let res = fx.broker.receive(Message::Failed {
-                id: pending.id.clone(),
+                id: target.id.clone(),
                 error,
             });
             let end = unix_now();
             prop_assert_eq!(res, Ok(()), "fail-receive-ok");
             cx.collect(if *busy { "fail-busy" } else { "fail-comum" });
             let mut expected = core_all(&before);
-            let before_cleaning = expected[index].cleaning;
-            let before_failures = expected[index].failures;
-            if pending.accepted {
-                // Falha tardia: não reverte o connect aceito nem toca em
+            if !before[index].queue.is_empty() {
+                // Recusa da fila: a tela continua com o pedido atual; só o
+                // pedido seguinte da fila herda o `previous` da recusada.
+                expected[index].queue.remove(0);
+                if let Some(next) = expected[index].queue.first_mut() {
+                    next.previous = target.previous.clone();
+                } else if let Some(current) = &mut expected[index].pending {
+                    current.previous = target.previous.clone();
+                }
+            } else if target.accepted {
+                // Falha tardia: não reverte o pedido aceito nem toca em
                 // nada além de tirar o pendente (cleaning e falhas ficam).
                 expected[index].pending = None;
                 prop_assert_eq!(
                     fx.broker.connections[id].view.cleaning,
-                    before_cleaning,
+                    before[index].cleaning,
                     "failed-depois-de-accepted-nao-altera-cleaning"
                 );
             } else {
@@ -764,37 +935,38 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                 // falha e a geração de antes do submit. `failures` só
                 // sobrevive quando o estado restaurado é Unresponsive
                 // (regra de `transition`, mod.rs).
-                let restored_failures = if pending.previous.1 == State::Unresponsive {
-                    before_failures
+                let restored_failures = if target.previous.1 == State::Unresponsive {
+                    expected[index].failures
                 } else {
                     0
                 };
                 expected[index] = Core {
-                    state: pending.previous.1,
-                    failure: pending.previous.2.clone(),
+                    state: target.previous.1,
+                    failure: target.previous.2.clone(),
                     cleaning: false,
                     failures: restored_failures,
-                    generation: pending.previous.0,
+                    generation: target.previous.0,
                     pending: None,
+                    queue: Vec::new(),
                 };
             }
             prop_assert_eq!(core_all(&observe(fx)), expected, "failed-transicao-exata");
-            // Antes da leitura abaixo, que atualiza a política e esconderia
-            // uma restauração que a deixou para trás.
             check_transition_contract(&before, &observe(fx), start..=end);
-            // No app, todo comando aceito termina em `refresh_actions`, que
-            // reabre o aviso do perfil restaurado para Unresponsive. A leitura
-            // de estado faz isso aqui, para que a próxima ação, talvez em outro
-            // perfil, não pareça ter mudado este.
-            let read = fx.dispatch(Command::GetSnapshot {});
-            prop_assert!(read.is_ok(), "leitura-depois-da-falha-ok");
-            prop_assert_eq!(
-                core_all(&observe(fx)),
-                expected,
-                "leitura-depois-da-falha-so-atualiza-a-politica"
-            );
-            fx.expected_pending[index] = None;
-            if fx.open_connect[index].as_deref() == Some(pending.id.as_str()) {
+            if before[index].queue.is_empty() {
+                // No app, todo comando aceito termina em `refresh_actions`, que
+                // reabre o aviso do perfil restaurado para Unresponsive. A leitura
+                // de estado faz isso aqui, para que a próxima ação, talvez em outro
+                // perfil, não pareça ter mudado este.
+                let read = fx.dispatch(Command::GetSnapshot {});
+                prop_assert!(read.is_ok(), "leitura-depois-da-falha-ok");
+                prop_assert_eq!(
+                    core_all(&observe(fx)),
+                    expected,
+                    "leitura-depois-da-falha-so-atualiza-a-politica"
+                );
+            }
+            fx.expected_queue[index].remove(0);
+            if fx.open_connect[index].as_deref() == Some(target.id.as_str()) {
                 fx.open_connect[index] = None;
             }
         }
@@ -857,6 +1029,7 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                 // Atual: aplicada sobre o estado, sem tocar no pendente.
                 prop_assert_eq!(res, Ok(()), "changed-atual-ok");
                 let pending_before = before[index].pending.clone();
+                let queue_before = before[index].queue.clone();
                 let mut expected = core_all(&before);
                 expected[index] = Core {
                     state: *state,
@@ -865,6 +1038,7 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                     failures: *failures,
                     generation: cur,
                     pending: pending_before,
+                    queue: queue_before,
                 };
                 prop_assert_eq!(
                     core_all(&observe(fx)),
@@ -975,5 +1149,362 @@ fn tear_pending_operation_lifecycle() {
         },
         Action::Connect { profile: 0 },
     ])
+    // Dois pedidos pendentes: as duas recusas devolvem o perfil ao estado
+    // e à geração de antes do primeiro pedido (VPT-182 E1).
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Reconnect { profile: 0 },
+        Action::Fail {
+            profile: 0,
+            busy: false,
+        },
+        Action::Fail {
+            profile: 0,
+            busy: false,
+        },
+    ])
+    // Aceito o primeiro e recusado o segundo: fica o estado e a geração
+    // do primeiro pedido (VPT-182 E2).
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Accept { profile: 0 },
+        Action::Reconnect { profile: 0 },
+        Action::Fail {
+            profile: 0,
+            busy: false,
+        },
+    ])
+    // Recusado o primeiro e aceito o segundo: segue o segundo (VPT-182
+    // E3). As respostas seguem a ordem dos pedidos.
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Reconnect { profile: 0 },
+        Action::Fail {
+            profile: 0,
+            busy: false,
+        },
+        Action::Accept { profile: 0 },
+    ])
+    // Aceitos os dois, na ordem: o segundo entra na fila e sai dela
+    // sem tocar no estado.
+    .example(vec![
+        Action::Connect { profile: 0 },
+        Action::Reconnect { profile: 0 },
+        Action::Accept { profile: 0 },
+        Action::Accept { profile: 0 },
+    ])
     .check();
+}
+
+/// VPT-182 E1 (deterministic, Linux): connect, reconnect before any answer,
+/// then both refusals in order. The VPN must return to the state, failure
+/// and generation from before the first request, and a following snapshot
+/// from the service at that generation must be accepted.
+#[test]
+fn refused_reconnect_before_answer_restores_the_first_previous() {
+    let mut fx = PendingFixture::new();
+    let id = PROFILES[0];
+    assert!(fx.dispatch(Command::Connect { id: id.into() }).is_ok());
+    let first = fx.drain().into_iter().next().expect("connect request sent");
+    assert!(fx.dispatch(Command::Reconnect { id: id.into() }).is_ok());
+    let second = fx
+        .drain()
+        .into_iter()
+        .next()
+        .expect("reconnect request sent");
+    assert_ne!(first.id, second.id);
+    assert_eq!(
+        fx.broker.connections[id]
+            .pending
+            .as_ref()
+            .map(|p| p.id.as_str()),
+        Some(second.id.as_str()),
+        "the reconnect is the current pending"
+    );
+    assert_eq!(
+        fx.broker.receive(Message::Failed {
+            id: first.id.clone(),
+            error: protocol::ErrorCode::BackendFailure,
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        fx.broker.receive(Message::Failed {
+            id: second.id.clone(),
+            error: protocol::ErrorCode::BackendFailure,
+        }),
+        Ok(())
+    );
+    let c = &fx.broker.connections[id];
+    assert_eq!(c.view.state, State::Off, "back to the pre-request state");
+    assert_eq!(c.generation, 0, "back to the pre-request generation");
+    assert_eq!(c.view.failure, None);
+    assert!(c.pending.is_none());
+    // The service's next snapshot at the restored generation is accepted:
+    // it moves the connection to Connected.
+    assert_eq!(
+        fx.broker.receive(Message::Changed {
+            profile_id: id.into(),
+            generation: 0,
+            state: State::Connected,
+            failures: 0,
+            cleaning: false,
+            failure: None,
+        }),
+        Ok(())
+    );
+    assert_eq!(fx.broker.connections[id].view.state, State::Connected);
+}
+
+/// VPT-182 E2: the first request is accepted, the second is refused. The
+/// VPN stays in the state and generation of the first request.
+#[test]
+fn first_accepted_second_refused_keeps_the_first_request() {
+    let mut fx = PendingFixture::new();
+    let id = PROFILES[0];
+    assert!(fx.dispatch(Command::Connect { id: id.into() }).is_ok());
+    let first = fx.drain().into_iter().next().expect("connect sent");
+    assert_eq!(
+        fx.broker.receive(Message::Accepted {
+            id: first.id.clone()
+        }),
+        Ok(())
+    );
+    assert!(fx.dispatch(Command::Reconnect { id: id.into() }).is_ok());
+    let second = fx.drain().into_iter().next().expect("reconnect sent");
+    assert_eq!(
+        fx.broker.receive(Message::Failed {
+            id: second.id.clone(),
+            error: protocol::ErrorCode::BackendFailure,
+        }),
+        Ok(())
+    );
+    let c = &fx.broker.connections[id];
+    assert_eq!(c.view.state, State::Connecting);
+    assert_eq!(c.generation, 1);
+    assert!(c.pending.is_none());
+}
+
+/// VPT-182 E3: the first request is refused, the second is accepted. The
+/// VPN follows the second request, and the refusal of the first does not
+/// move the state or the generation while the second is still unanswered.
+#[test]
+fn first_refused_second_accepted_follows_the_second_request() {
+    let mut fx = PendingFixture::new();
+    let id = PROFILES[0];
+    assert!(fx.dispatch(Command::Connect { id: id.into() }).is_ok());
+    let first = fx.drain().into_iter().next().expect("connect sent");
+    assert!(fx.dispatch(Command::Reconnect { id: id.into() }).is_ok());
+    let second = fx.drain().into_iter().next().expect("reconnect sent");
+    assert_eq!(
+        fx.broker.receive(Message::Failed {
+            id: first.id.clone(),
+            error: protocol::ErrorCode::BackendFailure,
+        }),
+        Ok(())
+    );
+    {
+        let c = &fx.broker.connections[id];
+        assert_eq!(c.view.state, State::Reconnecting);
+        assert_eq!(c.generation, 2);
+        assert_eq!(
+            c.pending.as_ref().map(|p| p.previous.clone()),
+            Some((0, State::Off, None)),
+            "the current request inherited the first request's previous"
+        );
+    }
+    assert_eq!(
+        fx.broker.receive(Message::Accepted {
+            id: second.id.clone()
+        }),
+        Ok(())
+    );
+    let c = &fx.broker.connections[id];
+    assert_eq!(c.view.state, State::Reconnecting);
+    assert_eq!(c.generation, 2);
+    assert_eq!(c.pending.as_ref().map(|p| p.accepted), Some(true));
+}
+
+/// VPT-182: a probe asks for no change, so its refusal puts nothing back. A
+/// drop the helper reported while the probe waited stays on the card.
+#[test]
+fn a_refused_probe_keeps_what_the_helper_said_meanwhile() {
+    let id = PROFILES[0];
+    let mut fx = PendingFixture::new();
+    assert!(fx.dispatch(Command::Connect { id: id.into() }).is_ok());
+    let connect = fx.drain().into_iter().next().expect("connect sent");
+    let accepted = Message::Accepted { id: connect.id };
+    assert_eq!(fx.broker.receive(accepted), Ok(()));
+    let changed = |state, failure| Message::Changed {
+        profile_id: id.into(),
+        generation: 1,
+        state,
+        failures: 0,
+        cleaning: false,
+        failure,
+    };
+    assert_eq!(fx.broker.receive(changed(State::Connected, None)), Ok(()));
+    assert!(fx.dispatch(Command::Probe { id: id.into() }).is_ok());
+    let probe = fx.drain().into_iter().next().expect("probe sent");
+    assert_eq!(
+        fx.broker.receive(changed(State::Reconnecting, None)),
+        Ok(())
+    );
+    let before = fx.broker.connections[id].view.log.len();
+    let refused = Message::Failed {
+        id: probe.id,
+        error: protocol::ErrorCode::ProfileBusy,
+    };
+    assert_eq!(fx.broker.receive(refused), Ok(()));
+    let connection = &fx.broker.connections[id];
+    assert_eq!(connection.view.state, State::Reconnecting);
+    assert_eq!(connection.view.log.len(), before, "nothing was restored");
+    assert!(connection.pending.is_none());
+}
+
+/// VPT-182: the log of the app closes each request it sent, also one that a
+/// newer request replaced before its answer.
+#[test]
+fn an_accepted_request_in_the_queue_is_recorded() {
+    let id = PROFILES[0];
+    let mut fx = PendingFixture::new();
+    let lines = Lines::default();
+    fx.broker.diagnostic_output = Box::new(lines.clone());
+    for command in [
+        Command::Connect { id: id.into() },
+        Command::Reconnect { id: id.into() },
+    ] {
+        assert!(fx.dispatch(command).is_ok());
+    }
+    for request in fx.drain() {
+        let accepted = Message::Accepted { id: request.id };
+        assert_eq!(fx.broker.receive(accepted), Ok(()));
+    }
+    let lines = lines.0.lock().unwrap();
+    let count = |event: &str| lines.iter().filter(|line| line.contains(event)).count();
+    assert_eq!(count("event=submitted"), 2);
+    assert_eq!(count("event=accepted"), 2);
+}
+
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+impl crate::diagnostic_sink::Sink for Lines {
+    fn record(&mut self, line: String) {
+        self.0.lock().unwrap().push(line);
+    }
+}
+
+/// VPT-182: a VPN an update turned off is still owed its return when a newer
+/// request replaces the return connect. If both are refused, the card says it
+/// dropped and one notice goes out. A disconnect gives the return up, and an
+/// accepted request settles it.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_replaced_return_that_is_refused_still_reports_the_drop() {
+    let id = PROFILES[0];
+    let notices = |fx: &PendingFixture| {
+        fx.broker
+            .automatic
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    automatic::Action::Dropped {
+                        kind: behavior::DropNotice::GaveUp,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    let refuse = |fx: &mut PendingFixture, id: &str| {
+        let refusal = Message::Failed {
+            id: id.into(),
+            error: protocol::ErrorCode::BackendFailure,
+        };
+        assert_eq!(fx.broker.receive(refusal), Ok(()));
+    };
+    let replaced = |second: Command| {
+        let mut fx = PendingFixture::new();
+        fx.broker.preferences.notify = true;
+        fx.broker.come_back(vec![id.into()]);
+        fx.broker.connect_returning();
+        let first = fx.drain().into_iter().next().expect("return connect sent");
+        assert!(fx.dispatch(second).is_ok());
+        let second = fx.drain().into_iter().next().expect("second request sent");
+        (fx, first.id, second.id)
+    };
+
+    let (mut fx, first, second) = replaced(Command::Reconnect { id: id.into() });
+    refuse(&mut fx, &first);
+    assert_eq!(
+        notices(&fx),
+        0,
+        "the second request may still bring it back"
+    );
+    refuse(&mut fx, &second);
+    let view = &fx.broker.connections[id].view;
+    assert_eq!(view.state, State::Dropped);
+    assert_eq!(
+        view.failure.as_ref().map(|failure| failure.step),
+        Some(protocol::Step::Runtime)
+    );
+    assert_eq!(notices(&fx), 1);
+
+    let (mut fx, first, second) = replaced(Command::Reconnect { id: id.into() });
+    refuse(&mut fx, &first);
+    let accepted = Message::Accepted { id: second };
+    assert_eq!(fx.broker.receive(accepted), Ok(()));
+    assert_eq!(fx.broker.connections[id].view.state, State::Reconnecting);
+    assert_eq!(notices(&fx), 0);
+
+    let (mut fx, first, second) = replaced(Command::Disconnect { id: id.into() });
+    refuse(&mut fx, &first);
+    refuse(&mut fx, &second);
+    assert_eq!(fx.broker.connections[id].view.state, State::Off);
+    assert_eq!(notices(&fx), 0);
+}
+
+/// VPT-165: a refusal that puts the previous state back marks the log
+/// entry it writes; entries from real transitions are not marked.
+#[test]
+fn refused_connect_marks_the_restored_log_entry() {
+    let mut fx = PendingFixture::new();
+    let id = PROFILES[0];
+    assert!(fx.dispatch(Command::Connect { id: id.into() }).is_ok());
+    let request = fx.drain().into_iter().next().expect("connect sent");
+    assert_eq!(
+        fx.broker.receive(Message::Failed {
+            id: request.id,
+            error: protocol::ErrorCode::BackendFailure,
+        }),
+        Ok(())
+    );
+    let log = &fx.broker.connections[id].view.log;
+    assert_eq!(log.len(), 2, "Connecting and the restored Off");
+    assert!(!log[0].restored, "the optimistic entry is not restored");
+    assert!(log[1].restored, "the refusal's entry is restored");
+    assert_eq!(log[1].state, State::Off);
+}
+
+/// VPT-165 E5: a real transition writes an unmarked entry.
+#[test]
+fn real_transition_does_not_mark_the_log_entry() {
+    let mut fx = PendingFixture::new();
+    let id = PROFILES[0];
+    assert_eq!(
+        fx.broker.receive(Message::Changed {
+            profile_id: id.into(),
+            generation: 0,
+            state: State::Connected,
+            failures: 0,
+            cleaning: false,
+            failure: None,
+        }),
+        Ok(())
+    );
+    let log = &fx.broker.connections[id].view.log;
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].state, State::Connected);
+    assert!(!log[0].restored);
 }

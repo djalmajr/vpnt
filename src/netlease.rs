@@ -36,8 +36,8 @@ use crate::netd::protocol::TunName;
 #[path = "netlease/scope.rs"]
 mod scope;
 
+pub use crate::coexistence::{LeaseScope, RouteRange};
 use scope::PAYLOAD_LIMIT;
-pub use scope::{LeaseScope, RouteRange};
 #[cfg(test)]
 use scope::{MAX_DNS_DOMAINS, MAX_GATEWAYS, MAX_ROUTES};
 

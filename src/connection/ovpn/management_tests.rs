@@ -160,9 +160,52 @@ fn read_line_accepts_a_line_at_the_bound_and_then_reports_end_of_stream() {
     bytes.push(b'\n');
     let mut reader = Cursor::new(bytes);
     let mut line = Vec::new();
-    assert!(read_line(&mut reader, &mut line).unwrap());
+    assert_eq!(read_line(&mut reader, &mut line).unwrap(), ReadLine::Line);
     assert_eq!(line.len(), MAX_LINE);
-    assert!(!read_line(&mut reader, &mut line).unwrap());
+    line.clear();
+    assert_eq!(read_line(&mut reader, &mut line).unwrap(), ReadLine::End);
+}
+
+/// A socket whose read timeout passes between two pieces of the stream.
+struct Interrupted(std::collections::VecDeque<io::Result<&'static [u8]>>);
+
+impl Read for Interrupted {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let piece = self.0.pop_front().unwrap_or(Ok(b""))?;
+        buffer[..piece.len()].copy_from_slice(piece);
+        Ok(piece.len())
+    }
+}
+
+#[test]
+fn read_line_completes_a_line_a_timeout_split_and_keeps_the_last_one() {
+    let timeout = || Err(io::ErrorKind::WouldBlock.into());
+    let mut reader = io::BufReader::new(Interrupted(
+        [
+            Ok(b">HOLD:one\n>STA".as_slice()),
+            timeout(),
+            timeout(),
+            Ok(b"TE:2,AUTH\n"),
+            timeout(),
+            Ok(b">FATAL:last"),
+        ]
+        .into(),
+    ));
+    let mut line = Vec::new();
+    let mut read = |expected, text: &[u8]| {
+        assert_eq!(read_line(&mut reader, &mut line).unwrap(), expected);
+        assert_eq!(line, text);
+        if expected == ReadLine::Line {
+            line.clear();
+        }
+    };
+    read(ReadLine::Line, b">HOLD:one\n");
+    read(ReadLine::Timeout, b">STA");
+    read(ReadLine::Timeout, b">STA");
+    read(ReadLine::Line, b">STATE:2,AUTH\n");
+    read(ReadLine::Timeout, b"");
+    read(ReadLine::Line, b">FATAL:last");
+    read(ReadLine::End, b"");
 }
 
 #[test]
@@ -210,6 +253,15 @@ fn updown_events() {
     assert_eq!(parse(b">UPDOWN:ENV,broken\n"), Event::MalformedEnv);
     assert_eq!(parse(b">UPDOWN:ENV\n"), Event::MalformedEnv);
     assert_eq!(parse(b">UPDOWN:SOMETHING\n"), Event::MalformedEnv);
+}
+
+#[test]
+fn sign_debug_shows_the_size_of_the_data_only() {
+    let event = parse(b">PK_SIGN:AAEC,RSA_PKCS1_PADDING\n");
+    assert_eq!(
+        format!("{event:?}"),
+        r#"Sign { data: <3 bytes>, algorithm: Some("RSA_PKCS1_PADDING") }"#
+    );
 }
 
 #[test]
@@ -444,10 +496,11 @@ fn tear_management_lines_do_not_depend_on_pieces() {
                     return;
                 }
                 prop_assert!(
-                    matches!(result, Ok(true)),
+                    matches!(result, Ok(ReadLine::Line)),
                     "linha-entregue: {} bytes gave {result:?}",
                     text.len()
                 );
+                let line = std::mem::take(&mut line);
                 prop_assert!(
                     line == text.as_bytes(),
                     "linha-igual: {} bytes sent, {} read",
@@ -474,7 +527,7 @@ fn tear_management_lines_do_not_depend_on_pieces() {
                 }
             }
             prop_assert!(
-                matches!(read_line(&mut reader, &mut line), Ok(false)),
+                matches!(read_line(&mut reader, &mut line), Ok(ReadLine::End)),
                 "fim-do-fluxo: a line that was not sent"
             );
         },
@@ -520,7 +573,8 @@ fn tear_management_survives_any_bytes() {
     property(gens::frequency([(1, raw), (3, edited)]), |cx, bytes| {
         let mut reader = Cursor::new(&bytes);
         let (mut line, mut seen) = (Vec::new(), Vec::new());
-        while read_line(&mut reader, &mut line).unwrap() {
+        while read_line(&mut reader, &mut line).unwrap() == ReadLine::Line {
+            let line = std::mem::take(&mut line);
             seen.extend_from_slice(&line);
             for event in [parse(&line), parse(&bytes)] {
                 cx.collect(match event {
