@@ -40,6 +40,7 @@ pub(super) fn refresh(
                 slot.failures = 0;
                 slot.cleaning = false;
                 slot.failure = None;
+                slot.test = None;
                 // The profile was replaced and the generation moved: no
                 // observation of the old identity may survive.
                 #[cfg(target_os = "linux")]
@@ -57,6 +58,7 @@ pub(super) fn refresh(
                     failures: 0,
                     cleaning: false,
                     failure: None,
+                    test: None,
                     #[cfg(target_os = "linux")]
                     evidence_terminal: None,
                     interval: ProbeClock::new(default.get()),
@@ -85,6 +87,7 @@ mod tests {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
             #[cfg(target_os = "linux")]
             evidence_terminal: None,
             interval: ProbeClock::new(std::time::Duration::from_secs(60)),

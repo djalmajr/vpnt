@@ -735,6 +735,7 @@ impl ReconnectFixture {
             failures,
             cleaning,
             failure,
+            test: None,
         })
     }
 
@@ -1917,6 +1918,7 @@ fn reconnect_queued_helper_note_does_not_swallow_the_manual_interrupt() {
                 failures: 0,
                 cleaning: false,
                 failure: None,
+                test: None,
             })
             .unwrap();
         let res = fx.manual(command, 0);

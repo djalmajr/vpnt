@@ -1131,6 +1131,31 @@ fn helper_remove_refuses_a_profile_that_is_not_off_before_sending() {
     drop(listener);
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn helper_remove_refuses_cleanup_unconfirmed_before_sending() {
+    let fixture = Fixture::new("helper-remove-cleanup-unconfirmed");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let listener = spawn_slice_d_fixture(
+        &fixture.socket(),
+        Arc::clone(&recorded),
+        false,
+        "cleanup_unconfirmed",
+        "off",
+    );
+    let output = fixture.run(&["helper", "remove", "--yes"]);
+    assert_eq!(output.status.code(), Some(6), "{}", stderr(&output));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "error: component_cleanup_unconfirmed\n"
+    );
+    let commands = recorded_commands(&recorded);
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0], serde_json::json!({"type": "get_snapshot"}));
+    drop(listener);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn helper_remove_on_linux_goes_straight_to_the_app_when_connected() {

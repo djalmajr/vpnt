@@ -422,6 +422,7 @@ impl World {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
         };
         let shared = self.shared.lock().unwrap();
         shared.session.as_ref().unwrap().1.send(message).unwrap();

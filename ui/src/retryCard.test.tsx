@@ -227,6 +227,29 @@ describe("espera após a queda (VPT-178)", () => {
     click(stop);
     expect(s.commands).toEqual([{ type: "disconnect", id: profile.id }]);
   });
+
+  test("hora vencida: some só enquanto a limpeza segura a tentativa", () => {
+    const now = Math.floor(Date.now() / 1000);
+    const hour = /Nova tentativa às/;
+    for (const { cleaning, retryAt, shown } of [
+      { cleaning: true, retryAt: now, shown: false },
+      { cleaning: true, retryAt: now + 60, shown: true },
+      { cleaning: false, retryAt: now, shown: true },
+    ]) {
+      for (const dismissed of [false, true]) {
+        const s = card("dropped", {
+          locale: "pt-BR",
+          retryAt,
+          cleaning,
+          dismissed,
+        });
+        const text = textOf(s.tree);
+        expect(hour.test(text)).toBe(shown);
+        expect(text).toContain(shown && dismissed ? "Nova" : "A conexão caiu");
+        expect(byText(s.tree, translate("pt-BR", "stopTrying"))).toBeDefined();
+      }
+    }
+  });
 });
 
 // Footer as a pure render: the `disabled` props handed to the Radix items

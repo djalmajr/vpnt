@@ -187,6 +187,138 @@ fn deadline_firing_total_is_budget_plus_margin_25s() {
     );
 }
 
+fn test_slot<'scope>() -> Slot<'scope> {
+    Slot {
+        profile: profile("one"),
+        generation: 1,
+        state: ConnectionState::Connected,
+        failures: 0,
+        cleaning: false,
+        failure: None,
+        test: None,
+        #[cfg(target_os = "linux")]
+        evidence_terminal: None,
+        interval: ProbeClock::new(Duration::from_secs(10)),
+        worker: None,
+        pending: None,
+    }
+}
+
+fn test_progress(test: Option<crate::helper::protocol::TestResult>) -> Progress {
+    Progress {
+        state: ConnectionState::Connected,
+        failures: 0,
+        cleaning: false,
+        failure: None,
+        test,
+    }
+}
+
+fn changed_test(
+    slot: &mut Slot<'_>,
+    level: FailureNoteLevel,
+) -> Option<crate::helper::protocol::TestResult> {
+    match slot.changed(level) {
+        Message::Changed { test, .. } => test,
+        _ => panic!("changed expected"),
+    }
+}
+
+#[test]
+fn a_test_result_goes_out_once_and_only_at_v4() {
+    use crate::helper::protocol::TestResult;
+    let mut slot = test_slot();
+    slot.apply_progress(test_progress(Some(TestResult::Passed)));
+    assert_eq!(
+        changed_test(&mut slot, FailureNoteLevel::V4),
+        Some(TestResult::Passed)
+    );
+    assert_eq!(
+        changed_test(&mut slot, FailureNoteLevel::V4),
+        None,
+        "a result goes out once"
+    );
+    slot.apply_progress(test_progress(Some(TestResult::NoResponse)));
+    assert_eq!(
+        changed_test(&mut slot, FailureNoteLevel::V3),
+        None,
+        "below V4 the key is absent"
+    );
+    assert_eq!(
+        changed_test(&mut slot, FailureNoteLevel::V4),
+        None,
+        "a dropped result is not held"
+    );
+}
+
+#[test]
+fn a_status_without_a_result_keeps_an_unsent_one() {
+    use crate::helper::protocol::TestResult;
+    let mut slot = test_slot();
+    slot.apply_progress(test_progress(Some(TestResult::Passed)));
+    slot.apply_progress(test_progress(None));
+    assert_eq!(
+        changed_test(&mut slot, FailureNoteLevel::V4),
+        Some(TestResult::Passed)
+    );
+}
+
+#[test]
+fn a_generation_change_discards_an_unsent_test_result() {
+    use crate::helper::protocol::TestResult;
+    let commands = [
+        Command::Disconnect {
+            id: "one".into(),
+            generation: 2,
+        },
+        Command::Connect {
+            id: "one".into(),
+            generation: 2,
+            interval: ProbeInterval::TEN,
+            credentials: credentials(),
+        },
+    ];
+    for command in commands {
+        let mut slots: BTreeMap<String, Slot<'_>> = BTreeMap::from([("one".into(), {
+            let mut slot = test_slot();
+            slot.apply_progress(test_progress(Some(TestResult::Passed)));
+            slot
+        })]);
+        let interval = ProbeClock::new(Duration::from_secs(10));
+        let mut outgoing = VecDeque::new();
+        let mut diagnostics = Vec::new();
+        dispatch_with_diagnostics(
+            Request {
+                id: "one".into(),
+                command,
+            },
+            &InertFactory,
+            &mut slots,
+            &mut outgoing,
+            &interval,
+            false,
+            FailureNoteLevel::V4,
+            false,
+            &mut Memory(&mut diagnostics),
+        );
+        // The `Changed` of the command must not carry the old result:
+        // the generation moved before it was emitted.
+        assert!(
+            outgoing.iter().any(|message| matches!(
+                message,
+                Message::Changed { test, .. } if test.is_none()
+            )),
+            "the generation change discards the unsent result"
+        );
+        assert!(
+            !outgoing
+                .iter()
+                .any(|message| matches!(message, Message::Changed { test: Some(_), .. })),
+            "no emitted Changed carries the old result"
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 enum SlotAction {
     /// The live worker publishes a coalesced status into its own signal cell.
@@ -263,6 +395,7 @@ fn tear_slot_publishes_only_current_generation() {
                     failures: 0,
                     cleaning: false,
                     failure: None,
+                    test: None,
                     #[cfg(target_os = "linux")]
                     evidence_terminal: None,
                     interval: ProbeClock::new(Duration::from_secs(10)),
@@ -288,6 +421,7 @@ fn tear_slot_publishes_only_current_generation() {
                             failures,
                             cleaning: false,
                             failure: (failures > 0).then_some(note()),
+                            test: None,
                         };
                         cx.collect("publish");
                         if failures == 3 {
@@ -322,6 +456,7 @@ fn tear_slot_publishes_only_current_generation() {
                                 failures: 3,
                                 cleaning: false,
                                 failure: Some(note()),
+                                test: None,
                             };
                             let slot = slots.get_mut("one").unwrap();
                             *slot

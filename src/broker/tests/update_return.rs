@@ -307,6 +307,7 @@ fn a_refusal_is_not_written_over_what_the_helper_just_said() {
                 failures: 0,
                 cleaning,
                 failure: None,
+                test: None,
             };
             helper.send(news).unwrap();
         }));
@@ -397,6 +398,7 @@ fn the_reason_stays_until_the_helper_or_the_person_brings_news() {
         failures: 0,
         cleaning: false,
         failure: None,
+        test: None,
     };
     desk.helper.send(news).unwrap();
     desk.broker.poll();
@@ -570,6 +572,7 @@ mod idle_for_update {
                 failures: 0,
                 cleaning: false,
                 failure: None,
+                test: None,
             })
             .unwrap();
         desk.broker.poll();

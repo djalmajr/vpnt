@@ -112,13 +112,18 @@ export function VpnCardBody({
   const pending = cleaning
     ? { "aria-disabled": true as const, "aria-describedby": cleanupId }
     : {};
-  const busy = [
-    "connecting",
-    "awaiting_approval",
-    "reconnecting",
-    "disconnecting",
-    "verifying",
-  ].includes(state);
+  // A test the person asked for, in progress on a connected or verifying
+  // tunnel, dims the switch like `verifying` without disabling it.
+  const testRunning =
+    vpn.test === "running" && (state === "connected" || state === "verifying");
+  const busy =
+    [
+      "connecting",
+      "awaiting_approval",
+      "reconnecting",
+      "disconnecting",
+      "verifying",
+    ].includes(state) || testRunning;
   const disabled =
     enrollmentBlocked ||
     cleaning ||
@@ -143,19 +148,33 @@ export function VpnCardBody({
     "cleanup_unconfirmed",
   ].includes(state);
   const danger = ["credentials_rejected", "gateway_timeout"].includes(state);
+  const testable = state === "connected" || state === "verifying";
   const color = neutralized
     ? "muted"
-    : danger
-      ? "danger-text"
-      : warning
-        ? "warning-text"
-        : state === "connected" || state === "verifying"
-          ? "success-text"
-          : state === "connecting" ||
-              state === "awaiting_approval" ||
-              state === "reconnecting"
-            ? "primary-text"
-            : "muted";
+    : testable && vpn.test === "no_response"
+      ? "warning-text"
+      : danger
+        ? "danger-text"
+        : warning
+          ? "warning-text"
+          : state === "connected" || state === "verifying"
+            ? "success-text"
+            : state === "connecting" ||
+                state === "awaiting_approval" ||
+                state === "reconnecting"
+              ? "primary-text"
+              : "muted";
+  // The status line shows the test while it runs or for a short time after
+  // it ends, on a connected or verifying tunnel; the switch keeps the
+  // state name above.
+  const statusLabel =
+    testable && vpn.test === "running"
+      ? t("state.verifying")
+      : testable && vpn.test === "passed"
+        ? t("testPassed")
+        : testable && vpn.test === "no_response"
+          ? t("testNoResponse")
+          : t(`state.${shownState}`);
   const specificCode =
     state === "dropped" &&
     vpn.failure &&
@@ -254,6 +273,10 @@ export function VpnCardBody({
           )
           .replace(/ ([AP]M)$/, " $1")
       : null;
+  // The hour passed and the cleanup still holds the attempt: naming an hour
+  // would be a promise the app is not keeping.
+  const retryHeld =
+    cleaning && vpn.retryAt !== undefined && vpn.retryAt * 1000 <= Date.now();
   const retryLine = retryTime !== null && dismissible && dismissed;
   const noticeRetry =
     retryTime !== null && (state === "dropped" || state === "gateway_timeout");
@@ -334,9 +357,11 @@ export function VpnCardBody({
                 <span className="dot" />
               </span>
               <span>
-                {retryLine && retryTime
-                  ? t("retryLine", { time: retryTime })
-                  : t(`state.${shownState}`)}
+                {retryLine
+                  ? retryHeld
+                    ? t(`state.${state}`)
+                    : t("retryLine", { time: retryTime })
+                  : statusLabel}
               </span>
               {approvalWait && <Help text={t("ovpnApprovalHint")} />}
             </span>
@@ -383,7 +408,7 @@ export function VpnCardBody({
           {approvalNotReceived && <strong>{t("approvalTerminalTitle")}</strong>}
           <p>
             {t(hint, hintValues)}
-            {noticeRetry && retryTime && (
+            {noticeRetry && !retryHeld && (
               <> {t("retryNotice", { time: retryTime })}</>
             )}
             {specificCode === "policy_reapproval_required" && (

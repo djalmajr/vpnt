@@ -204,6 +204,61 @@ fn component_install_rechecks_activity_after_admission_before_runtime_handoff() 
 }
 
 #[test]
+fn an_unconfirmed_cleanup_never_locks_the_component() {
+    let mut peer = flow_peer();
+    let root = peer.root().to_owned();
+    let mut broker = Broker::new(Some(peer.take()), Secrets(Arc::new(AtomicUsize::new(0))));
+    wait_stage("initial installed snapshot", || {
+        broker.snapshot().helper == "installed"
+    });
+    let replies = Instant::now();
+    wait_stage("initial capability replies", || {
+        broker.poll();
+        broker.cleanup_probe.is_none() && broker.failure_probe.is_none()
+    });
+    assert!(
+        replies.elapsed() <= Duration::from_millis(3500),
+        "initial capability replies took {:?}, limit 3.5 s",
+        replies.elapsed()
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    broker.component.connect = Box::new(move |_, _, _, _| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Err(ComponentError::Unavailable)
+    });
+    // Some fences survive a restart of the Mac, and a stalled helper never
+    // says which cleanup is pending. A refusal here would leave the person
+    // without a way to change or remove the component, so every request
+    // reaches the admission; the fixture answers it with an error.
+    let mut admissions = 0;
+    for (state, unanswered) in [(State::CleanupUnconfirmed, false), (State::Off, true)] {
+        broker.connections.get_mut("one").unwrap().view.state = state;
+        if unanswered {
+            broker.cleanup_refused = true;
+            broker.cleanup_probe = Some(Default::default());
+        }
+        assert_eq!(broker.cleanup_unanswered(), unanswered);
+        for command in [Command::InstallHelper {}, Command::RemoveHelper {}] {
+            assert_eq!(
+                broker.begin_component(
+                    command,
+                    Locale::EnUs,
+                    Instant::now() + Duration::from_millis(3500)
+                ),
+                Err("component_unconfirmed")
+            );
+            admissions += 1;
+            assert_eq!(calls.load(Ordering::Relaxed), admissions);
+        }
+    }
+    drop(broker);
+    wait_stage("runtime worker cleanup", || peer.cleaned());
+    drop(peer);
+    assert!(!root.exists(), "fixture peer did not finish and clean up");
+}
+
+#[test]
 fn installation_waits_for_runtime_cleanup_then_for_its_child_and_a_fresh_authenticated_snapshot() {
     let mut old = flow_peer();
     let mut new = flow_peer();
