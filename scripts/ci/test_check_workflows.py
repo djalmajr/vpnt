@@ -331,23 +331,43 @@ class CheckWorkflowsTests(unittest.TestCase):
             self.assertIn("id: co-merge", block)
             self.assertIn("id: co-ok", block)
             self.assertIn("continue-on-error: true", block)
-            # F2: both parents of the merge commit must match the event
-            # (HEAD^1 == base sha and HEAD^2 == head sha); either mismatch
-            # fails co-ok and falls back to the head sha below.
-            self.assertIn("git rev-parse 'HEAD^1'", block)
-            self.assertIn('test "$(git rev-parse \'HEAD^1\')" = "$BASE_SHA"',
-                          block)
+            # The confirm step delegates to the script, which accepts
+            # HEAD^2 == head sha with HEAD^1 either the event base sha or
+            # a descendant of it on the base branch; a failure falls back
+            # to the head sha below. The script gets all three inputs.
+            self.assertEqual(
+                block.count("- name: Confirm merge ref contains the head sha"),
+                1)
+            self.assertIn("run: python3 scripts/ci/confirm_merge.py", block)
             self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}",
-                          block)
-            self.assertIn("git rev-parse 'HEAD^2'", block)
-            self.assertIn('test "$(git rev-parse \'HEAD^2\')" = "$HEAD_SHA"',
                           block)
             self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
                           block)
+            self.assertIn("BASE_REF: ${{ github.base_ref }}", block)
+            self.assertNotIn("test \"$(git rev-parse 'HEAD^1')\"", block)
+            self.assertNotIn("test \"$(git rev-parse 'HEAD^2')\"", block)
             self.assertIn(f"if: {FALLBACK_IF}", block)
             self.assertIn(f"ref: {HEAD_REF}", block)
             # Exactly the merge checkout plus its head fallback.
             self.assertEqual(block.count("actions/checkout@"), 2)
+            # After the fallback checkout, a short step logs the tree of
+            # the head commit actually tested in that path.
+            self.assertEqual(
+                block.count("- name: Show the tested tree of the pull request head"),
+                1)
+            tree_step = block.split(
+                "- name: Show the tested tree of the pull request head\n"
+            )[1].split("\n      - ")[0]
+            self.assertIn(f"if: {FALLBACK_IF}", tree_step)
+            self.assertIn(
+                "HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}",
+                tree_step)
+            self.assertIn(
+                'echo "tested tree (pull request head): '
+                '$(git rev-parse "$HEAD_SHA^{tree}")"',
+                tree_step)
+            self.assertLess(block.index(f"ref: {HEAD_REF}"),
+                            block.index("- name: Show the tested tree"))
 
     def test_every_script_job_checks_out_the_merge_ref_with_fallback(self):
         for job in MERGE_JOBS_CHECK:
@@ -412,13 +432,95 @@ class CheckWorkflowsTests(unittest.TestCase):
             self.assertNotIn("VPNT_CI_MANIFESTS_DIR", job_block(self.check, job))
             self.assertNotIn("needs.release-scope", job_block(self.check, job))
 
+    def test_oracles_run_through_oracle_pass_with_reuse_conditions(self):
+        block = job_block(self.ready, "macos-oracles")
+        steps = re.split(r"(?m)^      - ", block)
+        oracle_steps = [s for s in steps if "oracle_pass.py run" in s]
+        self.assertEqual(len(oracle_steps), 16)
+        for step in oracle_steps:
+            self.assertIn("steps.oracle-lookup.outputs.reused != 'true'",
+                          step)
+            self.assertRegex(step, r"if: matrix\.group == '\w+' &&")
+        # No oracle is called directly from a step.
+        for line in block.splitlines():
+            if re.search(r"run: .*python3 scripts/macos/check-\w+\.py", line):
+                self.assertIn("oracle_pass.py run", line)
+        # Preparation (toolchain, dependencies, UI) skips on reuse too.
+        for name in ("Install Rust toolchain",
+                     "Fetch locked Rust dependencies for offline oracles",
+                     "Build UI for control and network oracles"):
+            step = block.split(f"- name: {name}\n")[1].split("      - name:")[0]
+            self.assertIn("steps.oracle-lookup.outputs.reused != 'true'",
+                          step)
+        # docs/ is removed from the checkout before the oracles, reused or
+        # not.
+        step = block.split("- name: Remove docs from the checkout and name the journal\n")[1] \
+            .split("      - name:")[0]
+        self.assertIn("          rm -rf docs\n", step)
+        self.assertIn("steps.oracle-lookup.outputs.reused != 'true'", step)
+
+    def test_oracle_cache_and_record_steps(self):
+        block = job_block(self.ready, "macos-oracles")
+        self.assertEqual(block.count("actions/cache/restore@"), 1)
+        self.assertEqual(block.count("actions/cache/save@"), 1)
+        for action in ("actions/cache/restore@", "actions/cache/save@"):
+            match = re.search(re.escape(action) + r"(\S+)", block)
+            self.assertEqual(
+                match.group(1),
+                "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", action)
+        self.assertNotIn("restore-keys", block)
+        self.assertEqual(
+            block.count(
+                "key: oracle-pass-v1-${{ matrix.group }}-"
+                "${{ steps.oracle-key.outputs.hash }}"), 2)
+        self.assertEqual(block.count("path: ${{ runner.temp }}/oracle-pass-"
+                                     "${{ matrix.group }}"), 2)
+        record = block.split("- name: Record the oracle pass for reuse\n")[1] \
+            .split("      - name:")[0]
+        self.assertIn("if: success() && steps.oracle-lookup.outputs.reused "
+                      "!= 'true'", record)
+        self.assertIn("oracle_pass.py record", record)
+        # Every ORACLE_ variable `record` reads is given to its own step.
+        script = (ROOT / "scripts/ci/oracle_pass.py").read_text("utf-8")
+        body = script.split("def do_record(")[1].split("\ndef ")[0]
+        needed = set(re.findall(r'_env\("(ORACLE_\w+)"\)', body))
+        given = dict(re.findall(r"(?m)^          (ORACLE_\w+): (.+)$", record))
+        self.assertEqual(set(given), needed)
+        self.assertEqual(given, {
+            "ORACLE_PR_SHA": "${{ github.event.pull_request.head.sha }}",
+            "ORACLE_RUN_URL": "${{ github.server_url }}/"
+                              "${{ github.repository }}/actions/runs/"
+                              "${{ github.run_id }}"})
+        restore = block.split("actions/cache/restore@")[1] \
+            .split("      - ")[0]
+        self.assertIn("continue-on-error: true", restore)
+        # Losing the reuse never fails a group whose oracles passed.
+        for step in ("Compute the oracle pass key",
+                     "Decide whether the oracle group can be reused",
+                     "Record the oracle pass for reuse"):
+            body = block.split(f"- name: {step}\n")[1].split("      - ")[0]
+            self.assertIn("continue-on-error: true", body, step)
+        self.assertIn('echo "ORACLE_JOURNAL=$RUNNER_TEMP/oracle-journal-'
+                      '$GROUP.jsonl" >> "$GITHUB_ENV"', block)
+        save = block.split("actions/cache/save@")[1]
+        self.assertIn("if: steps.oracle-record.outcome == 'success'", save)
+        self.assertIn("continue-on-error: true", save)
+
+    def test_job_env_does_not_use_the_runner_context(self):
+        # GitHub refuses the whole workflow: `runner` only exists in steps.
+        for source in (self.check, self.ready):
+            for job in job_names(source):
+                head = job_block(source, job).split("    steps:\n")[0]
+                self.assertNotIn("runner.", head.replace("runs-on", ""), job)
+
     def test_all_actions_are_sha_pinned(self):
         for source in (self.check, self.ready):
             for line in source.splitlines():
                 match = re.search(r"uses: (\S+)", line)
                 if match:
                     self.assertRegex(
-                        match.group(1), r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$",
+                        match.group(1),
+                        r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$",
                         line)
 
 

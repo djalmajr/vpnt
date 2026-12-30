@@ -5,13 +5,15 @@ import { active, type VpnView } from "../model";
 import type { Navigate, Run } from "../navigation";
 import { Help, Icon, Notice, type T } from "./common";
 
-// Failure codes the Linux backend reports for a dropped attempt; in dropped
-// state they replace the generic reason and keep everything else.
-const LINUX_DROPPED_CODES = new Set([
+// Failure codes reported for a dropped attempt; in dropped state they
+// replace the generic reason and keep everything else.
+const SPECIFIC_DROPPED_CODES = new Set([
   "policy_reapproval_required",
   "fortinet_local_address_denied",
   "tunnel_lease_present",
   "fortinet_route_conflict",
+  "vpn_path_conflict",
+  "fortinet_login_interrupted",
 ]);
 
 function VerifyCleanup({
@@ -152,15 +154,15 @@ export function VpnCardBody({
               state === "reconnecting"
             ? "primary-text"
             : "muted";
-  const linuxCode =
+  const specificCode =
     state === "dropped" &&
     vpn.failure &&
-    LINUX_DROPPED_CODES.has(vpn.failure.code)
+    SPECIFIC_DROPPED_CODES.has(vpn.failure.code)
       ? vpn.failure.code
       : undefined;
   // The address the backend reports as already in use on another interface,
   // only for a dropped attempt that failed before the health check; the
-  // Linux codes above keep their own hints first.
+  // specific codes above keep their own hints first.
   const addressConflict =
     state === "dropped" && vpn.failure && vpn.failure.step !== "health"
       ? vpn.failure.conflict
@@ -185,64 +187,58 @@ export function VpnCardBody({
       : state === "dropped" && vpn.failure?.code === "token_module_refused"
         ? "tokenModuleRefused"
         : null;
-  // The Fortinet login was interrupted before the tunnel came up: the
-  // dropped attempt names only that reason, like the token module above.
-  const loginInterrupted: MessageKey | null =
-    state === "dropped" && vpn.failure?.code === "fortinet_login_interrupted"
-      ? "fortinetLoginInterrupted"
-      : null;
   const hint: MessageKey | null =
-    linuxCode === "policy_reapproval_required"
+    specificCode === "policy_reapproval_required"
       ? "reaprovalHint"
-      : linuxCode === "fortinet_local_address_denied"
+      : specificCode === "fortinet_local_address_denied"
         ? "addressDeniedHint"
-        : linuxCode === "tunnel_lease_present"
+        : specificCode === "tunnel_lease_present"
           ? "leaseHint"
-          : linuxCode === "fortinet_route_conflict"
+          : specificCode === "fortinet_route_conflict"
             ? "routeConflictHint"
-            : state === "cleanup_unconfirmed"
-              ? "cleanupUnconfirmedHint"
-              : state === "unresponsive"
-                ? "staleHint"
-                : approvalNotReceived
-                  ? "approvalTerminalBody"
-                  : state === "dropped"
-                    ? vpn.failure && vpn.failure.step !== "health"
-                      ? loginInterrupted
-                        ? loginInterrupted
-                        : tokenModule
+            : specificCode === "vpn_path_conflict"
+              ? "vpnPathConflictHint"
+              : specificCode === "fortinet_login_interrupted"
+                ? "fortinetLoginInterrupted"
+                : state === "cleanup_unconfirmed"
+                  ? "cleanupUnconfirmedHint"
+                  : state === "unresponsive"
+                    ? "staleHint"
+                    : approvalNotReceived
+                      ? "approvalTerminalBody"
+                      : state === "dropped"
+                        ? vpn.failure && vpn.failure.step !== "health"
                           ? tokenModule
-                          : addressConflict
-                            ? "addressInUseHint"
-                            : secretDenied
-                              ? "secretDenied"
-                              : "failedAtHint"
-                      : "droppedHint"
-                    : state === "credentials_rejected"
-                      ? isOvpn
-                        ? "ovpnRejected"
-                        : "credentialsHint"
-                      : state === "gateway_timeout"
-                        ? "timeoutHint"
-                        : state === "missing_program"
-                          ? "programHint"
-                          : null;
+                            ? tokenModule
+                            : addressConflict
+                              ? "addressInUseHint"
+                              : secretDenied
+                                ? "secretDenied"
+                                : "failedAtHint"
+                          : "droppedHint"
+                        : state === "credentials_rejected"
+                          ? isOvpn
+                            ? "ovpnRejected"
+                            : "credentialsHint"
+                          : state === "gateway_timeout"
+                            ? "timeoutHint"
+                            : state === "missing_program"
+                              ? "programHint"
+                              : null;
   const hintValues: Record<string, string | number> = approvalNotReceived
     ? { profile: profile.name }
-    : loginInterrupted
+    : tokenModule
       ? {}
-      : tokenModule
+      : specificCode
         ? {}
-        : linuxCode
-          ? {}
-          : addressConflict
-            ? {
-                address: addressConflict.address,
-                interface: addressConflict.interface,
-              }
-            : vpn.failure
-              ? { step: t(`step.${vpn.failure.step}`) }
-              : {};
+        : addressConflict
+          ? {
+              address: addressConflict.address,
+              interface: addressConflict.interface,
+            }
+          : vpn.failure
+            ? { step: t(`step.${vpn.failure.step}`) }
+            : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {
@@ -342,7 +338,7 @@ export function VpnCardBody({
           {approvalNotReceived && <strong>{t("approvalTerminalTitle")}</strong>}
           <p>
             {t(hint, hintValues)}
-            {linuxCode === "policy_reapproval_required" && (
+            {specificCode === "policy_reapproval_required" && (
               <>
                 <br />
                 <code>

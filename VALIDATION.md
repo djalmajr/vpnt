@@ -58,7 +58,9 @@ o motivo escrito.
 
 **Etapa cara:** os `macos-oracles`, medidos nos PRs #244 e #245 em 28/12/2026:
 `control` 153 a 174 min, `network` 111 min e `installation` 97 min. Rodam só no PR
-de release, como as etapas `macos` (32 min) e `runtime-handoff` (6 min).
+de release, como as etapas `macos` (32 min) e `runtime-handoff` (6 min). Um
+grupo que já passou com o mesmo conteúdo fora de `docs/`, a mesma imagem e a
+mesma arquitetura é reaproveitado; ver o parágrafo de reaproveitamento abaixo.
 `scripts/macos/check_mutation_anchors.py` confere em segundos, a cada PR, se os
 defeitos plantados ainda se aplicam.
 
@@ -81,8 +83,22 @@ defeitos plantados ainda se aplicam.
   Linux, também `src/update/linux/program/tests.rs`, com duas atualizações ao
   mesmo tempo, e `src/netd/server_tests.rs`, com o prazo de ociosidade.
 
-**Ainda fora da regra:** um push novo no PR de release pronto repete a completa
-inteira, mesmo nas partes que ele não toca (VPT-194).
+**Reaproveitamento dos `macos-oracles` (VPT-194):** um grupo
+(`installation`, `control` ou `network`) que já passou com o mesmo
+conteúdo fora de `docs/`, a mesma imagem do executor (`ImageOS` e
+`ImageVersion`) e a mesma arquitetura é reaproveitado em segundos, e o
+log e o resumo do job dizem `reused` com o link da rodada original;
+qualquer dúvida roda o grupo de novo. A comparação usa a chave de
+`scripts/ci/oracle_pass.py`: o conteúdo fora de `docs/` (o resto da
+árvore, o workflow e os scripts entram), o grupo, a imagem e a
+arquitetura. O passo antes dos oráculos remove `docs/` do checkout, e
+só um push que mexe fora dele muda a chave. O registro vale por 14
+dias. O rótulo `ci-full` no PR ignora o registro e roda tudo: ponha o
+rótulo, feche e reabra o PR, porque o rótulo sozinho não inicia uma
+rodada, e repetir uma antiga ainda vê os rótulos de antes. Prova
+feita fora do GitHub não entra no registro: é exceção só com o OK do
+Djalma, anotado no PR. O job `macos` e os demais checks continuam
+rodando sempre: os testes sensíveis a porta e concorrência ficam nele.
 
 ## PRs de release
 
@@ -118,10 +134,11 @@ rodam testes. Os jobs que executam scripts ou código do repositório
 (`release-scope`, `light-checks`, `light-macos`, `linux-desktop`,
 `linux-openfortivpn`, `macos`, `runtime-handoff`, `core` e `macos-oracles`)
 fazem checkout do merge ref do PR (`refs/pull/<N>/merge`) e voltam para o
-head quando o merge ref falha ou quando qualquer dos dois pais não confere
-com o evento — `HEAD^1` não é o SHA da base ou `HEAD^2` não é o SHA do head
-do evento; a árvore testada é, portanto, a mesclada (base + head) quando o
-merge ref está disponível, e o head puro no fallback. O `release-scope`
+head quando o merge ref falha ou quando `scripts/ci/confirm_merge.py` recusa
+a mescla: `HEAD^2` tem de ser o SHA do head do evento, e `HEAD^1`, o SHA da
+base do evento ou um commit posterior a ele na branch de base (a base andou
+depois do evento). Na dúvida, recusa. O log de cada job diz a árvore testada:
+a mesclada (base + head) ou, no fallback, o head puro. O `release-scope`
 mantém o diff `BASE...HEAD` por SHAs explícitos com `fetch-depth: 0`. O
 merge na `main` exige que o head da release contenha a `main` atual.
 Enquanto a `main` não tiver proteção de branch,

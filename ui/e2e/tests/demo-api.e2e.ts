@@ -75,6 +75,7 @@ const ErrorCode = z.enum([
   "fortinet_local_address_denied",
   "tunnel_lease_present",
   "fortinet_route_conflict",
+  "vpn_path_conflict",
   "fortinet_login_interrupted",
 ]);
 
@@ -494,6 +495,23 @@ describe("demo API", () => {
       code: "fortinet_login_interrupted",
       step: "tunnel",
     };
+    expect(Reply.safeParse(value).success).toBe(true);
+  });
+
+  test("accepts the vpn path-conflict failure code", async ({ request }) => {
+    const response = await request.post("/api/command", {
+      json: {
+        id: "schema-vpn-path-conflict",
+        command: { type: "get_snapshot" },
+      },
+    });
+    expect(response).toBeOK();
+    const value = (await response.json()) as {
+      snapshot?: { vpns: { failure?: unknown }[] };
+    };
+    const snapshot = value.snapshot;
+    if (!snapshot) throw new Error("snapshot missing from reply");
+    snapshot.vpns[0].failure = { code: "vpn_path_conflict", step: "routes" };
     expect(Reply.safeParse(value).success).toBe(true);
   });
 

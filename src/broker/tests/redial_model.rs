@@ -336,6 +336,7 @@ fn reconnect_drop_permanent_failures_stop_at_once() {
         Code::InvalidRequest,
         Code::FortinetLocalAddressDenied,
         Code::FortinetRouteConflict,
+        Code::VpnPathConflict,
         Code::TunnelLeasePresent,
         Code::MissingProgram,
         Code::ApprovalNotReceived,

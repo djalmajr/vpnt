@@ -152,7 +152,8 @@ fn code_verdict(code: ErrorCode) -> Verdict {
         | ErrorCode::PolicyReapprovalRequired
         | ErrorCode::FortinetLocalAddressDenied
         | ErrorCode::TunnelLeasePresent
-        | ErrorCode::FortinetRouteConflict => Verdict::Stop,
+        | ErrorCode::FortinetRouteConflict
+        | ErrorCode::VpnPathConflict => Verdict::Stop,
     }
 }
 

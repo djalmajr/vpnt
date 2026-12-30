@@ -2034,6 +2034,112 @@ fn native_ovpn_withdrawal_retries_its_lease_without_deleting_the_ssl_default() {
     });
 }
 
+#[test]
+fn ovpn_routes_publish_the_server_and_withdrawal_removes_it() {
+    with_native_network(|network, link| {
+        let mut config = up(Some("utun40"));
+        config.server = Some("203.0.113.10".parse().unwrap());
+        network
+            .routes(
+                link,
+                &config,
+                Instant::now() + Duration::from_secs(1),
+                &Diagnostics::Engine,
+            )
+            .unwrap();
+        assert_eq!(
+            network
+                .routes
+                .lock()
+                .unwrap()
+                .published_server(&network.owner),
+            Some("203.0.113.10".parse().unwrap())
+        );
+        network.journal_cleanup(&Diagnostics::Engine).unwrap();
+        // The first withdrawal stops before the lease is released; the
+        // fixture route still blocks `finish_cleanup`, so removing it,
+        // as the withdrawal test above does, lets the second finish
+        // and withdraw the publication.
+        assert!(!network.withdraw_routes(&Diagnostics::Engine).unwrap());
+        {
+            let mut routes = network.routes.lock().unwrap();
+            let inventory = routes.inventory(&network.owner);
+            assert_eq!(inventory.len(), 1);
+            routes
+                .backend_mut()
+                .fixture_remove_route(inventory[0].route);
+        }
+        assert!(network.withdraw_routes(&Diagnostics::Engine).unwrap());
+        assert_eq!(
+            network
+                .routes
+                .lock()
+                .unwrap()
+                .published_server(&network.owner),
+            None
+        );
+    });
+}
+
+#[test]
+fn ovpn_routes_with_no_push_still_publish_and_withdraw_the_server() {
+    with_native_network(|network, link| {
+        let mut config = up(Some("utun40"));
+        config.routes.clear();
+        config.server = Some("198.51.100.10".parse().unwrap());
+        network
+            .routes(
+                link,
+                &config,
+                Instant::now() + Duration::from_secs(1),
+                &Diagnostics::Engine,
+            )
+            .unwrap();
+        assert_eq!(
+            network
+                .routes
+                .lock()
+                .unwrap()
+                .published_server(&network.owner),
+            Some("198.51.100.10".parse().unwrap())
+        );
+        assert!(network.lease.is_none());
+        assert!(network.withdraw_routes(&Diagnostics::Engine).unwrap());
+        assert_eq!(
+            network
+                .routes
+                .lock()
+                .unwrap()
+                .published_server(&network.owner),
+            None
+        );
+    });
+}
+
+#[test]
+fn ovpn_routes_failure_publishes_no_server() {
+    with_native_network(|network, link| {
+        let mut config = up(Some("utun40"));
+        config.server = Some("203.0.113.10".parse().unwrap());
+        network.canceled.store(true, Ordering::Release);
+        let result = network.routes(
+            link,
+            &config,
+            Instant::now() + Duration::from_secs(1),
+            &Diagnostics::Engine,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            network
+                .routes
+                .lock()
+                .unwrap()
+                .published_server(&network.owner),
+            None
+        );
+    });
+}
+
 /// VPT-118 [E1]/[E2]: `Progress::BadNetwork` records through the
 /// diagnostics seam with the byte-identical text and still fails at
 /// `Step::Routes`. The injected sink proves the recording; in production the

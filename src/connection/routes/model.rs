@@ -5,6 +5,9 @@ use std::{net::IpAddr, str::FromStr};
 pub enum Error {
     Invalid,
     Conflict,
+    /// A candidate route would win the path to a connected OpenVPN's
+    /// published server. Refused before the first write.
+    PathConflict,
     Busy,
     Unavailable,
     Changed,
