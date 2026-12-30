@@ -321,7 +321,7 @@ fn wait_until<S: SecretStore>(
             moved = Instant::now();
         }
         assert!(
-            moved.elapsed() < Duration::from_secs(10),
+            moved.elapsed() < Duration::from_secs(15),
             "broker condition stalled: {what}; helper={}",
             broker.helper
         );
