@@ -276,6 +276,8 @@ const en = {
   domainsLimit: "At most 8 domains, without repeats.",
   newProfileSecretsHint:
     "The password and the key are provided on the VPN card after saving.",
+  stillToFillIn: "Still to fill in: {names}.",
+  missingProbeHost: "Test address",
   routes: "Routes",
   fullTunnel: "Full tunnel",
   gatewayRoutes: "Gateway routes",
@@ -692,6 +694,8 @@ const pt: Record<MessageKey, string> = {
   domainsLimit: "No máximo 8 domínios, sem repetição.",
   newProfileSecretsHint:
     "A senha e a chave são informadas no cartão da VPN depois de salvar.",
+  stillToFillIn: "Falta preencher: {names}.",
+  missingProbeHost: "Endereço do teste",
   routes: "Rotas",
   fullTunnel: "Túnel completo",
   gatewayRoutes: "Rotas do gateway",
