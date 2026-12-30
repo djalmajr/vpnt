@@ -34,6 +34,8 @@ const en = {
   componentSettling:
     "Waiting for the previous operation to finish. Another installation or removal cannot start yet.",
   componentBusy: "A component change is still pending.",
+  componentCleanupUnconfirmed:
+    "A VPN left resources that the app could not confirm as removed. Restart the Mac and try to remove again.",
   helperPreviousSession:
     "The previous session is still finishing. VPN Tray will continue when it ends.",
   previousSessionFinishing:
@@ -453,6 +455,8 @@ const pt: Record<MessageKey, string> = {
   componentSettling:
     "Aguardando o encerramento da operação anterior. Ainda não é possível iniciar outra instalação ou remoção.",
   componentBusy: "Uma alteração do componente ainda está pendente.",
+  componentCleanupUnconfirmed:
+    "Uma VPN deixou recursos que o app não confirmou como removidos. Reinicie o Mac e tente remover de novo.",
   helperPreviousSession:
     "A sessão anterior ainda está terminando. O VPN Tray continua quando ela acabar.",
   previousSessionFinishing:

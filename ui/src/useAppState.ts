@@ -144,6 +144,7 @@ export const actionErrorKeys: Record<string, MessageKey> = {
   admin_incompatible: "adminIncompatible",
   secret_cleanup_failed: "secretCleanupFailed",
   component_busy: "componentBusy",
+  component_cleanup_unconfirmed: "componentCleanupUnconfirmed",
   previous_session_finishing: "previousSessionFinishing",
   component_expired: "componentExpired",
   component_canceled: "componentUnconfirmed",

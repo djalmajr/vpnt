@@ -924,6 +924,10 @@ fn report(failure: Failure) -> i32 {
 pub(crate) fn exit_code(failure: &Failure) -> i32 {
     match failure {
         Failure::Usage(_) => 2,
+        // A removal refused because a VPN left resources unconfirmed asks
+        // for a person (restart the Mac), like the `--wait` attempt that
+        // ends needing a person (`agent_view::finish`).
+        Failure::Code(code) if code == "component_cleanup_unconfirmed" => 6,
         Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
         Failure::NotRunning => 3,
         Failure::Io(_) => 4,
@@ -1455,11 +1459,15 @@ fn execute_inner(
             // still evaluated on Linux (and table-tested there); only its
             // effect is macOS-only.
             #[cfg(not(target_os = "linux"))]
+            if component_cleanup_unconfirmed(&view) {
+                return Err(Failure::code("component_cleanup_unconfirmed"));
+            }
+            #[cfg(not(target_os = "linux"))]
             if component_blocked(&view) {
                 return Err(Failure::code("component_busy"));
             }
             #[cfg(target_os = "linux")]
-            let _blocked = component_blocked(&view);
+            let _blocked = component_blocked(&view) || component_cleanup_unconfirmed(&view);
             let reply = call(exchange, &remove_helper_line(), COMPONENT_TIMEOUT)?;
             let snapshot = reply.snapshot.ok_or_else(Failure::invalid_response)?;
             let view = SnapshotView::from_value(snapshot)?;
@@ -1968,6 +1976,17 @@ fn component_blocked(view: &SnapshotView) -> bool {
                     | "disconnecting"
             )
     })
+}
+
+/// A VPN left resources the app could not confirm as removed. Removing the
+/// component would leave them without a recoverer, so on macOS `helper
+/// remove` refuses it client-side with `component_cleanup_unconfirmed`
+/// (exit 6) before sending anything; on Linux the state is evaluated but
+/// not enforced, like `component_blocked`.
+fn component_cleanup_unconfirmed(view: &SnapshotView) -> bool {
+    view.vpns
+        .iter()
+        .any(|vpn| vpn.state.as_str() == "cleanup_unconfirmed")
 }
 
 /// An absent optional field prints as `-`; a present one prints escaped.
@@ -3021,6 +3040,10 @@ mod tests {
 
     #[test]
     fn exit_codes_follow_the_contract() {
+        assert_eq!(
+            exit_code(&Failure::Code("component_cleanup_unconfirmed".to_owned())),
+            6
+        );
         assert_eq!(exit_code(&Failure::Code("not_found".to_owned())), 1);
         assert_eq!(exit_code(&Failure::NotRunning), 3);
         assert_eq!(exit_code(&Failure::Io("timed out".to_owned())), 4);
@@ -4155,6 +4178,20 @@ mod tests {
         let failure = script.run(Action::HelperRemove).unwrap_err();
         assert_eq!(failure.message(), "component_busy");
         assert_eq!(script.lines().len(), 1);
+        // A profile left in cleanup_unconfirmed refuses with its own code
+        // and the needs-a-person exit, even when another profile is
+        // connected: the unconfirmed cleanup wins over the busy refusal.
+        let unconfirmed = format!(
+            r#"{{"profile":{PROFILE_ALPHA},"state":"cleanup_unconfirmed","cleaning":false}}"#
+        );
+        let script = Scripted::new(vec![Ok(snapshot(
+            &format!("{unconfirmed},{}", vpn(PROFILE_BETA, "connected")),
+            false,
+        ))]);
+        let failure = script.run(Action::HelperRemove).unwrap_err();
+        assert_eq!(failure.message(), "component_cleanup_unconfirmed");
+        assert_eq!(exit_code(&failure), 6);
+        assert_eq!(script.lines().len(), 1);
         // Demo refuses first, even though the demo profile is connected.
         let script = Scripted::new(vec![Ok(demo_snapshot())]);
         let failure = script.run(Action::HelperRemove).unwrap_err();
@@ -4183,6 +4220,16 @@ mod tests {
         let cleaning = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","cleaning":true}}"#);
         let script = Scripted::new(vec![
             Ok(snapshot(&cleaning, false)),
+            Ok(helper_snapshot(Some("missing"), None)),
+        ]);
+        assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
+        assert_eq!(script.lines().len(), 2);
+        // A cleanup_unconfirmed profile is likewise not a Linux refusal.
+        let unconfirmed = format!(
+            r#"{{"profile":{PROFILE_ALPHA},"state":"cleanup_unconfirmed","cleaning":false}}"#
+        );
+        let script = Scripted::new(vec![
+            Ok(snapshot(&unconfirmed, false)),
             Ok(helper_snapshot(Some("missing"), None)),
         ]);
         assert_eq!(script.run(Action::HelperRemove).unwrap(), "missing\n");
@@ -4224,6 +4271,34 @@ mod tests {
         }
         assert!(blocked_for("off", true), "cleaning must block");
         assert!(!blocked_for("off", false), "off and not cleaning");
+    }
+
+    #[test]
+    fn component_cleanup_unconfirmed_covers_only_that_state() {
+        let unconfirmed_for = |state: &str, cleaning: bool| {
+            let view = SnapshotView::from_value(serde_json::json!({
+                "vpns": [{"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": state, "cleaning": cleaning}]
+            }))
+            .unwrap();
+            component_cleanup_unconfirmed(&view)
+        };
+        assert!(unconfirmed_for("cleanup_unconfirmed", false));
+        assert!(unconfirmed_for("cleanup_unconfirmed", true));
+        for state in [
+            "off",
+            "connected",
+            "disconnecting",
+            "dropped",
+            "helper_missing",
+        ] {
+            assert!(!unconfirmed_for(state, false), "{state} must not match");
+        }
+        assert!(!component_blocked(
+            &SnapshotView::from_value(serde_json::json!({
+                "vpns": [{"profile": {"id": "fixture-a", "name": "Alpha", "kind": "ipsec"}, "state": "cleanup_unconfirmed", "cleaning": false}]
+            }))
+            .unwrap()
+        ));
     }
 
     #[test]
