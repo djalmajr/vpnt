@@ -175,12 +175,13 @@ fn object(value: &Value) -> Option<&Value> {
 impl<'a> Session<'a> {
     fn new(state: &str, failure: &Value, log: &'a Value, now: u64) -> Self {
         let log = entries(log);
-        let connected_since = connected_since(state, log);
+        let effective = effective_log(log);
+        let connected_since = connected_since(state, &effective, log.len());
         Self {
             connected_since,
             // A clock that went back must not produce a negative duration.
             connected_seconds: connected_since.map(|since| now.saturating_sub(since)),
-            last_drop: log.iter().rev().find_map(|entry| {
+            last_drop: effective.iter().rev().find_map(|entry| {
                 let state = entry_state(entry)?;
                 if state == "off" || classify(state) != Class::Failed {
                     return None;
@@ -196,7 +197,30 @@ impl<'a> Session<'a> {
     }
 }
 
-fn connected_since(state: &str, log: &[Value]) -> Option<u64> {
+/// The history with the attempts a refusal put back removed. A `restored`
+/// entry repeats the state from before the attempt, and only the entries a
+/// request writes on its own (`connecting`, `reconnecting`, `disconnecting`)
+/// right before it belong to that attempt. A state the service reported in
+/// the meantime is real and stays.
+fn effective_log<'a>(log: &'a [Value]) -> Vec<&'a Value> {
+    let mut kept: Vec<&'a Value> = Vec::with_capacity(log.len());
+    for entry in log {
+        if entry.get("restored").and_then(Value::as_bool) == Some(true) {
+            while kept.last().is_some_and(|last| {
+                let state = entry_state(last);
+                state != entry_state(entry)
+                    && matches!(state, Some("connecting" | "reconnecting" | "disconnecting"))
+            }) {
+                kept.pop();
+            }
+            continue;
+        }
+        kept.push(entry);
+    }
+    kept
+}
+
+fn connected_since(state: &str, log: &[&Value], history_len: usize) -> Option<u64> {
     if !is_up(state) {
         return None;
     }
@@ -206,13 +230,13 @@ fn connected_since(state: &str, log: &[Value]) -> Option<u64> {
         .map_or(0, |last_other| last_other + 1);
     // The app dropped what came before a full log's first entry, so a period
     // that reaches it began at an unknown time.
-    if start == 0 && log.len() >= LOG_CAPACITY {
+    if start == 0 && history_len >= LOG_CAPACITY {
         return None;
     }
     log[start..]
         .iter()
         .find(|entry| entry_state(entry) == Some("connected"))
-        .and_then(entry_timestamp)
+        .and_then(|entry| entry_timestamp(entry))
 }
 
 /// Adds `session` to each item of `vpns`; the rest of the snapshot is
@@ -497,5 +521,137 @@ fn finish(
     match error {
         None => Ok(output),
         Some((exit, code)) => Err(Failure::Attempt { exit, code, output }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session_json(state: &str, log: Value) -> Value {
+        serde_json::to_value(Session::new(state, &Value::Null, &log, 1_000)).unwrap()
+    }
+
+    /// VPT-165 E4: a refused reconnect while Connected leaves a `restored`
+    /// Connected entry after the optimistic Reconnecting entry. The
+    /// connection was up since the first Connected entry.
+    #[test]
+    fn restored_reconnect_keeps_connected_since() {
+        let log = json!([
+            {"timestamp": 100, "state": "connected"},
+            {"timestamp": 200, "state": "reconnecting"},
+            {"timestamp": 300, "state": "connected", "restored": true}
+        ]);
+        assert_eq!(session_json("connected", log)["connectedSince"], json!(100));
+    }
+
+    /// VPT-165 E4: a refused connect after a real drop leaves a `restored`
+    /// Dropped entry; the last drop is the real one, with its failure.
+    #[test]
+    fn restored_connect_keeps_last_drop() {
+        let log = json!([
+            {"timestamp": 50, "state": "dropped", "failure": {"code": "backend_failure", "step": "tunnel"}},
+            {"timestamp": 100, "state": "connecting"},
+            {"timestamp": 200, "state": "dropped", "failure": {"code": "backend_failure", "step": "tunnel"}, "restored": true}
+        ]);
+        let drop = session_json("dropped", log)["lastDrop"].clone();
+        assert_eq!(
+            drop,
+            json!({
+                "timestamp": 50,
+                "state": "dropped",
+                "failure": {"code": "backend_failure", "step": "tunnel"}
+            })
+        );
+    }
+
+    /// VPT-165: a drop the service reported while the refused request was
+    /// still unanswered is real, also with two refusals and a full history.
+    #[test]
+    fn a_real_drop_during_a_refused_attempt_stays() {
+        let failure = json!({"code": "backend_failure", "step": "tunnel"});
+        let tail = [
+            json!({"timestamp": 101, "state": "connecting"}),
+            json!({"timestamp": 102, "state": "off"}),
+            json!({"timestamp": 103, "state": "dropped", "failure": failure}),
+            json!({"timestamp": 104, "state": "off", "restored": true}),
+        ];
+        let again = [
+            json!({"timestamp": 105, "state": "connecting"}),
+            json!({"timestamp": 106, "state": "off", "restored": true}),
+        ];
+        let filler = |count: u64| (1..=count).map(|t| json!({"timestamp": t, "state": "off"}));
+        for log in [
+            tail.to_vec(),
+            [tail.to_vec(), again.to_vec()].concat(),
+            filler(54)
+                .chain(tail.clone())
+                .chain(again.clone())
+                .collect(),
+        ] {
+            let drop = &session_json("off", Value::Array(log))["lastDrop"];
+            assert_eq!(drop["timestamp"], json!(103));
+            assert_eq!(drop["failure"], failure);
+        }
+    }
+
+    /// VPT-165: with several periods in the history, a refusal goes back to
+    /// the last one, also when two requests were refused in a row.
+    #[test]
+    fn a_refusal_goes_back_to_the_last_period() {
+        let log = json!([
+            {"timestamp": 100, "state": "connected"},
+            {"timestamp": 200, "state": "dropped"},
+            {"timestamp": 300, "state": "connected"},
+            {"timestamp": 400, "state": "reconnecting"},
+            {"timestamp": 500, "state": "connected", "restored": true},
+            {"timestamp": 600, "state": "disconnecting"},
+            {"timestamp": 700, "state": "reconnecting"},
+            {"timestamp": 800, "state": "connected", "restored": true}
+        ]);
+        let session = session_json("connected", log);
+        assert_eq!(session["connectedSince"], json!(300));
+        assert_eq!(session["lastDrop"]["timestamp"], json!(200));
+    }
+
+    /// VPT-165 E5: a real reconnect (no `restored` mark) starts a new
+    /// period, and a real drop after a restored segment is the last drop.
+    #[test]
+    fn real_reconnect_and_real_drop_move_the_session_values() {
+        let log = json!([
+            {"timestamp": 100, "state": "connected"},
+            {"timestamp": 200, "state": "reconnecting"},
+            {"timestamp": 300, "state": "connected"}
+        ]);
+        assert_eq!(session_json("connected", log)["connectedSince"], json!(300));
+        let log = json!([
+            {"timestamp": 100, "state": "connected"},
+            {"timestamp": 200, "state": "reconnecting"},
+            {"timestamp": 300, "state": "connected", "restored": true},
+            {"timestamp": 400, "state": "dropped"}
+        ]);
+        let session = session_json("dropped", log);
+        assert_eq!(session["lastDrop"]["timestamp"], json!(400));
+        assert!(session["connectedSince"].is_null());
+    }
+
+    /// VPT-165 boundary: a restored entry with no earlier entry of the
+    /// same state in a full history leaves `connectedSince` unknown.
+    #[test]
+    fn restored_entry_without_earlier_same_state_in_full_history_is_unknown() {
+        let mut log = Vec::new();
+        for timestamp in 1..=59u64 {
+            log.push(json!({"timestamp": timestamp, "state": "connected"}));
+        }
+        log.push(json!({
+            "timestamp": 60,
+            "state": "connected",
+            "restored": true
+        }));
+        assert_eq!(
+            session_json("connected", Value::Array(log))["connectedSince"],
+            Value::Null
+        );
     }
 }

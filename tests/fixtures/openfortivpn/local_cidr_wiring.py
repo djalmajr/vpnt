@@ -153,6 +153,9 @@ CASES = [
 # and noremoteip, so pppd 2.5 keeps the fixed peer address when the gateway
 # sends none instead of closing IPCP. Only the argv is checked here.
 REQUIRED_ARGV = ["noccp", "nobsdcomp", "nodeflate", "nopredictor1", "noremoteip"]
+# The gateway insists on its own peer address. Without this limit pppd refuses it
+# 100 times, one round trip each, and the connection takes six more seconds.
+REQUIRED_ARGV_PAIR = ("ipcp-max-failure", "5")
 DENIED_EXIT = 3  # VPNT_IPCP_DENIED_EXIT
 
 
@@ -522,6 +525,8 @@ def main():
             for option in REQUIRED_ARGV:
                 verdict(option in options, "pppd argv carries %s" % option,
                         "argv=%s" % options)
+            verdict(REQUIRED_ARGV_PAIR in list(zip(options, options[1:])),
+                    "pppd argv carries %s %s" % REQUIRED_ARGV_PAIR, "argv=%s" % options)
             verdict("nodetach" in options and "noipdefault" in options,
                     "pppd argv keeps the fixed Fortinet options", "argv=%s" % options)
 

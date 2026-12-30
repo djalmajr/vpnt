@@ -311,6 +311,11 @@ pub struct LogEntry {
     pub state: ConnectionState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureView>,
+    /// The entry a refusal wrote when it put the previous state back: it
+    /// records the restoration, not a new period of the state. Serialized
+    /// only when true, mirroring `failure`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -608,6 +613,7 @@ mod failure_tests {
                 timestamp: 7,
                 state: ConnectionState::Dropped,
                 failure,
+                restored: false,
             }],
         }
     }

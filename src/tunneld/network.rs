@@ -1722,13 +1722,10 @@ impl Network {
             let helper = sibling.kind == LeaseKind::Openvpn
                 && sibling.scope.tun_ifindex.is_some_and(|index| index != 0);
             if helper
-                && candidate.routes.iter().any(|ours| {
-                    sibling
-                        .scope
-                        .routes
-                        .iter()
-                        .any(|theirs| theirs.prefix() < ours.prefix() && theirs.overlaps(ours))
-                })
+                && candidate
+                    .routes
+                    .iter()
+                    .any(|ours| sibling.scope.routes.iter().any(|theirs| theirs.nests(ours)))
                 && rows.is_none()
             {
                 rows = Some(self.routes_until("-4", deadline, cancel)?);
@@ -1752,7 +1749,7 @@ impl Network {
                     return true;
                 }
                 tun.is_some_and(|ifindex| {
-                    theirs.prefix() < ours.prefix()
+                    theirs.nests(ours)
                         && rows.iter().any(|row| {
                             row.destination().ok().flatten()
                                 == Some((theirs.network().into(), theirs.prefix()))
