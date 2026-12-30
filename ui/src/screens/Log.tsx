@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
 import { Group, Header, Icon, Row, type T } from "../components/common";
+import { useDraft } from "../draft";
 import type { OvpnRouteDiagnostic, Snapshot } from "../model";
 import type { Navigate, Run } from "../navigation";
 
@@ -64,6 +65,10 @@ export function Log({
   const [copied, setCopied] = useState(false);
   const [destination, setDestination] = useState("");
   const [request, setRequest] = useState<RouteRequest | null>(null);
+  // A typed destination is unsaved work until it is sent; the one already
+  // checked stays in the field and must not hold the app.
+  const typed = destination.trim();
+  useDraft(typed !== "" && typed !== request?.destination);
   const [inFlight, setInFlight] = useState(false);
   const requestSeq = useRef(0);
   const panelId = useId();
@@ -73,10 +78,15 @@ export function Log({
   const selectedId = vpn?.profile.id;
   const tabId = (id: string) => `${panelId}-${id}`;
   const lines =
-    vpn?.log.map(
-      (line) =>
-        `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(`state.${line.state}`)}${line.failure ? ` · ${t(`step.${line.failure.step}`)}` : ""}`,
-    ) ?? [];
+    vpn?.log.map((line) => {
+      const tokenModule =
+        line.failure?.code === "token_module_missing"
+          ? "tokenModuleMissing"
+          : line.failure?.code === "token_module_refused"
+            ? "tokenModuleRefused"
+            : null;
+      return `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(`state.${line.state}`)}${line.failure ? ` · ${t(`step.${line.failure.step}`)}` : ""}${tokenModule ? ` · ${t(tokenModule)}` : ""}`;
+    }) ?? [];
   // The diagnostics belong to the OpenVPN profile being viewed, and only the
   // broker's snapshot capability decides: never the interface name, the
   // profile or the browser.

@@ -25,7 +25,17 @@ VPT-124, aplicadas em sequência gerada sobre as estruturas reais
 A única thread é o stand-in inerte de `Finished` que `Worker.thread` exige
 (`ScopedJoinHandle` só existe via `Scope::spawn`; o mesmo stand-in que
 `engine/dispatch_tests.rs` já usa). Concorrência real (o loop do engine com as
-threads do worker) fica fora — ver `## Open questions` do relatório do slice.
+threads do worker) saiu deste arquivo para `engine_race_tests.rs`
+(`tear_engine_two_emitters`): duas threads emissoras atrás de uma barreira,
+uma `Factory` falsa com ordem global de `create`/`start`/`cleanup`, e as
+invariantes de uma tentativa viva por perfil, de uma resposta por comando e de
+publicação só da geração atual. A intercalação das threads não se repete
+a partir da semente: a semente fixa os roteiros e as falhas, e a falha
+imprime a ordem global registrada, que é o que permite entender o caso.
+
+Fora do escopo segue: duas threads de worker do mesmo perfil ao mesmo tempo
+(nunca ocorrem — o laço só lança com `slot.worker` vazio), e a busca longa
+desse teste (`PBT_MAX_RUNS`), que é da suíte, não deste arquivo.
 
 ## Como rodar
 

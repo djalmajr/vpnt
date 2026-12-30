@@ -158,6 +158,55 @@ describe("demo update", () => {
     await expect(mode(screen)).toHaveValue("off");
   });
 
+  /** The demo's update view never carries `automatic` (its state view
+   * hardcodes false), so the page is patched to offer it, like `hold`. */
+  const offerAutomatic = async (browser: Browser) => {
+    await browser.route("**/api/command", async (route) => {
+      const response = await route.fetch();
+      const reply = (await response.json()) as {
+        snapshot?: { update?: Update & { automatic?: boolean } };
+      };
+      if (reply.snapshot?.update) reply.snapshot.update.automatic = true;
+      await route.fulfill({
+        status: response.status,
+        contentType: "application/json",
+        body: JSON.stringify(reply),
+      });
+    });
+  };
+
+  const modeOptions = (browser: Browser) =>
+    browser.evaluate(() => {
+      const select = document.querySelector<HTMLSelectElement>(
+        'select[aria-label="When a new version is out"]',
+      );
+      if (!select) throw new Error("no mode select");
+      return [...select.options].map((option) => [option.value, option.text]);
+    });
+
+  test("offers Update by itself when automatic, and shows its hint", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    await app.open("/");
+    await openPreferences(screen);
+    await offerAutomatic(browser);
+    await expect
+      .poll(() => modeOptions(browser))
+      .toEqual([
+        ["notify", "Notify me"],
+        ["auto", "Update by itself"],
+        ["off", "Don't check"],
+      ]);
+    await expect(mode(screen)).toHaveValue("notify");
+    await mode(screen).selectOption({ value: "auto" });
+    await expect(mode(screen)).toHaveValue("auto");
+    await expect(
+      screen.getByText("When the VPNs are off", { exact: true }),
+    ).toBeVisible();
+  });
+
   test("finds a new version, hides its notice and keeps it in Preferences", async ({
     app,
     screen,

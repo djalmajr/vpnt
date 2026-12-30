@@ -302,6 +302,72 @@ mod decisions {
         }
     }
 
+    #[test]
+    fn the_auto_record_is_closed_bounded_and_keeps_tried() {
+        for auto in [
+            AutoRecord {
+                on: true,
+                tried: Some(version("0.8.1")),
+            },
+            AutoRecord {
+                on: false,
+                tried: None,
+            },
+            AutoRecord {
+                on: true,
+                tried: None,
+            },
+        ] {
+            let text = auto.encode().unwrap();
+            assert_eq!(AutoRecord::decode(text.as_bytes()), Some(auto), "{text}");
+        }
+        assert_eq!(
+            AutoRecord {
+                on: true,
+                tried: Some(version("0.8.1")),
+            }
+            .encode()
+            .unwrap(),
+            r#"{"on":true,"tried":"0.8.1"}"#
+        );
+        assert_eq!(AutoRecord::default().encode().unwrap(), r#"{"on":false}"#);
+        let valid = r#"{"on":true}"#;
+        let padded = |length: usize| format!("{valid}{}", " ".repeat(length - valid.len()));
+        assert!(AutoRecord::decode(padded(1024).as_bytes()).is_some());
+        assert_eq!(AutoRecord::decode(padded(1025).as_bytes()), None);
+        for invalid in [
+            "",
+            "{}",
+            "null",
+            r#"["on"]"#,
+            r#"{"on":true,"extra":1}"#,
+            r#"{"on":"yes"}"#,
+            r#"{"on":true,"tried":5}"#,
+            r#"{"on":true,"tried":[1]}"#,
+            r#"{"on":true,"tried":"0.8"}"#,
+            r#"{"on":true,"tried":"v0.8.1"}"#,
+            r#"{"on":true} {}"#,
+            r#"{"tried":"0.8.1"}"#,
+        ] {
+            assert_eq!(AutoRecord::decode(invalid.as_bytes()), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn the_stored_record_never_writes_auto_and_rejects_it() {
+        assert_eq!(
+            Record {
+                mode: Mode::Auto,
+                snoozed: None,
+            }
+            .encode()
+            .unwrap(),
+            r#"{"mode":"notify"}"#
+        );
+        assert_eq!(Record::decode(br#"{"mode":"auto"}"#), None);
+        assert_eq!(Mode::Auto.name(), "auto");
+    }
+
     /// 0.5.0 refuses a preferences document with a field it does not know, so
     /// the choices about updates must stay out of that document.
     #[test]
@@ -462,6 +528,54 @@ mod states {
     }
 
     #[test]
+    fn auto_checks_and_warns_like_notify_and_off_wins() {
+        let now = Instant::now();
+        let auto = AutoRecord {
+            on: true,
+            tried: None,
+        };
+        let notify = Record {
+            mode: Mode::Notify,
+            snoozed: None,
+        };
+        let (mut state, _) = (
+            State::new_with_auto(version("0.9.0"), notify, auto, now),
+            now,
+        );
+        assert_eq!(state.effective_mode(), Mode::Auto);
+        assert_eq!(state.wake_at(), Some(now + 30 * SECOND));
+        state.request_check();
+        assert!(state.begin(now));
+        state.finish(now, 1, Ok(version("0.10.0")));
+        assert_eq!(state.view().mode, Mode::Auto);
+        assert!(state.view().notice);
+        assert_eq!(state.record().mode, Mode::Notify);
+        // Off in the stored record wins over `on`.
+        let off = Record {
+            mode: Mode::Off,
+            snoozed: None,
+        };
+        let state = State::new_with_auto(version("0.9.0"), off, auto, now);
+        assert_eq!(state.effective_mode(), Mode::Off);
+        assert_eq!(state.wake_at(), None);
+        // Without `on`, `notify` stays `notify`.
+        let state = State::new_with_auto(version("0.9.0"), notify, AutoRecord::default(), now);
+        assert_eq!(state.effective_mode(), Mode::Notify);
+        // Leaving `auto` writes `on: false` and keeps `tried`.
+        let mut state = State::new_with_auto(version("0.9.0"), notify, auto, now);
+        state.record_tried(version("0.8.1"));
+        state.set_mode(Mode::Notify, now);
+        assert_eq!(state.effective_mode(), Mode::Notify);
+        assert_eq!(
+            state.auto(),
+            AutoRecord {
+                on: false,
+                tried: Some(version("0.8.1")),
+            }
+        );
+    }
+
+    #[test]
     fn a_snooze_hides_its_version_until_a_higher_one_also_after_a_restart() {
         let (mut state, now) = checked(Record::default(), Ok(version("0.10.0")));
         for other in ["0.10.1", "0.9.0", "v0.10.0", "0.10", ""] {
@@ -499,7 +613,8 @@ mod states {
             property(gens::vec(action, 0..=40), |_cx, actions| {
                 let mut now = Instant::now();
                 let mut state = State::new(version("0.9.0"), Record::default(), now);
-                let (mut running, mut asked, mut off) = (false, false, false);
+                let (mut running, mut asked) = (false, false);
+                let mut mode = Mode::Notify;
                 let mut quiet_since = now;
                 let mut latest: Option<Version> = None;
                 let mut hidden: Option<Version> = None;
@@ -511,9 +626,11 @@ mod states {
                             asked = true;
                         }
                         2 => {
-                            let turned_on = off && value % 2 == 0;
-                            off = value % 2 == 1;
-                            state.set_mode(if off { Mode::Off } else { Mode::Notify }, now);
+                            let modes = [Mode::Notify, Mode::Off, Mode::Auto];
+                            let next_mode = modes[usize::from(value) % modes.len()];
+                            let turned_on = mode == Mode::Off && next_mode != Mode::Off;
+                            mode = next_mode;
+                            state.set_mode(mode, now);
                             if turned_on && !running {
                                 prop_assert!(state.wake_at() == Some(now));
                             }
@@ -537,7 +654,12 @@ mod states {
                             }
                         }
                         6 => {
-                            state = State::new(version("0.9.0"), state.record(), now);
+                            state = State::new_with_auto(
+                                version("0.9.0"),
+                                state.record(),
+                                state.auto(),
+                                now,
+                            );
                             (running, asked, latest) = (false, false, None);
                             quiet_since = now;
                         }
@@ -548,16 +670,17 @@ mod states {
                         let begun = state.begin(now);
                         if begun {
                             prop_assert!(!running);
-                            prop_assert!(asked || !off);
+                            prop_assert!(asked || mode != Mode::Off);
                         } else if !running {
                             prop_assert!(!asked);
                             prop_assert!(
-                                off || now.duration_since(quiet_since) < Duration::from_secs(3600)
+                                mode == Mode::Off
+                                    || now.duration_since(quiet_since) < Duration::from_secs(3600)
                             );
                         }
                         running |= begun;
                     }
-                    let notice = !off && latest.is_some() && latest > hidden;
+                    let notice = mode != Mode::Off && latest.is_some() && latest > hidden;
                     prop_assert_eq!(state.view().notice, notice);
                 }
             });
@@ -567,14 +690,66 @@ mod states {
 
 /// A store in memory that outlives the service, as the saved one does.
 #[derive(Clone, Default)]
-struct Memory(Arc<Mutex<Option<String>>>);
+struct Memory {
+    record: Arc<Mutex<Option<String>>>,
+    auto: Arc<Mutex<Option<String>>>,
+    /// Each save attempt, in order: `"record"` or `"auto"`.
+    writes: Arc<Mutex<Vec<&'static str>>>,
+    fail_record: Arc<AtomicBool>,
+    fail_auto: Arc<AtomicBool>,
+}
+
+impl Memory {
+    fn with_record(text: &str) -> Self {
+        Self {
+            record: Arc::new(Mutex::new(Some(text.into()))),
+            ..Self::default()
+        }
+    }
+
+    fn auto_text(&self) -> Option<String> {
+        self.auto.lock().unwrap().clone()
+    }
+
+    fn record_text(&self) -> Option<String> {
+        self.record.lock().unwrap().clone()
+    }
+
+    fn set_fail_record(&self, fail: bool) {
+        self.fail_record.store(fail, Ordering::SeqCst);
+    }
+
+    fn set_fail_auto(&self, fail: bool) {
+        self.fail_auto.store(fail, Ordering::SeqCst);
+    }
+}
 
 impl Store for Memory {
     fn load(&mut self) -> Option<Record> {
-        Record::decode(self.0.lock().unwrap().as_ref()?.as_bytes())
+        Record::decode(self.record.lock().unwrap().as_ref()?.as_bytes())
     }
     fn save(&mut self, record: &Record) -> Result<(), Failed> {
-        *self.0.lock().unwrap() = Some(record.encode()?);
+        self.writes.lock().unwrap().push("record");
+        if self.fail_record.load(Ordering::SeqCst) {
+            return Err(Failed);
+        }
+        *self.record.lock().unwrap() = Some(record.encode()?);
+        Ok(())
+    }
+    fn load_auto(&mut self) -> AutoRecord {
+        self.auto
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|text| AutoRecord::decode(text.as_bytes()))
+            .unwrap_or_default()
+    }
+    fn save_auto(&mut self, auto: &AutoRecord) -> Result<(), Failed> {
+        self.writes.lock().unwrap().push("auto");
+        if self.fail_auto.load(Ordering::SeqCst) {
+            return Err(Failed);
+        }
+        *self.auto.lock().unwrap() = Some(auto.encode()?);
         Ok(())
     }
 }
@@ -586,6 +761,12 @@ impl Store for Refusing {
         None
     }
     fn save(&mut self, _: &Record) -> Result<(), Failed> {
+        Err(Failed)
+    }
+    fn load_auto(&mut self) -> AutoRecord {
+        AutoRecord::default()
+    }
+    fn save_auto(&mut self, _: &AutoRecord) -> Result<(), Failed> {
         Err(Failed)
     }
 }
@@ -697,7 +878,7 @@ mod services {
 
     #[test]
     fn mode_and_snooze_survive_a_restart_and_an_invalid_record_is_replaced() {
-        let store = Memory(Arc::new(Mutex::new(Some(r#"{"mode":"auto"}"#.into()))));
+        let store = Memory::with_record(r#"{"mode":"auto"}"#);
         let (fetch, requests, answer) = scripted();
         let mut updates = Updates::start(Box::new(store.clone()), fetch, |_| {}).unwrap();
         let publisher = updates.publisher();
@@ -737,6 +918,1116 @@ mod services {
         let off = Command::SetUpdateMode { mode: Mode::Off };
         assert_eq!(updates.dispatch(&off), Some(Err("preferences_unavailable")));
         assert_eq!(updates.publisher().view().mode, Mode::Notify);
+    }
+
+    fn set_mode(updates: &mut Updates, mode: Mode) -> Option<Result<(), &'static str>> {
+        updates.dispatch(&Command::SetUpdateMode { mode })
+    }
+
+    #[test]
+    fn auto_mode_without_an_installer_is_unsupported_and_writes_nothing() {
+        let store = Memory::default();
+        let (fetch, _requests, _answer) = scripted();
+        let mut updates = Updates::start(Box::new(store.clone()), fetch, |_| {}).unwrap();
+        assert_eq!(set_mode(&mut updates, Mode::Auto), Some(Err("unsupported")));
+        assert_eq!(updates.publisher().view().mode, Mode::Notify);
+        assert!(store.writes.lock().unwrap().is_empty());
+        assert_eq!(store.auto_text(), None);
+    }
+
+    /// A kit that prepares at once, unless it is told to fail, and never
+    /// asks for a password.
+    #[derive(Clone)]
+    struct AutoKit {
+        component: bool,
+        fail_prepare: Arc<AtomicBool>,
+        prepared: Arc<AtomicUsize>,
+    }
+
+    impl Kit for AutoKit {
+        type Prepared = ();
+        type Installed = ();
+
+        fn clean(&mut self, _: Option<Version>) {}
+        fn prepare(
+            &mut self,
+            package: &Package,
+            progress: &mut dyn FnMut(u64),
+            _stop: &std::sync::atomic::AtomicBool,
+        ) -> Result<(), Option<InstallFailure>> {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+            if self.fail_prepare.load(Ordering::SeqCst) {
+                return Err(Some(InstallFailure::Download));
+            }
+            progress(package.size());
+            Ok(())
+        }
+        fn changes_component(&mut self, _: &()) -> bool {
+            self.component
+        }
+        fn asks_password(&self) -> bool {
+            false
+        }
+        fn write_record(&mut self, _: &Swap) -> Result<(), Failed> {
+            Ok(())
+        }
+        fn remove_record(&mut self) {}
+        fn install(&mut self, _: ()) -> Result<(), Option<InstallFailure>> {
+            Ok(())
+        }
+        fn open(&mut self, _: &()) -> Opened {
+            Opened::Up
+        }
+        fn undo(&mut self, _: ()) -> Result<(), Failed> {
+            Ok(())
+        }
+        fn finish(&mut self, _: ()) {}
+    }
+
+    struct Never;
+    impl Fetch for Never {
+        fn latest(&mut self, _: &AtomicBool) -> Result<Release, Failed> {
+            Err(Failed)
+        }
+    }
+
+    fn released(text: &str) -> Release {
+        let name = if cfg!(target_os = "linux") {
+            format!("vpnt-{text}-1-x86_64.pkg.tar.zst")
+        } else {
+            format!("VPN-Tray-v{text}.dmg")
+        };
+        let mut assets = vec![json!({
+            "name": name, "size": 5, "digest": format!("sha256:{}", "ab".repeat(32)),
+        })];
+        if cfg!(target_os = "linux") {
+            assets.push(json!({"name": format!("{name}.manifest"), "size": 1, "digest": null}));
+            assets.push(json!({"name": format!("{name}.manifest.sig"), "size": 1, "digest": null}));
+        }
+        let body = json!({
+            "tag_name": format!("v{text}"), "draft": false, "prerelease": false, "assets": assets,
+        });
+        parse_release(body.to_string().as_bytes()).unwrap()
+    }
+
+    /// A service whose check already announced `version` with a package,
+    /// in the given mode, with the auto-capable kit attached.
+    fn announced(
+        store: Memory,
+        mode: Mode,
+        auto: AutoRecord,
+        version: Version,
+        component: bool,
+    ) -> (Updates, Arc<AtomicBool>, Arc<AtomicUsize>) {
+        let fail_prepare = Arc::new(AtomicBool::new(false));
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let mut state = State::new_with_auto(
+            Version::current(),
+            Record {
+                mode: if mode == Mode::Off {
+                    Mode::Off
+                } else {
+                    Mode::Notify
+                },
+                snoozed: None,
+            },
+            auto,
+            Instant::now(),
+        );
+        let now = Instant::now();
+        state.request_check();
+        assert!(state.begin(now));
+        state.answered(now, 1, Ok(released(&version.to_string())));
+        let updates = Updates::with_state(state, Box::new(store), Never, |_| {})
+            .unwrap()
+            .with_kit(
+                AutoKit {
+                    component,
+                    fail_prepare: fail_prepare.clone(),
+                    prepared: prepared.clone(),
+                },
+                Box::new(|_| {}),
+                Instant::now() + Duration::from_secs(3600),
+            );
+        (updates, fail_prepare, prepared)
+    }
+
+    fn auto_state() -> AutoRecord {
+        AutoRecord {
+            on: true,
+            tried: None,
+        }
+    }
+
+    fn wait_ready(updates: &Updates, version: &str) {
+        let until = Instant::now() + Duration::from_secs(120);
+        while updates.confirmable_by_app(version).is_err() {
+            assert!(Instant::now() < until, "never ready: {version}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn entering_and_leaving_auto_write_the_two_records_in_order() {
+        let store = Memory::default();
+        let (mut updates, _, _) = announced(
+            store.clone(),
+            Mode::Notify,
+            AutoRecord::default(),
+            next(),
+            false,
+        );
+        assert_eq!(set_mode(&mut updates, Mode::Auto), Some(Ok(())));
+        assert_eq!(updates.publisher().view().mode, Mode::Auto);
+        assert!(updates.publisher().view().automatic);
+        assert_eq!(*store.writes.lock().unwrap(), ["record", "auto"]);
+        assert_eq!(store.auto_text().unwrap(), r#"{"on":true}"#);
+        assert_eq!(
+            store.record.lock().unwrap().clone().unwrap(),
+            r#"{"mode":"notify"}"#
+        );
+        store.writes.lock().unwrap().clear();
+        assert_eq!(set_mode(&mut updates, Mode::Off), Some(Ok(())));
+        assert_eq!(updates.publisher().view().mode, Mode::Off);
+        assert_eq!(*store.writes.lock().unwrap(), ["auto", "record"]);
+        assert_eq!(store.auto_text().unwrap(), r#"{"on":false}"#);
+    }
+
+    #[test]
+    fn a_failed_second_write_leaves_the_state_at_what_the_disk_says() {
+        let store = Memory::default();
+        let (mut updates, _, _) = announced(
+            store.clone(),
+            Mode::Notify,
+            AutoRecord::default(),
+            next(),
+            false,
+        );
+        // Entering: the auto write fails, so the disk is `notify`.
+        store.set_fail_auto(true);
+        assert_eq!(
+            set_mode(&mut updates, Mode::Auto),
+            Some(Err("preferences_unavailable"))
+        );
+        assert_eq!(updates.publisher().view().mode, Mode::Notify);
+        assert_eq!(store.auto_text(), None);
+        // Now in `auto`, the stored-record write fails when leaving:
+        // the disk is `notify` with `on: false`, so the view is `notify`.
+        store.set_fail_auto(false);
+        assert_eq!(set_mode(&mut updates, Mode::Auto), Some(Ok(())));
+        store.set_fail_record(true);
+        assert_eq!(
+            set_mode(&mut updates, Mode::Off),
+            Some(Err("preferences_unavailable"))
+        );
+        assert_eq!(updates.publisher().view().mode, Mode::Notify);
+        assert_eq!(store.auto_text().unwrap(), r#"{"on":false}"#);
+    }
+
+    #[test]
+    fn automatic_starts_quiet_and_confirms_only_when_idle() {
+        let store = Memory::default();
+        let (mut updates, _, prepared) =
+            announced(store.clone(), Mode::Auto, auto_state(), next(), false);
+        assert_eq!(updates.automatic(false), None);
+        assert_eq!(updates.publisher().view().install, None);
+        assert_eq!(updates.automatic(true), None);
+        let until = Instant::now() + 5 * SECOND;
+        while prepared.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wait_ready(&updates, &next().to_string());
+        // Quiet: the window sees no installation.
+        assert_eq!(updates.publisher().view().install, None);
+        assert_eq!(updates.automatic(false), None);
+        assert_eq!(updates.automatic(true), Some(next().to_string()));
+        assert_eq!(
+            store.auto_text().unwrap(),
+            format!(r#"{{"on":true,"tried":"{}"}}"#, next())
+        );
+        // Only the app confirms it, and only until the next call: a
+        // returned version still in `Ready` was not confirmed.
+        assert_eq!(updates.confirmable(&next().to_string()), Err("unavailable"));
+        assert_eq!(updates.confirmable_by_app(&next().to_string()), Ok(()));
+        assert_eq!(updates.automatic(true), None);
+        assert_eq!(
+            updates.confirmable_by_app(&next().to_string()),
+            Err("unavailable")
+        );
+        assert_eq!(updates.publisher().view().install, None);
+    }
+
+    #[test]
+    fn automatic_with_a_component_discards_and_records_tried() {
+        let store = Memory::default();
+        let (mut updates, _, _) = announced(store.clone(), Mode::Auto, auto_state(), next(), true);
+        assert_eq!(updates.automatic(true), None);
+        wait_ready(&updates, &next().to_string());
+        assert_eq!(updates.automatic(true), None);
+        assert_eq!(
+            store.auto_text().unwrap(),
+            format!(r#"{{"on":true,"tried":"{}"}}"#, next())
+        );
+        assert_eq!(updates.publisher().view().install, None);
+        assert_eq!(
+            updates.confirmable_by_app(&next().to_string()),
+            Err("unavailable")
+        );
+        // The notice stays: `tried` never hides it.
+        assert!(updates.publisher().view().notice);
+    }
+
+    #[test]
+    fn automatic_prepare_failure_records_tried_and_keeps_the_notice() {
+        let store = Memory::default();
+        let (mut updates, fail_prepare, _) =
+            announced(store.clone(), Mode::Auto, auto_state(), next(), false);
+        fail_prepare.store(true, Ordering::SeqCst);
+        assert_eq!(updates.automatic(true), None);
+        let until = Instant::now() + 5 * SECOND;
+        while store.auto_text() != Some(format!(r#"{{"on":true,"tried":"{}"}}"#, next())) {
+            assert_eq!(updates.automatic(true), None);
+            assert!(Instant::now() < until, "tried never recorded");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(updates.publisher().view().install, None);
+        assert!(updates.publisher().view().notice);
+    }
+
+    #[test]
+    fn a_failed_tried_write_discards_and_does_not_retry() {
+        let store = Memory::default();
+        let (mut updates, _, prepared) =
+            announced(store.clone(), Mode::Auto, auto_state(), next(), false);
+        assert_eq!(updates.automatic(true), None);
+        wait_ready(&updates, &next().to_string());
+        store.set_fail_auto(true);
+        assert_eq!(updates.automatic(true), None);
+        assert_eq!(updates.publisher().view().install, None);
+        assert_eq!(store.auto_text(), None);
+        store.set_fail_auto(false);
+        assert_eq!(updates.automatic(true), None);
+        assert_eq!(prepared.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn automatic_respects_snoozed_and_a_non_auto_mode() {
+        let store = Memory::default();
+        let mut state = State::new_with_auto(
+            Version::current(),
+            Record {
+                mode: Mode::Notify,
+                snoozed: None,
+            },
+            auto_state(),
+            Instant::now(),
+        );
+        let now = Instant::now();
+        state.request_check();
+        assert!(state.begin(now));
+        state.answered(now, 1, Ok(released(&next().to_string())));
+        state.snooze(&next().to_string()).unwrap();
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let updates = Updates::with_state(state, Box::new(store.clone()), Never, |_| {})
+            .unwrap()
+            .with_kit(
+                AutoKit {
+                    component: false,
+                    fail_prepare: Arc::new(AtomicBool::new(false)),
+                    prepared: prepared.clone(),
+                },
+                Box::new(|_| {}),
+                Instant::now() + Duration::from_secs(3600),
+            );
+        let mut updates = updates;
+        assert_eq!(updates.automatic(true), None);
+        assert_eq!(prepared.load(Ordering::SeqCst), 0);
+        let (mut updates, _, _) = announced(
+            Memory::default(),
+            Mode::Notify,
+            AutoRecord::default(),
+            next(),
+            false,
+        );
+        assert_eq!(updates.automatic(true), None);
+    }
+
+    #[test]
+    fn install_update_adopts_the_quiet_one_and_cancel_keeps_it() {
+        let store = Memory::default();
+        let (mut updates, _, _) = announced(store.clone(), Mode::Auto, auto_state(), next(), false);
+        assert_eq!(updates.automatic(true), None);
+        wait_ready(&updates, &next().to_string());
+        assert_eq!(updates.dispatch(&Command::CancelUpdate {}), Some(Ok(())));
+        assert_eq!(updates.publisher().view().install, None);
+        assert_eq!(updates.confirmable_by_app(&next().to_string()), Ok(()));
+        assert_eq!(
+            updates.dispatch(&Command::InstallUpdate {
+                version: next().to_string(),
+            }),
+            Some(Ok(()))
+        );
+        let view = updates.publisher().view();
+        assert_eq!(view.install.unwrap().phase, InstallPhase::Ready);
+        assert_eq!(updates.confirmable(&next().to_string()), Ok(()));
+    }
+
+    mod automatic_model {
+        use super::*;
+        use crate::update::install::{Decision, Job};
+        use std::collections::BTreeSet;
+        use tear_pbt::{gens, prop_assert, prop_assert_eq, property};
+
+        /// A service with no thread. The model drives the installation
+        /// steps itself, on this thread, through the production calls:
+        /// `Updates::automatic`, `Updates::dispatch`, `State::answered`
+        /// and the thread calls of `Installation`.
+        fn harness(store: Memory) -> Updates {
+            Updates::with_state_no_threads(
+                State::new(Version::current(), Record::default(), Instant::now()),
+                Box::new(store),
+                |_| {},
+            )
+            .unwrap()
+        }
+
+        fn announce(updates: &mut Updates, text: &str) {
+            updates
+                .inner()
+                .check
+                .answered(Instant::now(), 1, Ok(released(text)));
+        }
+
+        fn phase_of(updates: &Updates) -> Option<InstallPhase> {
+            updates.inner().install.quiet().map(|(_, phase)| phase)
+        }
+
+        fn quiet_version(updates: &Updates) -> Option<Version> {
+            updates.inner().install.quiet().map(|(version, _)| version)
+        }
+
+        /// One run of the model, on one thread. Returns whether it ever
+        /// returned a version.
+        fn run(initial_auto: bool, actions: &[(u16, u16)]) -> bool {
+            let store = Memory::default();
+            let mut updates = harness(store.clone());
+            if initial_auto {
+                let _ = updates.dispatch(&Command::SetUpdateMode { mode: Mode::Auto });
+                announce(&mut updates, &next().to_string());
+            }
+            let versions = [
+                next(),
+                next().next_patch(),
+                next().next_patch().next_patch(),
+            ];
+            let mut returned: BTreeSet<Version> = BTreeSet::new();
+            let mut snoozed: Option<Version> = None;
+            let mut job: Option<Job> = None;
+            let mut stale_ticket: Option<u64> = None;
+            let mut pending: Option<Version> = None;
+            let mut ready_component = false;
+            let mut ready_password = false;
+            let mut any_return = false;
+            for (kind, value) in actions {
+                match kind {
+                    0 => {
+                        let modes = [Mode::Notify, Mode::Off, Mode::Auto];
+                        let _ = updates.dispatch(&Command::SetUpdateMode {
+                            mode: modes[usize::from(*value) % modes.len()],
+                        });
+                    }
+                    1 => {
+                        if let Some(latest) = updates.publisher().view().latest.clone()
+                            && updates
+                                .dispatch(&Command::SnoozeUpdate {
+                                    version: latest.clone(),
+                                })
+                                .is_some_and(|result| result.is_ok())
+                        {
+                            snoozed = snoozed.max(Version::parse(&latest));
+                        }
+                    }
+                    2 => {
+                        announce(
+                            &mut updates,
+                            &versions[usize::from(*value) % versions.len()].to_string(),
+                        );
+                    }
+                    3 => {
+                        let idle = value % 2 == 0;
+                        let mode = updates.publisher().view().mode;
+                        let was_quiet = quiet_version(&updates).is_some();
+                        let result = updates.automatic(idle);
+                        if !was_quiet && let Some(version) = quiet_version(&updates) {
+                            prop_assert!(
+                                store
+                                    .clone()
+                                    .load_auto()
+                                    .tried
+                                    .is_none_or(|tried| version > tried),
+                                "started a tried version"
+                            );
+                        }
+                        match result {
+                            Some(found) => {
+                                let found = Version::parse(&found).unwrap();
+                                prop_assert!(idle, "returned without idle");
+                                prop_assert_eq!(mode, Mode::Auto);
+                                prop_assert!(!ready_component, "returned with a component");
+                                prop_assert!(!ready_password, "returned with a password");
+                                prop_assert!(returned.insert(found), "returned twice");
+                                any_return = true;
+                                pending = Some(found);
+                            }
+                            None => pending = None,
+                        }
+                    }
+                    4 => {
+                        if let Some(version) = pending.take() {
+                            match value % 3 {
+                                // Refused: nothing happens; the next
+                                // `automatic` call discards it.
+                                0 => pending = Some(version),
+                                _ => {
+                                    let Some(job) = job.take() else {
+                                        pending = Some(version);
+                                        continue;
+                                    };
+                                    updates.inner().install.disconnecting(vec![]);
+                                    let off = value % 2 == 0;
+                                    updates.inner().install.proved(off);
+                                    if off {
+                                        prop_assert_eq!(
+                                            updates.inner().install.decision(job.ticket),
+                                            Decision::Swap {
+                                                again: vec![],
+                                                component: ready_component,
+                                            }
+                                        );
+                                        if value % 4 == 1 {
+                                            updates.inner().install.failed(
+                                                job.ticket,
+                                                Some(InstallFailure::Install),
+                                                "",
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    5 => {
+                        // The thread takes the job first, then reports.
+                        if job.is_none() && quiet_version(&updates).is_some() {
+                            job = updates.inner().install.begin();
+                        }
+                        let Some(taken) = job.clone() else { continue };
+                        match value % 5 {
+                            0 => updates.inner().install.arrived(taken.ticket, 2),
+                            1 => updates.inner().install.arrived(taken.ticket, 5),
+                            2 => {
+                                ready_component = false;
+                                ready_password = false;
+                                updates.inner().install.prepared(taken.ticket, false, false);
+                            }
+                            3 => {
+                                ready_component = true;
+                                ready_password = false;
+                                updates.inner().install.prepared(taken.ticket, true, false);
+                            }
+                            _ => {
+                                ready_component = false;
+                                ready_password = true;
+                                updates.inner().install.prepared(taken.ticket, false, true);
+                            }
+                        }
+                    }
+                    6 => {
+                        if let Some(job) = job.take() {
+                            updates.inner().install.failed(
+                                job.ticket,
+                                Some(InstallFailure::Download),
+                                "",
+                            );
+                            stale_ticket = Some(job.ticket);
+                        } else if quiet_version(&updates).is_some() {
+                            let taken = updates.inner().install.begin();
+                            if let Some(job) = taken {
+                                updates.inner().install.failed(
+                                    job.ticket,
+                                    Some(InstallFailure::Download),
+                                    "",
+                                );
+                                stale_ticket = Some(job.ticket);
+                            }
+                        }
+                    }
+                    7 => {
+                        // Stale-ticket drill: fail one attempt, start a
+                        // new one, then answer with the old ticket.
+                        let _ = updates.dispatch(&Command::SetUpdateMode { mode: Mode::Auto });
+                        announce(&mut updates, &next().to_string());
+                        let _ = updates.automatic(true);
+                        let taken = updates.inner().install.begin();
+                        let stale = if let Some(taken) = taken {
+                            updates.inner().install.failed(
+                                taken.ticket,
+                                Some(InstallFailure::Download),
+                                "",
+                            );
+                            Some(taken.ticket)
+                        } else {
+                            stale_ticket
+                        };
+                        if let Some(ticket) = stale {
+                            // The first call records the failure as
+                            // `tried`; the second starts the new attempt.
+                            let _ = updates.automatic(true);
+                            let _ = updates.automatic(true);
+                            if phase_of(&updates) == Some(InstallPhase::Downloading) {
+                                updates.inner().install.arrived(ticket, 5);
+                                updates.inner().install.prepared(ticket, true, true);
+                                prop_assert_eq!(
+                                    phase_of(&updates),
+                                    Some(InstallPhase::Downloading),
+                                    "a stale ticket changed the current attempt"
+                                );
+                            }
+                        }
+                    }
+                    8 => {
+                        let command = match value % 3 {
+                            0 => Command::CancelUpdate {},
+                            1 => Command::InstallUpdate {
+                                version: next().to_string(),
+                            },
+                            _ => Command::ConfirmUpdate {
+                                version: next().to_string(),
+                                confirmed_ids: vec![],
+                            },
+                        };
+                        let _ = updates.dispatch(&command);
+                        if quiet_version(&updates).is_none() {
+                            if let Some(job) = job.take() {
+                                stale_ticket = Some(job.ticket);
+                            }
+                            job = None;
+                        }
+                    }
+                    9 => {
+                        store.set_fail_auto(value % 2 == 0);
+                        store.set_fail_record(value % 3 == 0);
+                    }
+                    10 => {
+                        let before = updates.publisher().view().mode;
+                        drop(updates);
+                        updates =
+                            Updates::start_no_threads(Box::new(store.clone()), |_| {}).unwrap();
+                        prop_assert_eq!(updates.publisher().view().mode, before);
+                        // The thread of the old process ended with it, and
+                        // the new process counts its tickets from the
+                        // start: an old ticket would name a new attempt.
+                        job = None;
+                        stale_ticket = None;
+                    }
+                    11 if quiet_version(&updates).is_some() && job.is_none() => {
+                        job = updates.inner().install.begin();
+                    }
+                    12 => {
+                        // The person's installation is a barrier:
+                        // with it present, `automatic` changes
+                        // nothing, writes nothing and wakes nothing.
+                        store.set_fail_auto(false);
+                        store.set_fail_record(false);
+                        let _ = updates.dispatch(&Command::SetUpdateMode { mode: Mode::Auto });
+                        prop_assert_eq!(updates.publisher().view().mode, Mode::Auto);
+                        let version = versions[usize::from(*value) % versions.len()];
+                        announce(&mut updates, &version.to_string());
+                        let _ = updates.dispatch(&Command::InstallUpdate {
+                            version: version.to_string(),
+                        });
+                        if updates.inner().install.has_current()
+                            && quiet_version(&updates).is_none()
+                        {
+                            if let Some(old) = job.take() {
+                                stale_ticket = Some(old.ticket);
+                            }
+                            let snapshot = |updates: &Updates| {
+                                (
+                                    updates.publisher().view().install.clone(),
+                                    updates.wakes.load(Ordering::SeqCst),
+                                    store.auto_text(),
+                                    store.record_text(),
+                                )
+                            };
+                            // Drain a quiet failure an earlier step left
+                            // pending: recording it is not this call's
+                            // business with the person's installation.
+                            let _ = updates.automatic(true);
+                            let before = snapshot(&updates);
+                            assert_eq!(updates.automatic(true), None);
+                            assert_eq!(updates.automatic(true), None);
+                            prop_assert_eq!(
+                                snapshot(&updates),
+                                before,
+                                "automatic changed the person's installation"
+                            );
+                            let tried_before = store.clone().load_auto().tried;
+                            let taken = updates.inner().install.begin();
+                            if let Some(person_job) = taken {
+                                stale_ticket = Some(person_job.ticket);
+                                updates.inner().install.failed(
+                                    person_job.ticket,
+                                    Some(InstallFailure::Download),
+                                    "",
+                                );
+                                let before_failed = snapshot(&updates);
+                                prop_assert_eq!(
+                                    store.clone().load_auto().tried,
+                                    tried_before,
+                                    "the person's failure recorded tried"
+                                );
+                                assert_eq!(updates.automatic(true), None);
+                                assert_eq!(updates.automatic(true), None);
+                                prop_assert_eq!(
+                                    snapshot(&updates),
+                                    before_failed,
+                                    "automatic changed a failed person's installation"
+                                );
+                                // Closing the dialog lets `automatic`
+                                // try that version once.
+                                let _ = updates.dispatch(&Command::CancelUpdate {});
+                                prop_assert!(!updates.inner().install.has_current());
+                                let _ = updates.automatic(true);
+                                prop_assert!(
+                                    quiet_version(&updates)
+                                        .is_none_or(|started| started == version),
+                                    "automatic started another version after the cancel"
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if quiet_version(&updates).is_none() && job.is_some() {
+                    stale_ticket = job.take().map(|job| job.ticket);
+                }
+                let view = updates.publisher().view();
+                let record = store.record_text().unwrap_or_default();
+                prop_assert!(!record.contains("\"auto\""), "{record}");
+                let notice = view.mode != Mode::Off
+                    && view.latest.is_some()
+                    && view
+                        .latest
+                        .as_deref()
+                        .and_then(Version::parse)
+                        .is_some_and(|latest| snoozed.is_none_or(|hidden| latest > hidden));
+                prop_assert_eq!(view.notice, notice);
+                // The screen never sees a quiet installation early.
+                if let Some(install) = &view.install
+                    && quiet_version(&updates).is_some()
+                {
+                    prop_assert!(
+                        matches!(
+                            install.phase,
+                            InstallPhase::Disconnecting
+                                | InstallPhase::Installing
+                                | InstallPhase::Failed
+                        ),
+                        "quiet {install:?} shown"
+                    );
+                }
+            }
+            any_return
+        }
+
+        /// Any sequence of mode changes, "Depois", new versions,
+        /// `automatic(idle)`, download ends with and without a component
+        /// or a password, failures, person commands, save failures,
+        /// restarts, stale tickets and a person's installation with
+        /// its failure and cancel never confirms a version twice, with
+        /// `idle` false, with a component, or outside `auto`.
+        #[test]
+        fn tear_automatic_never_confirms_twice_or_without_idle() {
+            let action = gens::u16_range(0..=12 * 64 - 1).map(|n| (n % 13, n / 12));
+            property(
+                (gens::u16_range(0..=1), gens::vec(action, 0..=40)),
+                |_cx, (initial, actions)| {
+                    run(initial % 2 == 0, &actions);
+                },
+            )
+            .slow_case_ms(None)
+            .runs(512)
+            .check();
+        }
+
+        #[derive(Debug, Default, Eq, PartialEq)]
+        struct End {
+            phase: Option<InstallPhase>,
+            returned: bool,
+            tried: Option<Version>,
+            notice: bool,
+            opened: bool,
+        }
+
+        fn play(initial_auto: bool, actions: &[(u16, u16)]) -> End {
+            let store = Memory::default();
+            let mut updates = harness(store.clone());
+            if initial_auto {
+                let _ = updates.dispatch(&Command::SetUpdateMode { mode: Mode::Auto });
+            }
+            announce(&mut updates, &next().to_string());
+            let mut job: Option<Job> = None;
+            let mut returned = false;
+            for (kind, value) in actions {
+                match kind {
+                    0 => {
+                        if updates.automatic(true).is_some() {
+                            returned = true;
+                        }
+                    }
+                    1 => {
+                        if quiet_version(&updates).is_some() && job.is_none() {
+                            job = updates.inner().install.begin();
+                        }
+                    }
+                    2 => {
+                        if let Some(taken) = job.take() {
+                            updates.inner().install.arrived(taken.ticket, 5);
+                            job = Some(taken);
+                        }
+                    }
+                    3 => {
+                        if let Some(taken) = job.take() {
+                            updates.inner().install.prepared(
+                                taken.ticket,
+                                value % 3 == 0,
+                                value % 3 == 1,
+                            );
+                            job = Some(taken);
+                        }
+                    }
+                    4 => {
+                        if let Some(job) = job.take() {
+                            updates.inner().install.failed(
+                                job.ticket,
+                                Some(InstallFailure::Download),
+                                "",
+                            );
+                        }
+                    }
+                    5 => {
+                        if let Some(taken) = job.take() {
+                            updates.inner().install.disconnecting(vec![]);
+                            updates.inner().install.proved(value % 2 == 0);
+                            job = Some(taken);
+                        }
+                    }
+                    6 => {
+                        if let Some(job) = job.take() {
+                            updates.inner().install.failed(
+                                job.ticket,
+                                Some(InstallFailure::Install),
+                                "",
+                            );
+                        }
+                    }
+                    7 => {
+                        // The thread swaps after the proof, then the
+                        // new app is up: `opened` hands over.
+                        if let Some(taken) = job.take() {
+                            assert_eq!(
+                                updates.inner().install.decision(taken.ticket),
+                                Decision::Swap {
+                                    again: vec![],
+                                    component: false,
+                                }
+                            );
+                            updates.inner().install.opened(taken.ticket);
+                            job = Some(taken);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            End {
+                phase: phase_of(&updates),
+                returned,
+                tried: store.clone().load_auto().tried,
+                notice: updates.publisher().view().notice,
+                opened: updates.take_opened(),
+            }
+        }
+
+        #[test]
+        fn each_automatic_end_reaches_what_it_is_for() {
+            let version = next();
+            let returned = End {
+                phase: Some(InstallPhase::Ready),
+                returned: true,
+                tried: Some(version),
+                notice: true,
+                opened: false,
+            };
+            // Returned and refused: the next `automatic` discards it.
+            assert_eq!(
+                play(true, &[(0, 0), (1, 0), (2, 0), (3, 2), (0, 0), (0, 0)]),
+                End {
+                    phase: None,
+                    returned: true,
+                    tried: Some(version),
+                    notice: true,
+                    opened: false,
+                }
+            );
+            // Returned and still in `Ready`.
+            assert_eq!(
+                play(true, &[(0, 0), (1, 0), (2, 0), (3, 2), (0, 0)]),
+                returned
+            );
+            // A component and a password never return.
+            for value in [0, 1] {
+                assert_eq!(
+                    play(true, &[(0, 0), (1, 0), (2, 0), (3, value), (0, 0)]),
+                    End {
+                        phase: None,
+                        returned: false,
+                        tried: Some(version),
+                        notice: true,
+                        opened: false,
+                    }
+                );
+            }
+            // A download failure is dropped and recorded as tried.
+            assert_eq!(
+                play(true, &[(0, 0), (1, 0), (4, 0), (0, 0)]),
+                End {
+                    phase: None,
+                    returned: false,
+                    tried: Some(version),
+                    notice: true,
+                    opened: false,
+                }
+            );
+            // After `Disconnecting`, a failed proof stays visible.
+            assert_eq!(
+                play(true, &[(0, 0), (1, 0), (2, 0), (3, 2), (0, 0), (5, 1)]),
+                End {
+                    phase: Some(InstallPhase::Failed),
+                    returned: true,
+                    tried: Some(version),
+                    notice: true,
+                    opened: false,
+                }
+            );
+            // And a failed swap stays visible too.
+            assert_eq!(
+                play(
+                    true,
+                    &[(0, 0), (1, 0), (2, 0), (3, 2), (0, 0), (5, 0), (6, 0)]
+                ),
+                End {
+                    phase: Some(InstallPhase::Failed),
+                    returned: true,
+                    tried: Some(version),
+                    notice: true,
+                    opened: false,
+                }
+            );
+            // Returned, disconnected, proved off, swapped and opened:
+            // the thread takes `Decision::Swap` and hands over.
+            assert_eq!(
+                play(
+                    true,
+                    &[(0, 0), (1, 0), (2, 0), (3, 2), (0, 0), (5, 0), (7, 0)]
+                ),
+                End {
+                    phase: Some(InstallPhase::Installing),
+                    returned: true,
+                    tried: Some(version),
+                    notice: true,
+                    opened: true,
+                }
+            );
+        }
+
+        #[test]
+        fn automatic_does_nothing_while_a_person_installation_is_present() {
+            let store = Memory::default();
+            let mut updates = harness(store.clone());
+            assert_eq!(
+                updates.dispatch(&Command::SetUpdateMode { mode: Mode::Auto }),
+                Some(Ok(()))
+            );
+            announce(&mut updates, &next().to_string());
+            assert_eq!(
+                updates.dispatch(&Command::InstallUpdate {
+                    version: next().to_string(),
+                }),
+                Some(Ok(()))
+            );
+            assert_eq!(
+                updates.publisher().view().install.unwrap().phase,
+                InstallPhase::Downloading
+            );
+            let (wakes, auto, record) = (
+                updates.wakes.load(Ordering::SeqCst),
+                store.auto_text(),
+                store.record_text(),
+            );
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(updates.wakes.load(Ordering::SeqCst), wakes);
+            assert_eq!(store.auto_text(), auto);
+            assert_eq!(store.record_text(), record);
+            assert_eq!(quiet_version(&updates), None);
+            assert!(updates.inner().install.has_current());
+            // The person's failure stays visible and records nothing.
+            let taken = updates.inner().install.begin();
+            let job = taken.unwrap();
+            updates
+                .inner()
+                .install
+                .failed(job.ticket, Some(InstallFailure::Download), "");
+            assert_eq!(
+                updates.publisher().view().install.unwrap().phase,
+                InstallPhase::Failed
+            );
+            assert_eq!(store.clone().load_auto().tried, None);
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(
+                updates.publisher().view().install.unwrap().phase,
+                InstallPhase::Failed
+            );
+            assert_eq!(store.clone().load_auto().tried, None);
+            assert_eq!(updates.wakes.load(Ordering::SeqCst), wakes);
+            // Closing the dialog lets the automatic mode try it once.
+            assert_eq!(updates.dispatch(&Command::CancelUpdate {}), Some(Ok(())));
+            assert!(!updates.inner().install.has_current());
+            assert_eq!(updates.automatic(true), None);
+            assert_eq!(quiet_version(&updates), Some(next()));
+        }
+    }
+
+    #[test]
+    fn automatic_wakes_only_when_it_starts_or_discards() {
+        let store = Memory::default();
+        let (mut updates, _, _) = announced(store.clone(), Mode::Auto, auto_state(), next(), false);
+        for _ in 0..200 {
+            assert_eq!(updates.automatic(false), None);
+        }
+        assert_eq!(updates.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(updates.automatic(true), None);
+        assert_eq!(updates.wakes.load(Ordering::SeqCst), 1);
+        wait_ready(&updates, &next().to_string());
+        for _ in 0..200 {
+            assert_eq!(updates.automatic(false), None);
+        }
+        assert_eq!(updates.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(updates.automatic(true), Some(next().to_string()));
+        assert_eq!(updates.wakes.load(Ordering::SeqCst), 1);
+        // The next call discards the returned, unconfirmed quiet run.
+        assert_eq!(updates.automatic(true), None);
+        assert_eq!(updates.wakes.load(Ordering::SeqCst), 2);
+        for _ in 0..200 {
+            assert_eq!(updates.automatic(true), None);
+        }
+        assert_eq!(updates.wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_mode_change_writes_the_auto_record_whenever_on_changes() {
+        // Every disk state, every requested mode, and a failure in each
+        // write: the mode in memory after the command is the mode a fresh
+        // start reads from the same disk.
+        for stored in [Mode::Off, Mode::Notify] {
+            for on in [false, true] {
+                for requested in [Mode::Notify, Mode::Off, Mode::Auto] {
+                    for failure in ["none", "record", "auto"] {
+                        let mut store = Memory::default();
+                        store
+                            .save(&Record {
+                                mode: stored,
+                                snoozed: None,
+                            })
+                            .unwrap();
+                        store.save_auto(&AutoRecord { on, tried: None }).unwrap();
+                        store.set_fail_record(failure == "record");
+                        store.set_fail_auto(failure == "auto");
+                        let updates = Updates::start(Box::new(store.clone()), Never, |_| {})
+                            .unwrap()
+                            .with_kit(
+                                AutoKit {
+                                    component: false,
+                                    fail_prepare: Arc::new(AtomicBool::new(false)),
+                                    prepared: Arc::new(AtomicUsize::new(0)),
+                                },
+                                Box::new(|_| {}),
+                                Instant::now() + Duration::from_secs(3600),
+                            );
+                        let mut updates = updates;
+                        let outcome = set_mode(&mut updates, requested);
+                        let memory = updates.publisher().view().mode;
+                        // The schedule follows the mode in force, even
+                        // after a failed second write: a next check
+                        // exists exactly when the mode is not `off`.
+                        assert_eq!(
+                            updates.inner().check.wake_at().is_some(),
+                            memory != Mode::Off,
+                            "stored={stored:?} on={on} requested={requested:?} failure={failure}: outcome={outcome:?}"
+                        );
+                        drop(updates);
+                        store.set_fail_record(false);
+                        store.set_fail_auto(false);
+                        let restarted = Updates::start(Box::new(store.clone()), Never, |_| {})
+                            .unwrap()
+                            .with_kit(
+                                AutoKit {
+                                    component: false,
+                                    fail_prepare: Arc::new(AtomicBool::new(false)),
+                                    prepared: Arc::new(AtomicUsize::new(0)),
+                                },
+                                Box::new(|_| {}),
+                                Instant::now() + Duration::from_secs(3600),
+                            );
+                        let read = restarted.publisher().view().mode;
+                        assert_eq!(
+                            memory, read,
+                            "stored={stored:?} on={on} requested={requested:?} failure={failure}: outcome={outcome:?}"
+                        );
+                        let on_changes = on != (requested == Mode::Auto);
+                        if failure == "none" || (failure == "auto" && !on_changes) {
+                            assert_eq!(memory, requested);
+                        } else {
+                            assert_eq!(outcome, Some(Err("preferences_unavailable")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_loaded_auto_record_reads_as_notify_without_an_installer() {
+        let mut store = Memory::default();
+        store
+            .save(&Record {
+                mode: Mode::Notify,
+                snoozed: None,
+            })
+            .unwrap();
+        store
+            .save_auto(&AutoRecord {
+                on: true,
+                tried: Some(next()),
+            })
+            .unwrap();
+        let (fetch, _requests, _answer) = scripted();
+        let updates = Updates::start(Box::new(store), fetch, |_| {}).unwrap();
+        assert_eq!(updates.publisher().view().mode, Mode::Notify);
+        assert!(!updates.publisher().view().automatic);
     }
 
     #[test]

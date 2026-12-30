@@ -34,7 +34,7 @@ pub enum UpdateAction {
 
 impl UpdateAction {
     pub(super) fn parse(args: &[String]) -> Result<Self, &'static str> {
-        const USAGE: &str = "Expected vpnt ctl update check [--json] | update mode [notify|off] [--json] | update install [--json].";
+        const USAGE: &str = "Expected vpnt ctl update check [--json] | update mode [notify|auto|off] [--json] | update install [--json].";
         let (args, json) = match args {
             [args @ .., flag] if flag == "--json" => (args, true),
             args => (args, false),
@@ -46,6 +46,10 @@ impl UpdateAction {
             ["mode"] => Self::Mode { set: None, json },
             ["mode", "notify"] => Self::Mode {
                 set: Some(Mode::Notify),
+                json,
+            },
+            ["mode", "auto"] => Self::Mode {
+                set: Some(Mode::Auto),
                 json,
             },
             ["mode", "off"] => Self::Mode {
@@ -500,6 +504,90 @@ mod tests {
     fn reply(status: &str) -> Value {
         json!({"id": "x", "snapshot": {"version": "0.5.0", "demo": false, "vpns": [],
             "update": {"mode": "off", "status": status, "notice": false}}})
+    }
+
+    #[test]
+    fn update_mode_parses_auto_and_its_usage_names_it() {
+        assert_eq!(
+            UpdateAction::parse(&["mode".into(), "auto".into()]).unwrap(),
+            UpdateAction::Mode {
+                set: Some(Mode::Auto),
+                json: false,
+            }
+        );
+        assert_eq!(
+            UpdateAction::parse(&["mode".into(), "auto".into(), "--json".into()]).unwrap(),
+            UpdateAction::Mode {
+                set: Some(Mode::Auto),
+                json: true,
+            }
+        );
+        assert!(UpdateAction::parse(&["mode".into(), "bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn update_mode_auto_sends_auto_and_prints_it() {
+        let clock = FakeClock {
+            base: Instant::now(),
+            elapsed: Cell::new(Duration::ZERO),
+        };
+        let sent = std::cell::RefCell::new(Vec::new());
+        let outcome = run(
+            &|line, _timeout| {
+                let request: Value = serde_json::from_str(line).unwrap();
+                let command = request["request"]["command"].clone();
+                sent.borrow_mut().push(command.to_string());
+                let mode = command.get("mode").and_then(Value::as_str).unwrap_or("off");
+                Ok(json!({"protocol": 1, "reply": {"id": "x", "snapshot": {
+                    "version": "0.5.0", "demo": false, "vpns": [],
+                    "update": {"mode": mode, "status": "current", "notice": false}
+                }}})
+                .to_string())
+            },
+            &clock,
+            UpdateAction::Mode {
+                set: Some(Mode::Auto),
+                json: false,
+            },
+        );
+        assert_eq!(outcome.unwrap(), "auto\n");
+        assert!(
+            sent.borrow()
+                .iter()
+                .any(|line| line.contains(r#""mode":"auto""#))
+        );
+    }
+
+    #[test]
+    fn update_mode_auto_unsupported_is_an_error() {
+        let clock = FakeClock {
+            base: Instant::now(),
+            elapsed: Cell::new(Duration::ZERO),
+        };
+        let outcome = run(
+            &|line, _timeout| {
+                let request: Value = serde_json::from_str(line).unwrap();
+                if request["request"]["command"]["type"] == "set_update_mode" {
+                    return Ok(json!({"protocol": 1, "reply": {"id": "x",
+                        "error": "unsupported"}})
+                    .to_string());
+                }
+                Ok(json!({"protocol": 1, "reply": {"id": "x", "snapshot": {
+                    "version": "0.5.0", "demo": false, "vpns": [],
+                    "update": {"mode": "off", "status": "current", "notice": false}
+                }}})
+                .to_string())
+            },
+            &clock,
+            UpdateAction::Mode {
+                set: Some(Mode::Auto),
+                json: false,
+            },
+        );
+        assert!(
+            matches!(outcome, Err(Failure::Code(ref code)) if code == "unsupported"),
+            "{outcome:?}"
+        );
     }
 
     #[test]

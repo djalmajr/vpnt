@@ -27,14 +27,13 @@ impl<S: SecretStore> Broker<S> {
             }
         }
     }
-    /// Same probe as cleanup: an older helper echoes the probe ID. The v3
-    /// probe goes first, at the same point the v2 probe used to; a helper
+    /// Same probe as cleanup: an older helper echoes the probe ID. The v4
+    /// probe goes first, at the same point the v3 probe used to; a helper
     /// that does not know it echoes it back and `receive_snapshot` falls
-    /// back to the v2 probe, whose notes carry the older code set, and then
-    /// to v1. A current helper answers the v3 ack, whose notes may carry the
-    /// address conflict.
+    /// back to the v3 probe, then to v2 and v1. A current helper answers
+    /// the v4 ack, whose notes may carry the token-module codes.
     pub(super) fn request_failure_snapshot(&mut self) {
-        self.send_failure_probe(protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
+        self.send_failure_probe(protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID);
     }
     fn send_failure_probe(&mut self, probe_id: &str) {
         if self.failure_probe.is_some() {
@@ -74,10 +73,13 @@ impl<S: SecretStore> Broker<S> {
             || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
             || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
             || id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID
-            || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID;
+            || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+            || id == protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID
+            || id == protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID;
         // The helper echoed a probe: it predates that note generation, so ask
         // once with the previous one below, after this snapshot is applied.
-        let failure_fallback = id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID
+        let failure_fallback = id == protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID
+            || id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID
             || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID;
         #[cfg(target_os = "linux")]
         let route_probe = id == protocol::OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID
@@ -98,12 +100,14 @@ impl<S: SecretStore> Broker<S> {
             Some(self.cleanup_probe.take().ok_or(())?)
         } else if note_probe {
             // Either ack enables the notes: v1 acks carry the older codes
-            // (the helper projects the new one there), v2 acks may carry
-            // `ApprovalNotReceived` whole, v3 acks may carry `conflict`. An
-            // echoed probe disables them.
+            // (the helper projects the new ones there), v2 acks may carry
+            // `ApprovalNotReceived` whole, v3 acks may carry `conflict`, and
+            // v4 acks may carry the token-module codes. An echoed probe
+            // disables them.
             self.failure_capable = id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID
                 || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
-                || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID;
+                || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+                || id == protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID;
             Some(self.failure_probe.take().ok_or(())?)
         } else if route_probe {
             match self.take_route_probe(&id) {
@@ -180,6 +184,8 @@ impl<S: SecretStore> Broker<S> {
                 let same_generation = c.generation == status.generation;
                 if !same_generation {
                     c.pending = None;
+                    // The stored reason carries its generation and the
+                    // comparison keeps it from naming this one.
                 }
                 c.generation = status.generation;
                 let state =
@@ -207,7 +213,15 @@ impl<S: SecretStore> Broker<S> {
                 let (state, failure) = if is_note_local {
                     (c.view.state, c.view.failure.clone())
                 } else {
-                    (state, status.failure.map(FailureView::from))
+                    (
+                        state,
+                        signer::apply_token_module_reason(
+                            c.generation,
+                            c.token_module,
+                            state,
+                            status.failure.map(FailureView::from),
+                        ),
+                    )
                 };
                 transition(&mut c, state, failure);
                 c.is_note_local = is_note_local;
@@ -242,6 +256,7 @@ impl<S: SecretStore> Broker<S> {
                             log: vec![],
                         },
                         generation: status.generation,
+                        token_module: None,
                         pending: None,
                         failures: status.failures,
                         policy: behavior::Policy::default(),
@@ -282,7 +297,9 @@ impl<S: SecretStore> Broker<S> {
             self.confirm_admin_snapshot();
         }
         if failure_fallback {
-            let previous = if id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID {
+            let previous = if id == protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID {
+                protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID
+            } else if id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID {
                 protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
             } else {
                 protocol::FAILURE_NOTE_PROBE_SNAPSHOT_ID

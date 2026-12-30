@@ -257,6 +257,12 @@ impl Store for MemoryStore {
         *self.0.lock().unwrap() = Some(*record);
         Ok(())
     }
+    fn load_auto(&mut self) -> crate::update::AutoRecord {
+        crate::update::AutoRecord::default()
+    }
+    fn save_auto(&mut self, _: &crate::update::AutoRecord) -> Result<(), Failed> {
+        Ok(())
+    }
 }
 
 struct Only(Release);

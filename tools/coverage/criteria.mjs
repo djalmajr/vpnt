@@ -1,6 +1,6 @@
 // The criteria of each journey, and the map that says which test checks each
 // one or what is missing. It compares names: no runner starts, and no code of
-// the project runs. The format is in references/coverage.md of the ux-flows
+// the project runs. The format is in references/coverage.md of the qa-workflow
 // skill. Texts are read from start to end once, without a regular expression
 // that can go back over a long line; the patterns of a project have a time limit.
 import { readFileSync } from "node:fs"

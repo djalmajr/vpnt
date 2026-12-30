@@ -505,11 +505,19 @@ export function UpdateGroup({
   const { once } = useOneAtATime();
   // While something is saved, a newer command would drop its answer.
   const held = update.status === "checking" || busy;
+  // The auto option only exists when this installation can go quietly;
+  // a saved `auto` stays shown even when `automatic` is false, so the
+  // screen never shows a mode that is not the one saved.
+  const showAuto = update.automatic === true || update.mode === "auto";
   return (
     <>
       <h2 className="section-title">{t("updates")}</h2>
       <Group>
-        <Row label={t("updateMode")}>
+        <Row
+          label={t("updateMode")}
+          hint={update.mode === "auto" ? t("updateModeAutoHint") : undefined}
+          help={showAuto ? t("updateModeHelp") : undefined}
+        >
           <Select
             aria-label={t("updateMode")}
             value={update.mode}
@@ -517,6 +525,7 @@ export function UpdateGroup({
             onChange={(event) => setMode(event.target.value as UpdateMode)}
           >
             <option value="notify">{t("updateModeNotify")}</option>
+            {showAuto && <option value="auto">{t("updateModeAuto")}</option>}
             <option value="off">{t("updateModeOff")}</option>
           </Select>
         </Row>

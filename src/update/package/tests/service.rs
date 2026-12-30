@@ -30,6 +30,12 @@ impl Store for NoStore {
     fn save(&mut self, _: &Record) -> Result<(), Failed> {
         Ok(())
     }
+    fn load_auto(&mut self) -> crate::update::AutoRecord {
+        crate::update::AutoRecord::default()
+    }
+    fn save_auto(&mut self, _: &crate::update::AutoRecord) -> Result<(), Failed> {
+        Ok(())
+    }
 }
 
 struct Announced(Release);

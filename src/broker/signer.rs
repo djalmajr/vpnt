@@ -1,18 +1,18 @@
 //! The app owns the token for an admitted OpenVPN connection generation.
-use super::{Broker, Connection, Error, VpnKind, protocol};
+use super::{Broker, Connection, Error, State, VpnKind, protocol};
 use crate::{
     connection::ovpn::{
         pkcs11::{TokenError, TokenKey},
         session::SignError,
         signing::{Hash, Padding},
     },
-    model::OvpnSettings,
+    model::{FailureView, OvpnSettings},
     secrets::SecretStore,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use protocol::{
-    CertificateReply, ErrorReply, PssHashName, SignFields, SignOperation, SignReplyError,
-    SignReplyResult, SignatureReply, WireBase64,
+    CertificateReply, ErrorCode, ErrorReply, PssHashName, SignFields, SignOperation,
+    SignReplyError, SignReplyResult, SignatureReply, WireBase64,
 };
 use serde::{Deserialize, de::value::StringDeserializer};
 use std::{
@@ -57,9 +57,58 @@ impl AppSigner for TokenKey {
     }
 }
 
-type Open = dyn Fn(&OvpnSettings, &AtomicBool, Instant) -> Result<Option<Box<dyn AppSigner>>, SignError>
+/// Why the token module failed to load, as the app signer saw it. The wire
+/// never carries this: the broker swaps the code of the component's generic
+/// tunnel failure for the same generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TokenModuleReason {
+    Missing,
+    Refused,
+}
+
+impl TokenModuleReason {
+    fn error_code(self) -> ErrorCode {
+        match self {
+            Self::Missing => ErrorCode::TokenModuleMissing,
+            Self::Refused => ErrorCode::TokenModuleRefused,
+        }
+    }
+}
+
+pub(super) enum OpenFailure {
+    Sign(SignError),
+    Module(TokenModuleReason),
+}
+
+type Open = dyn Fn(&OvpnSettings, &AtomicBool, Instant) -> Result<Option<Box<dyn AppSigner>>, OpenFailure>
     + Send
     + Sync;
+
+/// Swap the component's generic `Dropped`/`tunnel` failure for the module
+/// reason recorded for this connection's own generation. Any other state,
+/// step or code, and a reason from another generation, stay untouched.
+pub(super) fn apply_token_module_reason(
+    generation: u64,
+    stored: Option<(u64, ErrorCode)>,
+    state: State,
+    failure: Option<FailureView>,
+) -> Option<FailureView> {
+    let mut failure = failure?;
+    if state != State::Dropped
+        || failure.code != ErrorCode::BackendFailure
+        || failure.step != protocol::Step::Tunnel
+    {
+        return Some(failure);
+    }
+    let Some((stored_generation, code)) = stored else {
+        return Some(failure);
+    };
+    if stored_generation != generation {
+        return Some(failure);
+    }
+    failure.code = code;
+    Some(failure)
+}
 
 pub(super) struct Signing {
     pub(super) open: Arc<Open>,
@@ -353,11 +402,20 @@ impl<S: SecretStore> Broker<S> {
     }
 
     pub(super) fn poll_signing(&mut self) {
-        for attempt in self.signing.attempts.values_mut() {
-            if let Some(worker) = &mut attempt.worker
-                && let Some(reply) = worker.poll()
-            {
+        for (profile, attempt) in self.signing.attempts.iter_mut() {
+            let Some(worker) = &mut attempt.worker else {
+                continue;
+            };
+            if let Some(reply) = worker.poll() {
                 self.signing.replies.push_back(reply);
+            }
+            // A module reason belongs to the generation that opened it; a
+            // connection that has moved on never records it.
+            if let Some(reason) = worker.poll_module()
+                && let Some(connection) = self.connections.get_mut(profile)
+                && connection.generation == attempt.generation
+            {
+                connection.token_module = Some((attempt.generation, reason.error_code()));
             }
         }
     }
@@ -410,19 +468,33 @@ struct Work {
 struct Worker {
     input: SyncSender<Work>,
     pending: Option<PendingCall>,
+    module_reports: Receiver<TokenModuleReason>,
 }
 
 impl Worker {
     fn start(settings: OvpnSettings, open: Arc<Open>) -> Option<Self> {
         let (input, work) = mpsc::sync_channel(1);
+        let (reports, module_reports) = mpsc::sync_channel(4);
         thread::Builder::new()
             .name("ovpn-app-signer".into())
-            .spawn(move || run(&settings, &*open, &work))
+            .spawn(move || run(&settings, &*open, &work, &reports))
             .ok()?;
         Some(Self {
             input,
             pending: None,
+            module_reports,
         })
+    }
+
+    /// The newest module reason this worker reported, if any. The reports
+    /// stay in the worker until polled, so a reason is recorded once the
+    /// broker next polls, never through the wire.
+    fn poll_module(&mut self) -> Option<TokenModuleReason> {
+        let mut latest = None;
+        while let Ok(reason) = self.module_reports.try_recv() {
+            latest = Some(reason);
+        }
+        latest
     }
 
     fn cancel_pending(&mut self) -> Option<Call> {
@@ -451,7 +523,12 @@ impl Drop for Worker {
     }
 }
 
-fn run(settings: &OvpnSettings, open: &Open, work: &Receiver<Work>) {
+fn run(
+    settings: &OvpnSettings,
+    open: &Open,
+    work: &Receiver<Work>,
+    reports: &SyncSender<TokenModuleReason>,
+) {
     let mut token = None;
     while let Ok(Work {
         op,
@@ -469,6 +546,7 @@ fn run(settings: &OvpnSettings, open: &Open, work: &Receiver<Work>) {
             || open(settings, &canceled.flag, expires),
             &canceled,
             expires,
+            reports,
         );
         let _ = finish.try_send(result);
     }
@@ -477,9 +555,10 @@ fn run(settings: &OvpnSettings, open: &Open, work: &Receiver<Work>) {
 fn perform(
     op: SignOperation,
     token: &mut Option<Result<Box<dyn AppSigner>, SignError>>,
-    open: impl FnOnce() -> Result<Option<Box<dyn AppSigner>>, SignError>,
+    open: impl FnOnce() -> Result<Option<Box<dyn AppSigner>>, OpenFailure>,
     cancellation: &WorkCancellation,
     expires: Instant,
+    reports: &SyncSender<TokenModuleReason>,
 ) -> SignReplyResult {
     let canceled = &cancellation.flag;
     let sign = match op {
@@ -506,6 +585,11 @@ fn perform(
         opened
     } else {
         let result = open();
+        // The module reason never crosses the wire: record it for the
+        // broker and answer `Unavailable` like any other open failure.
+        if let Err(OpenFailure::Module(reason)) = &result {
+            let _ = reports.try_send(*reason);
+        }
         // A canceled open may return after a failed send clears the flag.
         // Only cache a missing token when no send paused this request.
         let interrupted_open =
@@ -514,7 +598,14 @@ fn perform(
         {
             return failure(SignReplyError::Unavailable);
         }
-        token.insert(result.and_then(|token| token.ok_or(SignError::Unavailable)))
+        token.insert(
+            result
+                .map_err(|failure| match failure {
+                    OpenFailure::Module(_) => SignError::Unavailable,
+                    OpenFailure::Sign(error) => error,
+                })
+                .and_then(|token| token.ok_or(SignError::Unavailable)),
+        )
     };
     if canceled.load(Ordering::Acquire) {
         return failure(SignReplyError::Unavailable);
@@ -545,10 +636,10 @@ fn open_token(
     settings: &OvpnSettings,
     canceled: &AtomicBool,
     expires: Instant,
-) -> Result<Option<Box<dyn AppSigner>>, SignError> {
+) -> Result<Option<Box<dyn AppSigner>>, OpenFailure> {
     let (pairs, remainder) = settings.certificate_id.as_bytes().as_chunks::<2>();
     if pairs.is_empty() || !remainder.is_empty() {
-        return Err(SignError::Unavailable);
+        return Err(OpenFailure::Sign(SignError::Unavailable));
     }
     let id = pairs
         .iter()
@@ -556,11 +647,19 @@ fn open_token(
             std::str::from_utf8(pair)
                 .ok()
                 .and_then(|text| u8::from_str_radix(text, 16).ok())
-                .ok_or(SignError::Unavailable)
+                .ok_or(OpenFailure::Sign(SignError::Unavailable))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let token = TokenKey::open_until(Path::new(&settings.module), &id, canceled, expires)
-        .map_err(token_error)?;
+    let token = match TokenKey::open_until(Path::new(&settings.module), &id, canceled, expires) {
+        Ok(token) => token,
+        Err(TokenError::ModuleMissing) => {
+            return Err(OpenFailure::Module(TokenModuleReason::Missing));
+        }
+        Err(TokenError::ModuleRefused) => {
+            return Err(OpenFailure::Module(TokenModuleReason::Refused));
+        }
+        Err(error) => return Err(OpenFailure::Sign(token_error(error))),
+    };
     Ok(token.map(|token| Box::new(token) as Box<dyn AppSigner>))
 }
 
@@ -589,5 +688,87 @@ fn wire_error(error: SignError) -> SignReplyError {
         SignError::Canceled => SignReplyError::Canceled,
         SignError::PinRequired => SignReplyError::PinRequired,
         SignError::Unsupported | SignError::Unavailable => SignReplyError::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(code: ErrorCode, step: protocol::Step) -> Option<FailureView> {
+        Some(FailureView {
+            code,
+            step,
+            conflict: None,
+        })
+    }
+
+    #[test]
+    fn token_module_reason_swaps_only_its_own_generation_tunnel_drop() {
+        let stored = Some((7, ErrorCode::TokenModuleMissing));
+        assert_eq!(
+            apply_token_module_reason(
+                7,
+                stored,
+                State::Dropped,
+                note(ErrorCode::BackendFailure, protocol::Step::Tunnel),
+            )
+            .unwrap()
+            .code,
+            ErrorCode::TokenModuleMissing
+        );
+        // A reason from another generation never names this failure.
+        assert_eq!(
+            apply_token_module_reason(
+                8,
+                stored,
+                State::Dropped,
+                note(ErrorCode::BackendFailure, protocol::Step::Tunnel),
+            )
+            .unwrap()
+            .code,
+            ErrorCode::BackendFailure
+        );
+        // Only the generic dropped/tunnel failure is swapped.
+        for (state, step, code) in [
+            (
+                State::CredentialsRejected,
+                protocol::Step::Tunnel,
+                ErrorCode::BackendFailure,
+            ),
+            (
+                State::Dropped,
+                protocol::Step::Routes,
+                ErrorCode::BackendFailure,
+            ),
+            (
+                State::Dropped,
+                protocol::Step::Tunnel,
+                ErrorCode::InvalidSecret,
+            ),
+        ] {
+            assert_eq!(
+                apply_token_module_reason(7, stored, state, note(code, step))
+                    .unwrap()
+                    .code,
+                code,
+                "{state:?}/{step:?}/{code:?} must keep the component code"
+            );
+        }
+        assert_eq!(
+            apply_token_module_reason(
+                7,
+                None,
+                State::Dropped,
+                note(ErrorCode::BackendFailure, protocol::Step::Tunnel),
+            )
+            .unwrap()
+            .code,
+            ErrorCode::BackendFailure
+        );
+        assert_eq!(
+            apply_token_module_reason(7, stored, State::Dropped, None),
+            None
+        );
     }
 }

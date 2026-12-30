@@ -112,8 +112,8 @@ impl Desk {
             match request.command {
                 protocol::Command::Snapshot {} => self.describe(match request.id.as_str() {
                     protocol::CLEANUP_PROBE_SNAPSHOT_ID => protocol::CLEANUP_ACK_SNAPSHOT_ID.into(),
-                    protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID => {
-                        protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID.into()
+                    protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID => {
+                        protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID.into()
                     }
                     id => id.to_owned(),
                 }),
@@ -531,4 +531,176 @@ fn a_vpn_waits_until_its_profile_is_saved() {
     }
     assert_eq!(desk.pump(), 1);
     assert!(!desk.owes_site());
+}
+
+/// The automatic mode may act only when nothing is on, pending or owed:
+/// `idle_for_update` is the broker's half of that decision.
+mod idle_for_update {
+    use super::*;
+
+    fn expires() -> Instant {
+        Instant::now() + Duration::from_secs(2)
+    }
+
+    #[test]
+    fn idle_with_no_vpn_at_all() {
+        let mut desk = Desk::plain(Secrets::new());
+        assert!(desk.broker.idle_for_update(expires()));
+    }
+
+    #[test]
+    fn not_idle_with_an_expired_deadline() {
+        let mut desk = Desk::plain(Secrets::new());
+        assert!(
+            !desk
+                .broker
+                .idle_for_update(Instant::now() - Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn not_idle_with_a_vpn_up() {
+        let mut desk = Desk::plain(Secrets::new());
+        desk.state = State::Connected;
+        desk.helper
+            .send(Message::Changed {
+                profile_id: "site".into(),
+                generation: 0,
+                state: State::Connected,
+                failures: 0,
+                cleaning: false,
+                failure: None,
+            })
+            .unwrap();
+        desk.broker.poll();
+        assert_eq!(desk.broker.connections["site"].view.state, State::Connected);
+        assert!(!desk.broker.idle_for_update(expires()));
+    }
+
+    #[test]
+    fn not_idle_with_a_vpn_waiting_to_come_back() {
+        let mut desk = Desk::plain(Secrets::new());
+        desk.broker.returning.insert("site".to_owned());
+        assert!(!desk.broker.idle_for_update(expires()));
+        desk.broker.returning.remove("site");
+        assert!(desk.broker.idle_for_update(expires()));
+    }
+
+    #[test]
+    fn not_idle_with_a_vpn_arriving_from_a_former_app() {
+        let swap = crate::update::Swap {
+            from: crate::update::Version::parse("0.5.0").unwrap(),
+            to: crate::update::Version::current(),
+            process: 1,
+            at: 1,
+            again: vec!["site".into()],
+            component: false,
+        };
+        let mut desk = Desk::new(Secrets::new(), |client, secrets| {
+            Broker::new(Some(client), secrets).arriving(Some(swap))
+        });
+        assert!(desk.broker.is_arriving("site"));
+        assert!(!desk.broker.idle_for_update(expires()));
+    }
+
+    #[test]
+    fn not_idle_with_a_vpn_waiting_to_redial() {
+        let mut desk = Desk::plain(Secrets::new());
+        let prefs = Preferences {
+            notify: true,
+            reconnect: true,
+            ..Preferences::default()
+        };
+        let observe = |desk: &mut Desk, state: State| {
+            let connection = desk.broker.connections.get_mut("site").unwrap();
+            connection.view.state = state;
+            let view = connection.view.clone();
+            connection
+                .policy
+                .redial
+                .observe(1, &view, prefs, Instant::now());
+        };
+        observe(&mut desk, State::Connected);
+        assert!(
+            desk.broker.connections["site"]
+                .policy
+                .redial
+                .due()
+                .is_none()
+        );
+        observe(&mut desk, State::Dropped);
+        assert!(
+            desk.broker.connections["site"]
+                .policy
+                .redial
+                .due()
+                .is_some()
+        );
+        assert!(!desk.broker.idle_for_update(expires()));
+        observe(&mut desk, State::Off);
+        assert!(
+            desk.broker.connections["site"]
+                .policy
+                .redial
+                .due()
+                .is_none()
+        );
+        assert!(desk.broker.idle_for_update(expires()));
+    }
+
+    #[test]
+    fn not_idle_with_a_cleanup_still_running() {
+        let mut desk = Desk::plain(Secrets::new());
+        let connection = desk.broker.connections.get_mut("site").unwrap();
+        connection.view.state = State::Off;
+        connection.view.cleaning = true;
+        assert!(!desk.broker.pending_teardowns().is_empty());
+        assert!(!desk.broker.idle_for_update(expires()));
+        desk.broker
+            .connections
+            .get_mut("site")
+            .unwrap()
+            .view
+            .cleaning = false;
+        assert!(desk.broker.idle_for_update(expires()));
+    }
+
+    #[test]
+    fn not_idle_with_a_secret_waiting_on_a_request() {
+        let mut desk = Desk::plain(Secrets::new());
+        let connection = desk.broker.connections.get_mut("site").unwrap();
+        connection.view.state = State::MissingSecret;
+        connection.pending = Some(Pending {
+            id: "connect-1".into(),
+            diagnostic_command: None,
+            previous: (0, State::Off, None),
+            accepted: true,
+            superseded: Vec::new(),
+            #[cfg(feature = "desktop")]
+            is_return: false,
+        });
+        assert!(!desk.broker.idle_for_update(expires()));
+        desk.broker.connections.get_mut("site").unwrap().pending = None;
+        assert!(desk.broker.idle_for_update(expires()));
+    }
+
+    #[test]
+    fn not_idle_while_an_operation_is_in_progress() {
+        let mut desk = Desk::new(Secrets::new(), |client, secrets| {
+            Broker::administrative_fixture(client, secrets, |request, locale, expires| {
+                Admin::fixture(sleeping(), request, locale, expires)
+            })
+        });
+        let save = Command::SaveProfile {
+            profile: profile("site"),
+            ovpn_config: None,
+        };
+        desk.broker
+            .begin_admin(save, Locale::EnUs, Instant::now() + Duration::from_secs(50))
+            .unwrap();
+        assert!(desk.broker.operation_in_progress());
+        assert!(!desk.broker.idle_for_update(expires()));
+        desk.broker.administration = admin::Flow::new();
+        assert!(desk.broker.idle_for_update(expires()));
+    }
 }

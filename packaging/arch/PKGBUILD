@@ -27,6 +27,8 @@ prepare() {
     local vpnt_source="$srcdir/$pkgname-$pkgver"
     local patch_file leftovers
     # Keep the first five patches in the order used by scripts/macos/runtime_sources.py.
+    # The login-failure patch is shared with the macOS runtime and stays in
+    # its position, after the Linux-only patches above it.
     local patches=(
         scripts/macos/patches/openfortivpn-no-routes.patch
         scripts/macos/patches/openfortivpn-bound-transport.patch
@@ -36,7 +38,7 @@ prepare() {
         packaging/linux/patches/openfortivpn-require-pin.patch
         packaging/linux/patches/openfortivpn-defer-password.patch
         packaging/linux/patches/openfortivpn-local-cidr.patch
-        packaging/linux/patches/openfortivpn-login-failure.patch
+        scripts/macos/patches/openfortivpn-login-failure.patch
         packaging/linux/patches/openfortivpn-ipcp-naks.patch
     )
 

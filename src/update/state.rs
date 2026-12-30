@@ -1,6 +1,6 @@
 //! What is known about updates and when to ask again. Time comes in with each
 //! call, so nothing here waits or reads a clock.
-use super::{Failed, Mode, Package, Record, Release, Status, UpdateView, Version};
+use super::{AutoRecord, Failed, Mode, Package, Record, Release, Status, UpdateView, Version};
 use std::time::{Duration, Instant};
 
 const FIRST_CHECK: Duration = Duration::from_secs(30);
@@ -18,7 +18,11 @@ struct Check {
 #[derive(Clone, Debug)]
 pub struct State {
     current: Version,
+    /// The stored record: its mode is only `notify` or `off`.
     record: Record,
+    /// The separate `auto` record. The effective mode is derived from it
+    /// and from `record`: `off` wins, then `on` makes `auto`.
+    auto: AutoRecord,
     latest: Option<Version>,
     /// Of `latest`, when its release has a valid one.
     package: Option<Package>,
@@ -32,16 +36,75 @@ pub struct State {
 
 impl State {
     pub fn new(current: Version, record: Record, now: Instant) -> Self {
-        Self {
+        Self::new_with_auto(current, record, AutoRecord::default(), now)
+    }
+
+    pub fn new_with_auto(current: Version, record: Record, auto: AutoRecord, now: Instant) -> Self {
+        let state = Self {
             current,
             record,
+            auto,
             latest: None,
             package: None,
             checked_at: None,
             settled: Status::Idle,
             check: None,
-            due: (record.mode == Mode::Notify).then(|| now + FIRST_CHECK),
+            due: None,
+        };
+        Self {
+            due: (state.effective_mode() != Mode::Off).then(|| now + FIRST_CHECK),
+            ..state
         }
+    }
+
+    /// The mode the snapshot shows and the schedule follows: `off` in the
+    /// stored record wins always; otherwise `on` in the auto record makes
+    /// `auto`.
+    pub fn effective_mode(&self) -> Mode {
+        match self.record.mode {
+            Mode::Off => Mode::Off,
+            Mode::Auto => Mode::Auto,
+            Mode::Notify => {
+                if self.auto.on {
+                    Mode::Auto
+                } else {
+                    Mode::Notify
+                }
+            }
+        }
+    }
+
+    /// The stored record, as written to disk.
+    pub fn record(&self) -> Record {
+        self.record
+    }
+
+    /// The separate auto record, as written to disk.
+    pub fn auto(&self) -> AutoRecord {
+        self.auto
+    }
+
+    pub fn tried(&self) -> Option<Version> {
+        self.auto.tried
+    }
+
+    pub fn snoozed(&self) -> Option<Version> {
+        self.record.snoozed
+    }
+
+    /// Records one automatic attempt; `tried` only grows.
+    pub fn record_tried(&mut self, version: Version) {
+        self.auto.tried = self.auto.tried.max(Some(version));
+    }
+
+    /// Restores both records to what the disk says, after a failed write,
+    /// and recalculates `due` from the restored mode: `None` with `off`,
+    /// a time with the others, so the schedule follows the mode that
+    /// is in force, not the one that was asked for.
+    pub(crate) fn restore_persisted(&mut self, record: Record, auto: AutoRecord, now: Instant) {
+        self.record = record;
+        self.auto = auto;
+        self.due = (self.effective_mode() != Mode::Off).then_some(now);
     }
 
     /// Asks for a check, or joins the one already there.
@@ -108,15 +171,22 @@ impl State {
                 AFTER_FAILURE
             }
         };
-        self.due = (self.record.mode == Mode::Notify).then(|| now + pause);
+        self.due = (self.effective_mode() != Mode::Off).then(|| now + pause);
     }
 
     pub fn set_mode(&mut self, mode: Mode, now: Instant) {
-        if mode == self.record.mode {
+        // The same effective mode can still need a write: a disk with
+        // `off` and `on: true` reads as `off`, but choosing `off` must
+        // clear `on`, or the next start would still see the stale flag.
+        if mode == self.effective_mode() && self.auto.on == (mode == Mode::Auto) {
             return;
         }
-        self.record.mode = mode;
-        self.due = (mode == Mode::Notify).then_some(now);
+        self.record.mode = match mode {
+            Mode::Auto | Mode::Notify => Mode::Notify,
+            Mode::Off => Mode::Off,
+        };
+        self.auto.on = mode == Mode::Auto;
+        self.due = (mode != Mode::Off).then_some(now);
     }
 
     /// Hides the present `latest`, and no other version, until a higher one.
@@ -127,10 +197,6 @@ impl State {
         }
         self.record.snoozed = self.record.snoozed.max(Some(latest));
         Ok(())
-    }
-
-    pub fn record(&self) -> Record {
-        self.record
     }
 
     pub fn current(&self) -> Version {
@@ -152,8 +218,9 @@ impl State {
     }
 
     pub fn view(&self) -> UpdateView {
+        let mode = self.effective_mode();
         UpdateView {
-            mode: self.record.mode,
+            mode,
             // An automatic check is silent: only one somebody asked for shows.
             status: match self.check {
                 Some(Check { explicit: true, .. }) => Status::Checking,
@@ -161,10 +228,9 @@ impl State {
             },
             latest: self.latest.map(|latest| latest.to_string()),
             checked_at: self.checked_at,
-            notice: self.record.mode == Mode::Notify
-                && self.latest.is_some()
-                && self.latest > self.record.snoozed,
+            notice: mode != Mode::Off && self.latest.is_some() && self.latest > self.record.snoozed,
             installable: false,
+            automatic: false,
             install: None,
         }
     }

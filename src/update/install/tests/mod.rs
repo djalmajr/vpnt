@@ -7,6 +7,7 @@ mod flow_linux;
 mod linux;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 mod model;
+mod quiet;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 mod stage;
 #[cfg(all(feature = "desktop", target_os = "macos"))]

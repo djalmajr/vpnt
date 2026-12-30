@@ -38,6 +38,41 @@ impl<S: SecretStore> Broker<S> {
         self.administration.busy() || self.component.busy()
     }
 
+    /// Whether this VPN comes back by itself: an update turned it off and it
+    /// is still owed, it is arriving from a former app, a redial is marked,
+    /// or it is up and the app may turn it on again. The one filter both
+    /// `begin_update` (for the list it owes) and `idle_for_update` use;
+    /// `begin_update` alone keeps OpenVPN out of that list.
+    fn comes_back_alone(&self, id: &str, connection: &super::Connection) -> bool {
+        self.returning.contains(id)
+            || self.is_arriving(id)
+            || connection.policy.redial.due().is_some()
+            || (connection.view.state.active() && crate::update::returns(&connection.view))
+    }
+
+    /// Whether the automatic mode may act: nothing active, pending or
+    /// unanswered about a teardown (`quit_gate` says `None`), no VPN that
+    /// comes back by itself — OpenVPN waiting to redial included — no
+    /// operation in progress, and no VPN waiting on a secret with a
+    /// request still in course. A `quit_gate` error is not idle.
+    pub(crate) fn idle_for_update(&mut self, expires: Instant) -> bool {
+        if !matches!(self.quit_gate(expires), Ok(None)) {
+            return false;
+        }
+        if self.operation_in_progress() {
+            return false;
+        }
+        if self.connections.values().any(|connection| {
+            connection.view.state == State::MissingSecret && connection.pending.is_some()
+        }) {
+            return false;
+        }
+        !self
+            .connections
+            .iter()
+            .any(|(id, connection)| self.comes_back_alone(id, connection))
+    }
+
     /// Turns every active VPN off, when `confirmed` is the present selection.
     pub(crate) fn begin_update(
         &mut self,
@@ -57,12 +92,8 @@ impl<S: SecretStore> Broker<S> {
             .connections
             .iter()
             .filter(|(id, connection)| {
-                let view = &connection.view;
-                view.profile.kind != VpnKind::Ovpn
-                    && (self.returning.contains(*id)
-                        || self.is_arriving(id)
-                        || connection.policy.redial.due().is_some()
-                        || (view.state.active() && crate::update::returns(view)))
+                connection.view.profile.kind != VpnKind::Ovpn
+                    && self.comes_back_alone(id, connection)
             })
             .map(|(id, _)| id.clone())
             .collect();

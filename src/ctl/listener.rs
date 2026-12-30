@@ -794,6 +794,7 @@ mod tests {
             (r#"{"type":"set_update_mode","mode":"off"}"#, taken),
             (r#"{"type":"open_release"}"#, refused),
             (r#"{"type":"snooze_update","version":"0.6.1"}"#, refused),
+            (r#"{"type":"set_draft","open":true}"#, refused),
             (r#"{"type":"install_update","version":"0.6.1"}"#, taken),
             (r#"{"type":"cancel_update"}"#, taken),
             (

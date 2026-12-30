@@ -308,6 +308,12 @@ impl Store for MemoryStore {
         *self.0.lock().unwrap() = Some(*record);
         Ok(())
     }
+    fn load_auto(&mut self) -> crate::update::AutoRecord {
+        crate::update::AutoRecord::default()
+    }
+    fn save_auto(&mut self, _: &crate::update::AutoRecord) -> Result<(), crate::update::Failed> {
+        Ok(())
+    }
 }
 
 /// The actor, with its helper served by the test.
@@ -427,8 +433,8 @@ impl Stage {
                 protocol::Command::Snapshot {} => {
                     let id = match request.id.as_str() {
                         protocol::CLEANUP_PROBE_SNAPSHOT_ID => protocol::CLEANUP_ACK_SNAPSHOT_ID,
-                        protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID => {
-                            protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+                        protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID => {
+                            protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID
                         }
                         id => id,
                     };
@@ -581,8 +587,8 @@ impl ArrivalDesk {
                 protocol::Command::Snapshot {} => {
                     let id = match request.id.as_str() {
                         protocol::CLEANUP_PROBE_SNAPSHOT_ID => protocol::CLEANUP_ACK_SNAPSHOT_ID,
-                        protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID => {
-                            protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+                        protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID => {
+                            protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID
                         }
                         id => id,
                     };

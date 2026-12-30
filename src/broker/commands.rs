@@ -78,6 +78,9 @@ impl<S: SecretStore> Broker<S> {
             return Err("backend_unavailable");
         }
         match command {
+            // The actor answers `SetDraft` before the broker sees it; a
+            // direct dispatch has nothing to do with it.
+            Command::SetDraft { .. } => return Err("unavailable"),
             Command::GetSnapshot {}
             | Command::Resize { .. }
             | Command::Dismiss { .. }
@@ -432,6 +435,9 @@ impl<S: SecretStore> Broker<S> {
             #[cfg(feature = "desktop")]
             is_return: false,
         });
+        // The stored reason carries its generation; the comparison in
+        // `apply_token_module_reason` keeps it from naming a new attempt,
+        // so advancing the generation does not clear it.
         c.generation = generation;
         if let Some(state) = state {
             set_state(c, state);

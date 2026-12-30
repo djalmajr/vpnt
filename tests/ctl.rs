@@ -1999,6 +1999,7 @@ fn update_check_never_prints_a_version_that_is_not_three_numbers() {
 #[test]
 fn update_mode_reads_and_changes_the_mode() {
     const OFF: &str = r#"{"mode":"off","status":"idle","notice":false}"#;
+    const AUTO: &str = r#"{"mode":"auto","status":"idle","notice":false,"automatic":true}"#;
     for (args, demo, expected) in [
         (&["mode"][..], false, "notify\n"),
         (&["mode"][..], true, "demo mode\nnotify\n"),
@@ -2009,15 +2010,26 @@ fn update_mode_reads_and_changes_the_mode() {
         assert_eq!((code, stdout.as_str()), (Some(0), expected));
         assert_eq!(sent, [serde_json::json!({"type": "get_snapshot"})]);
     }
-    for (args, expected) in [
-        (&["mode", "off"][..], "off\n"),
-        (&["mode", "off", "--json"], "{\"mode\":\"off\"}\n"),
-    ] {
-        let (code, stdout, _, sent) = run_update(args, false, &[IDLE, OFF]);
+    let cases: [(&[&str], &'static [&'static str], &str); 4] = [
+        (&["mode", "off"], &[IDLE, OFF], "off\n"),
+        (
+            &["mode", "off", "--json"],
+            &[IDLE, OFF],
+            "{\"mode\":\"off\"}\n",
+        ),
+        (&["mode", "auto"], &[IDLE, AUTO], "auto\n"),
+        (
+            &["mode", "auto", "--json"],
+            &[IDLE, AUTO],
+            "{\"mode\":\"auto\"}\n",
+        ),
+    ];
+    for (args, answers, expected) in cases {
+        let (code, stdout, _, sent) = run_update(args, false, answers);
         assert_eq!((code, stdout.as_str()), (Some(0), expected));
         assert_eq!(
             sent[1],
-            serde_json::json!({"type": "set_update_mode", "mode": "off"})
+            serde_json::json!({"type": "set_update_mode", "mode": args[1]})
         );
     }
 }
@@ -2044,7 +2056,7 @@ fn update_usage_errors_never_touch_the_socket() {
         &["--json"],
         &["check", "now"],
         &["check", "--json", "--json"],
-        &["mode", "auto"],
+        &["mode", "automatic"],
         &["mode", "off", "notify"],
         &["install", "0.6.1"],
         &["install", "--force"],

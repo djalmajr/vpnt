@@ -33,7 +33,7 @@ pub use linux::{Installed, Installer, Prepared, Reason};
 pub use package::{Installed, Installer, Prepared, Reason};
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
 pub(crate) use record::RECORD_LIMIT;
-pub use record::{Record, Store};
+pub use record::{AutoRecord, Record, Store};
 pub use release::{Package, Release};
 pub use service::{Fetch, Publisher, Updates, open_page};
 pub use state::State;
@@ -53,6 +53,8 @@ pub enum Mode {
     #[default]
     Notify,
     Off,
+    /// Check and warn as `notify`, and install by itself when idle.
+    Auto,
 }
 
 impl Mode {
@@ -60,6 +62,7 @@ impl Mode {
         match self {
             Self::Notify => "notify",
             Self::Off => "off",
+            Self::Auto => "auto",
         }
     }
 }
@@ -91,6 +94,10 @@ pub struct UpdateView {
     /// is the page of the release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub installable: bool,
+    /// This installation can offer the `auto` mode: an installer is present
+    /// and it does not ask for a password. Always false on Linux.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
     /// The installation under way or the one that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<InstallView>,

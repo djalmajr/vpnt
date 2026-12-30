@@ -185,7 +185,13 @@ describe("demo secrets", () => {
     const sent = () =>
       browser.evaluate(() => (window as unknown as { sent: string[] }).sent);
     await expect.poll(sent).toContain("get_snapshot");
-    expect(new Set(await sent())).toEqual(new Set(["get_snapshot"]));
+    // Closing the form also says that nobody is typing any more; that is the
+    // only other thing the page may send.
+    await expect.poll(sent).toContain("set_draft");
+    expect([...new Set(await sent())].sort()).toEqual([
+      "get_snapshot",
+      "set_draft",
+    ]);
     await expect(screen.getByText("Not provided")).toHaveCount(2);
     await expect(screen.getByText("Stored in the keychain")).toHaveCount(0);
   });

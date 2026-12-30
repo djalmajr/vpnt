@@ -258,6 +258,15 @@ impl Runtime {
                             ))
                         ),
                     ),
+                    (
+                        "openfortivpn-login-failure.patch".into(),
+                        format!(
+                            "{:x}",
+                            Sha256::digest(include_bytes!(
+                                "../../scripts/macos/patches/openfortivpn-login-failure.patch"
+                            ))
+                        ),
+                    ),
                 ])
             || manifest.files.len() > 64
             || !valid_version(&manifest.minimum_macos)

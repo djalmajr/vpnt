@@ -1,5 +1,6 @@
 import { type FormEvent, useLayoutEffect, useRef, useState } from "react";
 import type { ErrorIdentity } from "../commandFlow";
+import { useDraft } from "../draft";
 import type { MessageKey } from "../i18n";
 import type { Command, VpnView } from "../model";
 import { hasShellExpression } from "../shellExpression";
@@ -35,6 +36,8 @@ export function SecretsDialog({
       open.current = false;
     };
   }, []);
+  // While it is open, the typed secrets are unsaved work.
+  useDraft(true);
   if (vpn.profile.kind === "ovpn") return null;
   const ipsec = vpn.profile.kind === "ipsec";
   const { id } = vpn.profile;

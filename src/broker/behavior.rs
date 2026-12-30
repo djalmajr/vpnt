@@ -136,7 +136,10 @@ enum Verdict {
 /// Closed on purpose: a new code must be classified before it can repeat.
 fn code_verdict(code: ErrorCode) -> Verdict {
     match code {
-        ErrorCode::Unavailable | ErrorCode::BackendFailure => Verdict::Repeat,
+        ErrorCode::Unavailable
+        | ErrorCode::BackendFailure
+        | ErrorCode::TokenModuleMissing
+        | ErrorCode::TokenModuleRefused => Verdict::Repeat,
         ErrorCode::ProfileBusy => Verdict::Busy,
         ErrorCode::InvalidRequest
         | ErrorCode::UntrustedConfiguration

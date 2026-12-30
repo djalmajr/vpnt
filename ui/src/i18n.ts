@@ -89,6 +89,10 @@ const en = {
   later: "Later",
   updateMode: "When a new version is out",
   updateModeNotify: "Notify me",
+  updateModeAuto: "Update by itself",
+  updateModeAutoHint: "When the VPNs are off",
+  updateModeHelp:
+    "“Update by itself” changes the version when every VPN is off, this window is closed and no form was left half filled. If the new version needs the Mac password, the app only notifies you.",
   updateModeOff: "Don't check",
   appVersion: "Version {version}",
   updateIdle: "Not checked yet",
@@ -364,6 +368,10 @@ const en = {
     "The tunnel appears connected, but traffic is not getting through.",
   droppedHint: "The connection dropped.",
   failedAtHint: "Could not connect: failed at {step}. See the Log.",
+  tokenModuleMissing:
+    "The token module was not found. Check that the token software is installed and the path in the profile.",
+  tokenModuleRefused:
+    "The system did not load the token module. Update or reinstall the token software.",
   addressInUseHint:
     "Could not connect: {address} is already on {interface}. See the Log.",
   reaprovalHint:
@@ -500,6 +508,10 @@ const pt: Record<MessageKey, string> = {
   later: "Depois",
   updateMode: "Ao sair versão nova",
   updateModeNotify: "Avisar",
+  updateModeAuto: "Atualizar sozinho",
+  updateModeAutoHint: "Com as VPNs desligadas",
+  updateModeHelp:
+    "“Atualizar sozinho” troca a versão quando todas as VPNs estão desligadas, esta janela está fechada e nenhum formulário ficou pela metade. Se a versão nova precisar da senha do Mac, o app só avisa.",
   updateModeOff: "Não verificar",
   appVersion: "Versão {version}",
   updateIdle: "Ainda não conferida",
@@ -774,6 +786,10 @@ const pt: Record<MessageKey, string> = {
   staleHint: "O túnel parece ligado, mas nada passa por ele.",
   droppedHint: "A conexão caiu.",
   failedAtHint: "Não foi possível ligar: falhou em {step}. Veja o Log.",
+  tokenModuleMissing:
+    "Não encontrei o módulo do token. Confira se o programa do token está instalado e o caminho no perfil.",
+  tokenModuleRefused:
+    "O sistema não carregou o módulo do token. Atualize ou reinstale o programa do token.",
   addressInUseHint:
     "Não foi possível ligar: {address} já está em {interface}. Veja o Log.",
   reaprovalHint:
