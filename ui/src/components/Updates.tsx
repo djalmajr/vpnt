@@ -519,7 +519,12 @@ export function UpdateGroup({
     const previous = previousStatusRef.current;
     previousStatusRef.current = update.status;
     if (previous === update.status || !manualCheckRef.current) return;
-    if (update.status === "checking") return;
+    if (update.status === "checking") {
+      // Empty the region at the start, so a second check with the same
+      // result still changes the text and is announced again.
+      setAnnounced("");
+      return;
+    }
     manualCheckRef.current = false;
     if (update.status === "failed") setAnnounced(t("updateFailed"));
     else if (update.status === "current")
@@ -569,7 +574,18 @@ export function UpdateGroup({
             onClick={() => {
               if (held) return;
               if (action.type === "check_update") manualCheckRef.current = true;
-              void once(() => run(action));
+              void once(async () => {
+                try {
+                  if (!(await run(action))) {
+                    // Refused or failed without reaching `checking`: the
+                    // error banner speaks, and a later automatic check
+                    // must stay silent.
+                    manualCheckRef.current = false;
+                  }
+                } catch {
+                  manualCheckRef.current = false;
+                }
+              });
             }}
           >
             {t(label)}

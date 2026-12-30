@@ -129,51 +129,66 @@ function AppInner() {
   const updating = installAttempt?.updating ?? snapshot?.helper === "outdated";
   const [navigationGuard, registerNavigationGuard] =
     useState<NavigationGuard>();
-  // The control that opened a sub-screen, to take the focus back on
-  // return. Captured when leaving a host screen (panel, Preferences or
-  // the type chooser); a Back press leaves it alone, so the return still
-  // finds it. The node itself is usually remounted on return, so the
-  // capture also keeps its accessible name and text to find its twin.
-  type FocusOrigin = {
-    element: HTMLElement;
-    ariaLabel: string | undefined;
-    text: string;
-  };
-  const focusOriginRef = useRef<FocusOrigin | undefined>(undefined);
+  // The control that opened a screen, by its stable `data-focus-key`.
+  // A capture `click` listener on the panel root records it before the
+  // bubble handler navigates, so a pointer click that gives no focus in
+  // WebKit (and Space/Enter, which also fire `click`) still names the
+  // opener. Back buttons carry no key, so they never become an origin.
+  // Menu items live in a portal outside the root: the Options trigger
+  // click that opened the menu stays recorded until the item navigates.
+  const pendingOriginRef = useRef<string | undefined>(undefined);
+  const pendingBackRef = useRef(false);
+  const arrivalOriginRef = useRef<{
+    has: boolean;
+    key?: string;
+    back: boolean;
+  }>({ has: false, back: false });
+  const focusStackRef = useRef<{ key: string; originKey?: string }[]>([]);
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const onClick = (event: Event) => {
+      const element = event.target as HTMLElement | null;
+      const keyed = element?.closest?.("[data-focus-key]");
+      if (keyed) {
+        pendingOriginRef.current =
+          keyed.getAttribute("data-focus-key") ?? undefined;
+        pendingBackRef.current = false;
+      } else if (element?.closest?.(".header button")) {
+        // A Back click: never an origin, but a return.
+        pendingOriginRef.current = undefined;
+        pendingBackRef.current = true;
+      }
+    };
+    panel.addEventListener("click", onClick, true);
+    return () => panel.removeEventListener("click", onClick, true);
+  }, []);
   const navigate: Navigate = useCallback(
     (destination) => {
       const proceed = () => {
-        if (
-          destination.page !== route.page &&
-          ["panel", "preferences", "new"].includes(route.page) &&
-          ["panel", "preferences", "new", "profile", "log", "about"].includes(
-            destination.page,
-          ) &&
-          document.activeElement instanceof HTMLElement &&
-          document.activeElement.isConnected &&
-          panelRef.current?.contains(document.activeElement)
-        ) {
-          focusOriginRef.current = {
-            element: document.activeElement,
-            ariaLabel:
-              document.activeElement.getAttribute("aria-label") ?? undefined,
-            text: (document.activeElement.textContent ?? "")
-              .trim()
-              .replace(/\s+/g, " "),
-          };
-        }
+        arrivalOriginRef.current = {
+          has: true,
+          key: pendingOriginRef.current,
+          back: pendingBackRef.current,
+        };
+        pendingOriginRef.current = undefined;
+        pendingBackRef.current = false;
         commitNavigation(destination);
       };
       if (navigationGuard) navigationGuard.request(proceed);
       else proceed();
     },
-    [commitNavigation, navigationGuard, route.page],
+    [commitNavigation, navigationGuard],
   );
   const previousRouteRef = useRef<typeof route | undefined>(undefined);
   useLayoutEffect(() => {
     const previous = previousRouteRef.current;
     previousRouteRef.current = route;
     if (!previous || !snapshot) return;
+    const arrival = arrivalOriginRef.current;
+    arrivalOriginRef.current = { has: false, back: false };
+    pendingOriginRef.current = undefined;
+    pendingBackRef.current = false;
     if (
       previous.page === route.page &&
       (previous as { id?: string }).id === (route as { id?: string }).id &&
@@ -182,44 +197,88 @@ function AppInner() {
       return;
     // Onboarding (first use) keeps its own focus behaviour.
     if (route.page === "onboarding") return;
-    if (
-      route.page === "panel" ||
-      route.page === "preferences" ||
-      route.page === "new"
-    ) {
-      const origin = focusOriginRef.current;
-      focusOriginRef.current = undefined;
-      const usable = (element: HTMLElement | undefined) =>
-        element?.isConnected &&
-        !("disabled" in element && (element as HTMLButtonElement).disabled);
-      const twin = origin
-        ? [
-            ...(panelRef.current?.querySelectorAll<HTMLElement>(
-              "button, select, input, a[href]",
-            ) ?? []),
-          ].find(
-            (element) =>
-              usable(element) &&
-              (origin.ariaLabel
-                ? element.getAttribute("aria-label") === origin.ariaLabel
-                : element.textContent?.trim().replace(/\s+/g, " ") ===
-                  origin.text),
-          )
-        : undefined;
-      const target = origin && usable(origin.element) ? origin.element : twin;
-      if (target) {
-        target.focus({ preventScroll: true });
-        return;
-      }
-      if (route.page === "panel") {
-        focusFirstControl();
-        return;
+    const keyOf = (value: typeof route) => JSON.stringify(value);
+    const stack = focusStackRef.current;
+    const usable = (element: HTMLElement | undefined) =>
+      element?.isConnected &&
+      !("disabled" in element && (element as HTMLButtonElement).disabled);
+    const focusByKey = (originKey: string | undefined) => {
+      if (!originKey) return false;
+      const target = [
+        ...(panelRef.current?.querySelectorAll<HTMLElement>(
+          "[data-focus-key]",
+        ) ?? []),
+      ].find(
+        (element) =>
+          usable(element) &&
+          element.getAttribute("data-focus-key") === originKey,
+      );
+      if (!target) return false;
+      target.focus({ preventScroll: true });
+      return true;
+    };
+    const focusHeader = () =>
+      panelRef.current
+        ?.querySelector<HTMLElement>(".header button")
+        ?.focus({ preventScroll: true });
+    const focusHost = (originKey: string | undefined) => {
+      if (focusByKey(originKey)) return;
+      if (route.page === "panel") focusFirstControl();
+      else focusHeader();
+    };
+    // Returning to a screen already in the stack: pop down to it and
+    // give the focus to the control that opened the screen above it.
+    let found = -1;
+    for (let index = stack.length - 1; index >= 0; index -= 1) {
+      if (stack[index]?.key === keyOf(route)) {
+        found = index;
+        break;
       }
     }
-    // Opening a sub-screen focuses its Back button, pointer or keyboard.
-    panelRef.current
-      ?.querySelector<HTMLElement>(".header button")
-      ?.focus({ preventScroll: true });
+    if (found >= 0 && (arrival.back || !arrival.has)) {
+      const entry = stack[found];
+      stack.length = found;
+      if (route.page === "panel") stack.length = 0;
+      if (
+        route.page === "panel" ||
+        route.page === "preferences" ||
+        route.page === "new"
+      ) {
+        focusHost(entry?.originKey);
+      } else {
+        focusHeader();
+      }
+      return;
+    }
+    if (found >= 0 && arrival.has) {
+      // A non-return navigation (the tray event) to a screen already in
+      // the stack: drop the old entries and open it fresh.
+      stack.length = 0;
+      if (route.page === "preferences")
+        stack.push({ key: keyOf({ page: "panel" }), originKey: undefined });
+      focusHeader();
+      return;
+    }
+    if (route.page === "panel") {
+      // A non-return arrival at the panel (saved profile, install flow,
+      // tray round-trip) leaves no old entry behind.
+      stack.length = 0;
+      focusFirstControl();
+      return;
+    }
+    if (["panel", "preferences", "new"].includes(previous.page)) {
+      stack.push({ key: keyOf(previous), originKey: arrival.key });
+    } else if (arrival.has) {
+      // A non-return navigation from a leaf screen (the tray event):
+      // the Back of the destination goes to the panel with no opener.
+      stack.length = 0;
+      if (route.page === "preferences")
+        stack.push({ key: keyOf({ page: "panel" }), originKey: undefined });
+    } else {
+      stack.length = 0;
+    }
+    // Opening a screen focuses its Back button, pointer or keyboard.
+    focusHeader();
   }, [route, snapshot, focusFirstControl]);
   // O menu nativo da bandeja (Linux) envia este evento fixo, sem payload:
   // abre exatamente a mesma navegação do botão de preferências do
@@ -281,6 +340,7 @@ function AppInner() {
                     <button
                       type="button"
                       className="icon-button"
+                      data-focus-key="header-preferences"
                       aria-label={t("preferences")}
                       onClick={() => navigate({ page: "preferences" })}
                     >
@@ -400,6 +460,7 @@ function AppInner() {
                     <button
                       type="button"
                       className="primary block"
+                      data-focus-key="panel-add-vpn"
                       disabled={!!enrollment}
                       onClick={() => navigate({ page: "new", origin: "home" })}
                     >
@@ -466,6 +527,7 @@ function AppInner() {
                     <button
                       type="button"
                       className="profile-row"
+                      data-focus-key={`new:${kind}`}
                       onClick={() =>
                         navigate({
                           page: "profile",

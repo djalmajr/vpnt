@@ -405,9 +405,10 @@ describe("Updates group", () => {
 
   test("opening Preferences focuses Back and Back returns to its opener", async () => {
     await mount(current);
-    const preferences = button("Preferences");
-    preferences.focus();
-    await click(preferences);
+    // No `.focus()` before the click: the click comes with the focus on
+    // the body, as in WebKit, and the capture listener names the opener.
+    expect(document.activeElement).toBe(document.body);
+    await click(button("Preferences"));
     expect(document.activeElement).toBe(button("Back"));
     await click(button("Back"));
     expect(document.activeElement).toBe(button("Preferences"));
@@ -420,7 +421,9 @@ describe("Updates group", () => {
       item.textContent?.includes("Fixture VPN"),
     );
     if (!row) throw new Error("no profile row");
-    row.focus();
+    // No `.focus()` before the click: WebKit pointer modality. The
+    // opening of Preferences put the focus on its Back button.
+    expect(document.activeElement).toBe(button("Back"));
     await click(row);
     expect(document.activeElement).toBe(button("Back"));
     await click(button("Back"));
@@ -430,6 +433,207 @@ describe("Updates group", () => {
       true,
     );
     expect(document.activeElement?.textContent).toContain("Fixture VPN");
+  });
+
+  test("Back from Log returns to the second card's View log, not the first", async () => {
+    const second = {
+      ...vpn,
+      profile: { ...vpn.profile, id: "profile-second", name: "Second VPN" },
+      state: "dropped" as const,
+    };
+    await mount(current, "en-US", [
+      { ...vpn, state: "dropped" as const },
+      second,
+    ]);
+    const logs = all<HTMLButtonElement>("button").filter(
+      (item) => item.textContent?.trim() === "View log",
+    );
+    expect(logs).toHaveLength(2);
+    expect(document.activeElement).toBe(document.body);
+    const secondLog = logs[1];
+    if (!secondLog) throw new Error("no second View log");
+    await click(secondLog);
+    expect(document.activeElement).toBe(button("Back"));
+    await click(button("Back"));
+    const again = all<HTMLButtonElement>("button").filter(
+      (item) => item.textContent?.trim() === "View log",
+    );
+    expect(document.activeElement).toBe(again[1]);
+    expect(document.activeElement).not.toBe(again[0]);
+  });
+
+  test("panel to Preferences to profile, Back twice, returns each opener", async () => {
+    await mount(current);
+    await click(button("Preferences"));
+    expect(document.activeElement).toBe(button("Back"));
+    const row = all<HTMLButtonElement>("button.profile-row").find((item) =>
+      item.textContent?.includes("Fixture VPN"),
+    );
+    if (!row) throw new Error("no profile row");
+    await click(row);
+    expect(document.activeElement).toBe(button("Back"));
+    await click(button("Back"));
+    expect(document.activeElement?.classList.contains("profile-row")).toBe(
+      true,
+    );
+    expect(document.activeElement?.textContent).toContain("Fixture VPN");
+    await click(button("Back"));
+    expect(document.activeElement).toBe(button("Preferences"));
+  });
+
+  test("a deleted profile returns to the first control of Preferences", async () => {
+    await mount(current);
+    await click(button("Preferences"));
+    const row = all<HTMLButtonElement>("button.profile-row").find((item) =>
+      item.textContent?.includes("Fixture VPN"),
+    );
+    if (!row) throw new Error("no profile row");
+    await click(row);
+    snapshot = { ...snapshot, vpns: [] };
+    await pass(500);
+    await click(button("Back"));
+    expect(document.activeElement).toBe(button("Back"));
+  });
+
+  test("a locale and state change while away still returns to the row", async () => {
+    await mount(current);
+    await click(button("Preferences"));
+    const openRow = () => {
+      const row = all<HTMLButtonElement>("button.profile-row").find((item) =>
+        item.textContent?.includes("Fixture VPN"),
+      );
+      if (!row) throw new Error("no profile row");
+      return row;
+    };
+    // Change the language in Preferences, then open the row in pt-BR:
+    // the key, not the text of any control, finds it again.
+    const language = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="Language"]',
+    );
+    if (!language) throw new Error("no language select");
+    await act(async () => {
+      language.value = "pt-BR";
+      language.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await click(openRow());
+    expect(document.activeElement).toBe(button("Voltar"));
+    await click(button("Voltar"));
+    expect(document.activeElement?.classList.contains("profile-row")).toBe(
+      true,
+    );
+    expect(document.activeElement?.textContent).toContain("Fixture VPN");
+    await click(openRow());
+    snapshot = {
+      ...snapshot,
+      vpns: snapshot.vpns.map((item) => ({ ...item, state: "dropped" })),
+    };
+    await pass(500);
+    await click(button("Voltar"));
+    expect(document.activeElement?.classList.contains("profile-row")).toBe(
+      true,
+    );
+  });
+
+  test("discarding unsaved edits returns to the row that opened the profile", async () => {
+    await mount(current);
+    await click(button("Preferences"));
+    const row = all<HTMLButtonElement>("button.profile-row").find((item) =>
+      item.textContent?.includes("Fixture VPN"),
+    );
+    if (!row) throw new Error("no profile row");
+    await click(row);
+    const label = all<HTMLLabelElement>("label.field").find(
+      (item) => item.querySelector("span")?.textContent === "Name",
+    );
+    const input = label?.querySelector("input");
+    if (!input) throw new Error("no name input");
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    if (!setter) throw new Error("no value setter");
+    await act(async () => {
+      setter.call(input, "Edited fixture");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(button("Back"));
+    await click(button("Discard"));
+    expect(document.activeElement?.classList.contains("profile-row")).toBe(
+      true,
+    );
+    expect(document.activeElement?.textContent).toContain("Fixture VPN");
+  });
+
+  test("the tray event on a profile clears the old opener", async () => {
+    await mount(current);
+    await click(button("Preferences"));
+    const row = all<HTMLButtonElement>("button.profile-row").find((item) =>
+      item.textContent?.includes("Fixture VPN"),
+    );
+    if (!row) throw new Error("no profile row");
+    await click(row);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("vpnt:preferences"));
+    });
+    expect(document.activeElement).toBe(button("Back"));
+    await click(button("Back"));
+    // No opener: the first control of the panel takes the focus.
+    expect(document.activeElement).toBe(button("Preferences"));
+  });
+
+  test("a refused manual check does not announce a later automatic check", async () => {
+    const groupRegion = () =>
+      document.querySelector(".panel-content > p[role=status]");
+    await mount(current);
+    await openPreferences();
+    host = async () => "unavailable";
+    await click(button("Check now"));
+    expect(commands).toEqual([{ type: "check_update" }]);
+    expect(groupRegion()?.textContent).toBe("");
+    await publish({ ...current, status: "checking" });
+    await publish({ ...current, checkedAt: NOW });
+    expect(groupRegion()?.textContent).toBe("");
+  });
+
+  test("a second manual check with the same result is announced again", async () => {
+    const groupRegion = () =>
+      document.querySelector(".panel-content > p[role=status]");
+    await mount(current);
+    await openPreferences();
+    const check = () => button("Check now");
+    host = async () => {
+      snapshot = { ...snapshot, update: { ...current, status: "checking" } };
+      return undefined;
+    };
+    await click(check());
+    await publish({ ...current, checkedAt: NOW });
+    expect(groupRegion()?.textContent).toBe("Up to date, checked 0 s ago");
+    await click(check());
+    expect(groupRegion()?.textContent).toBe("");
+    await publish({ ...current, checkedAt: NOW });
+    // Empty again, then text again: the same result announces twice.
+    expect(groupRegion()?.textContent).toMatch(
+      /^Up to date, checked \d+ s ago$/,
+    );
+  });
+
+  test("Preferences from the Options menu returns to the Options button", async () => {
+    await mount(current);
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => {
+      const trigger = button("Options");
+      trigger.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      // The click that follows the press is what names the opener.
+      trigger.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    const item = all<HTMLElement>('[role="menuitem"]').find(
+      (element) => element.textContent?.trim() === "Preferences",
+    );
+    if (!item) throw new Error("no menu item");
+    await click(item);
+    expect(document.activeElement).toBe(button("Back"));
+    await click(button("Back"));
+    expect(document.activeElement).toBe(button("Options"));
   });
 
   test("the mode is busy while it is saved and then shows the snapshot", async () => {

@@ -287,6 +287,7 @@ export function VpnCardBody({
             <button
               type="button"
               className="icon-button"
+              data-focus-key={`profile:${profile.id}`}
               aria-label={t("profileDetails", { name: profile.name })}
               title={t("profileDetails", { name: profile.name })}
               disabled={enrollmentBlocked}
@@ -418,6 +419,7 @@ export function VpnCardBody({
                 ) : (
                   <button
                     type="button"
+                    data-focus-key={`log:${profile.id}`}
                     onClick={() => navigate({ page: "log", id: profile.id })}
                   >
                     {t("viewLog")}
