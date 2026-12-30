@@ -598,6 +598,7 @@ impl Journal {
             reason: crate::helper::runtime::cleanup::Reason::Journal.id().into(),
             incomplete: true,
             written_unix_ms: u64::try_from(written_unix_ms.as_millis()).map_err(|_| invalid())?,
+            boot_session: crate::connection::macos::boot::boot_session().ok(),
             service_id: None,
             dns_key: None,
             session_dir: Some(directory.to_str().ok_or_else(invalid)?.into()),
@@ -1660,5 +1661,54 @@ mod lifecycle_sink {
             "the sink must hold exactly the lifecycle line"
         );
         assert_privacy_safe(&text);
+    }
+}
+
+#[cfg(test)]
+mod journal_boot_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn journal_begin_stamps_the_current_boot_session() {
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!(".ovpn-journal-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let owner = Owner {
+            uid,
+            profile: "ovpn".into(),
+            generation: 1,
+        };
+        let process = Process {
+            identity: crate::connection::macos::process::Identity {
+                pid: 321,
+                start: (123, 456),
+            },
+            parent: 111,
+            uid: 0,
+            real_uid: 0,
+            running: true,
+            executable: PathBuf::from("/fixture/runtime/bin/openvpn"),
+        };
+        let directory = paths::ovpn_sessions_directory().join("vpnt-ovpn-111-a-0");
+        let mut journal = Journal::new((root.clone(), uid));
+        journal.begin(&owner, &directory, &process).unwrap();
+        let written = fence::read(&root, uid, uid, "ovpn", 1).unwrap().unwrap();
+        assert_eq!(
+            written.boot_session.as_deref(),
+            crate::connection::macos::boot::boot_session()
+                .ok()
+                .as_deref(),
+            "constructor must stamp the current boot session"
+        );
+        assert!(written.boot_session.is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
