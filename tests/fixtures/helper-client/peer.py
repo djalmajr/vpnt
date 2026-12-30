@@ -41,11 +41,15 @@ while True:
     if os.path.exists(marker+".close"):
         break
     if os.path.exists(marker+".stale"):
-        with open(marker+".stale") as data:stale=json.load(data)
+        # Take the message away before reading it: a message that the test
+        # writes from here on waits for the next turn instead of being filed
+        # as sent without anybody reading it.
+        os.replace(marker+".stale",marker+".stale.reading")
+        with open(marker+".stale.reading") as data:stale=json.load(data)
         changed_msg=dict(type="changed",profile_id=stale["id"],generation=stale["generation"],state=stale.get("state","unresponsive"),failures=stale.get("failures",3))
         if "failure" in stale:changed_msg["failure"]=stale["failure"]
         send(changed_msg)
-        os.replace(marker+".stale",marker+".stale.sent")
+        os.replace(marker+".stale.reading",marker+".stale.sent")
     if not select.select([s],[],[],0.01)[0]:
         continue
     line=f.readline()
