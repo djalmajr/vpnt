@@ -162,6 +162,7 @@ export function Preferences({
           <button
             type="button"
             className="profile-row"
+            data-focus-key={`profile:${vpn.profile.id}`}
             disabled={!!enrollment}
             key={vpn.profile.id}
             onClick={() =>
@@ -182,6 +183,7 @@ export function Preferences({
         <button
           type="button"
           className="link add-profile"
+          data-focus-key="preferences-add-vpn"
           disabled={!!enrollment}
           onClick={() => navigate({ page: "new", origin: "preferences" })}
         >

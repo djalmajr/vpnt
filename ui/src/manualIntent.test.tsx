@@ -164,7 +164,10 @@ for (const locale of ["pt-BR", "en-US"] as const) {
               "reconnecting",
             ].includes(state);
           expect(control.type).toBe("button");
-          expect(props(control).disabled).toBe(disabled);
+          // aria-disabled, not native disabled: the focus stays while a
+          // connect or disconnect runs. A click stays inert by the guard.
+          expect(props(control).disabled).toBeUndefined();
+          expect(props(control)["aria-disabled"]).toBe(disabled || undefined);
           expect(props(control)["aria-pressed"]).toBe(active(state));
           // This fixture is IPsec: a non-OpenVPN profile reaching the approval
           // state keeps its own label. The OpenVPN neutralization is covered

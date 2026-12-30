@@ -66,7 +66,12 @@ export function Menu({
   return (
     <DropdownMenu.Root modal={false} open={open} onOpenChange={setOpen}>
       <DropdownMenu.Trigger asChild>
-        <button ref={trigger} type="button" className="options-trigger">
+        <button
+          ref={trigger}
+          type="button"
+          className="options-trigger"
+          data-focus-key="options"
+        >
           {label}
           <Icon name="down" />
         </button>
