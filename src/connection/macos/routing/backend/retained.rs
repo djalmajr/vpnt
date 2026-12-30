@@ -3,11 +3,14 @@
 use super::super::resource_fence::RouteWork;
 use super::utun_retirement::{Guard, Lifecycle, Pin, Retire, UtunPin};
 use super::{AddWriter, Error, NativeBackend, Route, TransportDefault, TunnelPlan, retirement};
+#[cfg(test)]
+use crate::connection::macos::vip::ovpn_link::fixture_interfaces_set;
 use crate::connection::{
     ipsec::{self, NativeContext, NativePeer, Peer},
     macos::{
         sink::{OwnedSink, RetiredSink},
-        vip::{ConfiguredUtun, ovpn_link::OvpnUtun},
+        vip::ConfiguredUtun,
+        vip::ovpn_link::OvpnUtun,
     },
     routes::{NextHop, Owner},
 };
@@ -257,7 +260,11 @@ impl super::registry::Scope for OvpnScope<'_> {
         }
         #[cfg(test)]
         if let OvpnRouteIo::Fixture(_) = self.writer {
-            return Ok(());
+            // With an interface fixture set, prove the address check itself;
+            // without one, keep the fixture shortcut the registry tests rely on.
+            if !fixture_interfaces_set() {
+                return Ok(());
+            }
         }
         if !self.link.address_current(self.address) {
             return Err(Error::Changed);

@@ -263,6 +263,22 @@ fn a_refused_probe_clears_running() {
 }
 
 #[test]
+fn a_refused_probe_keeps_the_result_of_the_one_before() {
+    let mut wire = Wire::new(true);
+    let generation = wire.connect();
+    wire.set_state(generation, State::Connected, 0);
+    wire.probe_request();
+    let second = wire.probe_request();
+    let passed = Some(TestResult::Passed);
+    wire.send(changed(generation, State::Connected, 0, passed));
+    wire.send(Message::Failed {
+        id: second.id,
+        error: protocol::ErrorCode::ProfileBusy,
+    });
+    assert_eq!(wire.view().test, Some(crate::model::TunnelTest::Passed));
+}
+
+#[test]
 fn without_v4_the_probe_shows_nothing_and_a_result_is_a_protocol_error() {
     let mut wire = Wire::new(false);
     assert!(wire.broker.failure_capable, "the V3 ack enables notes");
@@ -334,8 +350,14 @@ fn the_log_keeps_sixty_lines_with_test_results() {
     }
     let log = wire.view().log;
     assert_eq!(log.len(), 60);
-    assert!(
-        log.iter().all(|entry| entry.test.is_some()),
-        "the oldest lines go first"
+    let history: Vec<_> = log
+        .iter()
+        .filter(|entry| entry.test.is_none())
+        .map(|entry| entry.state)
+        .collect();
+    assert_eq!(
+        history,
+        [State::Connecting, State::Connected],
+        "repeated tests leave the history of the connection"
     );
 }

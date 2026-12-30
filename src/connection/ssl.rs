@@ -67,6 +67,8 @@ pub enum StartError {
 pub struct Update {
     pub candidate: Option<InterfaceName>,
     pub failure: Option<SslFailure>,
+    /// The client said that its login was interrupted, not refused.
+    pub login_interrupted: bool,
     pub exited: bool,
     pub start_error: Option<StartError>,
 }
@@ -254,6 +256,7 @@ impl SslDriver {
         Ok(Update {
             candidate: observed.candidate,
             failure: observed.failure,
+            login_interrupted: observed.login_interrupted,
             exited,
             start_error: self.start_error,
         })

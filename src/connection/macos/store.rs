@@ -144,6 +144,11 @@ impl DnsLease {
     pub fn close_and_observe(&mut self) -> Result<bool, Unavailable> {
         self.close_and_observe_using(has_dns_attempt_key)
     }
+    /// The real close; only the look at the system store is replaced.
+    #[cfg(test)]
+    pub(crate) fn fixture_close_and_observe(&mut self, present: bool) -> Result<bool, Unavailable> {
+        self.close_and_observe_using(|_| Ok(present))
+    }
     fn close_and_observe_using(
         &mut self,
         has_key: impl FnOnce(&crate::helper::ppp_supervisor::ServiceId) -> Result<bool, Unavailable>,

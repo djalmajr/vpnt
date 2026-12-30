@@ -147,11 +147,7 @@ impl Record {
 /// Canonical UUID text (`8-4-4-4-12` hex digits, either case), the form the
 /// kernel reports for `kern.bootsessionuuid`.
 pub(super) fn boot_session_valid(value: &str) -> bool {
-    let groups: Vec<&str> = value.split('-').collect();
-    groups.len() == 5
-        && groups.iter().zip([8, 4, 4, 4, 12]).all(|(group, length)| {
-            group.len() == length && group.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+    crate::connection::macos::boot::valid(value)
 }
 pub(super) fn hex(value: &str, length: usize) -> bool {
     value.len() == length

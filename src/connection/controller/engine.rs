@@ -235,6 +235,30 @@ impl Slot<'_> {
         }
     }
 }
+/// A queued `Changed` that the slot already left behind is not worth sending,
+/// unless it carries the result of a test the person asked for: that one goes
+/// out while its generation is current, and the newer state follows it.
+fn superseded(message: &Message, slots: &BTreeMap<String, Slot<'_>>) -> bool {
+    let Message::Changed {
+        profile_id,
+        generation,
+        state,
+        failures,
+        cleaning,
+        test,
+        ..
+    } = message
+    else {
+        return false;
+    };
+    !slots.get(profile_id).is_some_and(|slot| {
+        slot.generation == *generation
+            && (test.is_some()
+                || (slot.state == *state
+                    && slot.failures == *failures
+                    && slot.cleaning == *cleaning))
+    })
+}
 fn launch<'scope, 'env: 'scope, F: Factory>(
     scope: &'scope Scope<'scope, 'env>,
     factory: &'env F,
@@ -754,21 +778,7 @@ fn run_with_exit<F: Factory>(
                 outgoing.clear();
             }
             while let Some(message) = outgoing.pop_front() {
-                if let Message::Changed {
-                    profile_id,
-                    generation,
-                    state,
-                    failures,
-                    cleaning,
-                    ..
-                } = &message
-                    && !slots.get(profile_id).is_some_and(|slot| {
-                        slot.generation == *generation
-                            && slot.state == *state
-                            && slot.failures == *failures
-                            && slot.cleaning == *cleaning
-                    })
-                {
+                if superseded(&message, &slots) {
                     continue;
                 }
                 match output.try_send(message) {

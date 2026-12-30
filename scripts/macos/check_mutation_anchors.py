@@ -14,6 +14,7 @@ Usage: check_mutation_anchors.py [root] [temp-parent]
   root defaults to the repository that contains this script.
   temp-parent defaults to ``root/output``.
 """
+import ast
 import contextlib
 import importlib.util
 import inspect
@@ -35,10 +36,8 @@ NOT_CHECKED = {
     "check-askpass.py": "needs macOS clang and AppKit to compile the parent fixture",
     "check-charon-config.py": "needs the pinned strongSwan archive and a prepared strongSwan library, config.h and crypto",
     "check-openvpn-runtime.py": "needs the prepared runtime binary target/vpnt-runtime/bin/openvpn",
-    "check-pfkey.py": "needs the pinned strongSwan archive download and a prepared Rust build",
     "check-pinentry-consumer.py": "needs the openfortivpn archive and a cargo build",
     "check-ppp-supervisor.py": "needs the openfortivpn archive and a cargo build",
-    "check-ppp-supervisor-mutations.py": "needs the openfortivpn archive and a prior check-ppp-supervisor run",
     "check-transport-consumer.py": "needs Homebrew OpenSSL and the openfortivpn archive download",
 }
 
@@ -61,6 +60,15 @@ MODULE_CAMPAIGNS = {
         "scripts/macos/patches/strongswan-retain-utun.patch",
         UTUN_IN_ARCHIVE,
     ),
+}
+
+# Campaigns whose defects live in a table module the campaign itself
+# loads. The table names repository files only, so the checker reads
+# it and applies every defect to the copy's files, with no download,
+# no archive and no build. Value: the table module file.
+TABLE_CAMPAIGNS = {
+    "check-pfkey.py": "pfkey_mutations.py",
+    "check-ppp-supervisor-mutations.py": "ppp_supervisor_mutations.py",
 }
 
 
@@ -418,6 +426,56 @@ def check_mutation_module(module_name, patch_rel, in_archive, copy_root, state):
                 state.applied += 1
 
 
+def table_is_the_only_source(campaign_source, module_name):
+    """The campaign names the module in code, and takes its table from there."""
+    named = False
+    for node in ast.walk(ast.parse(campaign_source)):
+        if isinstance(node, ast.Constant) and node.value == module_name:
+            named = True
+        elif isinstance(node, ast.FunctionDef) and node.name.lower() == "mutations":
+            return False
+        elif isinstance(node, ast.Assign) and not isinstance(node.value, ast.Attribute):
+            if any(isinstance(target, ast.Name) and target.id.lower() == "mutations" for target in node.targets):
+                return False
+    return named
+
+
+def check_table_campaign(module_name, campaign_name, copy_root, state):
+    campaign = copy_root / "scripts" / "macos" / campaign_name
+    if not table_is_the_only_source(campaign.read_text(encoding="utf-8"), module_name):
+        state.add(f"the campaign does not load {module_name}; the table is not its single source")
+    module = load_module(module_name.replace(".py", "").replace("-", "_"),
+                         copy_root / "scripts" / "macos" / module_name)
+    if callable(getattr(module, "mutations", None)):
+        entries = [entry for group in module.mutations() for entry in group]
+    elif hasattr(module, "MUTATIONS"):
+        entries = list(module.MUTATIONS)
+    else:
+        state.add("the table module has neither mutations() nor MUTATIONS")
+        return
+    seen = set()
+    for entry in entries:
+        label, file, mutate = entry[0], entry[1], entry[2]
+        if label in seen:
+            state.add("duplicate defect name", label)
+            continue
+        seen.add(label)
+        path = copy_root / file
+        if not path.is_file():
+            state.add(f"no such file: {file}", label)
+            continue
+        original = path.read_text(encoding="utf-8")
+        try:
+            mutated = mutate(original)
+        except Exception as exc:
+            state.record(str(exc), label=label)
+            continue
+        if mutated == original:
+            state.add("the defect changes nothing", label)
+        else:
+            state.applied += 1
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and Path(argv[0]).is_dir():
@@ -444,7 +502,12 @@ def main(argv=None):
             copy_root = make_copy(root, parent)
             try:
                 state = CampaignState(name)
-                if name in MODULE_CAMPAIGNS:
+                if name in TABLE_CAMPAIGNS:
+                    try:
+                        check_table_campaign(TABLE_CAMPAIGNS[name], name, copy_root, state)
+                    except BaseException as exc:
+                        state.record(str(exc))
+                elif name in MODULE_CAMPAIGNS:
                     module_name, patch_rel, in_archive = MODULE_CAMPAIGNS[name]
                     try:
                         check_mutation_module(module_name, patch_rel, in_archive, copy_root, state)

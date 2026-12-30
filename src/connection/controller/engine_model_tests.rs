@@ -264,6 +264,34 @@ fn a_status_without_a_result_keeps_an_unsent_one() {
 }
 
 #[test]
+fn a_queued_result_outlives_the_state_it_came_with() {
+    use crate::helper::protocol::TestResult;
+    let queued = |generation, test| Message::Changed {
+        profile_id: "one".into(),
+        generation,
+        state: ConnectionState::Connected,
+        failures: 0,
+        cleaning: false,
+        failure: None,
+        test,
+    };
+    let mut slot = test_slot();
+    let generation = slot.generation;
+    slot.apply_progress(Progress {
+        state: ConnectionState::Unresponsive,
+        failures: 2,
+        cleaning: false,
+        failure: None,
+        test: None,
+    });
+    let slots = BTreeMap::from([("one".to_owned(), slot)]);
+    let result = Some(TestResult::NoResponse);
+    assert!(superseded(&queued(generation, None), &slots));
+    assert!(!superseded(&queued(generation, result), &slots));
+    assert!(superseded(&queued(generation + 1, result), &slots));
+}
+
+#[test]
 fn a_generation_change_discards_an_unsent_test_result() {
     use crate::helper::protocol::TestResult;
     let commands = [

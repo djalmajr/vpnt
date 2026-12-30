@@ -181,12 +181,16 @@ fn cancellation_after_dispatch_keeps_a_receipt_and_precancel_sends_nothing() {
     server
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
+    // The worker hands `server` back instead of dropping it: a drop between
+    // the cancellation read and the next poll would surface as `Unavailable`
+    // (the closed peer wakes the poll) instead of `Canceled`.
     let worker = thread::spawn(move || {
         assert!(server.recv(&mut [0; 1024]).unwrap() > 0);
         notify.store(true, Ordering::Release);
+        server
     });
     let receipt = exchange(&fd, route, source, Duration::from_secs(1), &cancel).unwrap();
-    worker.join().unwrap();
+    let _server = worker.join().unwrap();
     assert_eq!(receipt.confirmation(), Err(Error::Canceled));
     let (client, server) = UnixDatagram::pair().unwrap();
     client.set_nonblocking(true).unwrap();
