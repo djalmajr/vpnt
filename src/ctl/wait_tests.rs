@@ -631,6 +631,31 @@ fn a_failed_attempt_has_exit_one_and_the_failure_code() {
 }
 
 #[test]
+fn a_vpn_path_conflict_fails_like_a_route_conflict_with_exit_one() {
+    // Like `fortinet_route_conflict`, the code passes through unchanged:
+    // exit 1, the failure kept in `--json`, and no person to act.
+    let app = App::states(vec![
+        vpn(1, "off", &[]),
+        vpn(2, "connecting", &["connecting"]),
+        failed(
+            2,
+            "dropped",
+            &["connecting", "dropped"],
+            "vpn_path_conflict",
+        ),
+    ]);
+    let (exit, code, output) = ended(app.run(&["connect", "Alpha", "--wait", "9", "--json"]));
+    assert_eq!((exit, code.as_str()), (1, "vpn_path_conflict"));
+    let printed = report(&output);
+    assert_eq!(printed["outcome"], "failed");
+    assert_eq!(
+        printed["failure"],
+        json!({"code": "vpn_path_conflict", "step": "tunnel"})
+    );
+    assert_eq!(printed["session"]["needsPerson"], Value::Null);
+}
+
+#[test]
 fn a_failure_without_a_note_reports_the_state_name() {
     for state in [
         "off",

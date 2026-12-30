@@ -3,6 +3,7 @@ use crate::model::valid_profile_id;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
     sync::atomic::{AtomicU64, Ordering},
 };
 static NEXT_MANAGER: AtomicU64 = AtomicU64::new(1);
@@ -45,6 +46,14 @@ pub trait Backend {
         Ok(())
     }
     fn existing(&mut self, key: Key) -> Result<Option<Route>, Error>;
+    /// Longest prefix of a scope-0 (unscoped) IPv4 route that today carries
+    /// `server`, or `None` when no unscoped route covers it. Scoped routes
+    /// never serve a socket that is not bound to an interface, so they do
+    /// not count. Backends without a system-table reading report `None`.
+    fn current_prefix(&mut self, server: Ipv4Addr) -> Result<Option<u8>, Error> {
+        let _ = server;
+        Ok(None)
+    }
     fn create(&mut self, route: Route) -> Result<Self::Receipt, Error>;
     fn receipt_state(&mut self, receipt: &Self::Receipt) -> Result<Presence, Error>;
     fn remove(&mut self, receipt: &Self::Receipt) -> Result<(), Error>;
@@ -142,6 +151,11 @@ pub struct Coordinator<B: Backend> {
     next: u64,
     entries: BTreeMap<Key, Entry<B::Receipt>>,
     claims: BTreeMap<u64, Claim>,
+    /// OpenVPN servers published by the writers, keyed by owner. Only a
+    /// published server can refuse a later acquisition; the entry lives
+    /// outside any claim so an OpenVPN with no pushed routes still
+    /// publishes, and it is removed with the claim or on abandonment.
+    servers: Vec<(Owner, Ipv4Addr)>,
 }
 impl<B: Backend> Coordinator<B> {
     #[cfg(all(test, target_os = "macos"))]
@@ -175,6 +189,7 @@ impl<B: Backend> Coordinator<B> {
             next: 0,
             entries: BTreeMap::new(),
             claims: BTreeMap::new(),
+            servers: Vec::new(),
         })
     }
     /// Platform lifecycle operations (such as closing an owned interface) can
@@ -187,6 +202,25 @@ impl<B: Backend> Coordinator<B> {
     }
     pub fn has_owner(&self, owner: &Owner) -> bool {
         self.claims.values().any(|claim| claim.owner == *owner)
+    }
+    /// Publish, renew or withdraw the OpenVPN server of one owner. A new
+    /// server replaces the published one; `None` withdraws it. Callers
+    /// publish only after a successful route acquisition, so a failed
+    /// acquisition never leaves a server behind.
+    pub fn publish_server(&mut self, owner: Owner, server: Option<Ipv4Addr>) {
+        self.servers.retain(|(known, _)| known != &owner);
+        if let Some(server) = server {
+            self.servers.push((owner, server));
+        }
+    }
+    pub fn clear_server(&mut self, owner: &Owner) {
+        self.servers.retain(|(known, _)| known != owner);
+    }
+    pub fn published_server(&self, owner: &Owner) -> Option<Ipv4Addr> {
+        self.servers
+            .iter()
+            .find(|(known, _)| known == owner)
+            .map(|(_, server)| *server)
     }
     /// Persist an inventory while the claims are still held, then detach them.
     /// An error leaves the coordinator and the backend untouched. The callback
@@ -221,6 +255,7 @@ impl<B: Backend> Coordinator<B> {
     /// Detach only this exact owner, without consulting or modifying the backend.
     /// The caller must durably record a conservative inventory before using this.
     pub fn abandon(&mut self, owner: &Owner) -> Vec<AbandonedRoute> {
+        self.clear_server(owner);
         let tokens: Vec<_> = self
             .claims
             .iter()

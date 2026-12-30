@@ -618,7 +618,7 @@ enum OpSpec {
     Pss(PssHashName, Vec<u8>),
 }
 
-const MESSAGE_CODES: [ErrorCode; 16] = [
+const MESSAGE_CODES: [ErrorCode; 17] = [
     ErrorCode::InvalidRequest,
     ErrorCode::UntrustedConfiguration,
     ErrorCode::ProfileNotFound,
@@ -635,6 +635,7 @@ const MESSAGE_CODES: [ErrorCode; 16] = [
     ErrorCode::FortinetLocalAddressDenied,
     ErrorCode::TunnelLeasePresent,
     ErrorCode::FortinetRouteConflict,
+    ErrorCode::VpnPathConflict,
 ];
 
 const STEPS: [Step; 9] = [

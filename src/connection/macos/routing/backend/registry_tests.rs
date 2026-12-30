@@ -1143,3 +1143,48 @@ fn receipt_state_and_remove_read_fresh_state_after_a_pass() {
     );
     assert_eq!(registry.remove(&receipt), Ok(()));
 }
+
+#[test]
+fn rows_that_the_app_cannot_use_never_hide_the_current_path() {
+    let (mut registry, kernel) = backend();
+    let server = "203.0.113.10".parse().unwrap();
+    {
+        let mut kernel = kernel.borrow_mut();
+        for network in ["0.0.0.0/0", "224.0.0.0/4", "127.0.0.0/8"] {
+            let route = route(network, 7);
+            kernel.routes.insert(route.key, route);
+        }
+        // Local, multicast and rejected rows are errors as routes of ours.
+        for network in ["224.0.0.0/4", "127.0.0.0/8"] {
+            kernel.conflicts.insert(route(network, 7).key);
+        }
+    }
+    assert_eq!(registry.current_prefix(server), Ok(Some(0)));
+    // Such a row still carries the server when it contains it.
+    let near = route("203.0.113.0/24", 7);
+    kernel.borrow_mut().routes.insert(near.key, near);
+    kernel.borrow_mut().conflicts.insert(near.key);
+    assert_eq!(registry.current_prefix(server), Ok(Some(24)));
+}
+
+#[test]
+fn the_table_of_this_mac_answers_the_current_path_like_the_kernel() {
+    use crate::connection::macos::routing::{Address, Snapshot, read::Reader};
+    let table = super::super::rows(Snapshot::read().unwrap());
+    // Without such rows this test would not cover what a real table has.
+    assert!(table.values().any(Result::is_err));
+    let server: std::net::Ipv4Addr = "203.0.113.10".parse().unwrap();
+    let answer = Reader::open().unwrap().lookup(
+        Address::unscoped(server.into()),
+        0,
+        std::time::Duration::from_secs(2),
+        &AtomicBool::new(false),
+    );
+    let kernel = match answer {
+        Ok(route) => Some(route.key.network.prefix()),
+        // The kernel has no route to that address.
+        Err(Error::Changed) => None,
+        Err(error) => panic!("the kernel did not answer: {error:?}"),
+    };
+    assert_eq!(longest_unscoped_prefix(&table, server), kernel);
+}
