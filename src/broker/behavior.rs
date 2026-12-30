@@ -357,9 +357,7 @@ impl Redial {
             return;
         }
         let mut end = end;
-        if tries.is_some()
-            && (may_be_refused_password(view) || fortinet_login_interrupted(view))
-        {
+        if tries.is_some() && (may_be_refused_password(view) || fortinet_login_interrupted(view)) {
             self.refusals += 1;
             if self.refusals >= POSSIBLE_REFUSAL_LIMIT {
                 end = Verdict::Stop;
