@@ -92,6 +92,7 @@ export function ComponentDialogBody({
   close,
   t,
   error,
+  leftovers,
 }: {
   pending: boolean;
   confirm: () => void;
@@ -99,12 +100,20 @@ export function ComponentDialogBody({
   t: T;
   /** A refusal of the removal, shown inside the dialog. */
   error?: MessageKey;
+  /** A VPN has a cleanup that was not confirmed; without the component,
+      only a restart of the Mac clears what it left. */
+  leftovers?: boolean;
 }) {
   return (
     <>
       <p role="status">
         {t(pending ? "componentRemovePending" : "componentRemoveHint")}
       </p>
+      {leftovers && (
+        <Notice tone="warn">
+          <p>{t("componentRemoveLeftovers")}</p>
+        </Notice>
+      )}
       {error && (
         <Notice tone="error">
           <p role="alert">{t(error)}</p>
@@ -133,8 +142,10 @@ export function ComponentDialog({
   run,
   reportPageError,
   close,
+  leftovers,
   t,
 }: {
+  leftovers: boolean;
   /** Resolves to the message of a failure, or to nothing when it was done. */
   run: (command: { type: "remove_helper" }) => Promise<MessageKey | undefined>;
   /** Reports a late failure on the page if the dialog closed first. */
@@ -163,6 +174,7 @@ export function ComponentDialog({
         close={close}
         t={t}
         error={error}
+        leftovers={leftovers}
         confirm={() => {
           setPending(true);
           setError(undefined);

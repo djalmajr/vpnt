@@ -924,9 +924,9 @@ fn report(failure: Failure) -> i32 {
 pub(crate) fn exit_code(failure: &Failure) -> i32 {
     match failure {
         Failure::Usage(_) => 2,
-        // A removal refused because a VPN left resources unconfirmed asks
-        // for a person (restart the Mac), like the `--wait` attempt that
-        // ends needing a person (`agent_view::finish`).
+        // A person removes the component in the app, which warns that only a
+        // restart of the Mac clears what the VPN left. The code is that of a
+        // `--wait` attempt that needs a person (`agent_view::finish`).
         Failure::Code(code) if code == "component_cleanup_unconfirmed" => 6,
         Failure::Code(_) | Failure::QuitConfirmation { .. } => 1,
         Failure::NotRunning => 3,

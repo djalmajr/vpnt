@@ -1273,27 +1273,30 @@ for (const locale of ["en-US", "pt-BR"] as const) {
     expect(actions()).toEqual([{ type: "install_helper" }]);
   });
 
-  test(`${locale}: remoção com limpeza não confirmada mostra o texto novo`, async () => {
-    await mountComponentScenario(
-      componentSnapshot("installed", [
-        { ...vpn, state: "cleanup_unconfirmed" },
-      ]),
-      false,
-      locale,
-      "component_cleanup_unconfirmed",
-    );
-    await click(byLabel(t(locale, "preferences")));
-    const remove = byLabel(t(locale, "remove"));
-    expect(remove.disabled).toBe(false);
-    await click(remove);
-    const confirmation = dialog(locale, "componentRemoveTitle");
-    if (!confirmation) throw new Error("Removal dialog missing");
-    await click(byText(t(locale, "remove"), confirmation));
-    expect(document.querySelector('[role="alert"]')?.textContent).toBe(
-      t(locale, "componentCleanupUnconfirmed"),
-    );
-    expect(actions()).toEqual([{ type: "remove_helper" }]);
-  });
+  for (const state of ["cleanup_unconfirmed", "off"] as const) {
+    test(`${locale}: remover o componente com outra VPN em ${state}`, async () => {
+      await mountComponentScenario(
+        componentSnapshot("installed", [
+          { ...vpn, state: "connected" },
+          { ...vpn, profile: { ...vpn.profile, id: "second" }, state },
+        ]),
+        false,
+        locale,
+      );
+      await click(byLabel(t(locale, "preferences")));
+      await click(byLabel(t(locale, "remove")));
+      const confirmation = dialog(locale, "componentRemoveTitle");
+      if (!confirmation) throw new Error("Removal dialog missing");
+      // The warning never takes the action away.
+      expect(
+        confirmation.textContent?.includes(
+          t(locale, "componentRemoveLeftovers"),
+        ),
+      ).toBe(state === "cleanup_unconfirmed");
+      await click(byText(t(locale, "remove"), confirmation));
+      expect(actions()).toEqual([{ type: "remove_helper" }]);
+    });
+  }
 }
 
 test("sessão anterior fecha confirmação de remoção aberta sem enviar remoção", async () => {

@@ -17,6 +17,8 @@ const en = {
   componentInstallBlocked: "Disconnect active VPNs to install.",
   componentRemoveHint:
     "Current tunnels will disconnect and this account will lose tunnel access. Profiles and saved credentials are kept. Other registered accounts keep access.",
+  componentRemoveLeftovers:
+    "A VPN left resources that the app could not confirm as removed. Restart the Mac after you remove the component, to clear them.",
   componentInstallPending:
     "Complete or cancel in macOS Installer, then close its window. Waiting for the installed component to confirm it is ready.",
   componentUpdateStarting:
@@ -34,8 +36,6 @@ const en = {
   componentSettling:
     "Waiting for the previous operation to finish. Another installation or removal cannot start yet.",
   componentBusy: "A component change is still pending.",
-  componentCleanupUnconfirmed:
-    "A VPN left resources that the app could not confirm as removed. Restart the Mac and try to remove again.",
   helperPreviousSession:
     "The previous session is still finishing. VPN Tray will continue when it ends.",
   previousSessionFinishing:
@@ -440,6 +440,8 @@ const pt: Record<MessageKey, string> = {
   componentInstallBlocked: "Desligue as VPNs ativas para instalar.",
   componentRemoveHint:
     "Os túneis atuais serão desligados e esta conta perderá o acesso aos túneis. Perfis e credenciais salvas serão mantidos. Outras contas cadastradas continuam com acesso.",
+  componentRemoveLeftovers:
+    "Uma VPN deixou recursos que o app não confirmou como removidos. Reinicie o Mac depois de remover o componente, para limpá-los.",
   componentInstallPending:
     "Conclua ou cancele no Instalador do macOS e feche a janela dele. Aguardando o componente instalado confirmar que está pronto.",
   componentUpdateStarting:
@@ -457,8 +459,6 @@ const pt: Record<MessageKey, string> = {
   componentSettling:
     "Aguardando o encerramento da operação anterior. Ainda não é possível iniciar outra instalação ou remoção.",
   componentBusy: "Uma alteração do componente ainda está pendente.",
-  componentCleanupUnconfirmed:
-    "Uma VPN deixou recursos que o app não confirmou como removidos. Reinicie o Mac e tente remover de novo.",
   helperPreviousSession:
     "A sessão anterior ainda está terminando. O VPN Tray continua quando ela acabar.",
   previousSessionFinishing:

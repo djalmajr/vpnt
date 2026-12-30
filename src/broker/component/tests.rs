@@ -204,7 +204,7 @@ fn component_install_rechecks_activity_after_admission_before_runtime_handoff() 
 }
 
 #[test]
-fn component_remove_refuses_cleanup_unconfirmed_before_admission() {
+fn an_unconfirmed_cleanup_never_locks_the_component() {
     let mut peer = flow_peer();
     let root = peer.root().to_owned();
     let mut broker = Broker::new(Some(peer.take()), Secrets(Arc::new(AtomicUsize::new(0))));
@@ -228,251 +228,23 @@ fn component_remove_refuses_cleanup_unconfirmed_before_admission() {
         Err(ComponentError::Unavailable)
     });
     broker.connections.get_mut("one").unwrap().view.state = State::CleanupUnconfirmed;
-    assert_eq!(
-        broker.begin_component(
-            Command::RemoveHelper {},
-            Locale::EnUs,
-            Instant::now() + Duration::from_millis(3500)
-        ),
-        Err("component_cleanup_unconfirmed")
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    // Control: the same refusal path admits a removal once no VPN is left
-    // unconfirmed, so the new error is the guard and not a blanket refusal.
-    broker.connections.get_mut("one").unwrap().view.state = State::Off;
-    assert_eq!(
-        broker.begin_component(
-            Command::RemoveHelper {},
-            Locale::EnUs,
-            Instant::now() + Duration::from_millis(3500)
-        ),
-        Err("component_unconfirmed")
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    drop(broker);
-    wait_stage("runtime worker cleanup", || peer.cleaned());
-    drop(peer);
-    assert!(!root.exists(), "fixture peer did not finish and clean up");
-}
-
-#[test]
-fn component_install_admits_cleanup_unconfirmed_so_the_new_component_can_recover_it() {
-    let mut peer = flow_peer();
-    let root = peer.root().to_owned();
-    let mut broker = Broker::new(Some(peer.take()), Secrets(Arc::new(AtomicUsize::new(0))));
-    wait_stage("initial installed snapshot", || {
-        broker.snapshot().helper == "installed"
-    });
-    let replies = Instant::now();
-    wait_stage("initial capability replies", || {
-        broker.poll();
-        broker.cleanup_probe.is_none() && broker.failure_probe.is_none()
-    });
-    assert!(
-        replies.elapsed() <= Duration::from_millis(3500),
-        "initial capability replies took {:?}, limit 3.5 s",
-        replies.elapsed()
-    );
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = calls.clone();
-    broker.component.connect = Box::new(move |_, _, _, _| {
-        observed.fetch_add(1, Ordering::Relaxed);
-        Err(ComponentError::Unavailable)
-    });
-    broker.connections.get_mut("one").unwrap().view.state = State::CleanupUnconfirmed;
-    // Install and update are both `Kind::Install`: admission is attempted
-    // (the fixture's refusal surfaces as `component_unconfirmed`), not
-    // refused up front as `component_busy`.
-    assert_eq!(
-        broker.begin_component(
-            Command::InstallHelper {},
-            Locale::EnUs,
-            Instant::now() + Duration::from_millis(3500)
-        ),
-        Err("component_unconfirmed")
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    drop(broker);
-    wait_stage("runtime worker cleanup", || peer.cleaned());
-    drop(peer);
-    assert!(!root.exists(), "fixture peer did not finish and clean up");
-}
-
-#[test]
-fn cleanup_unanswered_refuses_install_and_remove_with_component_busy() {
-    let mut peer = flow_peer();
-    let root = peer.root().to_owned();
-    let mut broker = Broker::new(Some(peer.take()), Secrets(Arc::new(AtomicUsize::new(0))));
-    wait_stage("initial installed snapshot", || {
-        broker.snapshot().helper == "installed"
-    });
-    let replies = Instant::now();
-    wait_stage("initial capability replies", || {
-        broker.poll();
-        broker.cleanup_probe.is_none() && broker.failure_probe.is_none()
-    });
-    assert!(
-        replies.elapsed() <= Duration::from_millis(3500),
-        "initial capability replies took {:?}, limit 3.5 s",
-        replies.elapsed()
-    );
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = calls.clone();
-    broker.component.connect = Box::new(move |_, _, _, _| {
-        observed.fetch_add(1, Ordering::Relaxed);
-        Err(ComponentError::Unavailable)
-    });
-    // The helper refused a connect because cleanup has not ended and has
-    // not answered the question about it yet; the card reads as off.
-    broker.connections.get_mut("one").unwrap().view.state = State::Off;
-    broker.cleanup_refused = true;
-    broker.cleanup_probe = Some(std::collections::BTreeMap::new());
-    assert!(broker.cleanup_unanswered());
-    for (name, command) in [
-        ("install", Command::InstallHelper {}),
-        ("remove", Command::RemoveHelper {}),
-    ] {
+    // Some fences survive a restart of the Mac. A refusal here would leave the
+    // person without a way to change or remove the component, so both requests
+    // reach the admission; the fixture answers it with an error.
+    for (count, command) in [Command::InstallHelper {}, Command::RemoveHelper {}]
+        .into_iter()
+        .enumerate()
+    {
         assert_eq!(
             broker.begin_component(
                 command,
                 Locale::EnUs,
                 Instant::now() + Duration::from_millis(3500)
             ),
-            Err("component_busy"),
-            "command: {name}"
+            Err("component_unconfirmed")
         );
+        assert_eq!(calls.load(Ordering::Relaxed), count + 1);
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    // Control: once the question is answered the admission goes through.
-    broker.cleanup_probe = None;
-    assert!(!broker.cleanup_unanswered());
-    assert_eq!(
-        broker.begin_component(
-            Command::InstallHelper {},
-            Locale::EnUs,
-            Instant::now() + Duration::from_millis(3500)
-        ),
-        Err("component_unconfirmed")
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    drop(broker);
-    wait_stage("runtime worker cleanup", || peer.cleaned());
-    drop(peer);
-    assert!(!root.exists(), "fixture peer did not finish and clean up");
-}
-
-#[test]
-fn component_remove_rechecks_cleanup_unconfirmed_in_admitting() {
-    let mut peer = flow_peer();
-    let mut broker = Broker::new(Some(peer.take()), Secrets(Arc::new(AtomicUsize::new(0))));
-    wait_stage("initial installed snapshot", || {
-        broker.snapshot().helper == "installed"
-    });
-    let root = peer.root().to_owned();
-    let script = root.join("must-not-start-remove.py");
-    fs::write(
-        &script,
-        "import pathlib,sys\npathlib.Path(sys.argv[1]).joinpath('must-not-start-remove').touch()\n",
-    )
-    .unwrap();
-    let directory = root.clone();
-    broker.component.connect = Box::new(move |kind, id, locale, expires| {
-        if kind == Kind::Enroll {
-            return Operation::fixture(
-                kind,
-                enrollment_peer(&directory, "enrolled", false),
-                id,
-                locale,
-                expires,
-            );
-        }
-        let mut command = Process::new("/usr/bin/python3");
-        command.arg(&script).arg(&directory);
-        Operation::fixture(kind, command, id, locale, expires)
-    });
-    let token = broker
-        .begin_component(
-            Command::RemoveHelper {},
-            Locale::EnUs,
-            Instant::now() + Duration::from_secs(60),
-        )
-        .unwrap();
-    wait_stage("remover prepared", || {
-        broker.component.current.as_ref().unwrap().client.prepared()
-    });
-    broker.connections.get_mut("one").unwrap().view.state = State::CleanupUnconfirmed;
-    broker.poll_component();
-    let (actual, result) = broker
-        .take_component_result()
-        .expect("an already-prepared removal must reject cleanup unconfirmed on this poll");
-    assert_eq!(actual, token);
-    assert_eq!(result.unwrap_err(), "component_cleanup_unconfirmed");
-    assert!(!peer.retiring());
-    assert!(!root.join("must-not-start-remove").exists());
-    wait_stage("component operation cleared", || {
-        broker.poll();
-        !broker.component_busy()
-    });
-    drop(broker);
-    wait_stage("runtime worker cleanup", || peer.cleaned());
-    drop(peer);
-    assert!(!root.exists(), "fixture peer did not finish and clean up");
-}
-
-#[test]
-fn component_install_rechecks_cleanup_unanswered_in_admitting() {
-    let mut peer = flow_peer();
-    let mut broker = Broker::new(Some(peer.take()), Secrets(Arc::new(AtomicUsize::new(0))));
-    wait_stage("initial installed snapshot", || {
-        broker.snapshot().helper == "installed"
-    });
-    let root = peer.root().to_owned();
-    let script = root.join("must-not-start-install.py");
-    fs::write(
-        &script,
-        "import pathlib,sys\npathlib.Path(sys.argv[1]).joinpath('must-not-start-install').touch()\n",
-    )
-    .unwrap();
-    let directory = root.clone();
-    broker.component.connect = Box::new(move |kind, id, locale, expires| {
-        if kind == Kind::Enroll {
-            return Operation::fixture(
-                kind,
-                enrollment_peer(&directory, "enrolled", false),
-                id,
-                locale,
-                expires,
-            );
-        }
-        let mut command = Process::new("/usr/bin/python3");
-        command.arg(&script).arg(&directory);
-        Operation::fixture(kind, command, id, locale, expires)
-    });
-    let token = broker
-        .begin_component(
-            Command::InstallHelper {},
-            Locale::EnUs,
-            Instant::now() + Duration::from_secs(60),
-        )
-        .unwrap();
-    wait_stage("installer prepared", || {
-        broker.component.current.as_ref().unwrap().client.prepared()
-    });
-    broker.cleanup_refused = true;
-    broker.cleanup_probe = Some(std::collections::BTreeMap::new());
-    assert!(broker.cleanup_unanswered());
-    broker.poll_component();
-    let (actual, result) = broker.take_component_result().expect(
-        "an already-prepared install must reject an unanswered cleanup question on this poll",
-    );
-    assert_eq!(actual, token);
-    assert_eq!(result.unwrap_err(), "component_busy");
-    assert!(!peer.retiring());
-    assert!(!root.join("must-not-start-install").exists());
-    wait_stage("component operation cleared", || {
-        broker.poll();
-        !broker.component_busy()
-    });
     drop(broker);
     wait_stage("runtime worker cleanup", || peer.cleaned());
     drop(peer);

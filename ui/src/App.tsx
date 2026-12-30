@@ -551,6 +551,9 @@ function AppInner() {
                   reportPageError(key, { type: "remove_helper" })
                 }
                 close={() => setComponentAction(undefined)}
+                leftovers={snapshot.vpns.some(
+                  (vpn) => vpn.state === "cleanup_unconfirmed",
+                )}
                 t={t}
               />
             )}

@@ -157,17 +157,8 @@ impl<S: SecretStore> Broker<S> {
         if Instant::now() >= expires {
             return Err(operation_error(kind, ComponentError::Expired));
         }
-        if kind == Kind::Install && (self.component_connections_busy() || self.cleanup_unanswered())
-        {
+        if kind == Kind::Install && self.component_connections_busy() {
             return Err("component_busy");
-        }
-        if kind == Kind::Remove {
-            if self.component_cleanup_unconfirmed() {
-                return Err("component_cleanup_unconfirmed");
-            }
-            if self.cleanup_unanswered() {
-                return Err("component_busy");
-            }
         }
         let token = self.next.checked_add(1).ok_or("backend_unavailable")?;
         let client = (self.component.connect)(kind, format!("component-{token}"), locale, expires)
@@ -193,11 +184,6 @@ impl<S: SecretStore> Broker<S> {
                 || connection.view.state == State::Disconnecting
                 || connection.view.cleaning
         })
-    }
-    fn component_cleanup_unconfirmed(&self) -> bool {
-        self.connections
-            .values()
-            .any(|connection| connection.view.state == State::CleanupUnconfirmed)
     }
     pub fn take_component_result(&mut self) -> Option<(u64, Result<Snapshot, &'static str>)> {
         let (token, result) = self.component.completion.take()?;
@@ -262,26 +248,14 @@ impl<S: SecretStore> Broker<S> {
             self.component.completion = Some((op.token, Err(operation_error(op.kind, error))));
             op.reported = true;
         }
-        if !op.reported && op.phase == Phase::Admitting {
-            let refusal = match op.kind {
-                Kind::Install => (self.component_connections_busy() || self.cleanup_unanswered())
-                    .then_some("component_busy"),
-                Kind::Remove => {
-                    if self.component_cleanup_unconfirmed() {
-                        Some("component_cleanup_unconfirmed")
-                    } else if self.cleanup_unanswered() {
-                        Some("component_busy")
-                    } else {
-                        None
-                    }
-                }
-                Kind::Enroll => None,
-            };
-            if let Some(code) = refusal {
-                op.client.close();
-                self.component.completion = Some((op.token, Err(code)));
-                op.reported = true;
-            }
+        if !op.reported
+            && op.kind == Kind::Install
+            && op.phase == Phase::Admitting
+            && self.component_connections_busy()
+        {
+            op.client.close();
+            self.component.completion = Some((op.token, Err("component_busy")));
+            op.reported = true;
         }
         if op.reported {
             if op.client.finished() {
