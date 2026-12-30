@@ -83,6 +83,7 @@ LINUX_ONLY_MODULES = {
     "netd",
     "netlease",
     "secret_service",
+    "single_instance",
     "tunnel_policy",
 }
 
