@@ -675,6 +675,7 @@ mod idle_for_update {
             diagnostic_command: None,
             previous: (0, State::Off, None),
             accepted: true,
+            superseded: Vec::new(),
             #[cfg(feature = "desktop")]
             is_return: false,
         });
