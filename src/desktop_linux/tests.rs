@@ -613,6 +613,35 @@ fn geometry_corners_scaled_and_second_monitor() {
 }
 
 #[test]
+fn an_opening_without_a_click_goes_to_the_bar() {
+    let place = |x: f64, y: f64, json: &str| {
+        let m = monitors(json);
+        let anchor = placement::by_the_bar(placement::Anchor { x, y }, &m);
+        let frame = placement::frame(anchor, &m, 480).unwrap();
+        (frame.x, frame.y)
+    };
+    // Scale 1.25: 2048 x 1152 logical pixels.
+    let top = r#"[{"x":0,"y":0,"width":2560,"height":1440,"scale":1.25,"reserved":[0,26,0,0]}]"#;
+    // The menu leaves the cursor anywhere, also in the lower half.
+    assert_eq!(place(1241.0, 756.0, top), (1720, 26));
+    assert_eq!(place(100.0, 60.0, top), (1720, 26));
+    // On the bar the cursor says where.
+    assert_eq!(place(900.0, 25.0, top), (740, 26));
+
+    let bottom = r#"[{"x":0,"y":0,"width":2560,"height":1440,"scale":1.25,"reserved":[0,0,0,30]}]"#;
+    assert_eq!(place(900.0, 100.0, bottom), (1720, 642));
+    assert_eq!(place(900.0, 1130.0, bottom), (740, 642));
+
+    // The monitor of the cursor, not the first one.
+    let two = r#"[{"x":0,"y":0,"width":1920,"height":1080,"scale":1,"reserved":[0,26,0,0]},{"x":1920,"y":200,"width":1920,"height":1080,"scale":1,"reserved":[0,40,0,0]}]"#;
+    assert_eq!(place(2500.0, 1200.0, two), (3512, 240));
+
+    // No bar above or below: the cursor decides, as before.
+    let none = r#"[{"x":0,"y":0,"width":2560,"height":1440,"scale":1.25,"reserved":[0,0,0,0]}]"#;
+    assert_eq!(place(900.0, 756.0, none), (740, 672));
+}
+
+#[test]
 fn frame_follows_the_request_between_the_floor_and_available_height() {
     let anchor = placement::Anchor { x: 600.0, y: 10.0 };
     // 1450 - 26 reserved - 24 kept above the bottom edge = 1400 available.

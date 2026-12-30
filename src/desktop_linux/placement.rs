@@ -236,6 +236,43 @@ pub(super) fn capture() -> Option<Anchor> {
     }
 }
 
+/// The anchor of an opening that no tray click asked for: the end of the bar,
+/// where the tray icons are, on the monitor of the cursor. The height of the
+/// cursor says nothing about where the bar is. A cursor on the bar keeps its
+/// place along it, and without a bar above or below the cursor decides alone.
+pub(super) fn by_the_bar(cursor: Anchor, monitors: &[Monitor]) -> Anchor {
+    let Some(monitor) = monitor_for_anchor(cursor, monitors).filter(|m| m.scale > 0.0) else {
+        return cursor;
+    };
+    let [_, top, _, bottom] = monitor.reserved;
+    let end = monitor.y + monitor.height / monitor.scale - 1.0;
+    let (y, on_the_bar) = if top > 0.0 && top >= bottom {
+        (monitor.y, cursor.y < monitor.y + top)
+    } else if bottom > 0.0 {
+        (end, cursor.y > end - bottom)
+    } else {
+        return cursor;
+    };
+    let x = if on_the_bar {
+        cursor.x
+    } else {
+        monitor.x + monitor.width / monitor.scale - 1.0
+    };
+    Anchor { x, y }
+}
+
+/// Where to open without a tray click; the cursor when the monitors cannot be read.
+fn capture_by_the_bar() -> Option<Anchor> {
+    let cursor = capture()?;
+    match command(&["monitors", "-j"]).and_then(|s| parse_monitors(&s).map_err(|e| e.to_string())) {
+        Ok(monitors) => Some(by_the_bar(cursor, &monitors)),
+        Err(error) => {
+            eprintln!("Could not find the bar: {error}");
+            Some(cursor)
+        }
+    }
+}
+
 fn monitor_for_anchor(anchor: Anchor, monitors: &[Monitor]) -> Option<&Monitor> {
     monitors
         .iter()
@@ -473,7 +510,7 @@ impl Positioner {
                 worker_loop(
                     requests,
                     &generation,
-                    || if ready { capture() } else { None },
+                    || if ready { capture_by_the_bar() } else { None },
                     |request| {
                         if ready {
                             if request.is_opening && omarchy {
