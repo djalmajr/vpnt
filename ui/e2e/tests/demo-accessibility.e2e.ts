@@ -202,6 +202,15 @@ const SCREENS: {
     },
   },
   {
+    name: "form, saved profile",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Details for Cluster").tap();
+      await expect(screen.getByRole("button", "Remove VPN")).toBeVisible();
+      await screen.getByLabel("Name").fill("Cluster 2");
+      await expect(screen.getByRole("button", "Save")).toBeEnabled();
+    },
+  },
+  {
     name: "form, errors",
     reach: async (screen) => {
       await openNewProfile(screen, "strongSwan");
@@ -500,6 +509,197 @@ async function scanHovered(browser: Browser) {
   return { candidates, failures };
 }
 
+/** Every focusable control: the hover sweep's set plus the inputs, the
+ *  links and the keyboard-only controls (help triggers, tabs, menu items). */
+const FOCUS_SELECTOR =
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, a[href], [tabindex]:not([tabindex="-1"]), [role="menuitem"]:not([data-disabled])';
+
+/** Focusable, visible controls of the live screen, in selector order. A
+ *  modal dialog traps the focus, so while one is open only its controls
+ *  count; the sr-only close button is clipped on purpose and is not a
+ *  visual control. */
+async function focusRingCandidates(browser: Browser) {
+  return browser.evaluate((selector: string) => {
+    const accessibleNameOf = (element: Element): string => {
+      const labelledby = element.getAttribute("aria-labelledby");
+      if (labelledby) {
+        const text = labelledby
+          .split(/\s+/)
+          .map((id) => document.getElementById(id)?.textContent ?? "")
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (text) return text;
+      }
+      return (
+        element.getAttribute("aria-label") ??
+        (element.textContent ?? "").replace(/\s+/g, " ").trim() ??
+        (element as HTMLInputElement).placeholder ??
+        element.getAttribute("name") ??
+        `${element.tagName.toLowerCase()}.${String(element.className)}`
+      );
+    };
+    const dialog = document.querySelector("dialog[open]");
+    return [...document.querySelectorAll(selector)].flatMap(
+      (element, index) => {
+        if (element.classList.contains("sr-only")) return [];
+        if (dialog && !dialog.contains(element)) return [];
+        if (element.closest("details:not([open])")) return [];
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        if (
+          rect.width === 0 ||
+          rect.height === 0 ||
+          style.visibility === "hidden" ||
+          style.display === "none" ||
+          (element as HTMLButtonElement).disabled
+        )
+          return [];
+        return [
+          {
+            index,
+            name: accessibleNameOf(element),
+            role: element.getAttribute("role") ?? element.tagName.toLowerCase(),
+          },
+        ];
+      },
+    );
+  }, FOCUS_SELECTOR);
+}
+
+/** The ring of the focused control against every clipping ancestor: the
+ *  outer box of the outline (border box expanded by offset + width) must
+ *  stay inside the padding box of each ancestor with a non-visible
+ *  overflow. */
+async function measureFocusRing(browser: Browser) {
+  return browser.evaluate(() => {
+    const element = document.activeElement;
+    if (
+      !element ||
+      element === document.body ||
+      !element.matches(":focus-visible")
+    )
+      return { focusVisible: false, ring: false, cutBy: [] as string[] };
+    const style = getComputedStyle(element);
+    const width = Number.parseFloat(style.outlineWidth) || 0;
+    if (style.outlineStyle === "none" || width === 0)
+      return { focusVisible: true, ring: false, cutBy: [] as string[] };
+    const offset = Number.parseFloat(style.outlineOffset) || 0;
+    const rect = element.getBoundingClientRect();
+    const expansion = offset + width;
+    const ring = {
+      left: rect.left - expansion,
+      top: rect.top - expansion,
+      right: rect.right + expansion,
+      bottom: rect.bottom + expansion,
+    };
+    const cutBy: string[] = [];
+    for (
+      let ancestor = element.parentElement;
+      ancestor;
+      ancestor = ancestor.parentElement
+    ) {
+      const clipStyle = getComputedStyle(ancestor);
+      if (
+        clipStyle.overflowX === "visible" &&
+        clipStyle.overflowY === "visible"
+      )
+        continue;
+      const clipRect = ancestor.getBoundingClientRect();
+      const clip = {
+        left:
+          clipRect.left + (Number.parseFloat(clipStyle.borderLeftWidth) || 0),
+        top: clipRect.top + (Number.parseFloat(clipStyle.borderTopWidth) || 0),
+        right:
+          clipRect.right - (Number.parseFloat(clipStyle.borderRightWidth) || 0),
+        bottom:
+          clipRect.bottom -
+          (Number.parseFloat(clipStyle.borderBottomWidth) || 0),
+      };
+      if (
+        ring.left < clip.left - 0.5 ||
+        ring.top < clip.top - 0.5 ||
+        ring.right > clip.right + 0.5 ||
+        ring.bottom > clip.bottom + 0.5
+      )
+        cutBy.push(
+          `${ancestor.tagName.toLowerCase()}.${String(ancestor.className)}`,
+        );
+      // An open dialog paints in the top layer: ancestors above it do
+      // not clip it, even when the dialog sits inside a scroller.
+      if (ancestor instanceof HTMLDialogElement && ancestor.open) break;
+    }
+    return { focusVisible: true, ring: true, cutBy };
+  });
+}
+
+/** Focuses each candidate as the keyboard does: one real key first, so
+ *  `:focus-visible` matches a programmatic focus, then a scroll into view
+ *  and a focus per control. Returns what was measured, what was cut and
+ *  what never matched `:focus-visible` or shows no ring. */
+async function scanFocusRings(browser: Browser) {
+  const measured: string[] = [];
+  const cut: string[] = [];
+  const withoutRing: string[] = [];
+  const measure = async (index: number, name: string) => {
+    const locator = browser.locator(FOCUS_SELECTOR).nth(index);
+    await locator.scrollIntoView({ timeout: 2000 });
+    await locator.focus({ timeout: 2000 });
+    const result = await measureFocusRing(browser);
+    if (!result.focusVisible || !result.ring) {
+      withoutRing.push(name);
+      return;
+    }
+    measured.push(name);
+    if (result.ring && result.cutBy.length > 0)
+      cut.push(`${name} (cut by ${result.cutBy.join(", ")})`);
+  };
+
+  let candidates = await focusRingCandidates(browser);
+  if (candidates.length === 0) return { measured, cut, withoutRing };
+  // ArrowDown stays inside an open menu; Tab would close it.
+  await browser.keyboard.press(
+    candidates.some(({ role }) => role === "menuitem") ? "ArrowDown" : "Tab",
+  );
+  // Menu items first, while the menu is open: focusing a control outside
+  // it closes the menu and its items leave the document, so the indices
+  // captured with the menu open go stale. Then close it and measure the
+  // rest from a fresh enumeration.
+  const menuItems = candidates.filter(({ role }) => role === "menuitem");
+  for (const { index, name } of menuItems) await measure(index, name);
+  if (menuItems.length > 0) {
+    await browser.keyboard.press("Escape");
+    await browser.keyboard.press("Tab");
+    candidates = await focusRingCandidates(browser);
+  }
+  for (const { index, name } of candidates) {
+    if (menuItems.length > 0 && index >= menuItems[0].index) continue;
+    await measure(index, name);
+  }
+  return { measured, cut, withoutRing };
+}
+
+/** Minimum distinct controls the focus scan must measure per screen. The
+ *  disconnecting and installing dialogs have no focusable controls at
+ *  all, so 0 there and at least 1 everywhere else. */
+const FOCUS_MINIMUM: Record<string, number> = {
+  "update, disconnecting": 0,
+  "update, installing": 0,
+};
+
+/** Controls at the edges of the scroller that a screen must have measured. */
+const EDGE_CONTROLS: Record<string, string[]> = {
+  panel: ["Preferences"],
+  "options menu": ["Preferences"],
+  about: ["Back"],
+  preferences: ["Back"],
+  "form, IPsec": ["Back"],
+  "form, Fortinet SSL": ["Back"],
+  "form, OpenVPN": ["Back"],
+  "form, saved profile": ["Back", "Remove VPN", "Change", "Save"],
+  log: ["Back"],
+};
+
 describe("demo accessibility", () => {
   // Leave the shared demo server idle, whatever the test reached.
   afterEach(async ({ request }) => {
@@ -546,6 +746,8 @@ describe("demo accessibility", () => {
       "form, Fortinet SSL | dark",
       "form, OpenVPN | light",
       "form, OpenVPN | dark",
+      "form, saved profile | light",
+      "form, saved profile | dark",
       "form, errors | light",
       "form, errors | dark",
       "log | light",
@@ -590,6 +792,25 @@ describe("demo accessibility", () => {
         `${name}, ${theme} theme`,
       ).toBeGreaterThanOrEqual(HOVER_MINIMUM[name] ?? 1);
       expect(hovered.failures, `${name}, ${theme} theme`).toEqual([]);
+    },
+  );
+
+  test.each(CASES)(
+    "$name focus rings in the $theme theme",
+    async ({ name, theme, reach }, { app, screen, browser }) => {
+      await openIdlePanel(app, screen);
+      await setTheme(screen, browser, theme);
+      await reach(screen, browser);
+
+      const { measured, cut, withoutRing } = await scanFocusRings(browser);
+
+      expect(withoutRing, `${name}, ${theme} theme`).toEqual([]);
+      expect(measured.length, `${name}, ${theme} theme`).toBeGreaterThanOrEqual(
+        FOCUS_MINIMUM[name] ?? 1,
+      );
+      expect(cut, `${name}, ${theme} theme`).toEqual([]);
+      for (const control of EDGE_CONTROLS[name] ?? [])
+        expect(measured, `${name}, ${theme} theme`).toContain(control);
     },
   );
 

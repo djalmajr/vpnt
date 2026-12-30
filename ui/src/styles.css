@@ -260,6 +260,12 @@ textarea::placeholder {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  /* Room for the focus ring, which is drawn outside the control: the scroller
+     cuts what passes its padding box. The margin gives the padding back, so
+     no control moves. */
+  --ring-room: calc(2 * var(--focus-width));
+  margin: calc(-1 * var(--ring-room));
+  padding: var(--ring-room);
   /* The sticky header covers the top of the scroll area; keyboard focus must
      scroll a control below it, not under it. WebKit's focus path stops a few
      pixels short of the padding, so the layout gap is added on top. */
@@ -285,6 +291,8 @@ textarea::placeholder {
   top: 0;
   z-index: 1;
   background: var(--surface);
+  /* Covers the ring room above and beside the header, and nothing below it. */
+  box-shadow: 0 calc(-1 * var(--ring-room)) 0 var(--ring-room) var(--surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
