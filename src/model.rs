@@ -300,9 +300,26 @@ pub struct VpnView {
     /// overwrites whatever arrives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notice_dismissed: bool,
+    /// Unix seconds of the next automatic attempt, while the app waits to
+    /// bring a dropped VPN back. Absent when nothing is waiting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+    /// The tunnel test the person asked for: running, or its result for a
+    /// short time. Absent when the component cannot report one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test: Option<TunnelTest>,
     pub has_password: bool,
     pub has_psk: bool,
     pub log: Vec<LogEntry>,
+}
+
+/// A tunnel test the person asked for. A log entry never holds `Running`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelTest {
+    Running,
+    Passed,
+    NoResponse,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -316,6 +333,10 @@ pub struct LogEntry {
     /// only when true, mirroring `failure`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restored: bool,
+    /// The result of a test the person asked for; `state` is the state the
+    /// tunnel had then, not a change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test: Option<TunnelTest>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -607,6 +628,8 @@ mod failure_tests {
             state: ConnectionState::Dropped,
             failure: failure.clone(),
             notice_dismissed: false,
+            retry_at: None,
+            test: None,
             has_password: true,
             has_psk: false,
             log: vec![LogEntry {
@@ -614,6 +637,7 @@ mod failure_tests {
                 state: ConnectionState::Dropped,
                 failure,
                 restored: false,
+                test: None,
             }],
         }
     }

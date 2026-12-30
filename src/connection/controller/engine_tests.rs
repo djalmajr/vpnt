@@ -1428,6 +1428,7 @@ fn disconnect_reports_unconfirmed_cleanup_without_releasing_the_owner() {
                 .any(|message| matches!(message, Message::Changed {
                     profile_id, generation: g, state: ConnectionState::CleanupUnconfirmed,
                     cleaning: false, failures: 0, failure: None,
+                    test: None,
                 } if profile_id == "one" && *g == generation))
         );
         let states = h.snapshot_states();
@@ -2111,6 +2112,7 @@ fn coalesced_changes_keep_the_third_failure_and_a_responsive_probe_resets_it() {
             failures: 3,
             cleaning: false,
             failure: None,
+            test: None,
         } if profile_id == "one"
     )));
     h.control("one", 1, |c| c.responsive = true);
@@ -2130,6 +2132,7 @@ fn coalesced_changes_keep_the_third_failure_and_a_responsive_probe_resets_it() {
                     failures: 0,
                     cleaning: false,
                     failure: None,
+                    test: None,
                 } if profile_id == "one"
             )
         })
@@ -3350,6 +3353,7 @@ fn a_failure_note_reaches_only_an_announced_peer_and_a_new_attempt_clears_it() {
             Message::Changed {
                 generation: 2,
                 failure: Some(_),
+                test: None,
                 ..
             }
         )));
@@ -3577,6 +3581,7 @@ fn approval_note_is_projected_for_all_capability_levels() {
             Message::Changed {
                 generation: 1,
                 failure: Some(_),
+                test: None,
                 ..
             }
         )),
@@ -3719,6 +3724,7 @@ fn conflict_note_is_projected_for_all_capability_levels() {
             Message::Changed {
                 generation: 1,
                 failure: Some(_),
+                test: None,
                 ..
             }
         )),

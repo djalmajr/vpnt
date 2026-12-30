@@ -1233,6 +1233,14 @@ fn execute_inner(
             for entry in &entries {
                 let timestamp =
                     format_log_timestamp(entry.timestamp).ok_or_else(Failure::invalid_response)?;
+                if let Some(test) = &entry.test {
+                    output.push_str(&format!(
+                        "{timestamp}\t{}\ttest:{}\n",
+                        escape_field(&entry.state),
+                        test.as_str()
+                    ));
+                    continue;
+                }
                 match &entry.failure {
                     Some(failure) => output.push_str(&format!(
                         "{timestamp}\t{}\t{}:{}\n",
@@ -1834,6 +1842,24 @@ struct LogEntryView {
     state: String,
     #[serde(default)]
     failure: Option<LogFailureView>,
+    #[serde(default)]
+    test: Option<LogTestView>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LogTestView {
+    Passed,
+    NoResponse,
+}
+
+impl LogTestView {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::NoResponse => "no_response",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2509,6 +2535,26 @@ mod tests {
         let fields: Vec<&str> = lines[0].split('\t').collect();
         assert_eq!(fields[1], "dropped");
         assert_eq!(fields[2], "tunnel:fortinet_login_interrupted");
+    }
+
+    #[test]
+    fn log_prints_test_results_in_the_third_column() {
+        let entry_vpn = r#"{"profile":{"id":"fixture-a","name":"Alpha","kind":"ipsec"},"state":"connected","log":[{"timestamp":1700000000,"state":"connected","test":"passed"},{"timestamp":1700000060,"state":"connected","test":"no_response"}]}"#;
+        let script = Scripted::new(vec![Ok(snapshot(entry_vpn, false))]);
+        let output = script
+            .run(Action::Log {
+                profile: "Alpha".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 2, "{output}");
+        for (line, expected) in lines.iter().zip(["test:passed", "test:no_response"]) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 3, "{output}");
+            assert_eq!(fields[1], "connected");
+            assert_eq!(fields[2], expected);
+        }
     }
 
     #[test]

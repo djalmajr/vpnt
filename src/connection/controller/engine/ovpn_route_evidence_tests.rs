@@ -458,6 +458,7 @@ fn ovpn_route_evidence_rejects_invalid_queries_at_dispatch() {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
             evidence_terminal: None,
             interval: ProbeClock::new(Duration::from_secs(10)),
             worker: None,

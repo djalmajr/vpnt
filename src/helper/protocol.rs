@@ -54,9 +54,10 @@ pub const FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID: &str = "failure-note-v3";
 pub const FAILURE_NOTE_V3_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v3";
 /// Same probe/ack pattern, carrying the token-module codes: only an app that
 /// sends this snapshot ID receives failure notes that may carry
-/// `TokenModuleMissing` or `TokenModuleRefused`; the helper answers with the
-/// v4 ack ID. A helper that predates it echoes the probe ID and the app falls
-/// back to the v3 probe.
+/// `TokenModuleMissing` or `TokenModuleRefused`, and a `Changed` may carry
+/// the result of a tunnel test the person asked for (`test`); the helper
+/// answers with the v4 ack ID. A helper that predates it echoes the probe ID
+/// and the app falls back to the v3 probe, which carries no test result.
 pub const FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID: &str = "failure-note-v4";
 pub const FAILURE_NOTE_V4_ACK_SNAPSHOT_ID: &str = "failure-note-ack-v4";
 /// Same probe/ack pattern as cleanup, limited to the Linux runtime: only an
@@ -280,6 +281,15 @@ pub struct FailureNote {
     pub conflict: Option<AddressConflict>,
 }
 
+/// The result of a tunnel test the person asked for, sent once in a
+/// `Changed` after the V4 probe/ack. Automatic probes never carry one.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestResult {
+    Passed,
+    NoResponse,
+}
+
 /// Internal emission level for failure notes on the wire. Not serialized; it
 /// tracks a single helper connection. A successful acknowledgement can raise
 /// the level for that connection.
@@ -406,6 +416,11 @@ pub enum Message {
         cleaning: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<FailureNote>,
+        /// The result of a tunnel test the person asked for, sent once in
+        /// the `Changed` of that result and only after the V4 probe/ack
+        /// above. Absent on every other `Changed` and on `Snapshot`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test: Option<TestResult>,
     },
     Fatal {
         error: ErrorCode,
@@ -921,6 +936,7 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Option<Message>, Protoc
             failures,
             cleaning,
             failure,
+            ..
         } => {
             validate_operation(profile_id, *generation)?;
             if !coherent_progress(*state, *failures, *cleaning, failure.is_some()) {
@@ -1604,6 +1620,7 @@ mod cleanup_tests {
                     failures: 0,
                     cleaning,
                     failure: None,
+                    test: None,
                 };
                 let mut bytes = vec![];
                 write_message(&mut bytes, &message).unwrap();
@@ -1634,6 +1651,49 @@ mod cleanup_tests {
             serde_json::from_str(r#"{"id":"fixture","generation":1,"state":"off","failures":0}"#)
                 .unwrap();
         assert!(!status.cleaning);
+    }
+
+    #[test]
+    fn a_test_result_serializes_only_when_present() {
+        for (test, expected) in [
+            (Some(TestResult::Passed), "\"test\":\"passed\""),
+            (Some(TestResult::NoResponse), "\"test\":\"no_response\""),
+        ] {
+            let message = Message::Changed {
+                profile_id: "fixture".into(),
+                generation: 1,
+                state: ConnectionState::Connected,
+                failures: 0,
+                cleaning: false,
+                failure: None,
+                test,
+            };
+            let mut bytes = vec![];
+            write_message(&mut bytes, &message).unwrap();
+            let frame = String::from_utf8(bytes).unwrap();
+            assert!(frame.contains(expected), "{frame}");
+            let Some(Message::Changed { test: read, .. }) =
+                read_message(&mut &frame.as_bytes()[..]).unwrap()
+            else {
+                panic!("changed expected");
+            };
+            assert_eq!(read, test);
+        }
+        let message = Message::Changed {
+            profile_id: "fixture".into(),
+            generation: 1,
+            state: ConnectionState::Connected,
+            failures: 0,
+            cleaning: false,
+            failure: None,
+            test: None,
+        };
+        let mut bytes = vec![];
+        write_message(&mut bytes, &message).unwrap();
+        assert!(
+            !String::from_utf8(bytes).unwrap().contains("\"test\""),
+            "without a result the key is absent"
+        );
     }
 }
 

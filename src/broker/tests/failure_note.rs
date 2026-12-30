@@ -41,6 +41,7 @@ fn changed(generation: u64, state: State, cleaning: bool, failure: Option<Failur
         failures: 0,
         cleaning,
         failure,
+        test: None,
     }
 }
 fn note(step: Step) -> FailureNote {

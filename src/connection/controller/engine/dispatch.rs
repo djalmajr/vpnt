@@ -289,6 +289,8 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
             slot.cleaning = false;
             // A new attempt clears the previous attempt's note.
             slot.failure = None;
+            // A generation change discards an unsent test result.
+            slot.test = None;
             // The generation moved: no observation of it may survive.
             #[cfg(target_os = "linux")]
             {
@@ -308,6 +310,8 @@ pub(super) fn dispatch_with_diagnostics<F: Factory>(
             slot.failures = 0;
             slot.cleaning = false;
             slot.failure = None;
+            // A generation change discards an unsent test result.
+            slot.test = None;
             // The generation moved: no observation of it may survive.
             #[cfg(target_os = "linux")]
             {

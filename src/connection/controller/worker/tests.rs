@@ -373,6 +373,7 @@ impl HealthRun {
                     failures: 0,
                     cleaning: true,
                     failure: Some(health_note()),
+                    test: None,
                 }
             ),
             other => panic!("expected failure cleanup, received {other:?}"),
@@ -389,6 +390,7 @@ impl HealthRun {
                 failures: 0,
                 cleaning: false,
                 failure: Some(health_note()),
+                test: None,
             })
         );
     }
@@ -1123,6 +1125,309 @@ fn first_failed_probe_stays_connected_and_the_second_announces_unresponsive() {
 }
 
 #[test]
+fn a_manual_probe_carries_its_result_and_an_automatic_one_carries_none() {
+    let (signal, attempt) = streak([true, false, false]);
+    let (canceled, probe) = (signal.canceled.clone(), signal.probe.clone());
+    let handle = thread::spawn({
+        let signals = signal.spend();
+        move || {
+            run(
+                attempt,
+                signals,
+                timing(Duration::from_secs(5)),
+                clock(3600),
+            )
+        }
+    });
+    // The first probe is automatic: no `test`, even though it passes.
+    let first = signal.progress(1, |p| p.state == ConnectionState::Connected);
+    assert_eq!(first.test, None, "automatic probe carries no test");
+    // A manual probe that fails once still reports Connected (one failure
+    // on a verified tunnel) and carries the result.
+    probe.store(true, Ordering::Release);
+    let second = signal.progress(2, |p| p.test == Some(TestResult::NoResponse));
+    assert_eq!(
+        (second.state, second.failures),
+        (ConnectionState::Connected, 0),
+        "first manual failure stays Connected with zero reported failures"
+    );
+    assert_eq!(second.test, Some(TestResult::NoResponse));
+    // A second manual request is answered by the next probe, not the old one.
+    probe.store(true, Ordering::Release);
+    let third = signal.progress(3, |p| p.test == Some(TestResult::NoResponse));
+    assert_eq!(third.state, ConnectionState::Unresponsive);
+    assert_eq!(third.failures, 2);
+    canceled.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap().state, ConnectionState::Off);
+}
+
+/// A manual request deferred by a phase or a busy probe keeps waiting for
+/// a real probe instead of being consumed by the deferred pass.
+struct Deferred {
+    phase: Arc<AtomicBool>,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "only Linux defers a busy probe")
+    )]
+    busy: Arc<AtomicBool>,
+    probes: Arc<AtomicUsize>,
+    /// The first probe puts the attempt into a phase, so the pass that ran
+    /// it defers instead of publishing its result.
+    phase_on_first_probe: Arc<AtomicBool>,
+}
+impl Attempt for Deferred {
+    fn start(&mut self, _: &AtomicBool, _: Instant) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn ready(&mut self) -> Result<bool, Failure> {
+        Ok(true)
+    }
+    fn phase(&self) -> Option<ConnectionState> {
+        self.phase
+            .load(Ordering::Acquire)
+            .then_some(ConnectionState::Reconnecting)
+    }
+    #[cfg(target_os = "linux")]
+    fn probe_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+    fn healthy(&mut self) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn probe(&mut self, _: &AtomicBool, _: Duration) -> Result<bool, Failure> {
+        self.probes.fetch_add(1, Ordering::AcqRel);
+        if self.phase_on_first_probe.swap(false, Ordering::AcqRel) {
+            self.phase.store(true, Ordering::Release);
+        }
+        Ok(true)
+    }
+    fn cleanup(&mut self) -> bool {
+        true
+    }
+}
+struct DeferredSignal {
+    canceled: Arc<AtomicBool>,
+    probe: Arc<AtomicBool>,
+    state: Arc<Mutex<Option<Progress>>>,
+    probes: Arc<AtomicUsize>,
+}
+fn deferred(phase: bool, busy: bool) -> (DeferredSignal, Deferred) {
+    deferred_with_first_probe_phase(phase, busy, false)
+}
+
+fn deferred_with_first_probe_phase(
+    phase: bool,
+    busy: bool,
+    phase_on_first_probe: bool,
+) -> (DeferredSignal, Deferred) {
+    let signal = DeferredSignal {
+        canceled: Arc::new(AtomicBool::new(false)),
+        probe: Arc::new(AtomicBool::new(false)),
+        state: Arc::new(Mutex::new(None)),
+        probes: Arc::new(AtomicUsize::new(0)),
+    };
+    let attempt = Deferred {
+        phase: Arc::new(AtomicBool::new(phase)),
+        busy: Arc::new(AtomicBool::new(busy)),
+        probes: signal.probes.clone(),
+        phase_on_first_probe: Arc::new(AtomicBool::new(phase_on_first_probe)),
+    };
+    (signal, attempt)
+}
+impl DeferredSignal {
+    fn spend(&self) -> Signals {
+        Signals {
+            canceled: self.canceled.clone(),
+            probe: self.probe.clone(),
+            state: self.state.clone(),
+            exit: Arc::new(ExitRequested::new(CLEANUP_BUDGET)),
+        }
+    }
+    fn wait_probes(&self, target: usize) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.probes.load(Ordering::Acquire) < target {
+            assert!(Instant::now() < deadline, "probe {target} never ran");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    /// Wait without reading the status away.
+    fn wait(&self, expected: impl Fn(&Progress) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !self.state.lock().unwrap().as_ref().is_some_and(&expected) {
+            assert!(Instant::now() < deadline, "no progress matched");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn progress(&self, expected: impl Fn(&Progress) -> bool) -> Progress {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.as_ref().is_some_and(&expected) {
+                return state.take().unwrap();
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "no progress matched");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn a_manual_request_survives_a_phase() {
+    let (signal, attempt) = deferred(true, false);
+    let (canceled, probe) = (signal.canceled.clone(), signal.probe.clone());
+    let phase = attempt.phase.clone();
+    let handle = thread::spawn({
+        let signals = signal.spend();
+        move || {
+            run(
+                attempt,
+                signals,
+                timing(Duration::from_secs(5)),
+                clock(3600),
+            )
+        }
+    });
+    probe.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        signal.probes.load(Ordering::Acquire),
+        0,
+        "phase defers the probe"
+    );
+    phase.store(false, Ordering::Release);
+    let progress = signal.progress(|p| p.test == Some(TestResult::Passed));
+    assert_eq!(progress.state, ConnectionState::Connected);
+    canceled.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap().state, ConnectionState::Off);
+}
+
+#[test]
+fn a_manual_request_survives_a_phase_that_starts_during_its_probe() {
+    let (signal, attempt) = deferred_with_first_probe_phase(false, false, true);
+    let (canceled, probe) = (signal.canceled.clone(), signal.probe.clone());
+    let phase = attempt.phase.clone();
+    let handle = thread::spawn({
+        let signals = signal.spend();
+        move || {
+            run(
+                attempt,
+                signals,
+                timing(Duration::from_secs(5)),
+                clock(3600),
+            )
+        }
+    });
+    probe.store(true, Ordering::Release);
+    // The first probe runs, then a phase appears: the pass defers and the
+    // request must survive for the next probe.
+    signal.wait_probes(1);
+    thread::sleep(Duration::from_millis(100));
+    phase.store(false, Ordering::Release);
+    let progress = signal.progress(|p| p.test == Some(TestResult::Passed));
+    assert_eq!(progress.state, ConnectionState::Connected);
+    canceled.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap().state, ConnectionState::Off);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_manual_request_survives_a_busy_probe() {
+    let (signal, attempt) = deferred(false, false);
+    let (canceled, probe) = (signal.canceled.clone(), signal.probe.clone());
+    let busy = attempt.busy.clone();
+    let handle = thread::spawn({
+        let signals = signal.spend();
+        move || {
+            run(
+                attempt,
+                signals,
+                timing(Duration::from_secs(5)),
+                clock(3600),
+            )
+        }
+    });
+    // The automatic first probe publishes without a test.
+    let first = signal.progress(|p| p.state == ConnectionState::Connected && p.test.is_none());
+    assert_eq!(first.test, None);
+    busy.store(true, Ordering::Release);
+    probe.store(true, Ordering::Release);
+    signal.wait_probes(2);
+    // The busy probe published nothing; the request is still pending.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        signal.state.lock().unwrap().as_ref().map(|p| p.test),
+        None,
+        "busy probe publishes no result"
+    );
+    busy.store(false, Ordering::Release);
+    let progress = signal.progress(|p| p.test == Some(TestResult::Passed));
+    assert_eq!(progress.state, ConnectionState::Connected);
+    canceled.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap().state, ConnectionState::Off);
+}
+
+/// A job stuck for a whole cadence is the answer to the request: one result,
+/// and the failures that follow are automatic.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_manual_request_on_a_stuck_probe_gets_one_result() {
+    let (signal, attempt) = deferred(false, false);
+    let (canceled, probe) = (signal.canceled.clone(), signal.probe.clone());
+    let busy = attempt.busy.clone();
+    let handle = thread::spawn({
+        let signals = signal.spend();
+        move || {
+            run(
+                attempt,
+                signals,
+                timing(Duration::from_secs(5)),
+                ProbeClock::new(Duration::from_millis(100)),
+            )
+        }
+    });
+    signal.progress(|p| p.state == ConnectionState::Connected);
+    busy.store(true, Ordering::Release);
+    probe.store(true, Ordering::Release);
+    signal.progress(|p| p.test == Some(TestResult::NoResponse));
+    // The third failure needs two more cadences spent on the stuck job.
+    let last = signal.progress(|p| {
+        assert_eq!(p.test, None, "one request, one result");
+        p.failures == 3
+    });
+    assert_eq!(last.state, ConnectionState::Unresponsive);
+    canceled.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap().state, ConnectionState::Off);
+}
+
+/// The engine may read after the next status: the result is still there.
+#[test]
+fn an_unread_result_survives_the_next_status() {
+    let (signal, attempt) = deferred(false, false);
+    let (canceled, probe) = (signal.canceled.clone(), signal.probe.clone());
+    let phase = attempt.phase.clone();
+    let handle = thread::spawn({
+        let signals = signal.spend();
+        move || {
+            run(
+                attempt,
+                signals,
+                timing(Duration::from_secs(5)),
+                clock(3600),
+            )
+        }
+    });
+    signal.progress(|p| p.state == ConnectionState::Connected);
+    probe.store(true, Ordering::Release);
+    signal.wait(|p| p.test == Some(TestResult::Passed));
+    phase.store(true, Ordering::Release);
+    let next = signal.progress(|p| p.state == ConnectionState::Reconnecting);
+    assert_eq!(next.test, Some(TestResult::Passed));
+    canceled.store(true, Ordering::Release);
+    assert_eq!(handle.join().unwrap().state, ConnectionState::Off);
+}
+
+#[test]
 fn failed_probes_saturate_at_three_and_a_responsive_probe_resets_the_streak() {
     let (signal, attempt) = streak([false, false, false, false, true]);
     let (canceled, probe) = (signal.canceled.clone(), signal.probe.clone());
@@ -1620,6 +1925,7 @@ fn cleanup_publications_preserve_failure_and_only_user_cancel_disconnects() {
             failures: 0,
             cleaning: failure.is_some(),
             failure: note,
+            test: None,
         };
         assert_eq!(*observed.lock().unwrap(), vec![before.clone(); 3]);
         assert_eq!(result.state, failure.unwrap_or(ConnectionState::Off));

@@ -102,12 +102,15 @@ impl<S: SecretStore> Broker<S> {
             // Either ack enables the notes: v1 acks carry the older codes
             // (the helper projects the new ones there), v2 acks may carry
             // `ApprovalNotReceived` whole, v3 acks may carry `conflict`, and
-            // v4 acks may carry the token-module codes. An echoed probe
-            // disables them.
+            // v4 acks may carry the token-module codes and a tunnel test
+            // result. An echoed probe disables them.
             self.failure_capable = id == protocol::FAILURE_NOTE_ACK_SNAPSHOT_ID
                 || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
                 || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
                 || id == protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID;
+            // Only the V4 ack confirms a test result; an echoed V4 probe
+            // or a lower ack leaves it off.
+            self.test_capable = id == protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID;
             Some(self.failure_probe.take().ok_or(())?)
         } else if route_probe {
             match self.take_route_probe(&id) {
@@ -253,6 +256,8 @@ impl<S: SecretStore> Broker<S> {
                             },
                             failure: status.failure.map(FailureView::from),
                             notice_dismissed: false,
+                            retry_at: None,
+                            test: None,
                             log: vec![],
                         },
                         generation: status.generation,
@@ -262,6 +267,7 @@ impl<S: SecretStore> Broker<S> {
                         policy: behavior::Policy::default(),
                         transitions: 0,
                         is_note_local: false,
+                        test_since: None,
                     },
                 );
             }

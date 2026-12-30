@@ -609,6 +609,7 @@ impl Stage {
             failures: if state == State::Unresponsive { 3 } else { 0 },
             cleaning: false,
             failure: None,
+            test: None,
         });
         self.view();
     }
@@ -1052,8 +1053,8 @@ fn automatic_confirms_through_the_app_not_the_person() {
     stage.wait_for(&Event::Prepare(next()));
     stage.order(Order::Prepared);
     // The confirmation is the app's, with no VPNs: the installation
-    // leaves `Ready` on the next idle turns without a person's click.
-    stage.turns(3);
+    // leaves `Ready` without a person's click.
+    stage.wait_for(&Event::Swap);
     assert_eq!(stage.phase(), Some(InstallPhase::Installing));
     assert_eq!(stage.count(&Event::Swap), 1);
 }

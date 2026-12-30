@@ -591,6 +591,8 @@ mod tests {
                         state: State::Unresponsive,
                         failure: None,
                         notice_dismissed: false,
+                        retry_at: None,
+                        test: None,
                         has_password: true,
                         has_psk: false,
                         log: vec![],
@@ -602,6 +604,7 @@ mod tests {
                     policy: behavior::Policy::default(),
                     transitions: 0,
                     is_note_local: false,
+                    test_since: None,
                 },
             );
             broker.automatic.push_back(Action::Reconnect {

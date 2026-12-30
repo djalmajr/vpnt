@@ -112,13 +112,18 @@ export function VpnCardBody({
   const pending = cleaning
     ? { "aria-disabled": true as const, "aria-describedby": cleanupId }
     : {};
-  const busy = [
-    "connecting",
-    "awaiting_approval",
-    "reconnecting",
-    "disconnecting",
-    "verifying",
-  ].includes(state);
+  // A test the person asked for, in progress on a connected or verifying
+  // tunnel, dims the switch like `verifying` without disabling it.
+  const testRunning =
+    vpn.test === "running" && (state === "connected" || state === "verifying");
+  const busy =
+    [
+      "connecting",
+      "awaiting_approval",
+      "reconnecting",
+      "disconnecting",
+      "verifying",
+    ].includes(state) || testRunning;
   const disabled =
     enrollmentBlocked ||
     cleaning ||
@@ -143,19 +148,33 @@ export function VpnCardBody({
     "cleanup_unconfirmed",
   ].includes(state);
   const danger = ["credentials_rejected", "gateway_timeout"].includes(state);
+  const testable = state === "connected" || state === "verifying";
   const color = neutralized
     ? "muted"
-    : danger
-      ? "danger-text"
-      : warning
-        ? "warning-text"
-        : state === "connected" || state === "verifying"
-          ? "success-text"
-          : state === "connecting" ||
-              state === "awaiting_approval" ||
-              state === "reconnecting"
-            ? "primary-text"
-            : "muted";
+    : testable && vpn.test === "no_response"
+      ? "warning-text"
+      : danger
+        ? "danger-text"
+        : warning
+          ? "warning-text"
+          : state === "connected" || state === "verifying"
+            ? "success-text"
+            : state === "connecting" ||
+                state === "awaiting_approval" ||
+                state === "reconnecting"
+              ? "primary-text"
+              : "muted";
+  // The status line shows the test while it runs or for a short time after
+  // it ends, on a connected or verifying tunnel; the switch keeps the
+  // state name above.
+  const statusLabel =
+    testable && vpn.test === "running"
+      ? t("state.verifying")
+      : testable && vpn.test === "passed"
+        ? t("testPassed")
+        : testable && vpn.test === "no_response"
+          ? t("testNoResponse")
+          : t(`state.${shownState}`);
   const specificCode =
     state === "dropped" &&
     vpn.failure &&
@@ -308,7 +327,7 @@ export function VpnCardBody({
               <span className={color}>
                 <span className="dot" />
               </span>
-              <span>{t(`state.${shownState}`)}</span>
+              <span>{statusLabel}</span>
               {approvalWait && <Help text={t("ovpnApprovalHint")} />}
             </span>
             {cancelable && (

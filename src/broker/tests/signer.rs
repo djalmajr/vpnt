@@ -68,6 +68,7 @@ fn connection_diagnostics_report_only_ids_generations_and_codes() {
         failures: 0,
         cleaning: false,
         failure: None,
+        test: None,
     });
     for accepted in [false, true] {
         wire.broker.disconnect("ssl").unwrap();
@@ -314,6 +315,7 @@ impl Wire {
                     failures: 0,
                     cleaning: false,
                     failure: None,
+                    test: None,
                 })
                 .unwrap();
         }
@@ -347,6 +349,7 @@ impl Wire {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
         });
     }
 
@@ -773,6 +776,7 @@ fn disconnect_receipt_cannot_authorize_signing_even_with_active_progress() {
         failures: 0,
         cleaning: false,
         failure: None,
+        test: None,
     });
     wire.send(Message::Accepted { id: request.id });
     wire.sign(1, "one", generation, certificate());
@@ -947,6 +951,7 @@ fn drop_note(generation: u64, state: State, code: ErrorCode, step: Step) -> Mess
             step,
             conflict: None,
         }),
+        test: None,
     }
 }
 

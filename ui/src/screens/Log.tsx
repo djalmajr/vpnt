@@ -79,6 +79,10 @@ export function Log({
   const tabId = (id: string) => `${panelId}-${id}`;
   const lines =
     vpn?.log.map((line) => {
+      // A test entry shows only its time and the test text, never the state.
+      if (line.test) {
+        return `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(line.test === "passed" ? "logTestPassed" : "logTestNoResponse")}`;
+      }
       const failureHint =
         line.failure?.code === "token_module_missing"
           ? "tokenModuleMissing"

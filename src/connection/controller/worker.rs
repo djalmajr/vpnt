@@ -1,5 +1,5 @@
 use super::*;
-use crate::helper::protocol::{AddressConflict, FailureNote};
+use crate::helper::protocol::{AddressConflict, FailureNote, TestResult};
 use std::{
     sync::{Condvar, Mutex, atomic::Ordering},
     thread,
@@ -65,7 +65,9 @@ pub(super) struct Finished {
 }
 /// Latest coalesced worker status. `failures` counts consecutive failed traffic
 /// probes, including a cadence spent unable to start one on Linux. Replacing
-/// an older status in the slot never loses the third failure.
+/// an older status in the slot never loses the third failure, and a `test`
+/// result the engine has not read yet is carried into the replacing status
+/// (see `send` below), so a slow reader never loses it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Progress {
     pub state: ConnectionState,
@@ -73,6 +75,9 @@ pub(super) struct Progress {
     pub cleaning: bool,
     /// Carried from the first failed status on, so the transition has it.
     pub failure: Option<FailureNote>,
+    /// The result of a tunnel test the person asked for, on the first real
+    /// probe result after the request. Automatic probes never carry one.
+    pub test: Option<TestResult>,
 }
 pub(super) struct Signals {
     pub canceled: Arc<AtomicBool>,
@@ -96,17 +101,22 @@ pub(super) fn run(
     timing: Timing,
     interval: ProbeClock,
 ) -> Finished {
-    let send = |state, failures, cleaning, failure| {
+    let send = |state, failures, cleaning, failure, test: Option<TestResult>| {
         // One coalesced status per worker. A slow pipe reader never blocks
         // traffic/cleanup or loses the latest state to a full progress queue.
-        *signals
+        // A result the engine has not read yet survives replacement: the new
+        // status carries it until the engine takes the cell.
+        let mut cell = signals
             .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(Progress {
+            .unwrap_or_else(|error| error.into_inner());
+        let test = test.or_else(|| cell.as_ref().and_then(|previous| previous.test));
+        *cell = Some(Progress {
             state,
             failures,
             cleaning,
             failure,
+            test,
         });
     };
     let canceled = || signals.canceled.load(Ordering::Acquire);
@@ -147,7 +157,7 @@ pub(super) fn run(
             if phase != previous_phase
                 && let Some(state) = phase
             {
-                send(state, 0, false, None);
+                send(state, 0, false, None, None);
             }
             previous_phase = phase;
             thread::sleep(timing.poll);
@@ -155,7 +165,11 @@ pub(super) fn run(
         if canceled() {
             return Ok(());
         }
-        send(ConnectionState::Verifying, 0, false, None);
+        send(ConnectionState::Verifying, 0, false, None, None);
+        // A manual request that has not yet had a real probe result. A
+        // deferred pass (busy, a phase, a restart) keeps it for the next
+        // probe instead of consuming it.
+        let mut manual_pending = false;
         let mut last_probe: Option<Instant> = None;
         let mut last_health: Option<Instant> = None;
         let mut failures = 0_u32;
@@ -213,7 +227,8 @@ pub(super) fn run(
             // command probe is an actual traffic probe and counts like a timer
             // probe; health checks and snapshot polls never do.
             let due = last_probe.is_none_or(|last| Instant::now() >= last + interval.get());
-            let requested = signals.probe.swap(false, Ordering::AcqRel);
+            let requested = signals.probe.swap(false, Ordering::AcqRel) || manual_pending;
+            let manual_probe = requested;
             #[cfg(target_os = "linux")]
             let phase = attempt.phase();
             #[cfg(target_os = "linux")]
@@ -227,6 +242,8 @@ pub(super) fn run(
             #[cfg(not(target_os = "linux"))]
             let due =
                 phase.is_none() && (requested || due || announced_phase.is_some() || retry_probe);
+            // A request a phase defers stays pending for the next probe.
+            manual_pending = requested && !due;
             let restart_epoch = due.then(|| attempt.restart_epoch());
             let responsive = if due {
                 // The first traffic probe verifies the new tunnel; a later
@@ -276,10 +293,13 @@ pub(super) fn run(
                 if let Some(state) = phase
                     && recovery != phase
                 {
-                    send(state, 0, false, None);
+                    send(state, 0, false, None, None);
                 }
                 recovery = phase;
                 if retry_probe || recovery.is_some() {
+                    // A restart or a phase defers the probe: keep a manual
+                    // request for the next one instead of consuming it here.
+                    manual_pending = manual_probe;
                     thread::sleep(timing.poll);
                     continue;
                 }
@@ -290,6 +310,7 @@ pub(super) fn run(
                         // cadence while we continue trying to start a probe.
                         let since = busy_since.get_or_insert(at);
                         if at.duration_since(*since) < interval.get() {
+                            manual_pending = manual_probe;
                             return None;
                         }
                         *since = at;
@@ -317,11 +338,14 @@ pub(super) fn run(
                     failures = 0;
                     traffic_verified = false;
                     if announced_phase != phase {
-                        send(state, 0, false, None);
+                        send(state, 0, false, None, None);
                     }
                 }
                 announced_phase = phase;
                 if restarted || phase.is_some() {
+                    // A restart or a phase defers the probe: keep a manual
+                    // request for the next one instead of consuming it here.
+                    manual_pending = manual_probe;
                     thread::sleep(timing.poll);
                     continue;
                 }
@@ -345,7 +369,14 @@ pub(super) fn run(
                     } else {
                         (ConnectionState::Unresponsive, failures)
                     };
-                send(state, reported_failures, false, None);
+                // The first real result after a manual request carries it,
+                // whether it passed or not; automatic results carry none.
+                let test = manual_probe.then_some(if responsive {
+                    TestResult::Passed
+                } else {
+                    TestResult::NoResponse
+                });
+                send(state, reported_failures, false, None, test);
             }
             thread::sleep(timing.poll);
         }
@@ -359,7 +390,10 @@ pub(super) fn run(
         step: failure.step,
         conflict: failure.conflict.clone(),
     });
-    send(cleanup_state, 0, result.is_err(), note.clone());
+    // The end of the attempt invents no result: `test` stays `None` here,
+    // and a result the engine has not read yet is carried by `send`'s
+    // preservation of the previous status.
+    send(cleanup_state, 0, result.is_err(), note.clone(), None);
     // Cancel all outstanding network operations before releasing resources.
     signals.canceled.store(true, Ordering::Release);
     let cleanup_started = Instant::now();
@@ -379,6 +413,7 @@ pub(super) fn run(
                     step: Step::Tunnel,
                     conflict: None,
                 }),
+                None,
             );
             reported_unconfirmed = true;
         }
@@ -405,7 +440,7 @@ pub(super) fn run(
         cleanup_poll = cleanup_delay(cleanup_poll, cleanup_started.elapsed());
     }
     if result.is_err() {
-        send(cleanup_state, 0, false, note);
+        send(cleanup_state, 0, false, note, None);
     }
     match result {
         Ok(()) => Finished {

@@ -16,7 +16,7 @@ use crate::{
         FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
         FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
         FAILURE_NOTE_V4_ACK_SNAPSHOT_ID, FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID, FailureNote,
-        FailureNoteLevel, Message, Request, TunnelStatus, VERSION,
+        FailureNoteLevel, Message, Request, TestResult, TunnelStatus, VERSION,
     },
     model::valid_profile_id,
 };
@@ -142,6 +142,10 @@ struct Slot<'scope> {
     cleaning: bool,
     /// Note of this generation's failed attempt; a new attempt clears it.
     failure: Option<FailureNote>,
+    /// The result of a tunnel test the person asked for, read from the
+    /// worker but not yet sent. `changed` takes it, so it goes out once,
+    /// only at the V4 level; a generation change clears it.
+    test: Option<TestResult>,
     /// Terminal classification of this generation's failed attempt, tagged
     /// with the generation; prefixes and interface never reach the slot and
     /// a generation change clears it.
@@ -204,10 +208,17 @@ impl Slot<'_> {
         self.failure = progress
             .failure
             .filter(|_| progress.state != ConnectionState::CleanupUnconfirmed);
+        // A status without a result keeps an unsent one; only a result
+        // replaces it.
+        if let Some(test) = progress.test {
+            self.test = Some(test);
+        }
     }
     /// `level`: the emission level announced by the peer's probe acks; the
-    /// stored note is projected here, never when it was stored.
-    fn changed(&self, level: FailureNoteLevel) -> Message {
+    /// stored note is projected here, never when it was stored. A test
+    /// result is taken on every emission, so it goes out once and only at
+    /// V4; below V4 it is discarded, never held for a later `Changed`.
+    fn changed(&mut self, level: FailureNoteLevel) -> Message {
         Message::Changed {
             profile_id: self.profile.id.clone(),
             generation: self.generation,
@@ -218,8 +229,35 @@ impl Slot<'_> {
                 .failure
                 .clone()
                 .and_then(|note| level.project_note(note)),
+            test: (level == FailureNoteLevel::V4)
+                .then_some(self.test.take())
+                .flatten(),
         }
     }
+}
+/// A queued `Changed` that the slot already left behind is not worth sending,
+/// unless it carries the result of a test the person asked for: that one goes
+/// out while its generation is current, and the newer state follows it.
+fn superseded(message: &Message, slots: &BTreeMap<String, Slot<'_>>) -> bool {
+    let Message::Changed {
+        profile_id,
+        generation,
+        state,
+        failures,
+        cleaning,
+        test,
+        ..
+    } = message
+    else {
+        return false;
+    };
+    !slots.get(profile_id).is_some_and(|slot| {
+        slot.generation == *generation
+            && (test.is_some()
+                || (slot.state == *state
+                    && slot.failures == *failures
+                    && slot.cleaning == *cleaning))
+    })
 }
 fn launch<'scope, 'env: 'scope, F: Factory>(
     scope: &'scope Scope<'scope, 'env>,
@@ -494,6 +532,7 @@ fn run_with_exit<F: Factory>(
                         failures: 0,
                         cleaning: false,
                         failure: None,
+                        test: None,
                         #[cfg(target_os = "linux")]
                         evidence_terminal: None,
                         interval: ProbeClock::new(interval.get()),
@@ -739,21 +778,7 @@ fn run_with_exit<F: Factory>(
                 outgoing.clear();
             }
             while let Some(message) = outgoing.pop_front() {
-                if let Message::Changed {
-                    profile_id,
-                    generation,
-                    state,
-                    failures,
-                    cleaning,
-                    ..
-                } = &message
-                    && !slots.get(profile_id).is_some_and(|slot| {
-                        slot.generation == *generation
-                            && slot.state == *state
-                            && slot.failures == *failures
-                            && slot.cleaning == *cleaning
-                    })
-                {
+                if superseded(&message, &slots) {
                     continue;
                 }
                 match output.try_send(message) {
