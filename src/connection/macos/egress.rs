@@ -303,6 +303,22 @@ mod tests {
             self.installed.retain(|route| route != receipt);
             Ok(())
         }
+
+        fn current_prefix(&mut self, server: std::net::Ipv4Addr) -> Result<Option<u8>, Error> {
+            let mut best: Option<u8> = None;
+            for route in &self.installed {
+                if route.key.scope != 0
+                    || !matches!(route.key.network.address(), IpAddr::V4(_))
+                    || !route.key.network.contains(IpAddr::V4(server))
+                {
+                    continue;
+                }
+                best = Some(best.map_or(route.key.network.prefix(), |b: u8| {
+                    b.max(route.key.network.prefix())
+                }));
+            }
+            Ok(best)
+        }
     }
 
     fn on_link_fixture() -> (Egress, Record, Snapshot, Owner) {
@@ -540,6 +556,63 @@ mod tests {
             probe_method: "tcp".into(),
         }
     }
+    #[test]
+    fn ssl_full_plan_refuses_before_any_add_against_a_published_ovpn_server() {
+        use crate::connection::routes::ppp_networks;
+
+        let (egress, _, before, _) = on_link_fixture();
+        let mut routes = Coordinator::new(RouteFixture::default()).unwrap();
+        // The system default carries the published server today.
+        routes.backend_mut().installed.push(Route {
+            key: Key {
+                network: "0.0.0.0/0".parse().unwrap(),
+                scope: 0,
+            },
+            interface: 7,
+            next_hop: NextHop::Interface,
+        });
+        let ovpn = Owner {
+            uid: 501,
+            profile: "ovpn-a".into(),
+            generation: 1,
+        };
+        let _ovpn_lease = routes
+            .acquire(
+                ovpn.clone(),
+                &[Route {
+                    key: Key {
+                        network: "10.99.0.0/16".parse().unwrap(),
+                        scope: 0,
+                    },
+                    interface: 40,
+                    next_hop: NextHop::Interface,
+                }],
+            )
+            .unwrap();
+        routes.publish_server(ovpn, Some("203.0.113.10".parse().unwrap()));
+        let full = ppp_networks(&[], 3, true, false, Some(4)).unwrap();
+        let result = acquire_ssl_routes(
+            &mut routes,
+            Owner {
+                uid: 501,
+                profile: "fortinet-b".into(),
+                generation: 1,
+            },
+            &full,
+            Some(&egress),
+            || Ok(before),
+        );
+        assert_eq!(
+            result.err().map(|error| error.reason),
+            Some(Error::PathConflict)
+        );
+        assert_eq!(
+            routes.backend_mut().adds,
+            1,
+            "only the OpenVPN acquire wrote"
+        );
+    }
+
     #[test]
     fn native_route_selection_is_read_only_and_profile_bound() {
         // TEST-NET is queried only via RTM_GET, never connected to or probed.

@@ -386,6 +386,8 @@ const en = {
     "Another VPN is using or updating reserved network resources. Check the active connections and try again.",
   routeConflictHint:
     "A VPN route or DNS server conflicts with a local network. Check the routes for the VPN, LAN, Wi-Fi or containers.",
+  vpnPathConflictHint:
+    "This VPN would cut off another one that is on. Turn the other one off and try again.",
   "step.profile": "profile",
   "step.runtime": "VPN component",
   "step.egress": "outgoing network",
@@ -804,6 +806,8 @@ const pt: Record<MessageKey, string> = {
     "Outra VPN está usando ou atualizando recursos de rede reservados. Confira as conexões ativas e tente novamente.",
   routeConflictHint:
     "Uma rota ou um servidor DNS da VPN conflita com uma rede local. Confira as rotas da VPN, da LAN, do Wi-Fi ou de contêineres.",
+  vpnPathConflictHint:
+    "Esta VPN cortaria o caminho de outra que está ligada. Desligue a outra e tente de novo.",
   "step.profile": "perfil",
   "step.runtime": "componente da VPN",
   "step.egress": "rede de saída",

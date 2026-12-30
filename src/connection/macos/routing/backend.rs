@@ -152,6 +152,9 @@ impl Backend for NativeBackend<'_> {
     fn existing(&mut self, key: Key) -> Result<Option<Route>, Error> {
         self.registry.existing(key)
     }
+    fn current_prefix(&mut self, server: std::net::Ipv4Addr) -> Result<Option<u8>, Error> {
+        self.registry.best_prefix_for(server)
+    }
     fn create(&mut self, route: Route) -> Result<Self::Receipt, Error> {
         self.registry.create(route)
     }

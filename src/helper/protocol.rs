@@ -211,6 +211,7 @@ pub enum ErrorCode {
     FortinetLocalAddressDenied,
     TunnelLeasePresent,
     FortinetRouteConflict,
+    VpnPathConflict,
 }
 
 /// Step of a local attempt where its failure was born.
@@ -321,15 +322,18 @@ impl FailureNoteLevel {
         }
     }
     /// The approval category never leaves a peer that has not negotiated v2,
-    /// and the token-module codes never leave a peer that has not negotiated
-    /// v4, including without any note capability at all; every other code
-    /// passes through unchanged at any level.
+    /// and the token-module codes and the VPN path-conflict code never leave
+    /// a peer that has not negotiated v4, including without any note
+    /// capability at all; every other code passes through unchanged at any
+    /// level.
     pub(crate) fn project_error(self, error: ErrorCode) -> ErrorCode {
         let degraded = (self < FailureNoteLevel::V2 && error == ErrorCode::ApprovalNotReceived)
             || (self < FailureNoteLevel::V4
                 && matches!(
                     error,
-                    ErrorCode::TokenModuleMissing | ErrorCode::TokenModuleRefused
+                    ErrorCode::TokenModuleMissing
+                        | ErrorCode::TokenModuleRefused
+                        | ErrorCode::VpnPathConflict
                 ));
         if degraded {
             ErrorCode::BackendFailure
@@ -1197,6 +1201,60 @@ mod cleanup_tests {
                 ErrorCode::ApprovalNotReceived
             );
         }
+    }
+    #[test]
+    fn vpn_path_conflict_serializes_as_the_closed_key() {
+        assert_eq!(
+            serde_json::to_value(ErrorCode::VpnPathConflict).unwrap(),
+            serde_json::json!("vpn_path_conflict")
+        );
+        assert_eq!(
+            serde_json::from_value::<ErrorCode>(serde_json::json!("vpn_path_conflict")).unwrap(),
+            ErrorCode::VpnPathConflict
+        );
+        let note = FailureNote {
+            code: ErrorCode::VpnPathConflict,
+            step: Step::Routes,
+            conflict: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&note).unwrap(),
+            serde_json::json!({"code": "vpn_path_conflict", "step": "routes"})
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn vpn_path_conflict_degrades_below_v4_and_passes_at_v4() {
+        let note = FailureNote {
+            code: ErrorCode::VpnPathConflict,
+            step: Step::Routes,
+            conflict: None,
+        };
+        assert_eq!(FailureNoteLevel::None.project_note(note.clone()), None);
+        for level in [
+            FailureNoteLevel::V1,
+            FailureNoteLevel::V2,
+            FailureNoteLevel::V3,
+        ] {
+            assert_eq!(
+                level.project_note(note.clone()),
+                Some(FailureNote {
+                    code: ErrorCode::BackendFailure,
+                    step: Step::Routes,
+                    conflict: None,
+                }),
+                "must degrade at {level:?}"
+            );
+            assert_eq!(
+                level.project_error(ErrorCode::VpnPathConflict),
+                ErrorCode::BackendFailure
+            );
+        }
+        assert_eq!(FailureNoteLevel::V4.project_note(note.clone()), Some(note));
+        assert_eq!(
+            FailureNoteLevel::V4.project_error(ErrorCode::VpnPathConflict),
+            ErrorCode::VpnPathConflict
+        );
     }
     #[cfg(unix)]
     #[test]

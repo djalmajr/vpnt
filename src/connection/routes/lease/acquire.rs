@@ -1,4 +1,6 @@
 use super::{AcquireError, BTreeMap, Backend, Claim, Coordinator, Error, Lease, Owner, Route};
+use crate::coexistence::RouteRange;
+use std::net::{IpAddr, Ipv4Addr};
 impl<B: Backend> Coordinator<B> {
     pub fn acquire(&mut self, owner: Owner, routes: &[Route]) -> Result<Lease, AcquireError> {
         self.acquire_guarded(owner, routes, || Ok(()))
@@ -28,6 +30,7 @@ impl<B: Backend> Coordinator<B> {
             return Err(Error::Busy.into());
         }
         check()?;
+        self.check_server_paths(&owner, routes)?;
         self.next = self.next.checked_add(1).ok_or(Error::Limit)?;
         let token = self.next;
         self.claims.insert(
@@ -101,6 +104,12 @@ impl<B: Backend> Coordinator<B> {
             .ok_or(Error::Invalid)?
             .owner
             .clone();
+        let new_routes: Vec<Route> = desired
+            .iter()
+            .filter(|(key, _)| keys.contains(key))
+            .map(|(_, route)| *route)
+            .collect();
+        self.check_server_paths(&owner, &new_routes)?;
         for route in desired.values() {
             check()?;
             let _ = self.admit(&owner, *route)?;
@@ -122,6 +131,47 @@ impl<B: Backend> Coordinator<B> {
         }
         if let Err(reason) = check() {
             return Err(self.extension_failure(lease.token, keep, reason));
+        }
+        Ok(())
+    }
+    /// Refuse a plan whose unscoped IPv4 route would win the path to a
+    /// published OpenVPN server over the route that today carries it. The
+    /// extending claim's own published server never refuses itself. A
+    /// candidate with the same prefix as the current route keeps today's
+    /// identical-key conflict; a scoped candidate does not apply to an
+    /// unbound socket and is ignored, as is a scoped current route.
+    fn check_server_paths(&mut self, exclude: &Owner, routes: &[Route]) -> Result<(), Error> {
+        if self.servers.is_empty() {
+            return Ok(());
+        }
+        for (owner, server) in self.servers.clone() {
+            if owner.uid == exclude.uid && owner.profile == exclude.profile {
+                continue;
+            }
+            let current = self.backend.current_prefix(server)?;
+            for route in routes {
+                if route.key.scope != 0 {
+                    continue;
+                }
+                let IpAddr::V4(address) = route.key.network.address() else {
+                    continue;
+                };
+                let prefix = route.key.network.prefix();
+                let ranges: Vec<RouteRange> = if prefix == 0 {
+                    vec![
+                        RouteRange::new(address, 1).map_err(|_| Error::Invalid)?,
+                        RouteRange::new(Ipv4Addr::from([128, 0, 0, 0]), 1)
+                            .map_err(|_| Error::Invalid)?,
+                    ]
+                } else {
+                    vec![RouteRange::new(address, prefix).map_err(|_| Error::Invalid)?]
+                };
+                for range in ranges {
+                    if range.contains(server) && range.prefix() > current.unwrap_or(0) {
+                        return Err(Error::PathConflict);
+                    }
+                }
+            }
         }
         Ok(())
     }

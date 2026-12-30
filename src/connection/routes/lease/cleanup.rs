@@ -33,10 +33,13 @@ impl<B: Backend> Coordinator<B> {
         result
     }
     pub(super) fn release_token(&mut self, token: u64) -> Cleanup {
-        let Some(claim) = self.claims.get_mut(&token) else {
+        let Some(owner) = self.claims.get(&token).map(|claim| claim.owner.clone()) else {
             return Cleanup::default();
         };
-        claim.releasing = true;
+        self.claims
+            .get_mut(&token)
+            .expect("owner just read")
+            .releasing = true;
         let result = self.release_tail(token, 0);
         if self
             .claims
@@ -44,6 +47,11 @@ impl<B: Backend> Coordinator<B> {
             .is_some_and(|claim| claim.keys.is_empty())
         {
             self.claims.remove(&token);
+            // The routes are released only once the claim is gone; a pending
+            // cleanup keeps the publication until the retry finishes.
+            if !self.claims.values().any(|claim| claim.owner == owner) {
+                self.clear_server(&owner);
+            }
         }
         result
     }
