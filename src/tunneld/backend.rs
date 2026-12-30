@@ -532,6 +532,7 @@ fn fatal_code(fatal: &fortinet_network::Fatal) -> ErrorCode {
         Fatal::Failure(Reported::CredentialsRejected) => ErrorCode::CredentialsRejected,
         Fatal::Failure(Reported::GatewayTimeout) => ErrorCode::Timeout,
         Fatal::Failure(Reported::LocalAddressDenied) => ErrorCode::FortinetLocalAddressDenied,
+        Fatal::Failure(Reported::LoginInterrupted) => ErrorCode::FortinetLoginInterrupted,
         Fatal::InterfaceMismatch | Fatal::Exited { .. } | Fatal::Invalid => ErrorCode::Backend,
     }
 }
@@ -5648,6 +5649,10 @@ mod tests {
                 (
                     Reported::LocalAddressDenied,
                     ErrorCode::FortinetLocalAddressDenied,
+                ),
+                (
+                    Reported::LoginInterrupted,
+                    ErrorCode::FortinetLoginInterrupted,
                 ),
             ] {
                 let rig = Rig::new();

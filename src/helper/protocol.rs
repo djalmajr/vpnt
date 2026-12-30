@@ -212,6 +212,7 @@ pub enum ErrorCode {
     TunnelLeasePresent,
     FortinetRouteConflict,
     VpnPathConflict,
+    FortinetLoginInterrupted,
 }
 
 /// Step of a local attempt where its failure was born.
@@ -297,9 +298,9 @@ impl FailureNoteLevel {
     /// At frame formation, not when the note is stored: `None` omits the note,
     /// `V1` delivers every note with the new categories translated to
     /// `BackendFailure` (step preserved), `V2` and `V3` deliver the note with
-    /// the token-module codes translated the same way, and `V4` delivers the
-    /// whole value. The conflict is stripped below `V3`: an older peer
-    /// never sees the key.
+    /// the codes that only `V4` knows translated the same way, and `V4`
+    /// delivers the whole value. The conflict is stripped below `V3`: an older
+    /// peer never sees the key.
     pub(crate) fn project_note(self, note: FailureNote) -> Option<FailureNote> {
         match self {
             FailureNoteLevel::None => None,
@@ -322,10 +323,10 @@ impl FailureNoteLevel {
         }
     }
     /// The approval category never leaves a peer that has not negotiated v2,
-    /// and the token-module codes and the VPN path-conflict code never leave
-    /// a peer that has not negotiated v4, including without any note
-    /// capability at all; every other code passes through unchanged at any
-    /// level.
+    /// and the token-module codes, the VPN path-conflict code and the Fortinet
+    /// login-interrupted code never leave a peer that has not negotiated v4,
+    /// including without any note capability at all; every other code passes
+    /// through unchanged at any level.
     pub(crate) fn project_error(self, error: ErrorCode) -> ErrorCode {
         let degraded = (self < FailureNoteLevel::V2 && error == ErrorCode::ApprovalNotReceived)
             || (self < FailureNoteLevel::V4
@@ -334,6 +335,7 @@ impl FailureNoteLevel {
                     ErrorCode::TokenModuleMissing
                         | ErrorCode::TokenModuleRefused
                         | ErrorCode::VpnPathConflict
+                        | ErrorCode::FortinetLoginInterrupted
                 ));
         if degraded {
             ErrorCode::BackendFailure
@@ -1254,6 +1256,67 @@ mod cleanup_tests {
         assert_eq!(
             FailureNoteLevel::V4.project_error(ErrorCode::VpnPathConflict),
             ErrorCode::VpnPathConflict
+        );
+    }
+    #[test]
+    fn fortinet_login_interrupted_serializes_as_the_closed_key() {
+        let code = ErrorCode::FortinetLoginInterrupted;
+        assert_eq!(
+            serde_json::to_value(code).unwrap(),
+            serde_json::json!("fortinet_login_interrupted")
+        );
+        assert_eq!(
+            serde_json::from_value::<ErrorCode>(serde_json::json!("fortinet_login_interrupted"))
+                .unwrap(),
+            code
+        );
+        let note = FailureNote {
+            code,
+            step: Step::Tunnel,
+            conflict: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&note).unwrap(),
+            serde_json::json!({"code": "fortinet_login_interrupted", "step": "tunnel"})
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn fortinet_login_interrupted_projects_like_a_v4_only_code() {
+        let note = FailureNote {
+            code: ErrorCode::FortinetLoginInterrupted,
+            step: Step::Tunnel,
+            conflict: None,
+        };
+        assert_eq!(FailureNoteLevel::None.project_note(note.clone()), None);
+        for level in [
+            FailureNoteLevel::V1,
+            FailureNoteLevel::V2,
+            FailureNoteLevel::V3,
+        ] {
+            assert_eq!(
+                level.project_note(note.clone()),
+                Some(FailureNote {
+                    code: ErrorCode::BackendFailure,
+                    step: Step::Tunnel,
+                    conflict: None,
+                }),
+                "must degrade at {level:?}"
+            );
+            assert_eq!(
+                level.project_error(ErrorCode::FortinetLoginInterrupted),
+                ErrorCode::BackendFailure,
+                "must degrade at {level:?}"
+            );
+        }
+        assert_eq!(
+            FailureNoteLevel::V4.project_note(note.clone()),
+            Some(note.clone())
+        );
+        assert_eq!(
+            FailureNoteLevel::V4.project_error(ErrorCode::FortinetLoginInterrupted),
+            ErrorCode::FortinetLoginInterrupted,
+            "passes at V4"
         );
     }
     #[cfg(unix)]
