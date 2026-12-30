@@ -817,19 +817,12 @@ impl Network for NativeNetwork<'_> {
             })?;
         let result = routes.acquire_guarded(self.owner.clone(), &plan, guard);
         // Publish only after the acquisition succeeds, so a failure in the
-        // middle leaves no server behind. A repeated UP that keeps this
-        // lease (`Busy`) still renews the published server.
-        let renewed = matches!(
-            &result,
-            Err(error)
-                if error.reason == crate::connection::routes::Error::Busy && self.lease.is_some()
-        );
-        if result.is_ok() || renewed {
+        // middle leaves no server behind.
+        if result.is_ok() {
             routes.publish_server(self.owner.clone(), config.server);
         }
         // Keep the live lease before any subsequent I/O can fail.
         let result = result.map(|lease| self.lease = Some(lease));
-        let result = if renewed { Ok(()) } else { result };
         let written = self
             .journal
             .update(|record| record.routes = routes.inventory(&self.owner));

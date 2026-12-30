@@ -153,7 +153,7 @@ impl Backend for NativeBackend<'_> {
         self.registry.existing(key)
     }
     fn current_prefix(&mut self, server: std::net::Ipv4Addr) -> Result<Option<u8>, Error> {
-        self.registry.best_prefix_for(server)
+        self.registry.current_prefix(server)
     }
     fn create(&mut self, route: Route) -> Result<Self::Receipt, Error> {
         self.registry.create(route)
@@ -267,6 +267,20 @@ impl<'a> NativeTable<'a> {
         Ok(self.writer.as_mut().expect("writer just initialized"))
     }
 }
+fn rows(snapshot: Snapshot) -> BTreeMap<Key, Result<Route, Error>> {
+    let mut rows = BTreeMap::new();
+    for record in snapshot.records {
+        match rows.entry(record.key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(record.route());
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let _ = slot.insert(Err(Error::Conflict));
+            }
+        }
+    }
+    rows
+}
 impl Table for NativeTable<'_> {
     fn exact(&mut self, key: Key) -> Result<Option<Route>, Error> {
         #[cfg(test)]
@@ -291,18 +305,7 @@ impl Table for NativeTable<'_> {
                 .collect());
         }
         self.controller.validate().map_err(|_| Error::Unavailable)?;
-        let mut rows = BTreeMap::new();
-        for record in Snapshot::read()?.records {
-            match rows.entry(record.key) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(record.route());
-                }
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    let _ = slot.insert(Err(Error::Conflict));
-                }
-            }
-        }
-        Ok(rows)
+        Ok(rows(Snapshot::read()?))
     }
     fn add_default(
         &mut self,

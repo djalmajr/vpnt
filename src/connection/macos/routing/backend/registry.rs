@@ -380,35 +380,26 @@ fn snapshot_lookup(
         Some(Err(_)) => Err(Error::Unavailable),
     }
 }
-impl<S: Scope, K: Table> Registry<S, K> {
-    pub(crate) fn best_prefix_for(
-        &mut self,
-        server: std::net::Ipv4Addr,
-    ) -> Result<Option<u8>, Error> {
-        let mut best: Option<u8> = None;
-        for (key, route) in self.table.snapshot()? {
-            if route.is_err() {
-                return Err(Error::Unavailable);
-            }
-            if key.scope != 0 {
-                continue;
-            }
-            if !matches!(key.network.address(), std::net::IpAddr::V4(_)) {
-                continue;
-            }
-            if key.network.contains(std::net::IpAddr::V4(server)) {
-                best = Some(best.map_or(key.network.prefix(), |best: u8| {
-                    best.max(key.network.prefix())
-                }));
-            }
-        }
-        Ok(best)
-    }
+/// Longest prefix of an unscoped IPv4 row that contains `server`. Every row
+/// counts by its key, also one that the app cannot use as a route of its own
+/// (local, multicast, rejected or listed twice): every Mac has some, and an
+/// error here would refuse all the other VPNs while an OpenVPN is on.
+pub(super) fn longest_unscoped_prefix(
+    table: &BTreeMap<Key, Result<Route, Error>>,
+    server: std::net::Ipv4Addr,
+) -> Option<u8> {
+    let server = std::net::IpAddr::V4(server);
+    table
+        .keys()
+        .filter(|key| key.scope == 0 && key.network.address().is_ipv4())
+        .filter(|key| key.network.contains(server))
+        .map(|key| key.network.prefix())
+        .max()
 }
 impl<S: Scope, K: Table> Backend for Registry<S, K> {
     type Receipt = NativeReceipt;
     fn current_prefix(&mut self, server: std::net::Ipv4Addr) -> Result<Option<u8>, Error> {
-        self.best_prefix_for(server)
+        Ok(longest_unscoped_prefix(&self.table.snapshot()?, server))
     }
     fn authorize(&mut self, owner: &Owner, route: Route) -> Result<(), Error> {
         let entry = self

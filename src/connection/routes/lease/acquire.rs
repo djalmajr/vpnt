@@ -30,7 +30,6 @@ impl<B: Backend> Coordinator<B> {
             return Err(Error::Busy.into());
         }
         check()?;
-        self.check_server_paths(&owner, routes)?;
         self.next = self.next.checked_add(1).ok_or(Error::Limit)?;
         let token = self.next;
         self.claims.insert(
