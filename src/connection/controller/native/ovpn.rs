@@ -765,6 +765,13 @@ impl Network for NativeNetwork<'_> {
     ) -> Result<(), Failure> {
         if config.routes.is_empty() {
             // An empty push means no routes. TunnelPlan uses empty for full tunnel.
+            // The server still publishes: no route of another VPN may win
+            // the path to it while this tunnel is up.
+            let mut routes = self.routes.lock().map_err(|_| {
+                log_routes_failure_kind(diagnostics, "routes_lock", "poisoned");
+                Failure::at(Step::Routes)
+            })?;
+            routes.publish_server(self.owner.clone(), config.server);
             return Ok(());
         }
         let mut routes = self.routes.lock().map_err(|_| {
@@ -809,6 +816,11 @@ impl Network for NativeNetwork<'_> {
                 Failure::at(Step::Routes)
             })?;
         let result = routes.acquire_guarded(self.owner.clone(), &plan, guard);
+        // Publish only after the acquisition succeeds, so a failure in the
+        // middle leaves no server behind.
+        if result.is_ok() {
+            routes.publish_server(self.owner.clone(), config.server);
+        }
         // Keep the live lease before any subsequent I/O can fail.
         let result = result.map(|lease| self.lease = Some(lease));
         let written = self
@@ -904,6 +916,12 @@ impl Network for NativeNetwork<'_> {
                 log_routes_failure_kind(diagnostics, "fence_incomplete", "incomplete");
                 return Err(Failure::at(Step::Routes));
             }
+        }
+        // The lease release above already withdraws the publication when
+        // the claim is gone; this covers the no-routes UP, where no lease
+        // ever existed. A pending withdrawal returned above and keeps it.
+        if let Ok(mut routes) = self.routes.lock() {
+            routes.clear_server(&self.owner);
         }
         self.address = None;
         Ok(true)

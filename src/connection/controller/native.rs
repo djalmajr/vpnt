@@ -634,6 +634,7 @@ fn route_error_kind(error: crate::connection::routes::Error) -> &'static str {
     match error {
         crate::connection::routes::Error::Invalid => "Invalid",
         crate::connection::routes::Error::Conflict => "Conflict",
+        crate::connection::routes::Error::PathConflict => "PathConflict",
         crate::connection::routes::Error::Busy => "Busy",
         crate::connection::routes::Error::Unavailable => "Unavailable",
         crate::connection::routes::Error::Changed => "Changed",
@@ -685,6 +686,21 @@ fn route_acquire_failure_op(
                 libc::LOG_WARNING,
                 c"vpnt: route plan conflicts with an existing route".as_ptr(),
             )
+        };
+    }
+    if error.reason == crate::connection::routes::Error::PathConflict {
+        // SAFETY: the format string is fixed and has no conversion specifiers.
+        unsafe {
+            libc::syslog(
+                libc::LOG_WARNING,
+                c"vpnt: route plan cuts off the path of a connected VPN".as_ptr(),
+            )
+        };
+        return Failure {
+            state: ConnectionState::Dropped,
+            error: ErrorCode::VpnPathConflict,
+            step: Step::Routes,
+            conflict: None,
         };
     }
     Failure::at(Step::Routes)
