@@ -618,7 +618,7 @@ async function measureFocusRing(browser: Browser) {
         );
       // An open dialog paints in the top layer: ancestors above it do
       // not clip it, even when the dialog sits inside a scroller.
-      if (ancestor.tagName === "DIALOG" && ancestor.open) break;
+      if (ancestor instanceof HTMLDialogElement && ancestor.open) break;
     }
     return { focusVisible: true, ring: true, cutBy };
   });

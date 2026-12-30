@@ -183,17 +183,6 @@ button[aria-disabled="true"] {
   outline: var(--focus-width) solid var(--blue);
   outline-offset: var(--focus-width);
 }
-/* A control that touches a clipping edge draws the ring inside itself, so
-   the ring stays whole; width and colour stay the global ones. */
-.header :focus-visible,
-.group > .profile-row:focus-visible,
-.group > .link:focus-visible,
-details > summary:focus-visible,
-.demo-controls .field > select:focus-visible,
-.log-heading > .icon-button:focus-visible,
-[role="tabpanel"]:focus-visible {
-  outline-offset: calc(-1 * var(--focus-width));
-}
 p,
 h1,
 h2,
@@ -988,6 +977,17 @@ summary::-webkit-details-marker {
 .profile-row:focus-visible,
 .link:focus-visible {
   background: var(--button-hover);
+}
+/* A control that touches a clipping edge draws the ring inside itself, so
+   the ring stays whole; width and colour stay the global ones. */
+.header :focus-visible,
+.group > .profile-row:focus-visible,
+.group > .link:focus-visible,
+details > summary:focus-visible,
+.demo-controls .field > select:focus-visible,
+.log-heading > .icon-button:focus-visible,
+[role="tabpanel"]:focus-visible {
+  outline-offset: calc(-1 * var(--focus-width));
 }
 /* The Radix separator is a `div role="separator"`, not an `hr`. */
 .menu-separator {
