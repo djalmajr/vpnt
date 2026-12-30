@@ -44,6 +44,16 @@ int main(int argc,char **argv) {
     if (strcmp(argv[argc-1],"timeout.fixture.invalid:443")==0) {
         puts("ERROR:  connect: Operation timed out");return 1;
     }
+    if (strcmp(argv[argc-1],"tls.fixture.invalid:443")==0) {
+        puts("ERROR:  VPN login interrupted: TLS error.");return 1;
+    }
+    if (strcmp(argv[argc-1],"reply.fixture.invalid:443")==0) {
+        puts("ERROR:  VPN login interrupted: bad HTTP response.");return 1;
+    }
+    if (strcmp(argv[argc-1],"server.fixture.invalid:443")==0) {
+        puts("ERROR:  VPN login interrupted: HTTP server error.");return 1;
+    }
+    if (strcmp(argv[argc-1],"silent.fixture.invalid:443")==0) return 1;
     for(int i=0;i<5000;i++) putchar('x');
     puts("INFO:   Interface ppp999 is UP.");
     puts("INFO:   Interface ppp123 is UP.");fflush(stdout);
