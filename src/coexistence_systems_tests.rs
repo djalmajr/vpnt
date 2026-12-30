@@ -9,8 +9,9 @@
 //! macOS side: the real route coordinator over a table in memory, with the
 //! servers its controllers publish. Only OpenVPN publishes one: Fortinet and
 //! IPsec tie their socket to the physical interface, so a route of another
-//! VPN does not cut them off. What macOS does not compare at all (DNS names
-//! and the local address) never reaches the coordinator.
+//! VPN does not cut them off. Two things never reach the coordinator: DNS
+//! names, which macOS does not compare, and the local address, which it checks
+//! elsewhere and accepts on another active point-to-point interface.
 //!
 //! A row where the systems differ carries the reason: it is a choice, and a
 //! change on either side has to come here and say so.
