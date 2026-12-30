@@ -18,7 +18,7 @@ const en = {
   componentRemoveHint:
     "Current tunnels will disconnect and this account will lose tunnel access. Profiles and saved credentials are kept. Other registered accounts keep access.",
   componentRemoveLeftovers:
-    "A VPN left routes or DNS that the app could not confirm as removed. After you remove the component, restart the Mac to restore the network.",
+    "A VPN may have left routes or DNS on this Mac. After you remove the component, restart the Mac to restore the network.",
   componentInstallPending:
     "Complete or cancel in macOS Installer, then close its window. Waiting for the installed component to confirm it is ready.",
   componentUpdateStarting:
@@ -441,7 +441,7 @@ const pt: Record<MessageKey, string> = {
   componentRemoveHint:
     "Os túneis atuais serão desligados e esta conta perderá o acesso aos túneis. Perfis e credenciais salvas serão mantidos. Outras contas cadastradas continuam com acesso.",
   componentRemoveLeftovers:
-    "Uma VPN deixou rotas ou DNS que o app não confirmou como removidos. Depois de remover o componente, reinicie o Mac para a rede voltar ao normal.",
+    "Uma VPN pode ter deixado rotas ou DNS neste Mac. Depois de remover o componente, reinicie o Mac para a rede voltar ao normal.",
   componentInstallPending:
     "Conclua ou cancele no Instalador do macOS e feche a janela dele. Aguardando o componente instalado confirmar que está pronto.",
   componentUpdateStarting:
