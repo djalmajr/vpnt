@@ -617,6 +617,20 @@ describe("Updates group", () => {
     );
   });
 
+  test("a manual check that goes straight to the result is announced", async () => {
+    await mount({ ...current, checkedAt: NOW - 60 });
+    await openPreferences();
+    // The demo answers with the result and never shows `checking`.
+    host = async () => {
+      snapshot = { ...snapshot, update: { ...current, checkedAt: NOW } };
+      return undefined;
+    };
+    await click(button("Check now"));
+    expect(
+      document.querySelector(".panel-content > p[role=status]")?.textContent,
+    ).toBe("Up to date, checked 0 s ago");
+  });
+
   const openOptions = () =>
     act(async () => {
       const trigger = button("Options");
@@ -649,6 +663,29 @@ describe("Updates group", () => {
       }
       await openOptions();
       await chooseItem(label);
+      expect(document.activeElement).toBe(button("Back"));
+      await click(button("Back"));
+      expect(document.activeElement).toBe(button("Options"));
+    });
+  }
+
+  for (const key of ["Enter", " ", "ArrowDown"]) {
+    test(`Options opened with ${JSON.stringify(key)} is the opener, even after a new snapshot`, async () => {
+      await mount(current);
+      // The menu handles the key itself and prevents the click.
+      const trigger = button("Options");
+      await act(async () => {
+        trigger.focus();
+        trigger.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      await publish({ ...current, checkedAt: NOW });
+      await chooseItem("About");
       expect(document.activeElement).toBe(button("Back"));
       await click(button("Back"));
       expect(document.activeElement).toBe(button("Options"));
