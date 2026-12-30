@@ -108,7 +108,7 @@ def main():
         if mutate((ROOT / file).read_text()) == (ROOT / file).read_text():
             raise RuntimeError(f'{label}: unchanged mutation')
     inputs = [p for folder in ['src', 'tests'] for p in sorted((ROOT / folder).rglob('*')) if p.is_file()]
-    inputs += [Path(__file__), Path(__file__).with_name('check-broker.py'), Path(__file__).with_name('build-runtime.py'), ROOT / 'Cargo.toml', ROOT / 'Cargo.lock']
+    inputs += [Path(__file__), Path(pfkey_mutations.__file__), Path(__file__).with_name('check-broker.py'), Path(__file__).with_name('build-runtime.py'), ROOT / 'Cargo.toml', ROOT / 'Cargo.lock']
     inputs += build_inputs.source_files(ROOT)
     unique, seen = [], set()
     for path in sorted(inputs, key=lambda p: str(p.relative_to(ROOT))):
