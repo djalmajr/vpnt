@@ -1,5 +1,17 @@
 ## Components
 
+Na espera após a queda (VPT-178, 2026-12-30), com “Reconectar sozinho” ligado, o
+retrato traz `retry_at` e o cartão mostra a hora da próxima tentativa: no aviso
+de `dropped` e `gateway_timeout`, depois do motivo, com `retryNotice`, e os
+botões `tryNow` (principal) e `stopTrying` no lugar de Reconectar/Tentar de novo
+e Ver log; com o aviso fechado, a linha de estado mostra `retryLine` com ponto
+cinza e `stopTrying` à direita, no estilo de Cancelar e sem spinner; em
+`offline`, a linha mantém “Sem rede no computador” e ganha `stopTrying`. Durante
+a limpeza, `tryNow` fica `aria-disabled` e `stopTrying` funciona; se a hora
+passa e a limpeza ainda segura a tentativa, a hora sai do texto; depois de
+`stopTrying`, o foco vai ao interruptor do cartão. “Desligar tudo” fica ativo
+também quando só há VPN esperando, na tela e na bandeja, e cancela a espera.
+
 Por indicação do Djalma em 2026-12-30 (VPT-144), o resultado de um teste do
 túnel pedido pela pessoa aparece na linha do cartão em `Connected` e em
 `Verifying`: em curso, o texto `state.verifying`, com o interruptor esmaecido

@@ -188,6 +188,9 @@ pub struct Broker<S: SecretStore> {
     quit_needs_snapshot: bool,
     /// The VPNs an update turned off that have to come back, each once.
     returning: BTreeSet<String>,
+    /// VPNs that were waiting for an automatic attempt when the current
+    /// `DisconnectAll` interrupted them. It never outlives that request.
+    disconnect_all_waiting: Vec<String>,
     /// What the former version of the app left to do.
     #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
     arrival: Option<arrival::Arrival>,
@@ -366,6 +369,7 @@ impl<S: SecretStore> Broker<S> {
             #[cfg(target_os = "linux")]
             route_evidence: None,
             quit_needs_snapshot: false,
+            disconnect_all_waiting: Vec::new(),
             returning: BTreeSet::new(),
             #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
             arrival: None,
@@ -947,8 +951,46 @@ impl<S: SecretStore> Broker<S> {
         }
         Ok(())
     }
+    /// Fill `retry_at` for each waiting VPN, from the wall clock plus what
+    /// is left of the wait. The wait clock stops during a suspension, so
+    /// this is recomputed on every portrait; a value within one second of
+    /// the last one sent is repeated, so the screen does not change for
+    /// nothing. Absent when nothing is waiting, when the preference is off,
+    /// or on an OpenVPN profile.
+    fn refresh_retry_at(&mut self) {
+        let now = self.now();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        for connection in self.connections.values_mut() {
+            let candidate =
+                if !self.preferences.reconnect || connection.view.profile.kind == VpnKind::Ovpn {
+                    None
+                } else {
+                    connection.policy.redial.due().map(|due| {
+                        if due <= now {
+                            // Already due (held while cleaning or editing):
+                            // the attempt is due now.
+                            wall
+                        } else {
+                            let remaining = due.saturating_duration_since(now);
+                            wall.saturating_add(
+                                remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
+                            )
+                        }
+                    })
+                };
+            connection.view.retry_at = match (candidate, connection.view.retry_at) {
+                (Some(next), Some(previous)) if next.abs_diff(previous) <= 1 => Some(previous),
+                (candidate, _) => candidate,
+            };
+        }
+    }
+
     pub fn snapshot(&mut self) -> Snapshot {
         self.poll();
+        self.refresh_retry_at();
         // A Running test with no answer for 30 s, and a result older than
         // 10 s, go away in this portrait.
         let now = self.now();
