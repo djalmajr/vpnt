@@ -410,10 +410,13 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       container,
     );
     expect(button.disabled).toBe(false);
+    expect(button.getAttribute("aria-disabled")).toBeNull();
     await act(async () => button.click());
     expect(resolved).toBe(true);
     expect(sent).toEqual([{ type: "probe", id: vpn.profile.id }]);
-    expect(button.disabled).toBe(true);
+    // aria-disabled keeps the focus the button had when the check started.
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
     expect(button.getAttribute("aria-busy")).toBe("true");
     expect(button.querySelector("svg.spin")).not.toBeNull();
     await act(async () => button.click());
@@ -422,6 +425,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     await act(async () => render());
     expect(current.state).toBe("cleanup_unconfirmed");
     expect(button.disabled).toBe(false);
+    expect(button.getAttribute("aria-disabled")).toBeNull();
     expect(button.getAttribute("aria-busy")).toBeNull();
     expect(button.querySelector("svg.spin")).toBeNull();
   });
@@ -465,10 +469,20 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     );
     expect(
       card.querySelector<HTMLButtonElement>("button.switch")?.disabled,
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      card
+        .querySelector<HTMLButtonElement>("button.switch")
+        ?.getAttribute("aria-disabled"),
+    ).toBe("true");
     expect(
       otherCard.querySelector<HTMLButtonElement>("button.switch")?.disabled,
     ).toBe(false);
+    expect(
+      otherCard
+        .querySelector<HTMLButtonElement>("button.switch")
+        ?.getAttribute("aria-disabled"),
+    ).toBeNull();
 
     let release: ((value: Response) => void) | undefined;
     let requestId = "";
@@ -496,7 +510,8 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       const button = byText(label, card);
       act(() => button.click());
       expect(actions()).toEqual([{ type: "probe", id: blocked.profile.id }]);
-      expect(button.disabled).toBe(true);
+      expect(button.disabled).toBe(false);
+      expect(button.getAttribute("aria-disabled")).toBe("true");
       expect(button.getAttribute("aria-busy")).toBe("true");
       expect(button.querySelector("svg.spin")).not.toBeNull();
       act(() => button.click());
@@ -510,6 +525,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         );
       });
       expect(button.disabled).toBe(false);
+      expect(button.getAttribute("aria-disabled")).toBeNull();
       expect(button.querySelector("svg.spin")).toBeNull();
       const otherSwitch =
         otherCard.querySelector<HTMLButtonElement>("button.switch");
@@ -1504,7 +1520,8 @@ test("enrollment blocks tunnel start and profile editing on the real panel fixtu
     enrollment: "required",
   });
   const control = byLabel(`${vpn.profile.name}: ${t("en-US", "state.off")}`);
-  expect(control.disabled).toBe(true);
+  expect(control.disabled).toBe(false);
+  expect(control.getAttribute("aria-disabled")).toBe("true");
   await click(control);
   expect(actions()).toEqual([]);
   const profile = byLabel(

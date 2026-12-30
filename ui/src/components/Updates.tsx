@@ -509,8 +509,53 @@ export function UpdateGroup({
   // a saved `auto` stays shown even when `automatic` is false, so the
   // screen never shows a mode that is not the one saved.
   const showAuto = update.automatic === true || update.mode === "auto";
+  // A check the person asked for is announced once, when its result
+  // lands. Automatic checks never set the flag, and `available` is
+  // already announced by the notice in App, so neither speaks here.
+  const manualCheckRef = useRef(false);
+  const previousRef = useRef({
+    status: update.status,
+    checkedAt: update.checkedAt,
+  });
+  const [announced, setAnnounced] = useState("");
+  useEffect(() => {
+    const previous = previousRef.current;
+    previousRef.current = {
+      status: update.status,
+      checkedAt: update.checkedAt,
+    };
+    // The demo goes straight to the result: only the time changes.
+    if (
+      (previous.status === update.status &&
+        previous.checkedAt === update.checkedAt) ||
+      !manualCheckRef.current
+    )
+      return;
+    if (update.status === "checking") {
+      // Empty the region at the start, so a second check with the same
+      // result still changes the text and is announced again.
+      setAnnounced("");
+      return;
+    }
+    manualCheckRef.current = false;
+    if (update.status === "failed") setAnnounced(t("updateFailed"));
+    else if (update.status === "current")
+      setAnnounced(
+        update.checkedAt === undefined
+          ? t("updateIdle")
+          : t("updateCurrent", {
+              time: elapsed(
+                Math.max(0, Math.floor(Date.now() / SECOND) - update.checkedAt),
+                t,
+              ),
+            }),
+      );
+  }, [update.status, update.checkedAt, t]);
   return (
     <>
+      <p className="sr-only" role="status">
+        {announced}
+      </p>
       <h2 className="section-title">{t("updates")}</h2>
       <Group>
         <Row
@@ -540,7 +585,19 @@ export function UpdateGroup({
             aria-disabled={held || undefined}
             onClick={() => {
               if (held) return;
-              void once(() => run(action));
+              if (action.type === "check_update") manualCheckRef.current = true;
+              void once(async () => {
+                try {
+                  if (!(await run(action))) {
+                    // Refused or failed without reaching `checking`: the
+                    // error banner speaks, and a later automatic check
+                    // must stay silent.
+                    manualCheckRef.current = false;
+                  }
+                } catch {
+                  manualCheckRef.current = false;
+                }
+              });
             }}
           >
             {t(label)}

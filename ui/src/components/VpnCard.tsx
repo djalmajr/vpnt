@@ -43,11 +43,13 @@ function VerifyCleanup({
       setPending(false);
     }
   };
+  // aria-disabled, not disabled: a native disable drops the keyboard
+  // focus when the check starts. `verify` refuses while held.
   return (
     <button
       type="button"
       className="primary"
-      disabled={cleaning || busy}
+      aria-disabled={cleaning || busy || undefined}
       aria-busy={busy || undefined}
       onClick={() => void verify()}
     >
@@ -240,7 +242,7 @@ export function VpnCardBody({
             ? { step: t(`step.${vpn.failure.step}`) }
             : {};
   const toggle = () => {
-    if (disabled || cancelable) return;
+    if (enrollmentBlocked || disabled || cancelable) return;
     if (missingSecret) {
       secrets();
       return;
@@ -265,15 +267,19 @@ export function VpnCardBody({
             </small>
           </span>
           <span className="card-controls">
+            {/* aria-disabled, not disabled: a native disable drops the
+                keyboard focus when connecting or disconnecting starts.
+                `toggle` refuses while unavailable, and the `dim` class
+                keeps the same appearance. */}
             <button
               type="button"
               onClick={toggle}
-              disabled={
-                enrollmentBlocked ||
-                ((!!disabled || cancelable) && !(dismissed && dismissible))
-              }
               aria-disabled={
-                dismissed && dismissible && disabled ? true : undefined
+                enrollmentBlocked ||
+                ((disabled || cancelable) &&
+                  (!(dismissed && dismissible) || disabled))
+                  ? true
+                  : undefined
               }
               aria-label={`${profile.name}: ${t(`state.${shownState}`)}`}
               aria-pressed={on}
@@ -284,6 +290,7 @@ export function VpnCardBody({
             <button
               type="button"
               className="icon-button"
+              data-focus-key={`profile:${profile.id}`}
               aria-label={t("profileDetails", { name: profile.name })}
               title={t("profileDetails", { name: profile.name })}
               disabled={enrollmentBlocked}
@@ -415,6 +422,7 @@ export function VpnCardBody({
                 ) : (
                   <button
                     type="button"
+                    data-focus-key={`log:${profile.id}`}
                     onClick={() => navigate({ page: "log", id: profile.id })}
                   >
                     {t("viewLog")}
