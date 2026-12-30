@@ -2255,7 +2255,11 @@ fn replacement_waits_for_a_pending_signature_before_opening_the_token() {
         ));
         let failure = opening.recv_timeout(SYNC_GUARD).unwrap();
         replacement.join().unwrap();
-        assert_eq!(failure.step, Step::Profile);
+        // A text file is a module the system did not load: the same
+        // dropped/tunnel failure, only the code names it.
+        assert_eq!(failure.step, Step::Tunnel);
+        assert_eq!(failure.state, ConnectionState::Dropped);
+        assert_eq!(failure.error, ErrorCode::TokenModuleRefused);
     });
 }
 #[test]

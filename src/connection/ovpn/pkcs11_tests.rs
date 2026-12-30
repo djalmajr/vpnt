@@ -43,7 +43,63 @@ fn a_token_that_needs_a_pin_is_reported_as_such() {
 fn a_missing_module_is_a_module_error() {
     assert_eq!(
         TokenKey::open(Path::new("/nonexistent/vpnt-pkcs11.so"), &[1]).err(),
-        Some(TokenError::Module)
+        Some(TokenError::ModuleMissing)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_until_names_the_missing_and_refused_module() {
+    let base = admitted_fixture_base();
+    let fixture = super::super::private_dir::PrivateDir::create(&base).unwrap();
+    let missing = fixture.path.join("missing.so");
+    let canceled = AtomicBool::new(false);
+    assert_eq!(
+        TokenKey::open_until(
+            &missing,
+            &[1],
+            &canceled,
+            Instant::now() + Duration::from_secs(5)
+        )
+        .err(),
+        Some(TokenError::ModuleMissing)
+    );
+    // A text file passes admission but is not a loadable library.
+    let refused = fixture.path.join("text.so");
+    std::fs::write(&refused, b"not a library").unwrap();
+    assert_eq!(
+        TokenKey::open_until(
+            &refused,
+            &[1],
+            &canceled,
+            Instant::now() + Duration::from_secs(5)
+        )
+        .err(),
+        Some(TokenError::ModuleRefused)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_until_names_the_broken_link_and_the_through_file_path() {
+    use std::os::unix::fs::symlink;
+    let fixture = super::super::private_dir::PrivateDir::create(&admitted_fixture_base()).unwrap();
+    let canceled = AtomicBool::new(false);
+    let expires = Instant::now() + Duration::from_secs(5);
+    // A link whose target does not exist: canonicalize gives NotFound.
+    let broken = fixture.path.join("broken.so");
+    symlink(fixture.path.join("absent-target.so"), &broken).unwrap();
+    assert_eq!(
+        TokenKey::open_until(&broken, &[1], &canceled, expires).err(),
+        Some(TokenError::ModuleMissing)
+    );
+    // A path passing through a regular file: canonicalize gives ENOTDIR.
+    let blocker = fixture.path.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let through = blocker.join("module.so");
+    assert_eq!(
+        TokenKey::open_until(&through, &[1], &canceled, expires).err(),
+        Some(TokenError::ModuleRefused)
     );
 }
 
@@ -105,7 +161,7 @@ CK_ULONG C_GetFunctionList(struct FunctionList **list) {
     };
     assert_eq!(
         key.sign_with_session(Padding::Pkcs1, &[], TokenKey::signing_guard(&foreign_gate)),
-        Err(TokenError::Module)
+        Err(TokenError::ModuleRefused)
     );
     assert_eq!(
         key.sign_with_session(Padding::Pkcs1, &[], TokenKey::signing_guard(&key_gate)),
@@ -561,7 +617,7 @@ fn open_until_skips_session_and_login_when_revoked_during_slot_enumeration() {
 fn listing_a_missing_module_is_a_module_error() {
     assert_eq!(
         list_certificates(Path::new("/nonexistent/vpnt-pkcs11.so")),
-        Err(TokenError::Module)
+        Err(TokenError::ModuleMissing)
     );
 }
 

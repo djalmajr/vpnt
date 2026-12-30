@@ -177,6 +177,14 @@ export function VpnCardBody({
   const approvalNotReceived =
     state === "credentials_rejected" &&
     vpn.failure?.code === "approval_not_received";
+  // The token module failed to load: the dropped tunnel failure keeps its
+  // actions and gains only the reason the app recorded for this attempt.
+  const tokenModule: MessageKey | null =
+    state === "dropped" && vpn.failure?.code === "token_module_missing"
+      ? "tokenModuleMissing"
+      : state === "dropped" && vpn.failure?.code === "token_module_refused"
+        ? "tokenModuleRefused"
+        : null;
   const hint: MessageKey | null =
     linuxCode === "policy_reapproval_required"
       ? "reaprovalHint"
@@ -194,11 +202,13 @@ export function VpnCardBody({
                   ? "approvalTerminalBody"
                   : state === "dropped"
                     ? vpn.failure && vpn.failure.step !== "health"
-                      ? addressConflict
-                        ? "addressInUseHint"
-                        : secretDenied
-                          ? "secretDenied"
-                          : "failedAtHint"
+                      ? tokenModule
+                        ? tokenModule
+                        : addressConflict
+                          ? "addressInUseHint"
+                          : secretDenied
+                            ? "secretDenied"
+                            : "failedAtHint"
                       : "droppedHint"
                     : state === "credentials_rejected"
                       ? isOvpn
@@ -211,16 +221,18 @@ export function VpnCardBody({
                           : null;
   const hintValues: Record<string, string | number> = approvalNotReceived
     ? { profile: profile.name }
-    : linuxCode
+    : tokenModule
       ? {}
-      : addressConflict
-        ? {
-            address: addressConflict.address,
-            interface: addressConflict.interface,
-          }
-        : vpn.failure
-          ? { step: t(`step.${vpn.failure.step}`) }
-          : {};
+      : linuxCode
+        ? {}
+        : addressConflict
+          ? {
+              address: addressConflict.address,
+              interface: addressConflict.interface,
+            }
+          : vpn.failure
+            ? { step: t(`step.${vpn.failure.step}`) }
+            : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {

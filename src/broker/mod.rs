@@ -94,6 +94,11 @@ struct CleanupVerify {
 struct Connection {
     view: VpnView,
     generation: u64,
+    /// The token-module reason the app signer recorded for this generation,
+    /// if any. The component reports only the generic tunnel failure; the
+    /// broker swaps in this code for a `Dropped`/`tunnel` note of the same
+    /// generation. Cleared whenever the generation changes.
+    token_module: Option<(u64, protocol::ErrorCode)>,
     pending: Option<Pending>,
     failures: u32,
     policy: behavior::Policy,
@@ -472,6 +477,7 @@ impl<S: SecretStore> Broker<S> {
         }
         for connection in self.connections.values_mut() {
             connection.pending = None;
+            connection.token_module = None;
             set_state(connection, State::HelperMissing);
         }
         // The loss ends the waits after a drop. Follow it now: the next
@@ -608,7 +614,13 @@ impl<S: SecretStore> Broker<S> {
                 }
                 #[cfg(target_os = "macos")]
                 let ended = diagnostics::ended(c.view.state, c.view.cleaning, state, cleaning);
-                transition(c, state, failure.map(FailureView::from));
+                let failure = signer::apply_token_module_reason(
+                    c.generation,
+                    c.token_module,
+                    state,
+                    failure.map(FailureView::from),
+                );
+                transition(c, state, failure);
                 c.failures = failures;
                 c.view.cleaning = cleaning;
                 self.refresh_actions();
@@ -661,7 +673,9 @@ impl<S: SecretStore> Broker<S> {
                         || id == protocol::FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID
                         || id == protocol::FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
                         || id == protocol::FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID
-                        || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID)
+                        || id == protocol::FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID)
                 {
                     self.failure_probe = None;
                     self.failure_capable = false;
@@ -734,6 +748,14 @@ impl<S: SecretStore> Broker<S> {
                             restored = (state, failure.clone())
                                 == (pending.previous.1, pending.previous.2.clone());
                             c.generation = pending.previous.0;
+                            // Keep a reason recorded for the restored
+                            // generation itself; one from the rejected
+                            // attempt's generation must not repeat there.
+                            if c.token_module
+                                .is_some_and(|(stored, _)| stored != c.generation)
+                            {
+                                c.token_module = None;
+                            }
                             transition_with(c, state, failure, restored);
                             c.policy.redial.restored(
                                 c.generation,
@@ -924,6 +946,12 @@ fn transition(c: &mut Connection, state: State, failure: Option<FailureView>) {
 /// the entry a refusal leaves behind records the restoration, not a new
 /// period of the restored state.
 fn transition_with(c: &mut Connection, state: State, failure: Option<FailureView>, restored: bool) {
+    // A connected tunnel no longer needs a module reason: a later drop
+    // had another cause, and a reason keyed to an older generation can
+    // never name this one again.
+    if state == State::Connected {
+        c.token_module = None;
+    }
     c.is_note_local = false;
     c.view.cleaning = false;
     c.view.failure = failure.clone();

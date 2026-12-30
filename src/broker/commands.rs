@@ -432,6 +432,9 @@ impl<S: SecretStore> Broker<S> {
             #[cfg(feature = "desktop")]
             is_return: false,
         });
+        // The stored reason carries its generation; the comparison in
+        // `apply_token_module_reason` keeps it from naming a new attempt,
+        // so advancing the generation does not clear it.
         c.generation = generation;
         if let Some(state) = state {
             set_state(c, state);

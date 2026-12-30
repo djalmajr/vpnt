@@ -389,15 +389,23 @@ impl Starter<RealNetwork, RealTunnel> for RealStart {
         canceled: &AtomicBool,
         expires: Instant,
     ) -> Result<TokenKey, Failure> {
-        TokenKey::open_until(Path::new(&settings.module), id, canceled, expires)
-            .map_err(|_| Failure::at(Step::Profile))?
-            .ok_or_else(|| {
-                state_failure(
-                    ConnectionState::GatewayTimeout,
-                    ErrorCode::BackendFailure,
-                    Step::Tunnel,
-                )
-            })
+        let token = TokenKey::open_until(Path::new(&settings.module), id, canceled, expires)
+            .map_err(|error| match error {
+                crate::connection::ovpn::pkcs11::TokenError::ModuleMissing => {
+                    token_module_failure(ErrorCode::TokenModuleMissing)
+                }
+                crate::connection::ovpn::pkcs11::TokenError::ModuleRefused => {
+                    token_module_failure(ErrorCode::TokenModuleRefused)
+                }
+                _ => Failure::at(Step::Profile),
+            })?;
+        token.ok_or_else(|| {
+            state_failure(
+                ConnectionState::GatewayTimeout,
+                ErrorCode::BackendFailure,
+                Step::Tunnel,
+            )
+        })
     }
     fn session(
         &mut self,
@@ -463,6 +471,16 @@ fn rejected(step: Step) -> Failure {
         state: ConnectionState::CredentialsRejected,
         error: ErrorCode::InvalidSecret,
         step,
+        conflict: None,
+    }
+}
+/// The token module did not load. The state and step stay those of a
+/// dropped tunnel failure; only the code names which of the two went wrong.
+fn token_module_failure(code: ErrorCode) -> Failure {
+    Failure {
+        state: ConnectionState::Dropped,
+        error: code,
+        step: Step::Tunnel,
         conflict: None,
     }
 }

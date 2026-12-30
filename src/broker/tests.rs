@@ -579,8 +579,13 @@ fn helper_without_v2_ack_falls_back_to_the_v1_backend_failure_note() {
         .collect();
     assert_eq!(
         probes,
-        ["failure-note-v3", "failure-note-v2", "failure-note-v1"],
-        "v3 first, then the v2 and v1 fallbacks: {snapshots}"
+        [
+            "failure-note-v4",
+            "failure-note-v3",
+            "failure-note-v2",
+            "failure-note-v1"
+        ],
+        "v4 first, then the v3, v2 and v1 fallbacks: {snapshots}"
     );
     dispatch(&mut broker, Command::Toggle { id: "one".into() });
     let request = broker.connections["one"]

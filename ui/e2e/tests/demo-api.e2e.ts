@@ -65,6 +65,8 @@ const ErrorCode = z.enum([
   "profile_busy",
   "invalid_secret",
   "approval_not_received",
+  "token_module_missing",
+  "token_module_refused",
   "missing_program",
   "permission_denied",
   "unavailable",
@@ -454,6 +456,22 @@ describe("demo API", () => {
     expect(Reply.safeParse(value).success).toBe(false);
     snapshot.vpns[0].failure = { code: "backend_failure", step: "profile" };
     expect(Reply.safeParse(value).success).toBe(true);
+  });
+
+  test("accepts the token-module failure codes", async ({ request }) => {
+    const response = await request.post("/api/command", {
+      json: { id: "schema-token-module", command: { type: "get_snapshot" } },
+    });
+    expect(response).toBeOK();
+    const value = (await response.json()) as {
+      snapshot?: { vpns: { failure?: unknown }[] };
+    };
+    const snapshot = value.snapshot;
+    if (!snapshot) throw new Error("snapshot missing from reply");
+    for (const code of ["token_module_missing", "token_module_refused"]) {
+      snapshot.vpns[0].failure = { code, step: "tunnel" };
+      expect(Reply.safeParse(value).success).toBe(true);
+    }
   });
 
   test("rejects invalid numeric bounds in a reply fixture", async ({

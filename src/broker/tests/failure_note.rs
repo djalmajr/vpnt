@@ -4,7 +4,8 @@ use super::*;
 use crate::helper::protocol::{
     AddressConflict, ErrorCode, FAILURE_NOTE_ACK_SNAPSHOT_ID, FAILURE_NOTE_PROBE_SNAPSHOT_ID,
     FAILURE_NOTE_V2_ACK_SNAPSHOT_ID, FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
-    FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID, FailureNote, Step,
+    FAILURE_NOTE_V3_ACK_SNAPSHOT_ID, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
+    FAILURE_NOTE_V4_ACK_SNAPSHOT_ID, FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID, FailureNote, Step,
     TunnelStatus,
 };
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -56,17 +57,21 @@ struct Wire {
     replies: SyncSender<Message>,
 }
 impl Wire {
-    /// Startup handshake; `v3` is whether the helper knows the newest note
-    /// probe. The broker probes v3 first and falls back v3 -> v2 -> v1 on
-    /// echo, so an older helper still reaches its own ack or stays off.
-    fn new(v3: bool) -> Self {
-        Self::handshake(v3, v3)
+    /// Startup handshake; `v4` is whether the helper knows the newest note
+    /// probe. The broker probes v4 first and falls back v4 -> v3 -> v2 ->
+    /// v1 on echo, so an older helper still reaches its own ack or stays off.
+    fn new(v4: bool) -> Self {
+        Self::handshake(v4, false, false)
     }
-    /// A helper that knows v2 but not v3: it echoes the v3 probe once.
+    /// A helper that knows v3 but not v4: it echoes the v4 probe once.
+    fn v3_only() -> Self {
+        Self::handshake(false, true, false)
+    }
+    /// A helper that knows v2 but not v3 or v4.
     fn v2_only() -> Self {
-        Self::handshake(false, true)
+        Self::handshake(false, false, true)
     }
-    fn handshake(v3: bool, v2: bool) -> Self {
+    fn handshake(v4: bool, v3: bool, v2: bool) -> Self {
         let (send_request, requests) = sync_channel(32);
         let (replies, receive) = sync_channel(64);
         let mut broker = Broker::new(
@@ -83,29 +88,34 @@ impl Wire {
         broker.poll();
         let cleanup = requests.recv().unwrap();
         assert_eq!(cleanup.id, protocol::CLEANUP_PROBE_SNAPSHOT_ID);
-        // The v3 probe goes first, at the point the v2 probe used to.
+        // The v4 probe goes first, at the point the v3 probe used to.
         let probe = requests.recv().unwrap();
-        assert_eq!(probe.id, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
+        assert_eq!(probe.id, FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID);
         assert!(matches!(probe.command, protocol::Command::Snapshot {}));
         replies
             .send(reply(&cleanup.id, 0, State::Off, None))
             .unwrap();
         let mut capable = false;
-        let mut generation = 3;
+        let mut generation = 4;
         loop {
             // The helper answers the newest probe it knows; one that
             // predates it echoes the probe ID and the broker asks the
             // previous generation.
-            let answer = match (generation, v3, v2) {
-                (3, true, _) => {
+            let answer = match (generation, v4, v3, v2) {
+                (4, true, _, _) => {
+                    capable = true;
+                    FAILURE_NOTE_V4_ACK_SNAPSHOT_ID
+                }
+                (3, _, true, _) => {
                     capable = true;
                     FAILURE_NOTE_V3_ACK_SNAPSHOT_ID
                 }
-                (2, _, true) => {
+                (2, _, _, true) => {
                     capable = true;
                     FAILURE_NOTE_V2_ACK_SNAPSHOT_ID
                 }
                 _ => match generation {
+                    4 => FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID,
                     3 => FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
                     2 => FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
                     _ => FAILURE_NOTE_PROBE_SNAPSHOT_ID,
@@ -122,6 +132,7 @@ impl Wire {
             assert_eq!(
                 fallback.id,
                 match generation {
+                    3 => FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
                     2 => FAILURE_NOTE_V2_PROBE_SNAPSHOT_ID,
                     _ => FAILURE_NOTE_PROBE_SNAPSHOT_ID,
                 }
@@ -218,9 +229,9 @@ fn a_negotiated_note_reaches_the_card_and_the_failure_log_entry_as_the_ui_reads_
     // A fresh probe snapshot carries the note in `TunnelStatus` too.
     wire.broker.request_failure_snapshot();
     let probe = wire.requests.recv().unwrap();
-    assert_eq!(probe.id, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
+    assert_eq!(probe.id, FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID);
     wire.send(reply(
-        FAILURE_NOTE_V3_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V4_ACK_SNAPSHOT_ID,
         generation,
         State::Dropped,
         Some(note(Step::Dns)),
@@ -242,6 +253,35 @@ fn a_negotiated_note_reaches_the_card_and_the_failure_log_entry_as_the_ui_reads_
     assert_eq!(snapshot.vpns[0].log.last().unwrap().failure, None);
     let json = serde_json::to_value(&snapshot).unwrap();
     assert!(json["vpns"][0].get("failure").is_none());
+}
+
+#[test]
+fn a_v3_only_helper_is_reached_by_descending_from_v4() {
+    // The broker asks for v4 first; a v3 helper echoes it, the broker asks
+    // for v3, and the v3 ack enables notes. The link stays up throughout.
+    let mut wire = Wire::v3_only();
+    assert!(wire.broker.failure_capable);
+    assert!(wire.broker.failure_probe.is_none());
+    assert!(!wire.broker.dead);
+    let generation = wire.connect();
+    wire.send(changed(
+        generation,
+        State::Dropped,
+        false,
+        Some(FailureNote {
+            code: ErrorCode::BackendFailure,
+            step: Step::Tunnel,
+            conflict: None,
+        }),
+    ));
+    assert_eq!(
+        wire.broker.snapshot().vpns[0]
+            .failure
+            .as_ref()
+            .unwrap()
+            .code,
+        ErrorCode::BackendFailure
+    );
 }
 
 #[test]
@@ -342,6 +382,8 @@ fn a_failed_v2_probe_answer_clears_the_outstanding_probe() {
     // `request_failure_snapshot` stays a no-op for the rest of the
     // connection.
     for failed_id in [
+        FAILURE_NOTE_V4_ACK_SNAPSHOT_ID,
+        FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID,
         FAILURE_NOTE_V3_ACK_SNAPSHOT_ID,
         FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID,
         FAILURE_NOTE_V2_ACK_SNAPSHOT_ID,
@@ -353,7 +395,7 @@ fn a_failed_v2_probe_answer_clears_the_outstanding_probe() {
         assert!(wire.broker.failure_capable);
         wire.broker.request_failure_snapshot();
         let probe = wire.requests.recv().unwrap();
-        assert_eq!(probe.id, FAILURE_NOTE_V3_PROBE_SNAPSHOT_ID);
+        assert_eq!(probe.id, FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID);
         assert!(wire.broker.failure_probe.is_some());
         wire.broker
             .receive(Message::Failed {

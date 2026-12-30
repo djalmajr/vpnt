@@ -618,13 +618,15 @@ enum OpSpec {
     Pss(PssHashName, Vec<u8>),
 }
 
-const MESSAGE_CODES: [ErrorCode; 14] = [
+const MESSAGE_CODES: [ErrorCode; 16] = [
     ErrorCode::InvalidRequest,
     ErrorCode::UntrustedConfiguration,
     ErrorCode::ProfileNotFound,
     ErrorCode::ProfileBusy,
     ErrorCode::InvalidSecret,
     ErrorCode::ApprovalNotReceived,
+    ErrorCode::TokenModuleMissing,
+    ErrorCode::TokenModuleRefused,
     ErrorCode::MissingProgram,
     ErrorCode::PermissionDenied,
     ErrorCode::Unavailable,
