@@ -271,3 +271,228 @@ fn foreign_owner_cannot_authorize_the_scope() {
         Err(Error::Invalid)
     );
 }
+
+struct RetainedRoot(std::path::PathBuf);
+impl RetainedRoot {
+    fn new() -> Self {
+        use std::{os::unix::fs::DirBuilderExt, sync::atomic::AtomicUsize};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::current_dir().unwrap().join(format!(
+            "vpnt-retained-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+}
+impl Drop for RetainedRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ovpn_backend(root: &RetainedRoot) -> crate::helper::controller_lock::ControllerLock {
+    use std::os::unix::fs::OpenOptionsExt;
+    let uid = unsafe { libc::geteuid() };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.0.join(".controller.lock"))
+        .unwrap();
+    crate::helper::controller_lock::ControllerLock::fixture(&root.0, uid).unwrap()
+}
+
+fn ovpn_link(index: u32) -> OvpnUtun {
+    use crate::connection::macos::{
+        Interfaces,
+        vip::ovpn_link::{OvpnUtun, fixture_interfaces},
+    };
+    let name = format!("utun{index}");
+    OvpnUtun::prove(
+        &name,
+        &Interfaces::default(),
+        &fixture_interfaces(&[(name.as_str(), index)]),
+    )
+    .unwrap()
+}
+
+fn ovpn_work(owner: Owner) -> crate::connection::macos::routing::RouteWork {
+    let (_fence, work) = crate::connection::macos::routing::ResourceFence::begin(&owner).unwrap();
+    work
+}
+
+#[test]
+fn register_ovpn_utun_refuses_default_short_prefix_and_duplicate_owner_or_index() {
+    let root = RetainedRoot::new();
+    let controller = ovpn_backend(&root);
+    let mut backend = NativeBackend::fixture(&controller).unwrap();
+    backend.fixture_route_io();
+    let link = ovpn_link(40);
+    let canceled = Arc::new(AtomicBool::new(false));
+    let address: std::net::Ipv4Addr = "10.90.0.8".parse().unwrap();
+    let first = owner(501);
+    assert_eq!(
+        backend
+            .register_ovpn_utun(
+                &link,
+                address,
+                first.clone(),
+                &["0.0.0.0/0".to_owned()],
+                &canceled,
+                ovpn_work(first.clone()),
+            )
+            .err()
+            .unwrap(),
+        Error::Invalid,
+        "a default route must never be admitted as an OVPN scope"
+    );
+    assert_eq!(
+        backend
+            .register_ovpn_utun(
+                &link,
+                address,
+                first.clone(),
+                &["10.0.0.0/7".to_owned()],
+                &canceled,
+                ovpn_work(first.clone()),
+            )
+            .err()
+            .unwrap(),
+        Error::Invalid,
+        "a prefix below 8 must be refused"
+    );
+    assert_eq!(
+        backend
+            .register_ovpn_utun(
+                &link,
+                address,
+                first.clone(),
+                &["0.0.0.0/1".to_owned(), "128.0.0.0/1".to_owned()],
+                &canceled,
+                ovpn_work(first.clone()),
+            )
+            .err()
+            .unwrap(),
+        Error::Invalid,
+        "a full tunnel (both /1 halves) must be refused before any scope exists"
+    );
+    assert!(
+        backend
+            .register_ovpn_utun(
+                &link,
+                address,
+                first.clone(),
+                &["10.0.0.0/8".to_owned()],
+                &canceled,
+                ovpn_work(first.clone()),
+            )
+            .is_ok(),
+        "prefix 8 is the smallest admitted"
+    );
+    assert_eq!(
+        backend
+            .register_ovpn_utun(
+                &link,
+                address,
+                first.clone(),
+                &["10.80.0.0/16".to_owned()],
+                &canceled,
+                ovpn_work(first.clone()),
+            )
+            .err()
+            .unwrap(),
+        Error::Busy,
+        "the same owner and index must not register twice"
+    );
+    assert_eq!(
+        backend
+            .register_ovpn_utun(
+                &link,
+                address,
+                owner(502),
+                &["10.80.0.0/16".to_owned()],
+                &canceled,
+                ovpn_work(owner(502)),
+            )
+            .err()
+            .unwrap(),
+        Error::Busy,
+        "another owner on the same index must be refused"
+    );
+    let other = ovpn_link(41);
+    assert_eq!(
+        backend
+            .register_ovpn_utun(
+                &other,
+                address,
+                first,
+                &["10.80.0.0/16".to_owned()],
+                &canceled,
+                ovpn_work(owner(501)),
+            )
+            .err()
+            .unwrap(),
+        Error::Busy,
+        "the same owner on another index must be refused"
+    );
+}
+
+#[test]
+fn ovpn_scope_active_denies_new_routes_without_an_address_and_allows_with_one() {
+    use crate::connection::macos::vip::ovpn_link::{
+        fixture_interfaces_with_addresses, set_fixture_interfaces,
+    };
+
+    let root = RetainedRoot::new();
+    let controller = ovpn_backend(&root);
+    let mut backend = NativeBackend::fixture(&controller).unwrap();
+    backend.fixture_route_io();
+    let link = ovpn_link(40);
+    let canceled = Arc::new(AtomicBool::new(false));
+    let owner = owner(501);
+    backend
+        .register_ovpn_utun(
+            &link,
+            "10.90.0.8".parse().unwrap(),
+            owner.clone(),
+            &["10.80.0.0/16".to_owned()],
+            &canceled,
+            ovpn_work(owner),
+        )
+        .unwrap();
+    let route = Route {
+        key: Key {
+            network: Network::new("10.80.0.0".parse().unwrap(), 16).unwrap(),
+            scope: 0,
+        },
+        interface: 40,
+        next_hop: NextHop::Interface,
+    };
+    let tunnel = libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32;
+    set_fixture_interfaces(Some(fixture_interfaces_with_addresses(&[(
+        "utun40",
+        40,
+        tunnel,
+        &[],
+    )])));
+    assert_eq!(
+        backend.create(route).err().unwrap(),
+        Error::Changed,
+        "a route must be denied once the utun lost its address"
+    );
+    set_fixture_interfaces(Some(fixture_interfaces_with_addresses(&[(
+        "utun40",
+        40,
+        tunnel,
+        &["10.90.0.8"],
+    )])));
+    assert!(
+        backend.create(route).is_ok(),
+        "the same route is admitted while the address is current"
+    );
+}
