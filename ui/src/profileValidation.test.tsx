@@ -1177,6 +1177,24 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     }
   });
 
+  test(`${locale}: um perfil salvo trocado para OpenVPN pede o arquivo, e não um gateway sem campo`, async () => {
+    const texts = () => messages().map((message) => message.textContent);
+    for (const gateway of ["", "vpn.example.test"]) {
+      await mountScreen(locale, {
+        vpn: withProfile({ kind: "ipsec", gateway }),
+      });
+      expect(texts()).not.toContain(translate(locale, "ovpnFileRequired"));
+      await setKind("ovpn");
+      expect(texts()).toContain(translate(locale, "ovpnFileRequired"));
+      expect(texts()).not.toContain(translate(locale, "invalidGateway"));
+      expect(texts()).not.toContain(translate(locale, "invalidPort"));
+      expect(save().disabled).toBe(true);
+    }
+    // A new form lists the file among what is missing, once.
+    await mountScreen(locale, { kind: "ovpn" });
+    expect(texts()).not.toContain(translate(locale, "ovpnFileRequired"));
+  });
+
   test(`${locale}: toda transição do formulário mantém a invariante`, async () => {
     for (const platform of ["linux", "macos"] as const) {
       setPlatform(platform);
