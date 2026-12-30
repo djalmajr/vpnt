@@ -14,6 +14,7 @@ Usage: check_mutation_anchors.py [root] [temp-parent]
   root defaults to the repository that contains this script.
   temp-parent defaults to ``root/output``.
 """
+import ast
 import contextlib
 import importlib.util
 import inspect
@@ -425,9 +426,23 @@ def check_mutation_module(module_name, patch_rel, in_archive, copy_root, state):
                 state.applied += 1
 
 
+def table_is_the_only_source(campaign_source, module_name):
+    """The campaign names the module in code, and takes its table from there."""
+    named = False
+    for node in ast.walk(ast.parse(campaign_source)):
+        if isinstance(node, ast.Constant) and node.value == module_name:
+            named = True
+        elif isinstance(node, ast.FunctionDef) and node.name.lower() == "mutations":
+            return False
+        elif isinstance(node, ast.Assign) and not isinstance(node.value, ast.Attribute):
+            if any(isinstance(target, ast.Name) and target.id.lower() == "mutations" for target in node.targets):
+                return False
+    return named
+
+
 def check_table_campaign(module_name, campaign_name, copy_root, state):
     campaign = copy_root / "scripts" / "macos" / campaign_name
-    if module_name not in campaign.read_text(encoding="utf-8"):
+    if not table_is_the_only_source(campaign.read_text(encoding="utf-8"), module_name):
         state.add(f"the campaign does not load {module_name}; the table is not its single source")
     module = load_module(module_name.replace(".py", "").replace("-", "_"),
                          copy_root / "scripts" / "macos" / module_name)
