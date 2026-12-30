@@ -646,6 +646,7 @@ mod failure_tests {
             ),
             (ErrorCode::TunnelLeasePresent, "tunnel_lease_present"),
             (ErrorCode::FortinetRouteConflict, "fortinet_route_conflict"),
+            (ErrorCode::VpnPathConflict, "vpn_path_conflict"),
         ] {
             let noted = serde_json::to_value(view(Some(FailureView {
                 code,

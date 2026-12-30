@@ -380,8 +380,27 @@ fn snapshot_lookup(
         Some(Err(_)) => Err(Error::Unavailable),
     }
 }
+/// Longest prefix of an unscoped IPv4 row that contains `server`. Every row
+/// counts by its key, also one that the app cannot use as a route of its own
+/// (local, multicast, rejected or listed twice): every Mac has some, and an
+/// error here would refuse all the other VPNs while an OpenVPN is on.
+pub(super) fn longest_unscoped_prefix(
+    table: &BTreeMap<Key, Result<Route, Error>>,
+    server: std::net::Ipv4Addr,
+) -> Option<u8> {
+    let server = std::net::IpAddr::V4(server);
+    table
+        .keys()
+        .filter(|key| key.scope == 0 && key.network.address().is_ipv4())
+        .filter(|key| key.network.contains(server))
+        .map(|key| key.network.prefix())
+        .max()
+}
 impl<S: Scope, K: Table> Backend for Registry<S, K> {
     type Receipt = NativeReceipt;
+    fn current_prefix(&mut self, server: std::net::Ipv4Addr) -> Result<Option<u8>, Error> {
+        Ok(longest_unscoped_prefix(&self.table.snapshot()?, server))
+    }
     fn authorize(&mut self, owner: &Owner, route: Route) -> Result<(), Error> {
         let entry = self
             .entries

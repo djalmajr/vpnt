@@ -79,13 +79,15 @@ export function Log({
   const tabId = (id: string) => `${panelId}-${id}`;
   const lines =
     vpn?.log.map((line) => {
-      const tokenModule =
+      const failureHint =
         line.failure?.code === "token_module_missing"
           ? "tokenModuleMissing"
           : line.failure?.code === "token_module_refused"
             ? "tokenModuleRefused"
-            : null;
-      return `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(`state.${line.state}`)}${line.failure ? ` · ${t(`step.${line.failure.step}`)}` : ""}${tokenModule ? ` · ${t(tokenModule)}` : ""}`;
+            : line.failure?.code === "vpn_path_conflict"
+              ? "vpnPathConflictHint"
+              : null;
+      return `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(`state.${line.state}`)}${line.failure ? ` · ${t(`step.${line.failure.step}`)}` : ""}${failureHint ? ` · ${t(failureHint)}` : ""}`;
     }) ?? [];
   // The diagnostics belong to the OpenVPN profile being viewed, and only the
   // broker's snapshot capability decides: never the interface name, the

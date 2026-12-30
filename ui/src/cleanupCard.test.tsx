@@ -302,6 +302,15 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     expect(html).not.toContain(t("droppedHint"));
   });
 
+  test(`${locale} dropped vpn_path_conflict: the other VPN reason only`, () => {
+    const t: T = (key, values) => translate(locale, key, values);
+    const html = renderLinux(droppedCard("vpn_path_conflict"));
+    expect(html).toContain(t("vpnPathConflictHint"));
+    expect(html).not.toContain(t("failedAtHint", { step: t("step.routes") }));
+    expect(html).not.toContain(t("droppedHint"));
+    expect(html).not.toContain(t("routeConflictHint"));
+  });
+
   test(`${locale}: previous states keep the previous notice for unknown or unrelated codes`, () => {
     const t: T = (key, values) => translate(locale, key, values);
     const backendFailure = renderLinux(droppedCard("backend_failure"));
@@ -445,6 +454,45 @@ for (const locale of ["pt-BR", "en-US"] as const) {
         interface: conflict.interface,
       }),
     );
+  });
+
+  test(`${locale} Log names the vpn_path_conflict reason`, async () => {
+    const { Log } = await import("./screens/Log");
+    const failure = { code: "vpn_path_conflict", step: "routes" as const };
+    const vpn: VpnView = {
+      profile: { ...fixtures.profile },
+      state: "dropped",
+      cleaning: false,
+      cleanupVerifying: false,
+      hasPassword: true,
+      hasPsk: true,
+      log: [{ timestamp: 7, state: "dropped" as const, failure }],
+      failure,
+    };
+    const html = renderToStaticMarkup(
+      createElement(Log, {
+        snapshot: {
+          version: "test",
+          componentVersion: "1.0.0",
+          demo: false,
+          helper: "installed",
+          preferences: {
+            interval: 10,
+            notify: false,
+            reconnect: false,
+            startup: false,
+          },
+          vpns: [vpn],
+        },
+        id: "fixture",
+        navigate: () => {},
+        run: async () => true,
+        t,
+        locale,
+      }),
+    );
+    expect(html).toContain(t("vpnPathConflictHint"));
+    expect(html).toContain(`${t("state.dropped")} · ${t("step.routes")}`);
   });
 
   for (const [code, key] of [

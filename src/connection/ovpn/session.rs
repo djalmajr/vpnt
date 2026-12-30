@@ -342,6 +342,9 @@ struct StallRule {
     /// How often to look again once the silence is long enough.
     recheck: Duration,
     egress: Arc<dyn Fn(Ipv4Addr) -> Option<IpAddr> + Send + Sync>,
+    /// The time the rule counts in, so a test does not depend on how fast the
+    /// machine is.
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl StallRestart {
@@ -356,6 +359,7 @@ impl StallRestart {
             timeout: Duration::from_secs(15),
             recheck: Duration::from_secs(1),
             egress: Arc::new(egress_address),
+            now: Arc::new(Instant::now),
         }))
     }
 }
@@ -401,7 +405,8 @@ impl StallState {
     /// loop: `None` blocks without a deadline.
     fn read_timeout(&self) -> Option<Duration> {
         let check_at = self.negotiation.as_ref()?.check_at;
-        let remaining = check_at.saturating_duration_since(Instant::now());
+        let now = (self.rule.as_ref()?.now)();
+        let remaining = check_at.saturating_duration_since(now);
         Some(remaining.max(Duration::from_millis(1)))
     }
 
@@ -410,7 +415,7 @@ impl StallState {
     fn fire_due(&mut self) -> Option<u64> {
         let (rule, server) = (self.rule.as_ref()?, self.server?);
         let negotiation = self.negotiation.as_mut()?;
-        let now = Instant::now();
+        let now = (rule.now)();
         if now < negotiation.check_at {
             return None;
         }
@@ -450,7 +455,7 @@ impl StallState {
             return None;
         }
         let from = (rule.egress)(server)?;
-        let progress = Instant::now();
+        let progress = (rule.now)();
         Some(Negotiation {
             from,
             progress,
@@ -461,7 +466,7 @@ impl StallState {
     /// The token answered: the silence counts from here.
     fn on_progress(&mut self) {
         if let (Some(rule), Some(negotiation)) = (&self.rule, &mut self.negotiation) {
-            negotiation.progress = Instant::now();
+            negotiation.progress = (rule.now)();
             negotiation.check_at = negotiation.progress + rule.timeout;
         }
     }
