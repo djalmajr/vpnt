@@ -117,6 +117,8 @@ mod journal;
 mod lifecycle;
 mod pending;
 mod recovery;
+#[cfg(target_os = "macos")]
+mod removal_cleanup;
 
 #[test]
 fn fresh_activation_installs_enrollment_policy_and_no_users() {

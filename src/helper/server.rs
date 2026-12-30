@@ -5,7 +5,7 @@ pub(crate) mod caller;
 mod io;
 #[cfg(target_os = "macos")]
 #[path = "ovpn_recovery.rs"]
-mod ovpn_recovery;
+pub(crate) mod ovpn_recovery;
 #[cfg(target_os = "macos")]
 use super::controller_lock::ControllerLock;
 use super::{
