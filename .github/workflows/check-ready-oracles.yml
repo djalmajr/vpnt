@@ -7,6 +7,11 @@ name: Checks ready oracles
 # is deliberately no `needs: macos` (and no cross-workflow needs): the merge
 # gate is every check green across both workflows, read by the orchestrator,
 # as there is no branch protection requiring them.
+#
+# A group that already passed with the same content outside docs/, the same
+# runner image and architecture is reused from the cache instead of running
+# again (scripts/ci/oracle_pass.py). The job `macos` and every other job keep
+# running always. The `ci-full` label on the PR forces a full run.
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
@@ -62,98 +67,137 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           echo "tested tree (pull request head): $(git rev-parse "$HEAD_SHA^{tree}")"
+      - name: Compute the oracle pass key
+        id: oracle-key
+        continue-on-error: true
+        run: python3 scripts/ci/oracle_pass.py key --group "${{ matrix.group }}"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: oracle-cache
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/oracle-pass-${{ matrix.group }}
+          key: oracle-pass-v1-${{ matrix.group }}-${{ steps.oracle-key.outputs.hash }}
+      - name: Decide whether the oracle group can be reused
+        id: oracle-lookup
+        continue-on-error: true
+        env:
+          ORACLE_RECORD: ${{ runner.temp }}/oracle-pass-${{ matrix.group }}/record.json
+          ORACLE_PR_SHA: ${{ github.event.pull_request.head.sha }}
+          ORACLE_CI_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}
+        run: python3 scripts/ci/oracle_pass.py lookup --group "${{ matrix.group }}" --record "$ORACLE_RECORD"
+      - name: Remove docs from the checkout and name the journal
+        if: steps.oracle-lookup.outputs.reused != 'true'
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          rm -rf docs
+          echo "ORACLE_JOURNAL=$RUNNER_TEMP/oracle-journal-$GROUP.jsonl" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
+        if: steps.oracle-lookup.outputs.reused != 'true'
         run: rustup toolchain install 1.99.0 --profile minimal --component clippy,rustfmt
       - name: Fetch locked Rust dependencies for offline oracles
+        if: steps.oracle-lookup.outputs.reused != 'true'
         run: cargo +1.99.0 fetch --locked
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: matrix.group == 'control' || matrix.group == 'network'
+        if: (matrix.group == 'control' || matrix.group == 'network') && steps.oracle-lookup.outputs.reused != 'true'
         with:
           bun-version: 1.4.4
       - name: Build UI for control and network oracles
-        if: matrix.group == 'control' || matrix.group == 'network'
+        if: (matrix.group == 'control' || matrix.group == 'network') && steps.oracle-lookup.outputs.reused != 'true'
         working-directory: ui
         run: |
           bun install --frozen-lockfile
           bun run build
       - name: Verify installation payload and preparation oracles
-        if: matrix.group == 'installation'
+        if: matrix.group == 'installation' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-installation.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-installation.py
       - name: Verify installation transactions and crash recovery without elevation
-        if: matrix.group == 'installation'
+        if: matrix.group == 'installation' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-installation-engine.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-installation-engine.py
       - name: Verify unsigned component packages without installation
-        if: matrix.group == 'installation'
+        if: matrix.group == 'installation' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-installation-package.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-installation-package.py
       - name: Verify packaged host and component binding without Installer
-        if: matrix.group == 'installation'
+        if: matrix.group == 'installation' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-app-component.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-app-component.py
       - name: Verify application broker negative oracles
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-broker.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-broker.py
       - name: Verify asynchronous administration negative oracles
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-admin-client.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-admin-client.py
       - name: Verify component operations without Installer or elevation
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-component-client.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-component-client.py
       - name: Verify helper channel negative oracles
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-helper-channel.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-helper-channel.py
       - name: Verify profile administration isolation
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-profile-administration.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-profile-administration.py
       - name: Verify IPsec namespace and request contracts without charon
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-ipsec.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-ipsec.py
       - name: Verify VICI deadlines and cancellation with independent peers
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-vici-deadlines.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-vici-deadlines.py
       - name: Verify IPsec VICI lifecycle and complete candidate snapshots
-        if: matrix.group == 'control'
+        if: matrix.group == 'control' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-ipsec-control.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-ipsec-control.py
       - name: Verify route policy negative oracles
-        if: matrix.group == 'network'
+        if: matrix.group == 'network' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-route-policy.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-route-policy.py
       - name: Verify native IPsec producer admission with owned C fixtures
-        if: matrix.group == 'network'
+        if: matrix.group == 'network' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-ipsec-producer.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-ipsec-producer.py
       - name: Verify Darwin PF_KEY metadata with SDK and original NAT-T consumer
-        if: matrix.group == 'network'
+        if: matrix.group == 'network' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-pfkey.py
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-pfkey.py
       - name: Verify PF_KEY read transport with independent datagram peers
-        if: matrix.group == 'network'
+        if: matrix.group == 'network' && steps.oracle-lookup.outputs.reused != 'true'
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
-        run: python3 scripts/macos/check-pfkey-reader.py
-
+        run: python3 scripts/ci/oracle_pass.py run --group "${{ matrix.group }}" -- python3 scripts/macos/check-pfkey-reader.py
+      - name: Record the oracle pass for reuse
+        id: oracle-record
+        if: success() && steps.oracle-lookup.outputs.reused != 'true'
+        continue-on-error: true
+        env:
+          ORACLE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/ci/oracle_pass.py record --group "${{ matrix.group }}" --journal "$ORACLE_JOURNAL" --record-out "${{ runner.temp }}/oracle-pass-${{ matrix.group }}/record.json"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.oracle-record.outcome == 'success'
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/oracle-pass-${{ matrix.group }}
+          key: oracle-pass-v1-${{ matrix.group }}-${{ steps.oracle-key.outputs.hash }}
