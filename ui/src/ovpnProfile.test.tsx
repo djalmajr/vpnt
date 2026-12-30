@@ -562,6 +562,9 @@ test("Switching an OVPN profile to SSL on Linux does not apply its routes to the
   await click(button("Details for Example OVPN"));
   await selectKind("ssl");
   expect(field("Networks").value).toBe("");
+  // SSL keeps its own gateway, starting empty like its networks.
+  expect(field("Gateway").value).toBe("");
+  await edit("Gateway", "vpn.example.test");
   await click(button("Save"));
   const save = commands.find((command) => command.type === "save_profile");
   expect(save).toMatchObject({

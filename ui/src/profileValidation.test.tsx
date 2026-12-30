@@ -161,6 +161,33 @@ function save(): HTMLButtonElement {
 }
 const messages = () => [...document.querySelectorAll(".field-error")];
 
+/** The discreet still-to-fill line, if any: a status hint, never a field
+ *  error, whose text starts with the catalogued prefix. */
+function missingLine(locale: Locale): Element | undefined {
+  const prefix = translate(locale, "stillToFillIn", {
+    names: "__NAMES__",
+  }).split("__NAMES__")[0];
+  return [...document.querySelectorAll("p.hint")].find((element) =>
+    element.textContent?.startsWith(prefix),
+  );
+}
+
+function expectMissing(locale: Locale, keys: MessageKey[]): void {
+  const line = missingLine(locale);
+  expect(line).toBeDefined();
+  expect(line?.getAttribute("role")).toBe("status");
+  expect(line?.classList.contains("field-error")).toBe(false);
+  expect(line?.textContent).toBe(
+    translate(locale, "stillToFillIn", {
+      names: keys
+        .map((key) =>
+          translate(locale, key === "probeHost" ? "missingProbeHost" : key),
+        )
+        .join(", "),
+    }),
+  );
+}
+
 /** The message the control announces: its `aria-describedby` target, resolved
  *  through the document, with the invalid flag on the control itself. */
 function announced(locale: Locale, key: MessageKey): string | undefined {
@@ -354,6 +381,84 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       expect(announced(locale, "port")).toBeUndefined();
       expect(save().disabled).toBe(false);
     }
+  });
+
+  test(`${locale}: a porta com casa decimal mostra o aviso e bloqueia salvar`, async () => {
+    for (const kind of ["ipsec", "ssl"] as const) {
+      await mountScreen(locale, { kind });
+      await fillValid(locale);
+      await edit(locale, "port", "443.5");
+      expect(Number(field(locale, "port").value)).toBe(443.5);
+      expect(announced(locale, "port")).toBe(translate(locale, "invalidPort"));
+      expect(save().disabled).toBe(true);
+      await edit(locale, "port", "443");
+      expect(announced(locale, "port")).toBeUndefined();
+      expect(save().disabled).toBe(false);
+    }
+  });
+
+  test(`${locale}: a linha de faltantes lista só os vazios do tipo, na ordem da tela`, async () => {
+    await mountScreen(locale, { kind: "ipsec" });
+    expect(messages()).toHaveLength(0);
+    expectMissing(locale, ["name", "gateway", "probeHost"]);
+    await edit(locale, "name", "Fixture VPN");
+    expectMissing(locale, ["gateway", "probeHost"]);
+    await edit(locale, "gateway", "vpn.example.test");
+    await edit(locale, "probeHost", "192.0.2.1");
+    expect(missingLine(locale)).toBeUndefined();
+    expect(save().disabled).toBe(false);
+
+    // A filled but invalid field has its own error and stays out of the line.
+    await edit(locale, "gateway", "não é um host!!");
+    expect(announced(locale, "gateway")).toBe(
+      translate(locale, "invalidGateway"),
+    );
+    expect(missingLine(locale)).toBeUndefined();
+    await edit(locale, "probeHost", "");
+    expectMissing(locale, ["probeHost"]);
+    await edit(locale, "gateway", "vpn.example.test");
+    await edit(locale, "probeHost", "192.0.2.1");
+
+    // A cleared numeric field is empty, so it is listed too.
+    await edit(locale, "port", "");
+    expectMissing(locale, ["port"]);
+    await edit(locale, "port", "500");
+    await edit(locale, "tcpPort", "");
+    expectMissing(locale, ["tcpPort"]);
+  });
+
+  test(`${locale}: a linha de faltantes do OpenVPN usa os rótulos da tela`, async () => {
+    await mountScreen(locale, { kind: "ovpn" });
+    expect(messages()).toHaveLength(0);
+    expectMissing(locale, [
+      "name",
+      "ovpnConfiguration",
+      "ovpnCertificates",
+      "ovpnModule",
+      "probeHost",
+    ]);
+    await edit(locale, "name", "Fixture VPN");
+    await edit(locale, "probeHost", "192.0.2.1");
+    expectMissing(locale, [
+      "ovpnConfiguration",
+      "ovpnCertificates",
+      "ovpnModule",
+    ]);
+  });
+
+  test(`${locale}: a linha de faltantes não aparece em perfil salvo`, async () => {
+    await mountScreen(locale, { vpn: savedProfile() });
+    expect(missingLine(locale)).toBeUndefined();
+    await mountScreen(locale, {
+      vpn: withProfile({ gateway: "", probeHost: "" }),
+    });
+    expect(missingLine(locale)).toBeUndefined();
+    expect(announced(locale, "gateway")).toBe(
+      translate(locale, "invalidGateway"),
+    );
+    expect(announced(locale, "probeHost")).toBe(
+      translate(locale, "invalidProbe"),
+    );
   });
 
   test(`${locale}: a rede que não é CIDR canônico mostra o aviso`, async () => {
@@ -575,6 +680,68 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     expect(await leaves()).toBe(false);
   });
 
+  test(`${locale}: ir e voltar de tipo sem digitar não é mudança`, async () => {
+    let guard: NavigationGuard | undefined;
+    const leaves = async () => {
+      let left = false;
+      await act(async () => guard?.request(() => (left = true)));
+      return left;
+    };
+    const props = {
+      vpn: withProfile({ port: 4500 }),
+      registerNavigationGuard: (next?: NavigationGuard) => {
+        guard = next;
+      },
+    };
+    await mountScreen(locale, props);
+    for (const kind of ["ssl", "ovpn", "ssl", "ovpn", "ipsec"] as const)
+      await setKind(kind);
+    expect(await leaves()).toBe(true);
+
+    // The same round trip from a new form, whose initial profile has no
+    // `ovpn` object: visiting OpenVPN must not add one to the draft.
+    await mountScreen(locale, {
+      kind: "ipsec",
+      registerNavigationGuard: (next?: NavigationGuard) => {
+        guard = next;
+      },
+    });
+    for (const kind of ["ovpn", "ssl", "ovpn", "ipsec"] as const)
+      await setKind(kind);
+    expect(await leaves()).toBe(true);
+  });
+
+  test(`${locale}: voltar para OpenVPN restaura o gateway do perfil salvo`, async () => {
+    const sent: Command[] = [];
+    await mountScreen(locale, {
+      vpn: savedOvpn(),
+      run: async (command) => {
+        sent.push(command);
+        return true;
+      },
+    });
+    await setKind("ssl");
+    await edit(locale, "gateway", "fortinet.example.test");
+    await setKind("ovpn");
+    const gatewayRow = () =>
+      [...document.querySelectorAll(".setting-row")].find((row) =>
+        row.textContent?.includes(translate(locale, "gateway")),
+      )?.textContent;
+    expect(gatewayRow()).toContain("vpn.example.test");
+    expect(gatewayRow()).not.toContain("fortinet.example.test");
+    // What was typed for Fortinet comes back when returning to it.
+    await setKind("ssl");
+    expect(field(locale, "gateway").value).toBe("fortinet.example.test");
+    await setKind("ovpn");
+    expect(save().disabled).toBe(false);
+    await act(async () => save().click());
+    const saved = sent.find(
+      (command) => command.type === "save_profile",
+    ) as Extract<Command, { type: "save_profile" }>;
+    expect(saved.profile.kind).toBe("ovpn");
+    expect(saved.profile.gateway).toBe("vpn.example.test");
+  });
+
   test(`${locale}: a porta do .ovpn importado volta depois de trocar o tipo`, async () => {
     await importOvpn(locale, "Example", undefined, 443);
     const port = () =>
@@ -588,6 +755,138 @@ for (const locale of ["pt-BR", "en-US"] as const) {
     await setKind("ovpn");
     expect(port()).toContain("443");
     expect(port()).not.toContain("1194");
+  });
+
+  test(`${locale}: o tipo fica bloqueado até a importação terminar`, async () => {
+    let resolveFetch: (() => void) | undefined;
+    globalThis.fetch = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const request = JSON.parse(String(init?.body)) as { id: string };
+      return new Promise<Response>((resolve) => {
+        resolveFetch = () =>
+          resolve(
+            new Response(
+              JSON.stringify({
+                id: request.id,
+                ovpn: {
+                  name: "Imported VPN",
+                  gateway: "imported.example.test",
+                  port: 443,
+                },
+              }),
+              {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              },
+            ),
+          );
+      });
+    }) as typeof fetch;
+    await mountScreen(locale, {
+      kind: "ovpn",
+    });
+    const input =
+      document.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!input) throw new Error("file input not found");
+    const files = new DataTransfer();
+    files.items.add(
+      new File(["remote imported.example.test 443"], "late.ovpn"),
+    );
+    await act(async () => {
+      input.files = files.files;
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(resolveFetch).toBeDefined();
+    const type = () =>
+      document.querySelector<HTMLSelectElement>(".profile-form select");
+    expect(type()?.disabled).toBe(true);
+    await act(async () => {
+      resolveFetch?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(type()?.disabled).toBe(false);
+    expect(document.body.textContent).toContain("imported.example.test");
+  });
+
+  test(`${locale}: sair pergunta quando outro tipo guarda um gateway digitado`, async () => {
+    let guard: NavigationGuard | undefined;
+    await mountScreen(locale, {
+      vpn: savedOvpn(),
+      registerNavigationGuard: (next?: NavigationGuard) => {
+        guard = next;
+      },
+    });
+    await setKind("ssl");
+    await edit(locale, "gateway", "fortinet.example.test");
+    await setKind("ovpn");
+    let left = false;
+    await act(async () => guard?.request(() => (left = true)));
+    expect(left).toBe(false);
+  });
+
+  test(`${locale}: o tipo fica bloqueado até a lista de certificados chegar`, async () => {
+    let answer: (() => void) | undefined;
+    globalThis.fetch = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const { id } = JSON.parse(String(init?.body)) as { id: string };
+      return new Promise<Response>((resolve) => {
+        answer = () =>
+          resolve(new Response(JSON.stringify({ id, certificates: [] })));
+      });
+    }) as typeof fetch;
+    await mountScreen(locale, { vpn: savedOvpn() });
+    const type = () =>
+      document.querySelector<HTMLSelectElement>(".profile-form select");
+    expect(type()?.disabled).toBe(false);
+    const list = [...document.querySelectorAll("button")].find(
+      (button) =>
+        button.textContent === translate(locale, "ovpnListCertificates"),
+    );
+    await act(async () => list?.click());
+    expect(answer).toBeDefined();
+    expect(type()?.disabled).toBe(true);
+    await act(async () => {
+      answer?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(type()?.disabled).toBe(false);
+  });
+
+  test(`${locale}: porta zero aparece como campo vazio e entra na linha`, async () => {
+    await mountScreen(locale, { kind: "ipsec" });
+    await edit(locale, "name", "Example");
+    await edit(locale, "gateway", "vpn.example.test");
+    await edit(locale, "probeHost", "192.0.2.1");
+    for (const key of ["port", "tcpPort"] as const) {
+      await edit(locale, key, "0");
+      expect(field(locale, key).value).toBe("");
+      expectMissing(locale, [key]);
+      await edit(locale, key, "443");
+    }
+  });
+
+  test(`${locale}: IPsec e Fortinet compartilham o gateway digitado`, async () => {
+    await mountScreen(locale, { kind: "ipsec" });
+    await edit(locale, "gateway", "typed.example.test");
+    await setKind("ssl");
+    expect(field(locale, "gateway").value).toBe("typed.example.test");
+    await setKind("ovpn");
+    expect(document.body.textContent).not.toContain("typed.example.test");
+    await setKind("ipsec");
+    expect(field(locale, "gateway").value).toBe("typed.example.test");
+  });
+
+  test(`${locale}: a linha de faltantes diz de quem é o endereço`, async () => {
+    await mountScreen(locale, { kind: "ipsec" });
+    expect(document.body.textContent).toContain(
+      locale === "pt-BR"
+        ? "Falta preencher: Nome, Gateway, Endereço do teste."
+        : "Still to fill in: Name, Gateway, Test address.",
+    );
   });
 
   test(`${locale}: um perfil salvo e válido abre sem aviso nenhum`, async () => {
@@ -925,7 +1224,13 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       await mountScreen(locale, { vpn: savedOvpn() });
       expect(save().disabled).toBe(false);
       await setKind("ipsec");
-      expect(save().disabled).toBe(false);
+      // IPsec keeps its own gateway, and it starts empty: the OpenVPN
+      // gateway does not leak into the other kind.
+      expect(field(locale, "gateway").value).toBe("");
+      expect(announced(locale, "gateway")).toBe(
+        translate(locale, "invalidGateway"),
+      );
+      expect(save().disabled).toBe(true);
       expectNoSilentSave();
       await edit(locale, "networks", "banana");
       expect(announced(locale, "networks")).toBe(
