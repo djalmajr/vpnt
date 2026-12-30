@@ -134,8 +134,8 @@ function AppInner() {
   // bubble handler navigates, so a pointer click that gives no focus in
   // WebKit (and Space/Enter, which also fire `click`) still names the
   // opener. Back buttons carry no key, so they never become an origin.
-  // Menu items live in a portal outside the root: the Options trigger
-  // click that opened the menu stays recorded until the item navigates.
+  // Menu items live in a portal outside the root, and the keyboard opens
+  // the menu without a click: the footer names the Options button itself.
   const pendingOriginRef = useRef<string | undefined>(undefined);
   const pendingBackRef = useRef(false);
   const arrivalOriginRef = useRef<{
@@ -165,14 +165,17 @@ function AppInner() {
   }, []);
   const navigate: Navigate = useCallback(
     (destination) => {
+      // Read now: the guard may ask about unsaved edits first, and a new
+      // snapshot clears the marks while the question is open.
+      const arrival = {
+        has: true,
+        key: pendingOriginRef.current,
+        back: pendingBackRef.current,
+      };
+      pendingOriginRef.current = undefined;
+      pendingBackRef.current = false;
       const proceed = () => {
-        arrivalOriginRef.current = {
-          has: true,
-          key: pendingOriginRef.current,
-          back: pendingBackRef.current,
-        };
-        pendingOriginRef.current = undefined;
-        pendingBackRef.current = false;
+        arrivalOriginRef.current = arrival;
         commitNavigation(destination);
       };
       if (navigationGuard) navigationGuard.request(proceed);
@@ -790,7 +793,11 @@ function AppInner() {
       {snapshot && (
         <Footer
           snapshot={snapshot}
-          navigate={navigate}
+          navigate={(destination) => {
+            pendingOriginRef.current = "options";
+            pendingBackRef.current = false;
+            navigate(destination);
+          }}
           navigationBlocked={navigationGuard?.blocked}
           run={run}
           quit={requestQuit}
