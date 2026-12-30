@@ -48,7 +48,7 @@ impl OvpnUtun {
     }
 
     pub(crate) fn current(&self) -> io::Result<bool> {
-        Interfaces::read().map(|snapshot| self.matches(&snapshot))
+        read_interfaces().map(|snapshot| self.matches(&snapshot))
     }
 
     pub(crate) fn absent(&self, snapshot: &Interfaces) -> bool {
@@ -63,11 +63,11 @@ impl OvpnUtun {
     }
 
     pub(crate) fn index_absent(&self) -> io::Result<bool> {
-        Interfaces::read().map(|snapshot| self.index_missing(&snapshot))
+        read_interfaces().map(|snapshot| self.index_missing(&snapshot))
     }
 
     pub(crate) fn address_current(&self, address: Ipv4Addr) -> bool {
-        Interfaces::read().is_ok_and(|snapshot| {
+        read_interfaces().is_ok_and(|snapshot| {
             preflight::verify(&snapshot, &self.target(), &[address.into()]).is_ok()
         })
     }
@@ -87,7 +87,7 @@ impl OvpnUtun {
         cancel: &AtomicBool,
     ) -> Result<(), Error> {
         check(expires, cancel)?;
-        let snapshot = Interfaces::read().map_err(|_| Error::Unavailable)?;
+        let snapshot = read_interfaces().map_err(|_| Error::Unavailable)?;
         if !self.matches(&snapshot) {
             return Err(Error::Changed);
         }
@@ -204,6 +204,33 @@ pub(crate) fn capture_mtu_writes(run: impl FnOnce()) -> Vec<i32> {
     MTU_WRITES.set(Some(Vec::new()));
     run();
     MTU_WRITES.take().unwrap()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_INTERFACES: std::cell::RefCell<Option<Interfaces>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only seam: substitute the kernel interface snapshot, like
+/// `MTU_WRITES`. Production always reads the kernel. The value lives on
+/// the calling test thread and dies with it.
+#[cfg(test)]
+pub(crate) fn set_fixture_interfaces(interfaces: Option<Interfaces>) {
+    FIXTURE_INTERFACES.with(|slot| *slot.borrow_mut() = interfaces);
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_interfaces_set() -> bool {
+    FIXTURE_INTERFACES.with(|slot| slot.borrow().is_some())
+}
+
+pub(crate) fn read_interfaces() -> io::Result<Interfaces> {
+    #[cfg(test)]
+    if let Some(fixture) = FIXTURE_INTERFACES.with(|slot| slot.borrow().clone()) {
+        return Ok(fixture);
+    }
+    Interfaces::read()
 }
 
 /// Decision for `assign_address`: refuse an address already present on the

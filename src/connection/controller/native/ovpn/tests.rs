@@ -2335,3 +2335,255 @@ fn with_diagnostics_swaps_the_sink_the_attempt_carries() {
     );
     assert!(attempt.cleanup());
 }
+
+// VPT-176: the kernel snapshot / interface seams. A route still on the
+// link's index, or the link itself still present, must refuse to conclude
+// withdrawal; the same calls conclude once both are gone.
+
+fn snapshot_record(interface: u16) -> crate::connection::macos::routing::Record {
+    crate::connection::macos::routing::Record {
+        key: crate::connection::routes::Key {
+            network: crate::connection::routes::Network::new("10.80.0.0".parse().unwrap(), 16)
+                .unwrap(),
+            scope: 0,
+        },
+        interface,
+        flags: libc::RTF_UP,
+        gateway: None,
+        source: None,
+    }
+}
+
+#[test]
+fn withdraw_routes_refuses_while_a_route_on_the_link_remains_and_concludes_when_gone() {
+    with_native_network(|network, link| {
+        network.address = Some((link.clone(), "10.90.0.8".parse().unwrap(), 24));
+        set_fixture_snapshot(Some(vec![snapshot_record(40)]));
+        assert!(
+            !network.withdraw_routes(&Diagnostics::Engine).unwrap(),
+            "a route still on index 40 must keep the withdrawal pending"
+        );
+        assert!(network.address.is_some());
+        set_fixture_snapshot(Some(vec![snapshot_record(7)]));
+        assert!(
+            network.withdraw_routes(&Diagnostics::Engine).unwrap(),
+            "a route on another interface must not block this link"
+        );
+        assert!(network.address.is_none());
+    });
+}
+
+#[test]
+fn finish_refuses_while_the_link_is_present_and_concludes_when_gone() {
+    use crate::connection::macos::vip::ovpn_link::{fixture_interfaces, set_fixture_interfaces};
+
+    with_native_network(|network, link| {
+        network.address = Some((link.clone(), "10.90.0.8".parse().unwrap(), 24));
+        set_fixture_snapshot(Some(vec![]));
+        set_fixture_interfaces(Some(fixture_interfaces(&[("utun40", 40)])));
+        assert!(
+            network.finish(&Diagnostics::Engine).is_err(),
+            "the link still in the interface table must refuse finish"
+        );
+        assert!(network.address.is_some());
+        set_fixture_interfaces(Some(fixture_interfaces(&[("en0", 2)])));
+        network.finish(&Diagnostics::Engine).unwrap();
+        assert!(network.address.is_none());
+    });
+}
+
+#[test]
+fn publish_dns_annotates_the_journal_before_publishing_and_close_waits_for_the_key() {
+    use crate::helper::ppp_supervisor::ServiceId;
+
+    with_native_network(|network, _| {
+        let directory = paths::ovpn_sessions_directory().join("vpnt-ovpn-111-a-0");
+        network
+            .journal_spawn(&directory, &fixture_process())
+            .unwrap();
+        use_fixture_dns_lease(true);
+        let service = ServiceId::parse("12345678-1234-4123-8123-123456789ABC").unwrap();
+        let expected_key = format!("State:/Network/Service/{}/DNS", service.as_str());
+        let read = |network: &NativeNetwork<'_>| {
+            fence::read(
+                &network.journal.root,
+                network.journal.owner,
+                network.owner.uid,
+                &network.owner.profile,
+                1,
+            )
+            .unwrap()
+            .expect("journal must exist")
+        };
+        // A failed publish still leaves the annotation: the journal is
+        // written before `lease.publish` runs.
+        assert!(
+            network
+                .publish_dns(&service, &[], &["corp.example".into()])
+                .is_err()
+        );
+        let annotated = read(network);
+        assert_eq!(annotated.service_id.as_deref(), Some(service.as_str()));
+        assert_eq!(annotated.dns_key.as_deref(), Some(expected_key.as_str()));
+        assert_eq!(
+            fixture_dns_state().unwrap().lock().unwrap().as_deref(),
+            None,
+            "a failed publish must not mark the key published"
+        );
+        network
+            .publish_dns(
+                &service,
+                &["10.90.0.53".parse().unwrap()],
+                &["corp.example".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            fixture_dns_state().unwrap().lock().unwrap().as_deref(),
+            Some(expected_key.as_str())
+        );
+        let annotated = read(network);
+        assert_eq!(annotated.service_id.as_deref(), Some(service.as_str()));
+        assert_eq!(annotated.dns_key.as_deref(), Some(expected_key.as_str()));
+        // The key retained after close (another program's) blocks concluding.
+        set_fixture_dns_key_present(Some(true));
+        assert!(network.close_dns().is_err());
+        assert!(network.dns.is_some());
+        set_fixture_dns_key_present(Some(false));
+        network.close_dns().unwrap();
+        assert!(network.dns.is_none());
+        set_fixture_dns_key_present(None);
+        use_fixture_dns_lease(false);
+    });
+}
+
+#[test]
+fn address_refuses_while_the_previous_tunnel_index_is_present() {
+    use crate::connection::macos::vip::ovpn_link::{
+        fixture_interfaces, fixture_interfaces_with_addresses, set_fixture_interfaces,
+    };
+
+    with_native_network(|network, link| {
+        let previous = OvpnUtun::prove(
+            "utun39",
+            &Interfaces::default(),
+            &fixture_interfaces(&[("utun39", 39)]),
+        )
+        .unwrap();
+        network.address = Some((previous.clone(), "10.90.0.9".parse().unwrap(), 24));
+        let config = up(Some("utun40"));
+        let tunnel = libc::IFF_UP as u32 | libc::IFF_POINTOPOINT as u32;
+        set_fixture_interfaces(Some(fixture_interfaces_with_addresses(&[
+            ("utun39", 39, tunnel, &[]),
+            ("utun40", 40, tunnel, &[]),
+        ])));
+        assert!(
+            network
+                .address(
+                    link,
+                    &config,
+                    Instant::now() + Duration::from_secs(2),
+                    &Diagnostics::Engine,
+                )
+                .is_err(),
+            "a previous tunnel still on index 39 must refuse the new address"
+        );
+        assert!(
+            network.address.as_ref().unwrap().0 == previous,
+            "the refusal must not overwrite the previous address"
+        );
+        // Gone: the gate passes and the new link becomes the recorded
+        // address before the unprivileged alias write fails, so the error
+        // is the write, not `previous_still_present`.
+        set_fixture_interfaces(Some(fixture_interfaces_with_addresses(&[(
+            "utun40",
+            40,
+            tunnel,
+            &[],
+        )])));
+        assert!(
+            network
+                .address(
+                    link,
+                    &config,
+                    Instant::now() + Duration::from_secs(2),
+                    &Diagnostics::Engine,
+                )
+                .is_err(),
+            "the alias write itself needs root; only the gate is under test"
+        );
+        assert!(network.address.as_ref().unwrap().0 == *link);
+    });
+}
+
+#[test]
+fn journal_withdrawn_clears_routes_service_and_dns_key() {
+    use crate::connection::routes::{Key, Network, NextHop, Route};
+
+    with_native_network(|network, _| {
+        let directory = paths::ovpn_sessions_directory().join("vpnt-ovpn-111-a-0");
+        network
+            .journal_spawn(&directory, &fixture_process())
+            .unwrap();
+        network
+            .journal
+            .update(|record| {
+                record.interface = Some(Interface {
+                    name: "utun40".into(),
+                    index: 40,
+                });
+                record.routes = vec![AbandonedRoute {
+                    route: Route {
+                        key: Key {
+                            network: Network::new("10.80.0.0".parse().unwrap(), 16).unwrap(),
+                            scope: 0,
+                        },
+                        interface: 40,
+                        next_hop: NextHop::Interface,
+                    },
+                    created: true,
+                }];
+                record.service_id = Some("12345678-1234-4123-8123-123456789ABC".into());
+                record.dns_key =
+                    Some("State:/Network/Service/12345678-1234-4123-8123-123456789ABC/DNS".into());
+            })
+            .unwrap();
+        let before = network.journal.record.as_ref().unwrap().clone();
+        assert!(before.interface.is_some() && before.routes.len() == 1);
+        assert!(before.service_id.is_some() && before.dns_key.is_some());
+        network.journal_withdrawn(&Diagnostics::Engine).unwrap();
+        let after = network.journal.record.as_ref().unwrap();
+        assert_eq!(after.interface, None);
+        assert!(after.routes.is_empty());
+        assert_eq!(after.service_id, None);
+        assert_eq!(after.dns_key, None);
+        assert!(after.incomplete);
+    });
+}
+
+#[test]
+fn validate_routes_reports_a_lost_route_while_the_tunnel_is_up() {
+    with_native_network(|network, link| {
+        network
+            .routes(
+                link,
+                &up(Some("utun40")),
+                Instant::now() + Duration::from_secs(1),
+                &Diagnostics::Engine,
+            )
+            .unwrap();
+        assert!(network.lease.is_some());
+        network.validate_routes().unwrap();
+        let inventory = network.routes.lock().unwrap().inventory(&network.owner);
+        assert_eq!(inventory.len(), 1);
+        network
+            .routes
+            .lock()
+            .unwrap()
+            .backend_mut()
+            .fixture_remove_route(inventory[0].route);
+        assert!(
+            network.validate_routes().is_err(),
+            "a route missing from the fixture table must fail validation"
+        );
+    });
+}
