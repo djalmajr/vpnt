@@ -340,6 +340,98 @@ describe("Updates group", () => {
     expect(document.activeElement).toBe(check);
   });
 
+  test("a manual check announces its result once, an automatic one stays silent", async () => {
+    const groupRegion = () =>
+      document.querySelector(".panel-content > p[role=status]");
+    await mount(current);
+    await openPreferences();
+    expect(groupRegion()?.textContent).toBe("");
+    const check = button("Check now");
+    check.focus();
+    host = async () => {
+      snapshot = { ...snapshot, update: { ...current, status: "checking" } };
+      return undefined;
+    };
+    await click(check);
+    expect(groupRegion()?.textContent).toBe("");
+    await publish({ ...current, checkedAt: NOW });
+    expect(groupRegion()?.textContent).toBe("Up to date, checked 0 s ago");
+    // The age ticking in the hint does not re-announce.
+    await pass(61_000);
+    expect(groupRegion()?.textContent).toBe("Up to date, checked 0 s ago");
+    await act(async () => root?.unmount());
+    container?.remove();
+
+    await mount(current);
+    await openPreferences();
+    await publish({ ...current, status: "checking" });
+    await publish({ ...current, checkedAt: NOW });
+    expect(groupRegion()?.textContent).toBe("");
+  });
+
+  test("a manual check that fails announces the failure, once", async () => {
+    const groupRegion = () =>
+      document.querySelector(".panel-content > p[role=status]");
+    await mount(current);
+    await openPreferences();
+    host = async () => {
+      snapshot = { ...snapshot, update: { ...current, status: "checking" } };
+      return undefined;
+    };
+    await click(button("Check now"));
+    await publish({ ...current, status: "failed" });
+    expect(groupRegion()?.textContent).toBe("Couldn't check");
+    await publish({ ...current, status: "failed" });
+    expect(groupRegion()?.textContent).toBe("Couldn't check");
+  });
+
+  test("a manual check that finds a version does not announce it here", async () => {
+    const groupRegion = () =>
+      document.querySelector(".panel-content > p[role=status]");
+    await mount(current);
+    await openPreferences();
+    host = async () => {
+      snapshot = { ...snapshot, update: { ...current, status: "checking" } };
+      return undefined;
+    };
+    await click(button("Check now"));
+    await publish({ ...available, notice: true });
+    expect(groupRegion()?.textContent).toBe("");
+    // The notice region in App speaks it instead.
+    expect(document.querySelector("main > p[role=status]")?.textContent).toBe(
+      "VPN Tray 0.6.1 is available",
+    );
+  });
+
+  test("opening Preferences focuses Back and Back returns to its opener", async () => {
+    await mount(current);
+    const preferences = button("Preferences");
+    preferences.focus();
+    await click(preferences);
+    expect(document.activeElement).toBe(button("Back"));
+    await click(button("Back"));
+    expect(document.activeElement).toBe(button("Preferences"));
+  });
+
+  test("returning from a profile restores the row that opened it", async () => {
+    await mount(current);
+    await click(button("Preferences"));
+    const row = all<HTMLButtonElement>("button.profile-row").find((item) =>
+      item.textContent?.includes("Fixture VPN"),
+    );
+    if (!row) throw new Error("no profile row");
+    row.focus();
+    await click(row);
+    expect(document.activeElement).toBe(button("Back"));
+    await click(button("Back"));
+    // The Preferences screen remounts, so the twin row takes the focus,
+    // not the first control of the screen (the header Back is gone).
+    expect(document.activeElement?.classList.contains("profile-row")).toBe(
+      true,
+    );
+    expect(document.activeElement?.textContent).toContain("Fixture VPN");
+  });
+
   test("the mode is busy while it is saved and then shows the snapshot", async () => {
     await mount(current);
     await openPreferences();

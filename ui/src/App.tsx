@@ -81,7 +81,7 @@ function AppInner() {
     const firstControl = panelRef.current?.querySelector<HTMLElement>(
       "button:not(:disabled):not(.notice-dismiss), select:not(:disabled), input:not(:disabled), a[href]",
     );
-    (firstControl ?? panelRef.current)?.focus();
+    (firstControl ?? panelRef.current)?.focus({ preventScroll: true });
   }, []);
   const newVersion = noticedVersion(snapshot);
   const install = snapshot?.update?.install;
@@ -129,14 +129,98 @@ function AppInner() {
   const updating = installAttempt?.updating ?? snapshot?.helper === "outdated";
   const [navigationGuard, registerNavigationGuard] =
     useState<NavigationGuard>();
+  // The control that opened a sub-screen, to take the focus back on
+  // return. Captured when leaving a host screen (panel, Preferences or
+  // the type chooser); a Back press leaves it alone, so the return still
+  // finds it. The node itself is usually remounted on return, so the
+  // capture also keeps its accessible name and text to find its twin.
+  type FocusOrigin = {
+    element: HTMLElement;
+    ariaLabel: string | undefined;
+    text: string;
+  };
+  const focusOriginRef = useRef<FocusOrigin | undefined>(undefined);
   const navigate: Navigate = useCallback(
     (destination) => {
-      const proceed = () => commitNavigation(destination);
+      const proceed = () => {
+        if (
+          destination.page !== route.page &&
+          ["panel", "preferences", "new"].includes(route.page) &&
+          ["panel", "preferences", "new", "profile", "log", "about"].includes(
+            destination.page,
+          ) &&
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.isConnected &&
+          panelRef.current?.contains(document.activeElement)
+        ) {
+          focusOriginRef.current = {
+            element: document.activeElement,
+            ariaLabel:
+              document.activeElement.getAttribute("aria-label") ?? undefined,
+            text: (document.activeElement.textContent ?? "")
+              .trim()
+              .replace(/\s+/g, " "),
+          };
+        }
+        commitNavigation(destination);
+      };
       if (navigationGuard) navigationGuard.request(proceed);
       else proceed();
     },
-    [commitNavigation, navigationGuard],
+    [commitNavigation, navigationGuard, route.page],
   );
+  const previousRouteRef = useRef<typeof route | undefined>(undefined);
+  useLayoutEffect(() => {
+    const previous = previousRouteRef.current;
+    previousRouteRef.current = route;
+    if (!previous || !snapshot) return;
+    if (
+      previous.page === route.page &&
+      (previous as { id?: string }).id === (route as { id?: string }).id &&
+      (previous as { kind?: string }).kind === (route as { kind?: string }).kind
+    )
+      return;
+    // Onboarding (first use) keeps its own focus behaviour.
+    if (route.page === "onboarding") return;
+    if (
+      route.page === "panel" ||
+      route.page === "preferences" ||
+      route.page === "new"
+    ) {
+      const origin = focusOriginRef.current;
+      focusOriginRef.current = undefined;
+      const usable = (element: HTMLElement | undefined) =>
+        element?.isConnected &&
+        !("disabled" in element && (element as HTMLButtonElement).disabled);
+      const twin = origin
+        ? [
+            ...(panelRef.current?.querySelectorAll<HTMLElement>(
+              "button, select, input, a[href]",
+            ) ?? []),
+          ].find(
+            (element) =>
+              usable(element) &&
+              (origin.ariaLabel
+                ? element.getAttribute("aria-label") === origin.ariaLabel
+                : element.textContent?.trim().replace(/\s+/g, " ") ===
+                  origin.text),
+          )
+        : undefined;
+      const target = origin && usable(origin.element) ? origin.element : twin;
+      if (target) {
+        target.focus({ preventScroll: true });
+        return;
+      }
+      if (route.page === "panel") {
+        focusFirstControl();
+        return;
+      }
+    }
+    // Opening a sub-screen focuses its Back button, pointer or keyboard.
+    panelRef.current
+      ?.querySelector<HTMLElement>(".header button")
+      ?.focus({ preventScroll: true });
+  }, [route, snapshot, focusFirstControl]);
   // O menu nativo da bandeja (Linux) envia este evento fixo, sem payload:
   // abre exatamente a mesma navegação do botão de preferências do
   // cabeçalho, pelas mesmas guardas do `navigate` acima — um perfil em

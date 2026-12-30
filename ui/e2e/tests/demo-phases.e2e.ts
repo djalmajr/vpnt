@@ -7,9 +7,11 @@ import { expect } from "e2e";
 // disabled states, Cancelar included, block the switch). VPT-126's
 // `e2e explore` claimed the disabled card switch flips the phase — a false
 // positive: the switch is guarded twice in ui/src/components/VpnCard.tsx
-// (the early return in `toggle()` and the button's `disabled` attribute),
-// so a click cannot reach the command path while the phase holds. Each case
-// here holds a phase with the demo's own `set_demo_state` command (src/app.rs
+// (the early return in `toggle()` and the guard in `toggle()`), so a click
+// cannot reach the command path while the phase holds. The switch uses
+// `aria-disabled`, not the native `disabled` attribute, so the keyboard
+// focus stays on it while connecting or disconnecting. Each case here holds
+// a phase with the demo's own `set_demo_state` command (src/app.rs
 // `Command::SetDemoState`: it replaces the session and drops the scheduled
 // changes, so nothing advances the phase on its own) and reads every
 // obligation back through the HTTP API the UI itself polls (ui/src/
@@ -76,6 +78,7 @@ describe("demo phases", () => {
     app,
     screen,
     request,
+    browser,
   }) => {
     await app.open("/");
     await expect(screen.getByText("Demonstration")).toBeVisible();
@@ -86,10 +89,20 @@ describe("demo phases", () => {
     const card = screen.getByTestId(CARD);
     const cardSwitch = card.getByRole("button", "Escritório: Connecting…");
 
-    // The contract: during connecting the switch is unavailable (the real
-    // `disabled` attribute, not a dimmed class), and Cancel is the way out.
+    // The contract: during connecting the switch is unavailable through
+    // `aria-disabled` (not the native `disabled` attribute, which would
+    // drop the keyboard focus), and Cancel is the way out.
     await expect(cardSwitch).toBeVisible();
-    await expect(cardSwitch).toBeDisabled();
+    const switchState = await browser.evaluate((cardId: string) => {
+      const button = document
+        .querySelector(`[data-testid="${cardId}"]`)
+        ?.querySelector<HTMLButtonElement>("button.switch");
+      return {
+        disabled: button?.disabled ?? false,
+        ariaDisabled: button?.getAttribute("aria-disabled") ?? null,
+      };
+    }, CARD);
+    expect(switchState).toEqual({ disabled: false, ariaDisabled: "true" });
     const cancel = card.getByRole("button", "Cancel");
     await expect(cancel).toBeVisible();
 
@@ -113,6 +126,7 @@ describe("demo phases", () => {
     app,
     screen,
     request,
+    browser,
   }) => {
     await app.open("/");
     await expect(screen.getByText("Demonstration")).toBeVisible();
@@ -121,12 +135,23 @@ describe("demo phases", () => {
     await holdPhase(request, "disconnecting");
     const card = screen.getByTestId(CARD);
 
-    // The switch is unavailable, and Cancel belongs to connecting,
-    // awaiting_approval and reconnecting only (VpnCard `cancelable`):
-    // disconnecting has no way back but waiting for the snapshot.
+    // The switch is unavailable through `aria-disabled` (focusable), and
+    // Cancel belongs to connecting, awaiting_approval and reconnecting only
+    // (VpnCard `cancelable`): disconnecting has no way back but waiting
+    // for the snapshot.
     await expect(
       card.getByRole("button", "Escritório: Disconnecting…"),
-    ).toBeDisabled();
+    ).toBeVisible();
+    const switchState = await browser.evaluate((cardId: string) => {
+      const button = document
+        .querySelector(`[data-testid="${cardId}"]`)
+        ?.querySelector<HTMLButtonElement>("button.switch");
+      return {
+        disabled: button?.disabled ?? false,
+        ariaDisabled: button?.getAttribute("aria-disabled") ?? null,
+      };
+    }, CARD);
+    expect(switchState).toEqual({ disabled: false, ariaDisabled: "true" });
     await expect(card.getByRole("button", "Cancel")).toHaveCount(0);
     // The status line shows the held phase (no Notice for this state).
     await expect(card.getByText("Disconnecting…")).toBeVisible();
@@ -147,22 +172,26 @@ describe("demo phases", () => {
     const cardSwitch = screen
       .getByTestId(CARD)
       .getByRole("button", "Escritório: Connecting…");
-    await expect(cardSwitch).toBeDisabled();
+    await expect(cardSwitch).toBeVisible();
 
     // Act: a dispatched click on the switch itself, scoped to the office
-    // card. The button's own `disabled` state is read at click time, so the
-    // click provably targeted a disabled control (the tool API has no
-    // Playwright `force` flag; a disabled button swallows the dispatched
-    // click, and the `toggle()` guard would catch it even if it did not).
+    // card. The button is `aria-disabled`, not natively disabled, so the
+    // click really reaches `toggle()`; the guard there is what must refuse
+    // it (the tool API has no Playwright `force` flag).
     const clicked = await browser.evaluate((cardId: string) => {
       const card = document.querySelector(`[data-testid="${cardId}"]`);
       const button = card?.querySelector<HTMLButtonElement>("button.switch");
-      if (!button) return { found: false, disabled: false };
+      if (!button) return { found: false, disabled: false, ariaDisabled: null };
       button.click();
-      return { found: true, disabled: button.disabled };
+      return {
+        found: true,
+        disabled: button.disabled,
+        ariaDisabled: button.getAttribute("aria-disabled"),
+      };
     }, CARD);
     expect(clicked.found).toBe(true);
-    expect(clicked.disabled).toBe(true);
+    expect(clicked.disabled).toBe(false);
+    expect(clicked.ariaDisabled).toBe("true");
 
     // The obligation is an absence: the snapshot read back through the API
     // must stay `connecting`. A click that got through would have answered

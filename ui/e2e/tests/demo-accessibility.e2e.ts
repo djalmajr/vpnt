@@ -671,19 +671,19 @@ describe("demo accessibility", () => {
     browser,
   }) => {
     const { keyboard } = browser;
-    const preferences = screen.getByRole("button", "Preferences");
     const options = screen.getByRole("button", "Options");
     const focused = (role: "button" | "menuitem", name: string) =>
       expect(screen.getByRole(role, name)).toBeFocused();
-    // Known defects: at these steps the focused control is unmounted or
-    // disabled and the focus falls to the document. Once one is fixed, its
-    // step fails here and must assert the control that keeps the focus.
-    const focusLost = () =>
-      expect
-        .poll(() =>
-          browser.evaluate(() => document.activeElement === document.body),
-        )
-        .toBe(true);
+    const switchState = () =>
+      browser.evaluate(() => {
+        const button = document.querySelector(
+          '[data-testid="vpn-card-office"] .switch',
+        );
+        return {
+          disabled: button?.hasAttribute("disabled") ?? false,
+          ariaDisabled: button?.getAttribute("aria-disabled") ?? null,
+        };
+      });
 
     await openIdlePanel(app, screen);
     // A fresh page: no pointer or focus left over from the arrangement.
@@ -700,14 +700,24 @@ describe("demo accessibility", () => {
     await keyboard.press("Tab");
     await focused("button", "Escritório: Disconnected");
     await keyboard.press("Space");
+    // While connecting the switch stays focusable, aria-disabled, and
+    // keeps the keyboard focus instead of dropping it to the document.
+    await focused("button", "Escritório: Connecting…");
+    await expect(await switchState()).toEqual({
+      disabled: false,
+      ariaDisabled: "true",
+    });
     await expect(
       screen.getByRole("button", "Escritório: Connected"),
     ).toBeVisible({ timeout: 15_000 });
+    await focused("button", "Escritório: Connected");
+    await expect(await switchState()).toEqual({
+      disabled: false,
+      ariaDisabled: null,
+    });
     await expect(
       screen.getByRole("button", "Cluster: Disconnected"),
     ).toBeVisible();
-    // Defect: the switch is disabled while connecting and drops the focus.
-    await focusLost();
 
     // Back to Preferences, open it and return.
     await keyboard.press("Shift+Tab");
@@ -718,19 +728,16 @@ describe("demo accessibility", () => {
     await focused("button", "Preferences");
     await keyboard.press("Enter");
     await expect(screen.getByRole("heading", "Preferences")).toBeVisible();
-    // Defect: the new screen takes no focus.
-    await focusLost();
-    await keyboard.press("Tab");
+    // Opening the screen focuses its Back button.
     await focused("button", "Back");
     await keyboard.press("Enter");
     await expect(screen.getByRole("heading", "VPNs")).toBeVisible();
-    // Defect: the focus does not return to the Preferences button.
-    await expect(preferences).toBeVisible();
-    await focusLost();
+    // Back returns the focus to the control that opened the screen.
+    await focused("button", "Preferences");
 
-    // Cross the whole panel to Options, move in it and close it.
+    // Cross the whole panel to Options, move in it and close it. The
+    // focus is back on Preferences, so the first Tab lands on Cluster.
     for (const name of [
-      "Preferences",
       "Cluster: Disconnected",
       "Details for Cluster",
       "Escritório: Connected",
@@ -754,6 +761,21 @@ describe("demo accessibility", () => {
     await keyboard.press("Escape");
     await expect(screen.getByRole("menu")).toHaveCount(0);
     await expect(options).toBeFocused();
+  });
+
+  test("opening a screen by pointer also focuses its Back button", async ({
+    app,
+    screen,
+  }) => {
+    await openIdlePanel(app, screen);
+    await screen.getByRole("button", "Preferences").tap();
+    await expect(screen.getByRole("heading", "Preferences")).toBeVisible();
+    await expect(screen.getByRole("button", "Back")).toBeFocused();
+    await screen.getByRole("button", "Back").tap();
+    await expect(screen.getByRole("heading", "VPNs")).toBeVisible();
+    // The pointer opener is gone from the panel; the first control takes
+    // the focus instead of dropping to the document.
+    await expect(screen.getByRole("button", "Preferences")).toBeFocused();
   });
 
   test("Omarchy: a disabled primary differs from enabled controls", async ({

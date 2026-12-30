@@ -509,8 +509,36 @@ export function UpdateGroup({
   // a saved `auto` stays shown even when `automatic` is false, so the
   // screen never shows a mode that is not the one saved.
   const showAuto = update.automatic === true || update.mode === "auto";
+  // A check the person asked for is announced once, when its result
+  // lands. Automatic checks never set the flag, and `available` is
+  // already announced by the notice in App, so neither speaks here.
+  const manualCheckRef = useRef(false);
+  const previousStatusRef = useRef(update.status);
+  const [announced, setAnnounced] = useState("");
+  useEffect(() => {
+    const previous = previousStatusRef.current;
+    previousStatusRef.current = update.status;
+    if (previous === update.status || !manualCheckRef.current) return;
+    if (update.status === "checking") return;
+    manualCheckRef.current = false;
+    if (update.status === "failed") setAnnounced(t("updateFailed"));
+    else if (update.status === "current")
+      setAnnounced(
+        update.checkedAt === undefined
+          ? t("updateIdle")
+          : t("updateCurrent", {
+              time: elapsed(
+                Math.max(0, Math.floor(Date.now() / SECOND) - update.checkedAt),
+                t,
+              ),
+            }),
+      );
+  }, [update.status, update.checkedAt, t]);
   return (
     <>
+      <p className="sr-only" role="status">
+        {announced}
+      </p>
       <h2 className="section-title">{t("updates")}</h2>
       <Group>
         <Row
@@ -540,6 +568,7 @@ export function UpdateGroup({
             aria-disabled={held || undefined}
             onClick={() => {
               if (held) return;
+              if (action.type === "check_update") manualCheckRef.current = true;
               void once(() => run(action));
             }}
           >

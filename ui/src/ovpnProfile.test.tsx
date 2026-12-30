@@ -702,7 +702,10 @@ for (const [
       // The presentation timer is gone: nothing is armed, so nothing can
       // rewrite the card while the signature stays pending.
       expect(clock.holds()).toEqual([]);
-      expect(button(`Example OVPN: ${connecting}`).disabled).toBe(true);
+      expect(button(`Example OVPN: ${connecting}`).disabled).toBe(false);
+      expect(
+        button(`Example OVPN: ${connecting}`).getAttribute("aria-disabled"),
+      ).toBe("true");
       const cancelButton = button(cancel);
       expect(cancelButton.querySelector("svg")).not.toBeNull();
       await click(cancelButton);
