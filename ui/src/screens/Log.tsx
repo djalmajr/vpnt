@@ -85,7 +85,11 @@ export function Log({
           : line.failure?.code === "token_module_refused"
             ? "tokenModuleRefused"
             : null;
-      return `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(`state.${line.state}`)}${line.failure ? ` · ${t(`step.${line.failure.step}`)}` : ""}${tokenModule ? ` · ${t(tokenModule)}` : ""}`;
+      const loginInterrupted =
+        line.failure?.code === "fortinet_login_interrupted"
+          ? "fortinetLoginInterrupted"
+          : null;
+      return `${new Date(line.timestamp * 1000).toLocaleTimeString(locale)} ${t(`state.${line.state}`)}${line.failure ? ` · ${t(`step.${line.failure.step}`)}` : ""}${tokenModule ? ` · ${t(tokenModule)}` : ""}${loginInterrupted ? ` · ${t(loginInterrupted)}` : ""}`;
     }) ?? [];
   // The diagnostics belong to the OpenVPN profile being viewed, and only the
   // broker's snapshot capability decides: never the interface name, the

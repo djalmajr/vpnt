@@ -139,7 +139,8 @@ fn code_verdict(code: ErrorCode) -> Verdict {
         ErrorCode::Unavailable
         | ErrorCode::BackendFailure
         | ErrorCode::TokenModuleMissing
-        | ErrorCode::TokenModuleRefused => Verdict::Repeat,
+        | ErrorCode::TokenModuleRefused
+        | ErrorCode::FortinetLoginInterrupted => Verdict::Repeat,
         ErrorCode::ProfileBusy => Verdict::Busy,
         ErrorCode::InvalidRequest
         | ErrorCode::UntrustedConfiguration
@@ -192,6 +193,19 @@ fn may_be_refused_password(view: &VpnView) -> bool {
         })
 }
 
+/// The Fortinet login ended interrupted: the server may already have counted
+/// the password as wrong, so the attempt spends from the same low limit as a
+/// possible refusal. A common tunnel drop carries no such code and spends
+/// nothing.
+fn fortinet_login_interrupted(view: &VpnView) -> bool {
+    view.profile.kind == VpnKind::Ssl
+        && view.state == State::Dropped
+        && view
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.code == ErrorCode::FortinetLoginInterrupted)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DropNotice {
     /// A certificate VPN dropped; only the person can approve its return.
@@ -238,7 +252,9 @@ enum Phase {
 #[derive(Default)]
 pub(super) struct Redial {
     phase: Phase,
-    /// Attempts since the last `Connected` that `may_be_refused_password`.
+    /// Attempts since the last `Connected` that may have had the password
+    /// refused (`may_be_refused_password`) or whose Fortinet login was
+    /// interrupted (`fortinet_login_interrupted`).
     refusals: u32,
     /// Last observed view: only a new `Connected` gives the right back.
     seen: Option<(u64, State)>,
@@ -341,7 +357,9 @@ impl Redial {
             return;
         }
         let mut end = end;
-        if tries.is_some() && may_be_refused_password(view) {
+        if tries.is_some()
+            && (may_be_refused_password(view) || fortinet_login_interrupted(view))
+        {
             self.refusals += 1;
             if self.refusals >= POSSIBLE_REFUSAL_LIMIT {
                 end = Verdict::Stop;

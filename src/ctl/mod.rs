@@ -2476,6 +2476,23 @@ mod tests {
     }
 
     #[test]
+    fn log_prints_fortinet_login_interrupted_verbatim() {
+        let entry_vpn = r#"{"profile":{"id":"fixture-a","name":"Alpha","kind":"ssl"},"state":"dropped","log":[{"timestamp":1700000000,"state":"dropped","failure":{"code":"fortinet_login_interrupted","step":"tunnel"}}]}"#;
+        let script = Scripted::new(vec![Ok(snapshot(entry_vpn, false))]);
+        let output = script
+            .run(Action::Log {
+                profile: "Alpha".to_owned(),
+                json: false,
+            })
+            .unwrap();
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 1, "{output}");
+        let fields: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(fields[1], "dropped");
+        assert_eq!(fields[2], "tunnel:fortinet_login_interrupted");
+    }
+
+    #[test]
     fn log_json_prints_the_raw_log_array() {
         let raw_log = r#"[{"timestamp":0,"state":"off"},{"timestamp":1700000000,"state":"failed","failure":{"code":"backend_failure","step":"routes"}}]"#;
         let entry_vpn = format!(r#"{{"profile":{PROFILE_ALPHA},"state":"off","log":{raw_log}}}"#);

@@ -586,6 +586,13 @@ fn daemon_refusals_keep_their_typed_failure() {
             ErrorCode::BackendFailure,
             Step::Tunnel,
         ),
+        (
+            "fortinet-login-interrupted",
+            WireError::FortinetLoginInterrupted,
+            ConnectionState::Dropped,
+            ErrorCode::FortinetLoginInterrupted,
+            Step::Tunnel,
+        ),
     ] {
         let fixture = SocketFixture::new(name);
         thread::scope(|scope| {

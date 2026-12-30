@@ -1882,6 +1882,102 @@ fn the_real_parser_types_any_other_interface_as_a_mismatch() {
     }
 }
 
+#[test]
+fn the_real_parser_reports_each_login_interruption_as_its_own_failure() {
+    for line in [
+        "ERROR:  VPN login interrupted: TLS error.",
+        "ERROR:  VPN login interrupted: bad HTTP response.",
+        "ERROR:  VPN login interrupted: HTTP server error.",
+    ] {
+        let (events, exit) = real_parser_events(
+            &format!(
+                "print('{line}', flush=True)\n\
+                 put('done', {{}})\nidle()\n"
+            ),
+            true,
+        );
+        assert_eq!(exit.reason, Reason::Fatal, "{line}");
+        assert!(
+            has(
+                &events,
+                json!({"event": "failure", "kind": "login_interrupted"})
+            ),
+            "{line}: {events:?}"
+        );
+        // No raw client text reaches the writer.
+        let wire = serde_json::to_string(&events).unwrap();
+        assert!(!wire.contains("VPN login"), "{line}");
+    }
+}
+
+#[test]
+fn a_refusal_or_a_gateway_timeout_beats_a_login_interruption() {
+    for (second, kind) in [
+        (
+            "ERROR:  Could not authenticate to gateway. Please check the password, client certificate, etc.",
+            "credentials_rejected",
+        ),
+        ("ERROR:  connect: Connection timed out", "gateway_timeout"),
+    ] {
+        let (events, exit) = real_parser_events(
+            &format!(
+                "print('ERROR:  VPN login interrupted: TLS error.', flush=True)\n\
+                 print('{second}', flush=True)\n\
+                 put('done', {{}})\nidle()\n"
+            ),
+            true,
+        );
+        assert_eq!(exit.reason, Reason::Fatal, "{second}");
+        assert!(
+            has(&events, json!({"event": "failure", "kind": kind})),
+            "{second}: {events:?}"
+        );
+        assert!(
+            !has(
+                &events,
+                json!({"event": "failure", "kind": "login_interrupted"})
+            ),
+            "{second}: the interruption must not win"
+        );
+    }
+}
+
+#[test]
+fn an_interruption_before_the_tunnel_came_up_is_not_reported() {
+    let (events, exit) = real_parser_events(
+        "print('ERROR:  VPN login interrupted: TLS error.', flush=True)\n\
+         print('INFO:   Interface vpntp1 is UP.', flush=True)\n\
+         put('done', {})\nidle()\n",
+        false,
+    );
+    assert_eq!(exit.reason, Reason::Stop, "the tunnel came up");
+    assert!(has(
+        &events,
+        json!({"event": "interface", "name": "vpntp1"})
+    ));
+    assert!(
+        events.iter().all(|event| event["event"] != "failure"),
+        "a later drop is not a login interruption: {events:?}"
+    );
+}
+
+#[test]
+fn an_interruption_is_reported_even_when_the_client_exits_before_the_next_poll() {
+    let (events, exit) = real_parser_events(
+        "print('ERROR:  VPN login interrupted: HTTP server error.', flush=True)\n\
+         put('done', {})\n",
+        true,
+    );
+    assert!(exit.status.is_some(), "the client was reaped");
+    assert!(
+        has(
+            &events,
+            json!({"event": "failure", "kind": "login_interrupted"})
+        ),
+        "{events:?}"
+    );
+}
+
 /// What the instance writes to its journal, kept in memory.
 #[derive(Clone, Default)]
 struct Journal(Arc<Mutex<Vec<u8>>>);

@@ -185,6 +185,12 @@ export function VpnCardBody({
       : state === "dropped" && vpn.failure?.code === "token_module_refused"
         ? "tokenModuleRefused"
         : null;
+  // The Fortinet login was interrupted before the tunnel came up: the
+  // dropped attempt names only that reason, like the token module above.
+  const loginInterrupted: MessageKey | null =
+    state === "dropped" && vpn.failure?.code === "fortinet_login_interrupted"
+      ? "fortinetLoginInterrupted"
+      : null;
   const hint: MessageKey | null =
     linuxCode === "policy_reapproval_required"
       ? "reaprovalHint"
@@ -202,13 +208,15 @@ export function VpnCardBody({
                   ? "approvalTerminalBody"
                   : state === "dropped"
                     ? vpn.failure && vpn.failure.step !== "health"
-                      ? tokenModule
-                        ? tokenModule
-                        : addressConflict
-                          ? "addressInUseHint"
-                          : secretDenied
-                            ? "secretDenied"
-                            : "failedAtHint"
+                      ? loginInterrupted
+                        ? loginInterrupted
+                        : tokenModule
+                          ? tokenModule
+                          : addressConflict
+                            ? "addressInUseHint"
+                            : secretDenied
+                              ? "secretDenied"
+                              : "failedAtHint"
                       : "droppedHint"
                     : state === "credentials_rejected"
                       ? isOvpn
@@ -221,18 +229,20 @@ export function VpnCardBody({
                           : null;
   const hintValues: Record<string, string | number> = approvalNotReceived
     ? { profile: profile.name }
-    : tokenModule
+    : loginInterrupted
       ? {}
-      : linuxCode
+      : tokenModule
         ? {}
-        : addressConflict
-          ? {
-              address: addressConflict.address,
-              interface: addressConflict.interface,
-            }
-          : vpn.failure
-            ? { step: t(`step.${vpn.failure.step}`) }
-            : {};
+        : linuxCode
+          ? {}
+          : addressConflict
+            ? {
+                address: addressConflict.address,
+                interface: addressConflict.interface,
+              }
+            : vpn.failure
+              ? { step: t(`step.${vpn.failure.step}`) }
+              : {};
   const toggle = () => {
     if (disabled || cancelable) return;
     if (missingSecret) {

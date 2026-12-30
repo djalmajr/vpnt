@@ -259,6 +259,28 @@ fn credentials_rejected_is_a_fixed_category_on_the_wire() {
     ));
 }
 
+#[test]
+fn fortinet_login_interrupted_is_a_fixed_category_on_the_wire() {
+    let bytes = serde_json::to_vec(&Response::Error {
+        code: ErrorCode::FortinetLoginInterrupted,
+    })
+    .unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(
+        text,
+        r#"{"op":"error","code":"fortinet_login_interrupted"}"#
+    );
+    let mut line = text.into_bytes();
+    line.push(b'\n');
+    let response = decode_response(&line).unwrap();
+    assert!(matches!(
+        response,
+        Response::Error {
+            code: ErrorCode::FortinetLoginInterrupted
+        }
+    ));
+}
+
 fn assert_named_object<T: serde::de::DeserializeOwned>(
     fields: &str,
     sequence: &str,
@@ -909,7 +931,7 @@ mod tear {
         Error(ErrorCode),
     }
 
-    const REPLY_CODES: [ErrorCode; 13] = [
+    const REPLY_CODES: [ErrorCode; 14] = [
         ErrorCode::BadRequest,
         ErrorCode::UnsupportedVersion,
         ErrorCode::PermissionDenied,
@@ -923,6 +945,7 @@ mod tear {
         ErrorCode::FortinetRouteConflict,
         ErrorCode::TunnelLeasePresent,
         ErrorCode::CredentialsRejected,
+        ErrorCode::FortinetLoginInterrupted,
     ];
 
     fn probe_binding(byte: u8, ifindex: u32, routes: &[(u8, u8)]) -> ProbeBinding {
@@ -1081,6 +1104,7 @@ mod tear {
         .cover("error:FortinetRouteConflict", 0.0)
         .cover("error:TunnelLeasePresent", 0.0)
         .cover("error:CredentialsRejected", 0.0)
+        .cover("error:FortinetLoginInterrupted", 0.0)
         .check();
     }
 
