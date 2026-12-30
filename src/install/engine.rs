@@ -29,6 +29,17 @@ pub struct Outcome {
 const CONTROLLER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(test)]
 const CONTROLLER_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+// Total budget for the fence/session cleanup after a settled removal.
+// The client waits for the reply under its original operation deadline
+// (capped at 600 seconds in `install/client`, and the channel's reply
+// write gets a fresh 5-second window), so three seconds leaves the reply
+// path untouched. It mirrors the unannounced startup budget
+// (`OVPN_RECOVERY_WITHOUT_NOTICE`): every wait inside OVPN recovery is
+// capped by this one deadline, and the other two steps are synchronous
+// scans checked against it first. A cleanup that cannot finish inside
+// the budget leaves its records for a future installation.
+#[cfg(target_os = "macos")]
+const REMOVED_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct Executor {
     tree: Tree,
@@ -113,6 +124,11 @@ impl Executor {
         old.verify(&self.tree)?;
         let plan = plan::Plan::remove(&self.tree, &old, uid, pruned)?;
         let mut outcome = self.apply(plan)?;
+        // Settled only: `apply` rolls back and returns an error above, so a
+        // failed or undone removal reaches no cleanup. The lock stays held
+        // through the cleanup, and only the removed uid is visited.
+        #[cfg(target_os = "macos")]
+        cleanup_removed(&self.tree, &_guard, uid);
         // The sweep runs once, under the same lock, and only after the
         // transaction is confirmed and no component files remain. The
         // version comes from `old`, which was loaded and verified above.
@@ -285,6 +301,79 @@ impl Executor {
         Ok(())
     }
 }
+/// Run, for the removed uid only, the same startup recovery that a live
+/// helper runs, and nothing more. Each stage reuses its startup proof:
+/// stale write temporaries keep the existing name/mode/owner rule, the
+/// fence recovery removes only non-OVPN records it proves absent or from
+/// a previous boot, and OVPN recovery removes only fences whose process
+/// and network it proved gone (or from a previous boot) plus orphan
+/// session directories unreferenced by every user's fence. A failure
+/// never reaches the removal result: it becomes one syslog line carrying
+/// only the error kind. The `fences/<uid>` directory itself leaves only
+/// through an anchored `rmdir` once the stages above emptied it.
+#[cfg(target_os = "macos")]
+fn cleanup_removed(tree: &Tree, guard: &crate::helper::controller_lock::ControllerLock, uid: u32) {
+    cleanup_removed_until(
+        tree,
+        guard,
+        uid,
+        std::time::Instant::now() + REMOVED_CLEANUP_BUDGET,
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_removed_until(
+    tree: &Tree,
+    guard: &crate::helper::controller_lock::ControllerLock,
+    uid: u32,
+    deadline: std::time::Instant,
+) {
+    if std::time::Instant::now() >= deadline {
+        return;
+    }
+    if let Err(error) = crate::connection::fence::remove_stale_temps(&tree.state, tree.owner, uid) {
+        log_removal_cleanup(error);
+    }
+    if std::time::Instant::now() >= deadline {
+        return;
+    }
+    let _ = crate::connection::macos::fence_recovery::Recovery::new(&tree.state, tree.owner, uid);
+    if std::time::Instant::now() >= deadline {
+        return;
+    }
+    crate::helper::server::ovpn_recovery::recover_at(
+        guard,
+        &tree.state,
+        &tree.state.join("ovpn"),
+        tree.owner,
+        uid,
+        deadline,
+    );
+    if std::time::Instant::now() >= deadline {
+        return;
+    }
+    if let Err(error) =
+        crate::connection::fence::remove_empty_uid_directory(&tree.state, tree.owner, uid)
+    {
+        log_removal_cleanup(error);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn log_removal_cleanup(error: std::io::Error) {
+    if let Ok(kind) = std::ffi::CString::new(format!("{:?}", error.kind())) {
+        // SAFETY: fixed format with one %s, matched by a live NUL-terminated
+        // string; the kind name carries no profile, server or path.
+        unsafe {
+            libc::syslog(
+                libc::LOG_WARNING,
+                c"vpnt: removal cleanup refused: %s".as_ptr(),
+                kind.as_ptr(),
+            )
+        };
+    }
+}
+
 fn rank(key: &str) -> u8 {
     if key.starts_with("policy/") {
         2
