@@ -1,3 +1,4 @@
+pub(crate) mod boot;
 pub mod egress;
 pub(crate) mod fence_recovery;
 mod interfaces;

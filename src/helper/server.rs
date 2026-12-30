@@ -438,6 +438,25 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
     if mode == Mode::Runtime
         && let Some(controller) = lock.as_ref()
     {
+        // With the controller lock held, before any recovery: delete only
+        // safe leftover write temporaries for this uid. A refusal is
+        // logged by error kind only and never stops the helper.
+        if let Err(error) = crate::connection::fence::remove_stale_temps(
+            std::path::Path::new(crate::helper::paths::STATE),
+            0,
+            caller.uid,
+        ) && let Ok(kind) = std::ffi::CString::new(format!("{:?}", error.kind()))
+        {
+            // SAFETY: fixed format with one %s, matched by a NUL-terminated
+            // string that lives until the call returns.
+            unsafe {
+                libc::syslog(
+                    libc::LOG_WARNING,
+                    c"vpnt: stale fence temporary cleanup refused: %s".as_ptr(),
+                    kind.as_ptr(),
+                )
+            };
+        }
         crate::connection::ipsec::NativeContext::recover_orphans(controller, caller.uid);
         // A wrong OVPN base blocks a later OVPN attempt; it never stops the
         // helper. Log only the error kind: no user path or target is recorded.
@@ -464,7 +483,14 @@ pub unsafe fn inherited_run(mode: Mode) -> Result<(), ErrorCode> {
             recover_ovpn_startup(
                 &mut caller.stream,
                 &mut announced,
-                |deadline| ovpn_recovery::has_user_fence(controller, uid, deadline),
+                |deadline| {
+                    ovpn_recovery::has_user_fence(
+                        controller,
+                        uid,
+                        deadline,
+                        &mut crate::connection::macos::boot::NativeBootReads,
+                    )
+                },
                 |deadline| ovpn_recovery::recover(controller, uid, deadline),
             )?;
         }

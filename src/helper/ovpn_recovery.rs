@@ -2,7 +2,11 @@
 use crate::{
     connection::{
         fence::{self, Fence, Interface, Kind, ProcessIdentity},
-        macos::{fence_recovery::ovpn_network_absent, process::Process},
+        macos::{
+            boot::{self, BootAndProcess, BootReads, BootVerdict, NativeBootReads},
+            fence_recovery::ovpn_network_absent,
+            process::Process,
+        },
     },
     helper::{
         controller_lock::ControllerLock,
@@ -28,21 +32,86 @@ const DIRECTORY: i32 = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
-pub(super) fn has_user_fence(controller: &ControllerLock, uid: u32, deadline: Instant) -> bool {
-    controller.validate().is_ok() && has_ovpn_fence(controller.directory(), 0, uid, deadline)
+pub(super) fn has_user_fence(
+    controller: &ControllerLock,
+    uid: u32,
+    deadline: Instant,
+    reads: &mut dyn BootReads,
+) -> bool {
+    controller.validate().is_ok() && has_ovpn_fence(controller.directory(), 0, uid, deadline, reads)
 }
 
-fn has_ovpn_fence(state: &Path, owner: u32, uid: u32, deadline: Instant) -> bool {
+fn has_ovpn_fence(
+    state: &Path,
+    owner: u32,
+    uid: u32,
+    deadline: Instant,
+    reads: &mut dyn BootReads,
+) -> bool {
     let Ok(Some(entries)) = Sessions::user_fence_entries(state, owner, uid) else {
         return false;
     };
-    entries
-        .take_while(|_| Instant::now() < deadline)
-        .any(|entry| {
-            entry
-                .and_then(|entry| Sessions::read_user_fence(state, owner, uid, &entry.file_name()))
-                .is_ok_and(|fence| fence.kind == Kind::Ovpn)
-        })
+    for entry in entries.take_while(|_| Instant::now() < deadline) {
+        let Ok(fence) = entry
+            .and_then(|entry| Sessions::read_user_fence(state, owner, uid, &entry.file_name()))
+        else {
+            continue;
+        };
+        if fence.kind != Kind::Ovpn {
+            continue;
+        }
+        // A fence from a previous boot retires without spending the
+        // process and network waits or the 30-second startup budget.
+        if boot::prior_boot(&fence, &mut NativeBootAndProcess { reads }) == BootVerdict::Prior {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Boot reads with the read-only process-absence check a legacy proof
+/// needs; never signals a recorded process.
+struct NativeBootAndProcess<'a> {
+    reads: &'a mut dyn BootReads,
+}
+impl BootReads for NativeBootAndProcess<'_> {
+    fn boot_session(&mut self) -> Result<String, ()> {
+        self.reads.boot_session()
+    }
+    fn boottime(&mut self) -> Result<(u64, u64), ()> {
+        self.reads.boottime()
+    }
+    fn launchd_start(&mut self) -> Result<(u64, u64), ()> {
+        self.reads.launchd_start()
+    }
+}
+impl BootAndProcess for NativeBootAndProcess<'_> {
+    fn process_absent(&mut self, expected: &ProcessIdentity) -> Result<bool, ()> {
+        process_absent_readonly(expected)
+    }
+}
+
+fn process_absent_readonly(expected: &ProcessIdentity) -> Result<bool, ()> {
+    match read_process(expected.pid) {
+        Ok(None) => Ok(true),
+        Ok(Some(process)) => Ok(!process.running
+            || process.identity.pid != expected.pid
+            || process.identity.start != (expected.start_sec as u64, expected.start_usec as u64)
+            || process.executable != Path::new(&expected.program)),
+        Err(_) => Err(()),
+    }
+}
+
+/// One privacy-safe line per retired fence: no profile, server or path.
+fn log_retired() {
+    // SAFETY: fixed format with no conversion specifiers.
+    unsafe {
+        libc::syslog(
+            libc::LOG_INFO,
+            c"vpnt: ovpn fence retired after reboot".as_ptr(),
+        )
+    };
 }
 
 pub(super) fn recover(controller: &ControllerLock, uid: u32, deadline: Instant) {
@@ -65,6 +134,7 @@ pub(super) fn recover(controller: &ControllerLock, uid: u32, deadline: Instant) 
     sessions.recover_user(
         uid,
         deadline,
+        &mut NativeBootReads,
         |process| process_absent(process, deadline),
         |interface| network_absent(interface, deadline),
         warn,
@@ -308,6 +378,7 @@ impl<'a> Sessions<'a> {
         &self,
         uid: u32,
         deadline: Instant,
+        reads: &mut dyn BootReads,
         mut await_process: impl FnMut(&ProcessIdentity) -> io::Result<()>,
         mut await_network: impl FnMut(&Interface) -> io::Result<()>,
         mut report: impl FnMut(&CStr, io::Error),
@@ -328,6 +399,7 @@ impl<'a> Sessions<'a> {
                             if let Err((stage, error)) = self.recover_fence(
                                 &record,
                                 deadline,
+                                reads,
                                 &mut await_process,
                                 &mut await_network,
                             ) {
@@ -412,10 +484,35 @@ impl<'a> Sessions<'a> {
         &self,
         record: &Fence,
         deadline: Instant,
+        reads: &mut dyn BootReads,
         mut await_process: impl FnMut(&ProcessIdentity) -> io::Result<()>,
         await_network: impl FnOnce(&Interface) -> io::Result<()>,
     ) -> Result<(), Failure> {
         check_deadline(deadline).map_err(|error| (c"deadline", error))?;
+        // A fence from a previous boot retires without the process and
+        // network waits: the recorded process and interface died with
+        // that boot. The session directory still goes before the fence.
+        match boot::prior_boot(record, &mut NativeBootAndProcess { reads }) {
+            BootVerdict::Prior => {
+                let name = Self::checked_session_name(record)
+                    .map_err(|error| (c"validate_fence", error))?;
+                self.remove(name).map_err(|error| (c"session_dir", error))?;
+                fence::remove(
+                    self.state,
+                    self.owner,
+                    record.uid,
+                    &record.profile,
+                    record.generation,
+                )
+                .map_err(|error| (c"remove_fence", fence_error(error)))?;
+                log_retired();
+                return Ok(());
+            }
+            BootVerdict::Unknown if record.boot_session.is_none() => {
+                return Err((c"boot", io::ErrorKind::Other.into()));
+            }
+            _ => {}
+        }
         let name =
             Self::checked_session_name(record).map_err(|error| (c"validate_fence", error))?;
         for process in &record.processes {
@@ -572,6 +669,65 @@ mod tests {
     const PROTECTED: &str = "vpnt-ovpn-234-1a-0";
     const ORPHAN: &str = "vpnt-ovpn-234-1a-1";
     const RUNTIME: &str = "/fixture/runtime/bin/openvpn";
+    const SESSION: &str = "CE2DD70F-0000-4000-8000-000000000001";
+
+    struct FakeBoot {
+        session: Result<&'static str, ()>,
+        boot: Result<(u64, u64), ()>,
+        launchd: Result<(u64, u64), ()>,
+    }
+    impl BootReads for FakeBoot {
+        fn boot_session(&mut self) -> Result<String, ()> {
+            self.session.map(str::to_owned)
+        }
+        fn boottime(&mut self) -> Result<(u64, u64), ()> {
+            self.boot
+        }
+        fn launchd_start(&mut self) -> Result<(u64, u64), ()> {
+            self.launchd
+        }
+    }
+    fn fake_boot() -> FakeBoot {
+        FakeBoot {
+            session: Ok(SESSION),
+            boot: Ok((0, 0)),
+            launchd: Ok((0, 0)),
+        }
+    }
+
+    #[test]
+    fn a_recorded_process_counts_as_absent_only_when_it_is_gone_or_another() {
+        // A real child, so the kernel is the one that answers.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let live = Process::read(child.id()).unwrap();
+        let recorded = ProcessIdentity {
+            pid: child.id(),
+            start_sec: live.identity.start.0 as _,
+            start_usec: live.identity.start.1 as _,
+            program: live.executable.to_str().unwrap().into(),
+        };
+        let mut other_start = recorded.clone();
+        other_start.start_usec = if recorded.start_usec == 0 { 1 } else { 0 };
+        let mut other_program = recorded.clone();
+        other_program.program = RUNTIME.into();
+        let answers = [&recorded, &other_start, &other_program].map(process_absent_readonly);
+        // Not reaped yet: the system still lists the pid but no longer says
+        // what it ran, so there is no answer and the record is kept.
+        child.kill().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut exited = process_absent_readonly(&recorded);
+        while exited != Err(()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            exited = process_absent_readonly(&recorded);
+        }
+        child.wait().unwrap();
+        assert_eq!(answers, [Ok(false), Ok(true), Ok(true)]);
+        assert_eq!(exited, Err(()), "an exited process still not reaped");
+        assert_eq!(process_absent_readonly(&recorded), Ok(true), "a reaped one");
+    }
 
     fn ample_deadline() -> Instant {
         Instant::now() + Duration::from_secs(30)
@@ -735,6 +891,7 @@ mod tests {
                 reason: "fixture".into(),
                 written_unix_ms: 1,
                 incomplete: true,
+                boot_session: None,
                 service_id: None,
                 dns_key: None,
                 session_dir: Some(
@@ -792,7 +949,15 @@ mod tests {
     #[test]
     fn preflight_only_counts_current_users_ovpn_fences() {
         let fixture = Fixture::new();
-        let has = || has_ovpn_fence(&fixture.root, fixture.owner, fixture.uid, ample_deadline());
+        let has = || {
+            has_ovpn_fence(
+                &fixture.root,
+                fixture.owner,
+                fixture.uid,
+                ample_deadline(),
+                &mut fake_boot(),
+            )
+        };
         fixture.save(fixture.uid + 1);
         assert!(!has());
         let record = fixture.save(fixture.uid);
@@ -831,7 +996,7 @@ mod tests {
         recover_ovpn_startup(
             &mut helper,
             &mut notice,
-            |deadline| has_ovpn_fence(&fixture.root, fixture.owner, fixture.uid, deadline),
+            |deadline| has_ovpn_fence(&fixture.root, fixture.owner, fixture.uid, deadline, &mut fake_boot()),
             |deadline| {
                 assert!(matches!(
                     protocol::read_message(&mut BufReader::new(peer)),
@@ -843,6 +1008,7 @@ mod tests {
                 sessions.recover_user(
                     fixture.uid,
                     deadline,
+                    &mut fake_boot(),
                     |_| Ok(()),
                     |_| Ok(()),
                     |stage, error| panic!("{stage:?}: {error}"),
@@ -874,6 +1040,7 @@ mod tests {
         sessions.recover_user(
             fixture.uid,
             deadline,
+            &mut fake_boot(),
             |process| {
                 stop_process(
                     process,
@@ -913,6 +1080,7 @@ mod tests {
             .recover_fence(
                 &item,
                 deadline,
+                &mut fake_boot(),
                 |_| Ok(()),
                 |_| {
                     while Instant::now() < deadline {
@@ -927,7 +1095,13 @@ mod tests {
         assert!(fixture.fence_path(fixture.uid).exists());
         assert!(directory.join("config").exists());
         sessions
-            .recover_fence(&item, ample_deadline(), |_| Ok(()), |_| Ok(()))
+            .recover_fence(
+                &item,
+                ample_deadline(),
+                &mut fake_boot(),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
             .unwrap();
         assert!(!fixture.fence_path(fixture.uid).exists());
     }
@@ -974,6 +1148,7 @@ mod tests {
         sessions.recover_user(
             fixture.uid,
             expired,
+            &mut fake_boot(),
             |_| panic!("process observation after deadline"),
             |_| panic!("network observation after deadline"),
             |stage, error| panic!("{stage:?} after deadline: {error}"),
@@ -1031,6 +1206,7 @@ mod tests {
                 .recover_fence(
                     &bad,
                     ample_deadline(),
+                    &mut fake_boot(),
                     |_| panic!("observed process"),
                     |_| panic!("observed network"),
                 )
@@ -1056,7 +1232,13 @@ mod tests {
         let item = fixture.save(fixture.uid);
         let sessions = fixture.sessions();
         let failure = sessions
-            .recover_fence(&item, ample_deadline(), |_| Ok(()), |_| Ok(()))
+            .recover_fence(
+                &item,
+                ample_deadline(),
+                &mut fake_boot(),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
             .unwrap_err();
         assert_eq!(failure.0, c"session_dir");
         sessions
@@ -1083,6 +1265,7 @@ mod tests {
             .recover_fence(
                 &item,
                 ample_deadline(),
+                &mut fake_boot(),
                 |_| uncertain(),
                 |_| panic!("observed network before process exit"),
             )
@@ -1091,13 +1274,25 @@ mod tests {
         assert!(directory.join("config").exists());
         assert!(fixture.fence_path(fixture.uid).exists());
         let failure = sessions
-            .recover_fence(&item, ample_deadline(), |_| Ok(()), |_| uncertain())
+            .recover_fence(
+                &item,
+                ample_deadline(),
+                &mut fake_boot(),
+                |_| Ok(()),
+                |_| uncertain(),
+            )
             .unwrap_err();
         assert_eq!(failure.0, c"interface");
         assert!(directory.join("config").exists());
         assert!(fixture.fence_path(fixture.uid).exists());
         sessions
-            .recover_fence(&item, ample_deadline(), |_| Ok(()), |_| Ok(()))
+            .recover_fence(
+                &item,
+                ample_deadline(),
+                &mut fake_boot(),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
             .unwrap();
         assert!(!directory.exists());
         assert!(!fixture.fence_path(fixture.uid).exists());
@@ -1185,6 +1380,7 @@ mod tests {
             fixture.sessions().recover_user(
                 fixture.uid,
                 ample_deadline(),
+                &mut fake_boot(),
                 |_| Ok(()),
                 |_| Ok(()),
                 |stage, error| warnings.push((stage.to_owned(), error.kind())),
@@ -1219,6 +1415,7 @@ mod tests {
         fixture.sessions().recover_user(
             fixture.uid,
             ample_deadline(),
+            &mut fake_boot(),
             |_| Ok(()),
             |_| Ok(()),
             |_, _| {},
@@ -1238,6 +1435,7 @@ mod tests {
         fixture.sessions().recover_user(
             fixture.uid,
             ample_deadline(),
+            &mut fake_boot(),
             |_| Ok(()),
             |_| Ok(()),
             |_, _| {},
@@ -1295,6 +1493,7 @@ mod tests {
                 .recover_fence(
                     &item,
                     ample_deadline(),
+                    &mut fake_boot(),
                     |_| Ok(()),
                     |interface| observe(interface, name, index, route_index),
                 )
@@ -1306,6 +1505,7 @@ mod tests {
         sessions.recover_user(
             fixture.uid,
             ample_deadline(),
+            &mut fake_boot(),
             |_| Ok(()),
             |interface| observe(interface, "utun12", 44, 44),
             |stage, error| panic!("{stage:?}: {error}"),
@@ -1313,5 +1513,116 @@ mod tests {
         assert!(!directory.exists());
         assert!(!fixture.fence_path(fixture.uid).exists());
         assert!(observe(item.interface.as_ref().unwrap(), "utun44", 12, 44).is_ok());
+    }
+
+    const OTHER: &str = "CE2DD70F-0000-4000-8000-000000000002";
+
+    fn stamped(item: &Fence) -> Fence {
+        Fence {
+            boot_session: Some(SESSION.into()),
+            ..item.clone()
+        }
+    }
+
+    #[test]
+    fn prior_boot_fence_retires_without_process_or_network_waits() {
+        let fixture = Fixture::new();
+        let mut item = fixture.save(fixture.uid);
+        item = stamped(&item);
+        fence::write(&fixture.root, fixture.owner, &item).unwrap();
+        let directory = fixture.base.join(PROTECTED);
+        fixture.directory(&directory);
+        let sessions = fixture.sessions();
+        let mut reads = FakeBoot {
+            session: Ok(OTHER),
+            ..fake_boot()
+        };
+        sessions
+            .recover_fence(
+                &item,
+                ample_deadline(),
+                &mut reads,
+                |_| panic!("prior-boot fence waited on a process"),
+                |_| panic!("prior-boot fence waited on the network"),
+            )
+            .unwrap();
+        assert!(!directory.exists());
+        assert!(!fixture.fence_path(fixture.uid).exists());
+    }
+
+    #[test]
+    fn prior_boot_fence_keeps_when_the_session_directory_cannot_be_removed() {
+        let fixture = Fixture::new();
+        let outside = fixture.root.join(PROTECTED);
+        fixture.directory(&outside);
+        symlink(&outside, fixture.base.join(PROTECTED)).unwrap();
+        let item = stamped(&fixture.save(fixture.uid));
+        fence::write(&fixture.root, fixture.owner, &item).unwrap();
+        let sessions = fixture.sessions();
+        let mut reads = FakeBoot {
+            session: Ok(OTHER),
+            ..fake_boot()
+        };
+        let failure = sessions
+            .recover_fence(
+                &item,
+                ample_deadline(),
+                &mut reads,
+                |_| panic!("prior-boot fence waited on a process"),
+                |_| panic!("prior-boot fence waited on the network"),
+            )
+            .unwrap_err();
+        assert_eq!(failure.0, c"session_dir");
+        assert!(fixture.fence_path(fixture.uid).exists());
+        assert_eq!(fs::read(outside.join("config")).unwrap(), b"fixture");
+    }
+
+    #[test]
+    fn legacy_fence_with_an_unreadable_boot_read_keeps_the_fence() {
+        let fixture = Fixture::new();
+        let item = fixture.save(fixture.uid);
+        let directory = fixture.base.join(PROTECTED);
+        fixture.directory(&directory);
+        let sessions = fixture.sessions();
+        let mut reads = FakeBoot {
+            boot: Err(()),
+            ..fake_boot()
+        };
+        let failure = sessions
+            .recover_fence(
+                &item,
+                ample_deadline(),
+                &mut reads,
+                |_| panic!("boot read failed but a process was waited on"),
+                |_| panic!("boot read failed but the network was waited on"),
+            )
+            .unwrap_err();
+        assert_eq!(failure.0, c"boot");
+        assert!(fixture.fence_path(fixture.uid).exists());
+        assert!(directory.join("config").exists());
+    }
+
+    #[test]
+    fn preflight_ignores_prior_boot_fences_but_counts_current_ones() {
+        let fixture = Fixture::new();
+        let item = stamped(&fixture.save(fixture.uid));
+        fence::write(&fixture.root, fixture.owner, &item).unwrap();
+        assert!(!has_ovpn_fence(
+            &fixture.root,
+            fixture.owner,
+            fixture.uid,
+            ample_deadline(),
+            &mut FakeBoot {
+                session: Ok(OTHER),
+                ..fake_boot()
+            }
+        ));
+        assert!(has_ovpn_fence(
+            &fixture.root,
+            fixture.owner,
+            fixture.uid,
+            ample_deadline(),
+            &mut fake_boot()
+        ));
     }
 }
