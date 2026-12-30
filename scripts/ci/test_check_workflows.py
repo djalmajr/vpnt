@@ -484,9 +484,13 @@ class CheckWorkflowsTests(unittest.TestCase):
         script = (ROOT / "scripts/ci/oracle_pass.py").read_text("utf-8")
         body = script.split("def do_record(")[1].split("\ndef ")[0]
         needed = set(re.findall(r'_env\("(ORACLE_\w+)"\)', body))
-        self.assertEqual(needed, {"ORACLE_PR_SHA", "ORACLE_RUN_URL"})
-        for name in needed:
-            self.assertRegex(record, rf"(?m)^          {name}: \S")
+        given = dict(re.findall(r"(?m)^          (ORACLE_\w+): (.+)$", record))
+        self.assertEqual(set(given), needed)
+        self.assertEqual(given, {
+            "ORACLE_PR_SHA": "${{ github.event.pull_request.head.sha }}",
+            "ORACLE_RUN_URL": "${{ github.server_url }}/"
+                              "${{ github.repository }}/actions/runs/"
+                              "${{ github.run_id }}"})
         restore = block.split("actions/cache/restore@")[1] \
             .split("      - ")[0]
         self.assertIn("continue-on-error: true", restore)
