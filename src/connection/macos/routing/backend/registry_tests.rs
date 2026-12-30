@@ -1177,7 +1177,7 @@ fn the_table_of_this_mac_answers_the_current_path_like_the_kernel() {
     let answer = Reader::open().unwrap().lookup(
         Address::unscoped(server.into()),
         0,
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(2),
         &AtomicBool::new(false),
     );
     let kernel = match answer {
