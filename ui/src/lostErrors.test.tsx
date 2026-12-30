@@ -409,6 +409,7 @@ test("a component removal refused after its dialog went away shows on the page",
   const { ComponentDialog } = await import("./components/ComponentDialog");
   const reported = await lateAnswer((run, reportPageError) =>
     createElement(ComponentDialog, {
+      leftovers: false,
       run,
       reportPageError,
       close: () => {},

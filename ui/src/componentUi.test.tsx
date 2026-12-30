@@ -353,6 +353,7 @@ for (const locale of ["pt-BR", "en-US"] as const) {
       let commands = 0;
       const html = renderToStaticMarkup(
         createElement(ComponentDialog, {
+          leftovers: false,
           t,
           run: async () => {
             commands++;
