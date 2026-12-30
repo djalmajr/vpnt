@@ -85,6 +85,12 @@ impl<S: SecretStore> Broker<S> {
         #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
         self.observe_arrival_language();
     }
+    /// A new request starts: who an earlier one found waiting is not its
+    /// business, also when that one was refused before it ran.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn begin_request(&mut self) {
+        self.disconnect_all_waiting.clear();
+    }
     /// A superseding user action abandons pending background reconnects even
     /// when the action itself is later refused or expires. Other profiles keep
     /// their work when the action addresses only one profile. On Linux the
@@ -109,30 +115,16 @@ impl<S: SecretStore> Broker<S> {
         self.observe_arrival_command(command);
         // `DisconnectAll` also disconnects the VPNs waiting for an automatic
         // attempt, but the loop below forgets those waits: keep who was
-        // waiting before that. A second interruption (the actor, then
-        // `dispatch`) adds nothing twice.
+        // waiting before that. The second interruption of the same request
+        // (the actor, then `dispatch`) adds nothing twice.
         if matches!(command, Command::DisconnectAll {}) {
             for (id, connection) in &self.connections {
                 if connection.policy.redial.due().is_some()
-                    && !self.disconnect_all_waiting.iter().any(|seen| seen == id)
+                    && !self.disconnect_all_waiting.contains(id)
                 {
                     self.disconnect_all_waiting.push(id.clone());
                 }
             }
-        } else if matches!(
-            command,
-            Command::Connect { .. }
-                | Command::Disconnect { .. }
-                | Command::Toggle { .. }
-                | Command::Reconnect { .. }
-                | Command::RemoveProfile { .. }
-                | Command::SaveProfile { .. }
-                | Command::SaveSecrets { .. }
-                | Command::Quit {}
-                | Command::InstallHelper {}
-                | Command::RemoveHelper {}
-        ) {
-            self.disconnect_all_waiting.clear();
         }
         let target = match command {
             Command::Connect { id }
@@ -950,6 +942,54 @@ mod tests {
         assert_eq!(one.retry_at, None);
         assert_eq!(two.state, State::Off);
         assert_eq!(two.attempt, 0, "an off VPN gets no new generation");
+    }
+
+    /// A refused "disconnect all" leaves nothing behind for the next one,
+    /// refused by the actor before `dispatch` or by `dispatch` itself.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_refused_disconnect_all_leaves_no_vpn_for_the_next_one() {
+        for refused_by_dispatch in [false, true] {
+            let mut fixture = RetryFixture::new(&[("one", "ssl"), ("two", "ssl")]);
+            set_reconnect(&mut fixture, true);
+            fixture.dispatch(Command::Connect { id: "one".into() });
+            fixture.dispatch(Command::Connect { id: "two".into() });
+            let generations = fixture.connect_generations();
+            fixture.changed("two", generations["two"], State::Connected);
+            fixture.drop_waiting("one", generations["one"]);
+            assert!(fixture.retry_at("one").is_some(), "precondition: waiting");
+            let observe = |fixture: &mut RetryFixture| {
+                crate::desktop_actor::observe_request_for_test(
+                    &mut fixture.broker,
+                    &crate::bridge::Request {
+                        id: "all".into(),
+                        command: Command::DisconnectAll {},
+                        locale: None,
+                    },
+                );
+            };
+            observe(&mut fixture);
+            if refused_by_dispatch {
+                let late = Instant::now() - Duration::from_secs(1);
+                assert!(
+                    fixture
+                        .broker
+                        .dispatch(Command::DisconnectAll {}, late)
+                        .is_err()
+                );
+            }
+            observe(&mut fixture);
+            fixture.dispatch(Command::DisconnectAll {});
+            let disconnects: Vec<String> = fixture
+                .requests
+                .try_iter()
+                .filter_map(|request| match request.command {
+                    protocol::Command::Disconnect { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(disconnects, ["two".to_owned()], "{refused_by_dispatch}");
+        }
     }
 
     #[test]

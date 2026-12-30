@@ -176,9 +176,8 @@ pub struct Broker<S: SecretStore> {
     quit_needs_snapshot: bool,
     /// The VPNs an update turned off that have to come back, each once.
     returning: BTreeSet<String>,
-    /// VPNs waiting for an automatic attempt when the last `DisconnectAll`
-    /// interruption ran, before it forgot the waits: the command then still
-    /// disconnects them. Cleared when the command runs.
+    /// VPNs that were waiting for an automatic attempt when the current
+    /// `DisconnectAll` interrupted them. It never outlives that request.
     disconnect_all_waiting: Vec<String>,
     /// What the former version of the app left to do.
     #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]

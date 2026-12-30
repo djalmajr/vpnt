@@ -434,6 +434,7 @@ impl<S: SecretStore> Runtime for Broker<S> {
     }
 
     fn observe_request(&mut self, request: &Request) {
+        self.begin_request();
         if !matches!(request.command, Command::RequestQuit { .. }) {
             self.interrupt_automatic(&request.command);
         }

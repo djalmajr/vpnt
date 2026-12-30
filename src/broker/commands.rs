@@ -49,6 +49,8 @@ impl<S: SecretStore> Broker<S> {
         ) {
             self.interrupt_automatic(&command);
         }
+        // Taken before any refusal: it belongs to this request only.
+        let waiting = std::mem::take(&mut self.disconnect_all_waiting);
         if Instant::now() >= expires {
             return Err("backend_unavailable");
         }
@@ -122,19 +124,15 @@ impl<S: SecretStore> Broker<S> {
             }
             Command::Reconnect { id } => self.connect(&id, true, expires)?,
             Command::DisconnectAll {} => {
-                // Who was waiting was saved before `interrupt_automatic`
-                // forgot the waits; still-waiting VPNs (no interruption ran)
-                // join them. Active VPNs go too; a dropped VPN that is not
-                // waiting and an off VPN get no new generation.
-                let mut ids: Vec<_> = std::mem::take(&mut self.disconnect_all_waiting);
-                ids.retain(|id| self.connections.contains_key(id));
-                for (id, c) in self.connections.iter() {
-                    if (c.view.state.active() || c.policy.redial.due().is_some())
-                        && !ids.iter().any(|seen| seen == id)
-                    {
-                        ids.push(id.clone());
-                    }
-                }
+                // The interruption already forgot the waits, so `waiting`
+                // says who had one. A dropped VPN without a wait and an off
+                // one get no new generation.
+                let ids: Vec<_> = self
+                    .connections
+                    .iter()
+                    .filter(|(id, c)| c.view.state.active() || waiting.contains(id))
+                    .map(|(id, _)| id.clone())
+                    .collect();
                 for id in ids {
                     self.disconnect(&id)?;
                 }
