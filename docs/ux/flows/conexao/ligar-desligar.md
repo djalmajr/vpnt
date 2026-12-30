@@ -33,3 +33,11 @@ Ligar a VPN pelo interruptor do cartão, cancelar uma espera e desligar.
 ## Resultado esperado
 
 O cartão diz "Desligado" e o interruptor pode ser usado de novo.
+
+## Criteria
+
+- **C1** Clicar no interruptor de uma VPN desligada pede para conectar e a pessoa continua no painel.
+- **C2** Durante a espera, o cartão diz "Conectando…", o interruptor não responde e aparece "Cancelar".
+- **C3** Clicar em "Cancelar" pede para desligar a VPN e a pessoa continua no painel.
+- **C4** Ao ligar, o cartão passa por "Conectado · testando o túnel…" e termina em "Conectado".
+- **C5** Clicar no interruptor ligado pede para desligar a VPN e o cartão termina em "Desligado".

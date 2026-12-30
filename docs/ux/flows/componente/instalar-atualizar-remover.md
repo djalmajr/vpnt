@@ -39,3 +39,12 @@ Passar pelo ciclo de vida do componente sem perder perfis nem derrubar uma VPN e
 ## Resultado esperado
 
 "Acesso de administrador" diz "Componente não instalado", e os perfis continuam na lista.
+
+## Criteria
+
+- **C1** Na primeira abertura, sem componente, a tela diz "Falta um passo" e oferece só "Instalar".
+- **C2** Clicar em "Instalar" envia um único pedido e o botão fica ocupado.
+- **C3** Com uma VPN ligada, "Atualizar" está desabilitado e a tela diz "Desligue as VPNs ativas para atualizar."
+- **C4** Clicar em "Remover" abre a confirmação sem enviar pedido ainda.
+- **C5** Confirmar "Remover" envia o pedido e o diálogo espera a autorização do macOS com os botões desabilitados.
+- **C6** Depois de remover, "Acesso de administrador" diz "Componente não instalado" e os perfis continuam na lista.
