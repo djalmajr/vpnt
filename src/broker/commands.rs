@@ -126,13 +126,15 @@ impl<S: SecretStore> Broker<S> {
             Command::DisconnectAll {} => {
                 // The interruption already forgot the waits, so `waiting`
                 // says who had one. A dropped VPN without a wait and an off
-                // one get no new generation.
-                let ids: Vec<_> = self
+                // one get no new generation. The ones that are up go first:
+                // a full request queue refuses the rest.
+                let mut ids: Vec<_> = self
                     .connections
                     .iter()
                     .filter(|(id, c)| c.view.state.active() || waiting.contains(id))
                     .map(|(id, _)| id.clone())
                     .collect();
+                ids.sort_by_key(|id| waiting.contains(id));
                 for id in ids {
                     self.disconnect(&id)?;
                 }

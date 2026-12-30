@@ -944,6 +944,40 @@ mod tests {
         assert_eq!(two.attempt, 0, "an off VPN gets no new generation");
     }
 
+    /// The path of the app: the actor interrupts the waits before `dispatch`
+    /// runs, and the VPN that was waiting is still disconnected, after the
+    /// ones that are up.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn disconnect_all_through_the_actor_disconnects_the_waiting_vpn() {
+        let mut fixture = RetryFixture::new(&[("one", "ssl"), ("two", "ssl")]);
+        set_reconnect(&mut fixture, true);
+        fixture.dispatch(Command::Connect { id: "one".into() });
+        fixture.dispatch(Command::Connect { id: "two".into() });
+        let generations = fixture.connect_generations();
+        fixture.changed("two", generations["two"], State::Connected);
+        fixture.drop_waiting("one", generations["one"]);
+        assert!(fixture.retry_at("one").is_some(), "precondition: waiting");
+        crate::desktop_actor::observe_request_for_test(
+            &mut fixture.broker,
+            &crate::bridge::Request {
+                id: "all".into(),
+                command: Command::DisconnectAll {},
+                locale: None,
+            },
+        );
+        fixture.dispatch(Command::DisconnectAll {});
+        let disconnects: Vec<String> = fixture
+            .requests
+            .try_iter()
+            .filter_map(|request| match request.command {
+                protocol::Command::Disconnect { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(disconnects, ["two".to_owned(), "one".to_owned()]);
+    }
+
     /// A refused "disconnect all" leaves nothing behind for the next one,
     /// refused by the actor before `dispatch` or by `dispatch` itself.
     #[cfg(feature = "desktop")]
