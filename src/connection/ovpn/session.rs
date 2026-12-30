@@ -17,7 +17,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufReader, Read, Write},
-    net::Shutdown,
+    net::{IpAddr, Ipv4Addr, Shutdown, UdpSocket},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -322,6 +322,157 @@ pub enum RestartPolicy {
 const RESTART_HOLD_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGEMENT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Whether a reconnect that stalls in `AUTH` gets one restart request.
+///
+/// The server knows a negotiation by the address its first packets came from.
+/// When the way out changes after that, as on a swap from Wi-Fi to cable, it
+/// discards everything else and openvpn waits the whole `hand-window`. Lost
+/// packets alone also leave `AUTH` silent, but openvpn recovers from them, and
+/// a restart would only ask the user for one more approval. So the restart
+/// needs both: the silence, and a local address towards the server that is not
+/// the one the negotiation started with.
+///
+/// The Linux controller enables it; every other caller leaves it disabled.
+#[derive(Clone)]
+pub struct StallRestart(Option<StallRule>);
+
+#[derive(Clone)]
+struct StallRule {
+    timeout: Duration,
+    /// How often to look again once the silence is long enough.
+    recheck: Duration,
+    egress: Arc<dyn Fn(Ipv4Addr) -> Option<IpAddr> + Send + Sync>,
+}
+
+impl StallRestart {
+    /// No restart is ever requested.
+    pub fn disabled() -> Self {
+        Self(None)
+    }
+
+    /// One restart request per reconnect, after 15 s without progress.
+    pub fn enabled() -> Self {
+        Self(Some(StallRule {
+            timeout: Duration::from_secs(15),
+            recheck: Duration::from_secs(1),
+            egress: Arc::new(egress_address),
+        }))
+    }
+}
+
+/// The local address the system uses now to reach `server`. Connecting a UDP
+/// socket only asks for the route; no packet leaves.
+fn egress_address(server: Ipv4Addr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((server, 9)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// The negotiation of a reconnect while it is in `AUTH`.
+struct Negotiation {
+    from: IpAddr,
+    progress: Instant,
+    check_at: Instant,
+}
+
+/// The stall clock inside `drive_with_approval`. It never runs while the user
+/// approves a signature: the management loop spends that time in the signer.
+struct StallState {
+    rule: Option<StallRule>,
+    /// Where the last established connection went.
+    server: Option<Ipv4Addr>,
+    reconnecting: bool,
+    used: bool,
+    negotiation: Option<Negotiation>,
+}
+
+impl StallState {
+    fn new(StallRestart(rule): StallRestart) -> Self {
+        Self {
+            rule,
+            server: None,
+            reconnecting: false,
+            used: false,
+            negotiation: None,
+        }
+    }
+
+    /// How long the next read may block before the clock must wake the
+    /// loop: `None` blocks without a deadline.
+    fn read_timeout(&self) -> Option<Duration> {
+        let check_at = self.negotiation.as_ref()?.check_at;
+        let remaining = check_at.saturating_duration_since(Instant::now());
+        Some(remaining.max(Duration::from_millis(1)))
+    }
+
+    /// Spends the one restart and returns the whole seconds without progress,
+    /// when the clock is due and the way to the server has changed.
+    fn fire_due(&mut self) -> Option<u64> {
+        let (rule, server) = (self.rule.as_ref()?, self.server?);
+        let negotiation = self.negotiation.as_mut()?;
+        let now = Instant::now();
+        if now < negotiation.check_at {
+            return None;
+        }
+        // Without a route there is nothing to restart into yet.
+        if (rule.egress)(server).is_none_or(|from| from == negotiation.from) {
+            negotiation.check_at = now + rule.recheck;
+            return None;
+        }
+        let silence = now.duration_since(negotiation.progress).as_secs();
+        self.used = true;
+        self.negotiation = None;
+        Some(silence)
+    }
+
+    fn on_state(&mut self, state: &State) {
+        match state.phase {
+            management::Phase::Auth if self.negotiation.is_some() => self.on_progress(),
+            management::Phase::Auth => self.negotiation = self.begin(),
+            phase => {
+                self.negotiation = None;
+                match phase {
+                    management::Phase::Connected => {
+                        self.server = state.remote_ipv4;
+                        self.reconnecting = false;
+                        self.used = false;
+                    }
+                    management::Phase::Reconnecting => self.reconnecting = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn begin(&self) -> Option<Negotiation> {
+        let (rule, server) = (self.rule.as_ref()?, self.server?);
+        if !self.reconnecting || self.used {
+            return None;
+        }
+        let from = (rule.egress)(server)?;
+        let progress = Instant::now();
+        Some(Negotiation {
+            from,
+            progress,
+            check_at: progress + rule.timeout,
+        })
+    }
+
+    /// The token answered: the silence counts from here.
+    fn on_progress(&mut self) {
+        if let (Some(rule), Some(negotiation)) = (&self.rule, &mut self.negotiation) {
+            negotiation.progress = Instant::now();
+            negotiation.check_at = negotiation.progress + rule.timeout;
+        }
+    }
+
+    /// The driver asked openvpn to leave: nothing may restart it any more.
+    fn end(&mut self) {
+        self.rule = None;
+        self.negotiation = None;
+    }
+}
+
 struct RestartHold {
     policy: RestartPolicy,
     state: Mutex<RestartHoldState>,
@@ -471,14 +622,17 @@ impl RestartHold {
     }
 
     fn send_release(&self, control: &Mutex<UnixStream>) {
-        if !self.await_withdrawal(control) {
-            return;
+        if self.await_withdrawal(control) {
+            self.send_unless_stopped(control, management::HOLD_RELEASE);
         }
+    }
+
+    /// Orders the write with TERMINATE without holding the gate during I/O.
+    fn send_unless_stopped(&self, control: &Mutex<UnixStream>, text: &str) {
         let mut writer = lock(control);
-        // Order the write with TERMINATE without holding the gate during I/O.
         let stopped = lock(&self.state).stopped;
         if !stopped {
-            let _ = writer.write_all(management::HOLD_RELEASE.as_bytes());
+            let _ = writer.write_all(text.as_bytes());
         }
     }
 }
@@ -617,11 +771,29 @@ impl Session {
 
     /// Starts a session with the base directory and restart policy chosen by
     /// the caller. Both are kept out of `Launch` so existing launchers compile.
+    /// The stall restart stays disabled.
     pub fn start_with<C: Into<ConfigSource>>(
         launch: Launch<C>,
         signer: impl Signer,
         base: &Path,
         restart_policy: RestartPolicy,
+    ) -> io::Result<Self> {
+        Self::start_with_stall(
+            launch,
+            signer,
+            base,
+            restart_policy,
+            StallRestart::disabled(),
+        )
+    }
+
+    /// Like `start_with`, with the stall restart the caller enables.
+    pub fn start_with_stall<C: Into<ConfigSource>>(
+        launch: Launch<C>,
+        signer: impl Signer,
+        base: &Path,
+        restart_policy: RestartPolicy,
+        stall: StallRestart,
     ) -> io::Result<Self> {
         let config = launch.config.into();
         let log_target = launch.log.clone();
@@ -803,6 +975,7 @@ impl Session {
                     &approval,
                     Some(&management_hold),
                     &Diagnostics::Engine,
+                    stall,
                 );
             })?;
         Ok(Self {
@@ -1180,13 +1353,14 @@ impl Diagnostics {
 }
 
 #[cfg(test)]
-fn drive(
+fn drive_with_stall(
     stream: UnixStream,
     control: &Mutex<UnixStream>,
     signer: impl Signer,
     progress: &mpsc::Sender<Progress>,
     reason: &Mutex<Option<Reason>>,
     diagnostics: &Diagnostics,
+    stall: StallRestart,
 ) {
     drive_with_approval(
         stream,
@@ -1197,6 +1371,7 @@ fn drive(
         &AtomicBool::new(false),
         None,
         diagnostics,
+        stall,
     );
 }
 
@@ -1212,9 +1387,11 @@ fn drive_with_approval(
     approval_pending: &AtomicBool,
     restart_hold: Option<&RestartHold>,
     diagnostics: &Diagnostics,
+    stall: StallRestart,
 ) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
+    let mut stall = StallState::new(stall);
     // A refused signature is terminal for this session: a remaining request
     // must not reach the signer, announce a second approval or start another
     // approval. The flag lives here, in the one driver loop of the session,
@@ -1225,17 +1402,36 @@ fn drive_with_approval(
     let _ = send(control, management::VERSION).and_then(|()| send(control, management::STATE_ON));
     let mut block: Option<Option<Vec<(String, String)>>> = None;
     loop {
+        // Wake at the stall deadline only when the clock is armed; any
+        // other wait blocks. A partial line stays in `line` across a wake,
+        // and the next read completes it.
+        let _ = reader.get_ref().set_read_timeout(stall.read_timeout());
         match management::read_line(&mut reader, &mut line) {
-            Ok(true) => {}
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => break,
+            Ok(management::ReadLine::Line) => {}
+            Ok(management::ReadLine::Timeout) => {
+                if let Some(seconds) = stall.fire_due() {
+                    diagnostics.record(format!(
+                        "vpnt: ovpn negotiation stalled on a new route: restart requested after {seconds}s"
+                    ));
+                    match restart_hold {
+                        Some(hold) => hold.send_unless_stopped(control, management::SIGNAL_USR1),
+                        None => drop(send(control, management::SIGNAL_USR1)),
+                    }
+                }
+                continue;
+            }
             _ => break,
         }
         let event = management::parse(&line);
+        // Only a completed line is consumed; a timeout above kept the
+        // partial bytes in `line` for the next read.
+        line.clear();
         if let Event::Env { key, value } = event {
             if let Some(Some(pairs)) = &mut block {
                 if pairs.len() == 1024 {
                     diagnostics.record("vpnt: ovpn up refused: TooLarge fields=1024".to_owned());
                     let _ = progress.send(Progress::BadNetwork(NetworkError::TooLarge));
+                    stall.end();
                     let _ = send(control, management::TERMINATE);
                     block = Some(None);
                 } else {
@@ -1251,6 +1447,7 @@ fn drive_with_approval(
                 // The line itself is never logged: it is unparsed peer input.
                 diagnostics.record("vpnt: ovpn up refused: Malformed malformed_line".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
+                stall.end();
                 let _ = send(control, management::TERMINATE);
                 block = Some(None);
             }
@@ -1279,12 +1476,14 @@ fn drive_with_approval(
                             network::up_summary(&pairs)
                         ));
                         let _ = progress.send(Progress::BadNetwork(error));
+                        stall.end();
                         let _ = send(control, management::TERMINATE);
                     }
                 }
             } else {
                 diagnostics.record("vpnt: ovpn up refused: Malformed incomplete_block".to_owned());
                 let _ = progress.send(Progress::BadNetwork(NetworkError::Malformed));
+                stall.end();
                 let _ = send(control, management::TERMINATE);
             }
         }
@@ -1308,7 +1507,10 @@ fn drive_with_approval(
                 Some(management::HOLD_RELEASE.to_owned())
             }
             Event::NeedCertificate => Some(match signer.certificate() {
-                Ok(der) => management::certificate(&der),
+                Ok(der) => {
+                    stall.on_progress();
+                    management::certificate(&der)
+                }
                 Err(error) => refuse(progress, error),
             }),
             Event::Sign { .. } | Event::UnreadableSign if signature_refused => {
@@ -1329,7 +1531,10 @@ fn drive_with_approval(
                     let signature = signer.sign(padding, &data);
                     approval_pending.store(false, Ordering::Release);
                     match signature {
-                        Ok(signature) => management::signature(&signature),
+                        Ok(signature) => {
+                            stall.on_progress();
+                            management::signature(&signature)
+                        }
                         Err(error) => {
                             signature_refused = true;
                             refuse(progress, error)
@@ -1346,6 +1551,7 @@ fn drive_with_approval(
                 Some(refuse(progress, SignError::Unsupported))
             }
             Event::State(state) => {
+                stall.on_state(&state);
                 if state.reason.is_some() {
                     *lock(reason) = state.reason;
                 }
@@ -1363,6 +1569,9 @@ fn drive_with_approval(
             Event::Ignored => None,
         };
         if let Some(reply) = reply {
+            if reply == management::TERMINATE {
+                stall.end();
+            }
             let _ = send(control, &reply);
         }
     }

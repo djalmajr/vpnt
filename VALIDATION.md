@@ -270,6 +270,7 @@ clippy roda também no Linux, no job `linux-desktop`, nas variantes
 
 ```sh
 VPNT_TEST_NETNS=1 cargo test --locked --test netd_netns
+VPNT_TEST_NETNS=1 VPNT_TEST_OPENVPN=/usr/bin/openvpn cargo test --locked --test ovpn_reconnect_netns
 VPNT_TEST_OPENVPN=/usr/bin/openvpn cargo test --locked --test ovpn_session
 VPNT_TEST_SECRET_SERVICE=1 cargo test --locked --test secret_service
 VPNT_TEST_SOFTHSM=/caminho/absoluto/do/modulo.so cargo test --locked --test ovpn_token
@@ -279,6 +280,10 @@ VPNT_TEST_SOFTHSM=/caminho/absoluto/do/modulo.so cargo test --locked --test ovpn
   permissão para namespaces de usuário. No CI Ubuntu, a política AppArmor é
   ajustada com `kernel.apparmor_restrict_unprivileged_userns=0`; essa alteração
   de sistema exige decisão do dono da máquina.
+- `ovpn_reconnect_netns` usa o OpenVPN real num namespace, com servidor e chaves
+  de fixture. Troca a rota no meio da volta e exige que a sessão reinicie a
+  negociação uma vez; com a mesma rota e pacotes perdidos por 22 s, exige que
+  ela não reinicie. Leva cerca de 70 s. Não usa VPN real.
 - `ovpn_session` usa OpenVPN 2.6 ou 2.7 real em loopback, servidor e chaves de
   fixture; exige o binário no caminho indicado e `openssl`. Não usa VPN real.
 - `secret_service` usa sessão D-Bus e chaveiro temporários; exige
