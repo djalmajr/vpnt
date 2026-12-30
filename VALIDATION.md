@@ -118,10 +118,11 @@ rodam testes. Os jobs que executam scripts ou código do repositório
 (`release-scope`, `light-checks`, `light-macos`, `linux-desktop`,
 `linux-openfortivpn`, `macos`, `runtime-handoff`, `core` e `macos-oracles`)
 fazem checkout do merge ref do PR (`refs/pull/<N>/merge`) e voltam para o
-head quando o merge ref falha ou quando qualquer dos dois pais não confere
-com o evento — `HEAD^1` não é o SHA da base ou `HEAD^2` não é o SHA do head
-do evento; a árvore testada é, portanto, a mesclada (base + head) quando o
-merge ref está disponível, e o head puro no fallback. O `release-scope`
+head quando o merge ref falha ou quando `scripts/ci/confirm_merge.py` recusa
+a mescla: `HEAD^2` tem de ser o SHA do head do evento, e `HEAD^1`, o SHA da
+base do evento ou um commit posterior a ele na branch de base (a base andou
+depois do evento). Na dúvida, recusa. O log de cada job diz a árvore testada:
+a mesclada (base + head) ou, no fallback, o head puro. O `release-scope`
 mantém o diff `BASE...HEAD` por SHAs explícitos com `fetch-depth: 0`. O
 merge na `main` exige que o head da release contenha a `main` atual.
 Enquanto a `main` não tiver proteção de branch,

@@ -331,23 +331,43 @@ class CheckWorkflowsTests(unittest.TestCase):
             self.assertIn("id: co-merge", block)
             self.assertIn("id: co-ok", block)
             self.assertIn("continue-on-error: true", block)
-            # F2: both parents of the merge commit must match the event
-            # (HEAD^1 == base sha and HEAD^2 == head sha); either mismatch
-            # fails co-ok and falls back to the head sha below.
-            self.assertIn("git rev-parse 'HEAD^1'", block)
-            self.assertIn('test "$(git rev-parse \'HEAD^1\')" = "$BASE_SHA"',
-                          block)
+            # The confirm step delegates to the script, which accepts
+            # HEAD^2 == head sha with HEAD^1 either the event base sha or
+            # a descendant of it on the base branch; a failure falls back
+            # to the head sha below. The script gets all three inputs.
+            self.assertEqual(
+                block.count("- name: Confirm merge ref contains the head sha"),
+                1)
+            self.assertIn("run: python3 scripts/ci/confirm_merge.py", block)
             self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}",
-                          block)
-            self.assertIn("git rev-parse 'HEAD^2'", block)
-            self.assertIn('test "$(git rev-parse \'HEAD^2\')" = "$HEAD_SHA"',
                           block)
             self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
                           block)
+            self.assertIn("BASE_REF: ${{ github.base_ref }}", block)
+            self.assertNotIn("test \"$(git rev-parse 'HEAD^1')\"", block)
+            self.assertNotIn("test \"$(git rev-parse 'HEAD^2')\"", block)
             self.assertIn(f"if: {FALLBACK_IF}", block)
             self.assertIn(f"ref: {HEAD_REF}", block)
             # Exactly the merge checkout plus its head fallback.
             self.assertEqual(block.count("actions/checkout@"), 2)
+            # After the fallback checkout, a short step logs the tree of
+            # the head commit actually tested in that path.
+            self.assertEqual(
+                block.count("- name: Show the tested tree of the pull request head"),
+                1)
+            tree_step = block.split(
+                "- name: Show the tested tree of the pull request head\n"
+            )[1].split("\n      - ")[0]
+            self.assertIn(f"if: {FALLBACK_IF}", tree_step)
+            self.assertIn(
+                "HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}",
+                tree_step)
+            self.assertIn(
+                'echo "tested tree (pull request head): '
+                '$(git rev-parse "$HEAD_SHA^{tree}")"',
+                tree_step)
+            self.assertLess(block.index(f"ref: {HEAD_REF}"),
+                            block.index("- name: Show the tested tree"))
 
     def test_every_script_job_checks_out_the_merge_ref_with_fallback(self):
         for job in MERGE_JOBS_CHECK:
