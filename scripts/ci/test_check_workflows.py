@@ -456,7 +456,7 @@ class CheckWorkflowsTests(unittest.TestCase):
         # not.
         step = block.split("- name: Remove docs from the checkout and name the journal\n")[1] \
             .split("      - name:")[0]
-        self.assertIn("run: rm -rf docs", step)
+        self.assertIn("          rm -rf docs\n", step)
         self.assertIn("steps.oracle-lookup.outputs.reused != 'true'", step)
 
     def test_oracle_cache_and_record_steps(self):
