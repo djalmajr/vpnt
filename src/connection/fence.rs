@@ -636,6 +636,59 @@ pub(crate) fn remove_stale_temps(state_root: &Path, owner: u32, uid: u32) -> io:
     Ok(())
 }
 
+/// Remove `fences/<uid>` only when it is empty. The `fences` directory is
+/// opened and validated once, then `unlinkat(AT_REMOVEDIR)` on that live
+/// descriptor proves emptiness atomically: a directory still holding a fence,
+/// a temporary or any foreign entry stays. Missing directories are
+/// idempotent. Nothing is ever removed recursively.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn remove_empty_uid_directory(
+    state_root: &Path,
+    owner: u32,
+    uid: u32,
+) -> io::Result<()> {
+    if uid == 0 || !state_root.is_absolute() {
+        return Err(denied());
+    }
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(state_root)?;
+    valid_dir(&root, owner)?;
+    named_matches(&root, state_root)?;
+    let fences_path = state_root.join("fences");
+    let fences = match open_at(&root, c"fences", DIR_FLAGS, 0) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    valid_dir(&fences, owner)?;
+    named_matches(&fences, &fences_path)?;
+    let name = CString::new(uid.to_string()).map_err(|_| denied())?;
+    let uid_path = fences_path.join(uid.to_string());
+    match open_at(&fences, &name, DIR_FLAGS, 0) {
+        Ok(directory) => {
+            valid_dir(&directory, owner)?;
+            named_matches(&directory, &uid_path)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    // SAFETY: single-component name below a validated live descriptor.
+    if unsafe { libc::unlinkat(fences.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
+        return fences.sync_all();
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+    ) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 pub fn remove(
     state_root: &Path,
     owner: u32,
@@ -1071,6 +1124,46 @@ mod tests {
         );
         assert!(other.exists(), "other names must stay");
         assert!(f.target().exists(), "the fence itself must stay");
+    }
+
+    #[test]
+    fn remove_empty_uid_directory_only_removes_an_empty_validated_directory() {
+        let f = Fixture::new();
+        // Missing is idempotent.
+        remove_empty_uid_directory(&f.root, f.owner, f.uid).unwrap();
+        f.write();
+        // A fence inside keeps the directory.
+        remove_empty_uid_directory(&f.root, f.owner, f.uid).unwrap();
+        assert!(f.dir().is_dir());
+        assert!(f.target().exists());
+        // Foreign content inside also keeps it.
+        remove(&f.root, f.owner, f.uid, "a-b", 3).unwrap();
+        fs::write(f.dir().join("foreign.txt"), b"keep").unwrap();
+        remove_empty_uid_directory(&f.root, f.owner, f.uid).unwrap();
+        assert!(f.dir().join("foreign.txt").exists());
+        // Empty and validated: the directory leaves, a second call is a no-op.
+        fs::remove_file(f.dir().join("foreign.txt")).unwrap();
+        remove_empty_uid_directory(&f.root, f.owner, f.uid).unwrap();
+        assert!(!f.dir().exists());
+        remove_empty_uid_directory(&f.root, f.owner, f.uid).unwrap();
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn remove_empty_uid_directory_refuses_a_symlinked_fences_parent() {
+        let f = Fixture::new();
+        let target = f.root.join("elsewhere");
+        fs::DirBuilder::new().mode(0o700).create(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        symlink(&target, f.root.join("fences")).unwrap();
+        assert!(remove_empty_uid_directory(&f.root, f.owner, f.uid).is_err());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+        assert!(
+            std::fs::symlink_metadata(f.root.join("fences"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

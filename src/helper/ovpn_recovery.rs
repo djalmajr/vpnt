@@ -115,6 +115,29 @@ fn log_retired() {
 }
 
 pub(super) fn recover(controller: &ControllerLock, uid: u32, deadline: Instant) {
+    recover_at(
+        controller,
+        controller.directory(),
+        &paths::ovpn_sessions_directory(),
+        0,
+        uid,
+        deadline,
+    );
+}
+
+/// The same startup recovery, for a state root and session base other than
+/// the production paths. Callers pass the state the controller lock guards
+/// and the owner that root carries, so fixtures exercise this exact path
+/// without touching installed state. An expired deadline returns before
+/// any validation or removal.
+pub(crate) fn recover_at(
+    controller: &ControllerLock,
+    state: &Path,
+    base: &Path,
+    owner: u32,
+    uid: u32,
+    deadline: Instant,
+) {
     if check_deadline(deadline).is_err() {
         return;
     }
@@ -122,8 +145,7 @@ pub(super) fn recover(controller: &ControllerLock, uid: u32, deadline: Instant) 
         warn(c"controller", io::ErrorKind::PermissionDenied.into());
         return;
     }
-    let base = paths::ovpn_sessions_directory();
-    let result = Sessions::open(controller.directory(), &base, 0);
+    let result = Sessions::open(state, base, owner);
     let sessions = match result {
         Ok(sessions) => sessions,
         Err(error) => {
