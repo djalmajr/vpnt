@@ -206,14 +206,21 @@ telas: trocar de tela não repete o anúncio, e o aviso não toma o foco.
 
 Em Preferências, o grupo “Atualizações” fica entre “Geral” e “Teste do túnel” e
 só existe quando o snapshot traz `update`. A primeira linha escolhe o modo num
-`Select`, com `busy` enquanto salva. A segunda mostra a versão do app, o estado
-como dica e um botão só: com versão nova, a mesma ação do aviso (“Atualizar” ou
-“Ver a versão”); nos demais estados, “Verificar agora”. Durante a verificação, e
-enquanto uma preferência é salva, o botão usa `aria-disabled`, que conserva o
-foco do teclado, e mantém rótulo e lugar. Enquanto o modo é salvo, os outros
-controles que gravam no app também ficam `busy`: um comando mais novo descartaria
-a resposta do primeiro e, com ela, a mensagem de uma recusa. A idade da última
-conferência usa uma unidade só (s, min, h ou d) e avança sozinha.
+`Select`, com `busy` enquanto salva. Entre “Avisar” e “Não verificar”, a opção
+“Atualizar sozinho” só aparece quando o snapshot traz `update.automatic`, ou
+quando o modo guardado já é `auto` — assim a tela não mostra um valor errado.
+Com `auto` escolhido, a dica da linha é “Com as VPNs desligadas”, e o “?” conta
+o resto: a janela tem de estar fechada e sem formulário pela metade, e uma
+versão que precise da senha do Mac só vira aviso. O “?” aparece junto com a
+opção. O aviso de versão nova e o botão “Atualizar” seguem iguais no modo
+`auto`. A segunda mostra a versão do app, o estado como dica e um botão só: com
+versão nova, a mesma ação do aviso (“Atualizar” ou “Ver a versão”); nos demais
+estados, “Verificar agora”. Durante a verificação, e enquanto uma preferência é
+salva, o botão usa `aria-disabled`, que conserva o foco do teclado, e mantém
+rótulo e lugar. Enquanto o modo é salvo, os outros controles que gravam no app
+também ficam `busy`: um comando mais novo descartaria a resposta do primeiro e,
+com ela, a mensagem de uma recusa. A idade da última conferência usa uma unidade
+só (s, min, h ou d) e avança sozinha.
 
 ### Diálogo da atualização
 

@@ -13,6 +13,7 @@ use objc2_foundation::{NSBundle, NSString, NSUserDefaults};
 
 const KEY: &str = "vpnt.native.preferences.v1";
 const UPDATE_KEY: &str = "vpnt.native.update.v1";
+const UPDATE_AUTO_KEY: &str = "vpnt.native.update.auto.v1";
 const BUNDLE: &str = crate::identifiers::APP;
 struct Native {
     defaults: Retained<NSUserDefaults>,
@@ -74,6 +75,32 @@ impl update::Store for UpdateStore {
             self.defaults.setObject_forKey(
                 Some(&NSString::from_str(&value)),
                 &NSString::from_str(UPDATE_KEY),
+            );
+        }
+        Ok(())
+    }
+    fn load_auto(&mut self) -> update::AutoRecord {
+        let Some(value) = self
+            .defaults
+            .persistentDomainForName(&NSString::from_str(&self.domain))
+            .and_then(|domain| domain.objectForKey(&NSString::from_str(UPDATE_AUTO_KEY)))
+            .and_then(|value| value.downcast::<NSString>().ok())
+        else {
+            return update::AutoRecord::default();
+        };
+        if value.length() > update::RECORD_LIMIT {
+            return update::AutoRecord::default();
+        }
+        update::AutoRecord::decode(value.to_string().as_bytes()).unwrap_or_default()
+    }
+    fn save_auto(&mut self, auto: &update::AutoRecord) -> Result<(), update::Failed> {
+        let value = auto.encode()?;
+        // SAFETY: both arguments are owned Foundation strings. Only the fixed
+        // auto update key is written.
+        unsafe {
+            self.defaults.setObject_forKey(
+                Some(&NSString::from_str(&value)),
+                &NSString::from_str(UPDATE_AUTO_KEY),
             );
         }
         Ok(())
@@ -225,6 +252,75 @@ mod tests {
         assert_eq!(
             domain.text("vpnt.native.preferences.v1").unwrap(),
             preferences
+        );
+    }
+    #[test]
+    fn the_auto_record_round_trips_beside_the_update_record() {
+        use crate::update::{AutoRecord, Store, Version};
+        let domain = Domain::new("auto-round-trip");
+        assert_eq!(domain.store().load_auto(), AutoRecord::default());
+        for auto in [
+            AutoRecord {
+                on: true,
+                tried: Some(Version::parse("0.8.1").unwrap()),
+            },
+            AutoRecord {
+                on: false,
+                tried: None,
+            },
+            AutoRecord {
+                on: true,
+                tried: None,
+            },
+        ] {
+            domain.store().save_auto(&auto).unwrap();
+            assert_eq!(domain.store().load_auto(), auto);
+        }
+        assert_eq!(
+            domain.text("vpnt.native.update.auto.v1").unwrap(),
+            r#"{"on":true}"#
+        );
+        // The stored update record never holds `auto`.
+        let _ = domain.store().save_auto(&AutoRecord {
+            on: true,
+            tried: None,
+        });
+        let text = domain.text("vpnt.native.update.v1");
+        assert!(text.is_none() || !text.unwrap().contains("auto"));
+    }
+    #[test]
+    fn an_invalid_auto_record_loads_as_off_with_no_tried() {
+        use crate::update::{AutoRecord, Store, Version};
+        let domain = Domain::new("auto-invalid");
+        let long = format!(r#"{{"on":true}}{}"#, " ".repeat(1014));
+        assert_eq!(long.len(), 1025);
+        for invalid in [
+            "",
+            "{}",
+            r#"{"on":true,"tried":"0.8.1","extra":1}"#,
+            r#"{"on":"yes"}"#,
+            r#"{"on":true,"tried":5}"#,
+            r#"{"on":true,"tried":[1]}"#,
+            r#"["on"]"#,
+            r#"{"on":true} {}"#,
+            &long,
+        ] {
+            domain.put("vpnt.native.update.auto.v1", invalid);
+            assert_eq!(
+                domain.store().load_auto(),
+                AutoRecord::default(),
+                "{invalid}"
+            );
+        }
+        let valid = r#"{"on":true,"tried":"0.8.1"}"#;
+        let padded = format!("{valid}{}", " ".repeat(1024 - valid.len()));
+        domain.put("vpnt.native.update.auto.v1", &padded);
+        assert_eq!(
+            domain.store().load_auto(),
+            AutoRecord {
+                on: true,
+                tried: Some(Version::parse("0.8.1").unwrap()),
+            }
         );
     }
     #[test]

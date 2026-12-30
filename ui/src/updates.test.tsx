@@ -190,12 +190,18 @@ const mode = (name = "When a new version is out") => {
   if (!found) throw new Error("no mode select");
   return found;
 };
-const choose = (value: string) =>
+const choose = (value: string, name = "When a new version is out") =>
   act(async () => {
-    const select = mode();
+    const select = mode(name);
     select.value = value;
     select.dispatchEvent(new Event("change", { bubbles: true }));
   });
+/** The `hint` small of the mode row, or nothing when the row has none. */
+const modeHint = (name = "When a new version is out") =>
+  mode(name).closest(".setting-row")?.querySelector("small")?.textContent;
+/** The "?" that explains the auto option, or nothing. */
+const modeHelp = (name = "When a new version is out") =>
+  mode(name).closest(".setting-row")?.querySelector(".help-trigger") ?? null;
 /** Title, hint and button of the second row of the group. */
 const row = () => {
   const found = all(".setting-row").find((item) =>
@@ -360,6 +366,85 @@ describe("Updates group", () => {
     expect(mode().disabled).toBe(true);
     await act(async () => gate.resolve(undefined));
     expect(mode().disabled).toBe(false);
+  });
+
+  test.each([
+    [
+      "pt-BR",
+      "Ao sair versão nova",
+      "Preferências",
+      ["Avisar", "Atualizar sozinho", "Não verificar"],
+      "Com as VPNs desligadas",
+    ],
+    [
+      "en-US",
+      "When a new version is out",
+      "Preferences",
+      ["Notify me", "Update by itself", "Don't check"],
+      "When the VPNs are off",
+    ],
+  ] as const)(
+    "with automatic, %s offers auto between the modes, and choosing it shows the hint",
+    async (locale, label, preferences, options, hint) => {
+      await mount({ ...current, automatic: true }, locale);
+      await openPreferences(preferences);
+      expect([...mode(label).options].map((item) => item.text)).toEqual([
+        ...options,
+      ]);
+      expect(modeHint(label)).toBeUndefined();
+      expect(modeHelp(label)).not.toBeNull();
+      host = async (command) => {
+        if (command.type === "set_update_mode" && command.mode === "auto")
+          snapshot = {
+            ...snapshot,
+            update: { ...current, automatic: true, mode: "auto" },
+          };
+        return undefined;
+      };
+      await choose("auto", label);
+      expect(commands).toEqual([{ type: "set_update_mode", mode: "auto" }]);
+      expect(mode(label).value).toBe("auto");
+      expect(modeHint(label)).toBe(hint);
+    },
+  );
+
+  test.each([
+    [
+      "pt-BR",
+      "Ao sair versão nova",
+      "Preferências",
+      ["Avisar", "Atualizar sozinho", "Não verificar"],
+      "Com as VPNs desligadas",
+    ],
+    [
+      "en-US",
+      "When a new version is out",
+      "Preferences",
+      ["Notify me", "Update by itself", "Don't check"],
+      "When the VPNs are off",
+    ],
+  ] as const)(
+    "a saved auto stays shown in %s even with automatic false, with the hint",
+    async (locale, label, preferences, options, hint) => {
+      await mount({ ...current, automatic: false, mode: "auto" }, locale);
+      await openPreferences(preferences);
+      expect([...mode(label).options].map((item) => item.text)).toEqual([
+        ...options,
+      ]);
+      expect(mode(label).value).toBe("auto");
+      expect(modeHint(label)).toBe(hint);
+    },
+  );
+
+  test("without automatic and with mode notify, the auto option stays hidden", async () => {
+    await mount({ ...current, automatic: false, mode: "notify" });
+    await openPreferences();
+    expect([...mode().options].map((item) => item.text)).toEqual([
+      "Notify me",
+      "Don't check",
+    ]);
+    expect(modeHint()).toBeUndefined();
+    expect(modeHelp()).toBeNull();
   });
 
   test.each([

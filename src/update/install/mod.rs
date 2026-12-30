@@ -31,7 +31,7 @@ use super::{
 };
 use crate::model::{VpnKind, VpnView};
 use serde::{Deserialize, Serialize};
-use state::{Decision, Job};
+pub(crate) use state::{Decision, Job};
 use std::{
     sync::{PoisonError, atomic::AtomicBool},
     time::{Duration, Instant},

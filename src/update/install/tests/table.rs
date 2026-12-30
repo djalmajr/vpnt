@@ -25,7 +25,7 @@ const PHASES: [&str; 7] = [
 /// At least one row for each command, by the name it has in a request; one
 /// column for each of [`PHASES`]. A column is the answer, and the phase after
 /// it when it is another one.
-const TABLE: [(&str, [&str; 7]); 36] = [
+const TABLE: [(&str, [&str; 7]); 37] = [
     (
         "install_update latest",
         [
@@ -285,6 +285,8 @@ const TABLE: [(&str, [&str; 7]); 36] = [
         "quit_dialog_closed",
         ["ok", "ok", "ok", "ok", "ok", "ok", "ok"],
     ),
+    // A form report changes nothing, and is accepted during the swap.
+    ("set_draft", ["ok", "ok", "ok", "ok", "ok", "ok", "ok"]),
 ];
 
 fn name(phase: Option<Phase>) -> &'static str {
@@ -354,6 +356,7 @@ fn command(row: &str) -> Command {
         "inspect_ovpn" => json!({"content": ""}),
         "list_certificates" => json!({"module": "/nonexistent/module.so"}),
         "resize" => json!({"height": 400}),
+        "set_draft" => json!({"open": true}),
         "dismiss" => json!({"id": "site", "state": "off", "log_len": 0, "last_timestamp": null}),
         _ => json!({}),
     };

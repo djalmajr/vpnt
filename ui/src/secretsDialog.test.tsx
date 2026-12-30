@@ -125,7 +125,11 @@ async function mount(
       command: Command;
     };
     let answer: Answer = "ok";
-    if (command.type !== "get_snapshot" && command.type !== "resize")
+    if (
+      command.type !== "get_snapshot" &&
+      command.type !== "resize" &&
+      command.type !== "set_draft"
+    )
       sent.push(command);
     if (command.type === "request_quit")
       return new Response(

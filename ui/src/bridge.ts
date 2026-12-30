@@ -112,6 +112,18 @@ export async function invoke(command: Command): Promise<Snapshot> {
   return reply.snapshot;
 }
 
+/** Tells the host whether a form is open, without taking part in the
+ * command flow: the answer is not a snapshot, so it never replaces the one
+ * on screen, and a failure never shows an error. The host answers like
+ * `get_snapshot` (src/bridge.rs), so the reply is discarded here. */
+export async function reportDraft(open: boolean): Promise<void> {
+  try {
+    await request({ type: "set_draft", open });
+  } catch {
+    // The host may be away; a form must not break for that.
+  }
+}
+
 /** One target the broker reports as selected and the dialog must confirm. */
 const validQuitTarget = (target: QuitTarget): boolean =>
   typeof target === "object" &&
