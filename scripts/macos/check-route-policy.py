@@ -273,7 +273,7 @@ def main():
          lambda s: replace_once(s, "&& factory.idle()", "&& true"),
          ["--lib", "profiles_run_concurrently_and_eof"]),
         ("controller-untested-tunnel-connected", "src/connection/controller/worker.rs",
-         lambda s: replace_once(s, "send(ConnectionState::Verifying, 0, false, None)", "send(ConnectionState::Connected, 0, false, None)"),
+         lambda s: replace_once(s, "send(ConnectionState::Verifying, 0, false, None, None)", "send(ConnectionState::Connected, 0, false, None, None)"),
          ["--lib", "controller_connects_only_after_leases"]),
         ("controller-unresponsive-probe-accepted", "src/connection/controller/worker.rs",
          lambda s: replace_once(s, "if responsive || (traffic_verified && failures == 1)",
