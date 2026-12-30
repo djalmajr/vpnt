@@ -190,8 +190,9 @@ impl Drop for ConnectionGuard {
 }
 
 /// Creates the socket directory with mode 0700, refusing one that another user
-/// owns or that group/other can reach.
-fn ensure_private_directory(directory: &Path) -> io::Result<()> {
+/// owns or that group/other can reach. The single-instance lock lives in
+/// this same directory, so it reuses this check instead of copying it.
+pub(crate) fn ensure_private_directory(directory: &Path) -> io::Result<()> {
     // SAFETY: geteuid has no memory preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     let refuse = |metadata: &fs::Metadata| {
@@ -201,8 +202,13 @@ fn ensure_private_directory(directory: &Path) -> io::Result<()> {
         Ok(metadata) if refuse(&metadata) => Err(io::ErrorKind::PermissionDenied.into()),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(directory)?;
-            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+            match fs::DirBuilder::new().mode(0o700).create(directory) {
+                Ok(()) => fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?,
+                // Another copy opening at the same time created it first: the
+                // same checks below decide whether it can be used.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
             let metadata = fs::symlink_metadata(directory)?;
             if refuse(&metadata) {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -476,7 +482,18 @@ fn allowed(command: &crate::bridge::Command) -> bool {
             | crate::bridge::Command::SetUpdateMode { .. }
             | crate::bridge::Command::InstallUpdate { .. }
             | crate::bridge::Command::CancelUpdate {}
-    ) || confirms_without_vpns(command)
+    ) || {
+        // The show-panel variant exists only on Linux, like its host
+        // handler; a second copy uses it over the local channel only.
+        #[cfg(target_os = "linux")]
+        {
+            matches!(command, crate::bridge::Command::ShowPanel {})
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    } || confirms_without_vpns(command)
         || {
             // The route-inspect variant exists only on Linux, like its broker arm.
             #[cfg(target_os = "linux")]
@@ -852,6 +869,41 @@ mod tests {
             assert_eq!(receive(&stream), expected, "{command}");
         }
         assert_eq!(submitted.load(Ordering::SeqCst), 11);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn show_panel_is_allowed_and_reaches_the_host() {
+        let root = TempRoot::new("show-panel");
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&submitted);
+        let listener = Listener::spawn(&root.socket(), move |pending: Pending| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let reply = format!(r#"{{"id":"{}"}}"#, pending.id);
+            let _ = pending.reply.send(reply);
+        })
+        .unwrap();
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            &request("ctl-test-show", r#"{"type":"show_panel"}"#),
+        );
+        assert_eq!(
+            receive(&stream),
+            r#"{"protocol":1,"reply":{"id":"ctl-test-show"}}"#
+        );
+        assert_eq!(submitted.load(Ordering::SeqCst), 1);
+        // Extra fields are refused by the bridge parser before the allowlist.
+        let stream = connect(listener.path());
+        send(
+            &stream,
+            &request("ctl-test-show-extra", r#"{"type":"show_panel","extra":1}"#),
+        );
+        assert_eq!(
+            receive(&stream),
+            r#"{"protocol":1,"error":"invalid_request"}"#
+        );
+        assert_eq!(submitted.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1429,5 +1481,33 @@ mod tests {
                 .len(),
             100_000
         );
+    }
+
+    #[test]
+    fn copies_opening_together_all_accept_the_new_directory() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("vpnt-dir-{}-{nanos}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        for round in 0..200 {
+            let directory = base.join(round.to_string());
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                let copies: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            ensure_private_directory(&directory)
+                        })
+                    })
+                    .collect();
+                for copy in copies {
+                    copy.join().unwrap().unwrap();
+                }
+            });
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -104,7 +104,38 @@ enum UserEvent {
     },
 }
 
+/// Whether a ctl body is the internal show-panel request. The Linux host
+/// answers it itself, before the router: it opens the panel, never the
+/// actor. Extra fields are refused by the bridge parser.
+fn is_show_panel_request(body: &str) -> bool {
+    matches!(
+        parse_request(body),
+        Ok(request) if matches!(request.command, Command::ShowPanel {})
+    )
+}
+
 pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // Children inherited across an update `exec` are collected before
+    // any child of this image is created.
+    crate::single_instance::start_inherited_reaper();
+    // A normal copy takes the instance lock before window, tray, backend
+    // or any child; when another copy holds it, the decision asks that
+    // copy to show the panel (retrying the lock first) and this copy
+    // exits 0 instead of opening a second one. `--demo` never locks.
+    let mut instance_lock = None;
+    if !demo {
+        match crate::single_instance::acquire_or_show() {
+            crate::single_instance::SingleInstanceDecision::Open(lock) => {
+                instance_lock = lock;
+            }
+            crate::single_instance::SingleInstanceDecision::Shown => return Ok(()),
+            crate::single_instance::SingleInstanceDecision::AlreadyOpen => {
+                eprintln!("VPN Tray is already open.");
+                return Ok(());
+            }
+        }
+    }
+    let _instance_lock = instance_lock;
     // The detection picks the program name, so it runs before GTK initializes:
     // building the event loop initializes GTK, which reads the prgname once.
     let detected = omarchy::detect(
@@ -448,32 +479,57 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Event::UserEvent(UserEvent::Ctl(pending)) => {
-                // The listener allowlist has already refused everything the UI
-                // may do that a client may not; the router re-checks it, keeps
-                // the reply on its own socket and feeds the same actor. A
-                // dismiss crossing the socket records and republishes the
-                // tray before it is forwarded, exactly like a WebView
-                // dismiss (`note_ctl_request`).
-                ctl_router.submit(pending, |request| {
-                    if let Some(tray) = &mut tray {
-                        let Tray {
-                            item,
-                            omarchy,
-                            home,
-                            published,
-                            routes,
-                            menu: _,
-                        } = tray;
-                        dispatch_ctl_request(
-                            routes,
-                            |state| publish_tray_state(item, *omarchy, home, published, state),
-                            request,
-                            |request| backend.send(request, Instant::now()),
-                        )
-                    } else {
-                        backend.send(request, Instant::now())
+                // The internal show-panel request from a second copy is
+                // answered here, before the router: it opens the panel
+                // (an already-open panel is only focused) and never
+                // reaches the actor.
+                if is_show_panel_request(pending.body.as_str()) {
+                    open_panel_window(
+                        &window,
+                        &positioner,
+                        &generation,
+                        &mut anchor,
+                        &mut opening,
+                        &mut open,
+                        &mut visible,
+                        &mut deadline,
+                        height,
+                    );
+                    let reply = Reply {
+                        id: pending.id.clone(),
+                        ..Reply::default()
+                    };
+                    if let Ok(json) = serde_json::to_string(&reply) {
+                        let _ = pending.reply.send(json);
                     }
-                });
+                } else {
+                    // The listener allowlist has already refused everything the UI
+                    // may do that a client may not; the router re-checks it, keeps
+                    // the reply on its own socket and feeds the same actor. A
+                    // dismiss crossing the socket records and republishes the
+                    // tray before it is forwarded, exactly like a WebView
+                    // dismiss (`note_ctl_request`).
+                    ctl_router.submit(pending, |request| {
+                        if let Some(tray) = &mut tray {
+                            let Tray {
+                                item,
+                                omarchy,
+                                home,
+                                published,
+                                routes,
+                                menu: _,
+                            } = tray;
+                            dispatch_ctl_request(
+                                routes,
+                                |state| publish_tray_state(item, *omarchy, home, published, state),
+                                request,
+                                |request| backend.send(request, Instant::now()),
+                            )
+                        } else {
+                            backend.send(request, Instant::now())
+                        }
+                    });
+                }
             }
             Event::UserEvent(UserEvent::Reply(reply)) => {
                 // A ctl answer belongs to the socket that asked: `deliver`

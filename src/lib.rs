@@ -45,6 +45,8 @@ pub mod preview;
 pub mod secret_service;
 pub mod secrets;
 pub mod session;
+#[cfg(target_os = "linux")]
+pub mod single_instance;
 #[cfg(unix)]
 pub mod storage;
 #[cfg(target_os = "linux")]
