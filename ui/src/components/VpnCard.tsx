@@ -13,6 +13,7 @@ const SPECIFIC_DROPPED_CODES = new Set([
   "tunnel_lease_present",
   "fortinet_route_conflict",
   "vpn_path_conflict",
+  "fortinet_login_interrupted",
 ]);
 
 function VerifyCleanup({
@@ -199,31 +200,33 @@ export function VpnCardBody({
             ? "routeConflictHint"
             : specificCode === "vpn_path_conflict"
               ? "vpnPathConflictHint"
-              : state === "cleanup_unconfirmed"
-                ? "cleanupUnconfirmedHint"
-                : state === "unresponsive"
-                  ? "staleHint"
-                  : approvalNotReceived
-                    ? "approvalTerminalBody"
-                    : state === "dropped"
-                      ? vpn.failure && vpn.failure.step !== "health"
-                        ? tokenModule
+              : specificCode === "fortinet_login_interrupted"
+                ? "fortinetLoginInterrupted"
+                : state === "cleanup_unconfirmed"
+                  ? "cleanupUnconfirmedHint"
+                  : state === "unresponsive"
+                    ? "staleHint"
+                    : approvalNotReceived
+                      ? "approvalTerminalBody"
+                      : state === "dropped"
+                        ? vpn.failure && vpn.failure.step !== "health"
                           ? tokenModule
-                          : addressConflict
-                            ? "addressInUseHint"
-                            : secretDenied
-                              ? "secretDenied"
-                              : "failedAtHint"
-                        : "droppedHint"
-                      : state === "credentials_rejected"
-                        ? isOvpn
-                          ? "ovpnRejected"
-                          : "credentialsHint"
-                        : state === "gateway_timeout"
-                          ? "timeoutHint"
-                          : state === "missing_program"
-                            ? "programHint"
-                            : null;
+                            ? tokenModule
+                            : addressConflict
+                              ? "addressInUseHint"
+                              : secretDenied
+                                ? "secretDenied"
+                                : "failedAtHint"
+                          : "droppedHint"
+                        : state === "credentials_rejected"
+                          ? isOvpn
+                            ? "ovpnRejected"
+                            : "credentialsHint"
+                          : state === "gateway_timeout"
+                            ? "timeoutHint"
+                            : state === "missing_program"
+                              ? "programHint"
+                              : null;
   const hintValues: Record<string, string | number> = approvalNotReceived
     ? { profile: profile.name }
     : tokenModule

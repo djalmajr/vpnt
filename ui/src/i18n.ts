@@ -276,6 +276,8 @@ const en = {
   domainsLimit: "At most 8 domains, without repeats.",
   newProfileSecretsHint:
     "The password and the key are provided on the VPN card after saving.",
+  stillToFillIn: "Still to fill in: {names}.",
+  missingProbeHost: "Test address",
   routes: "Routes",
   fullTunnel: "Full tunnel",
   gatewayRoutes: "Gateway routes",
@@ -372,6 +374,7 @@ const en = {
     "The token module was not found. Check that the token software is installed and the path in the profile.",
   tokenModuleRefused:
     "The system did not load the token module. Update or reinstall the token software.",
+  fortinetLoginInterrupted: "The connection dropped during the VPN login.",
   addressInUseHint:
     "Could not connect: {address} is already on {interface}. See the Log.",
   reaprovalHint:
@@ -694,6 +697,8 @@ const pt: Record<MessageKey, string> = {
   domainsLimit: "No máximo 8 domínios, sem repetição.",
   newProfileSecretsHint:
     "A senha e a chave são informadas no cartão da VPN depois de salvar.",
+  stillToFillIn: "Falta preencher: {names}.",
+  missingProbeHost: "Endereço do teste",
   routes: "Rotas",
   fullTunnel: "Túnel completo",
   gatewayRoutes: "Rotas do gateway",
@@ -792,6 +797,7 @@ const pt: Record<MessageKey, string> = {
     "Não encontrei o módulo do token. Confira se o programa do token está instalado e o caminho no perfil.",
   tokenModuleRefused:
     "O sistema não carregou o módulo do token. Atualize ou reinstale o programa do token.",
+  fortinetLoginInterrupted: "A conexão caiu durante o login na VPN.",
   addressInUseHint:
     "Não foi possível ligar: {address} já está em {interface}. Veja o Log.",
   reaprovalHint:

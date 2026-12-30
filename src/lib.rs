@@ -6,6 +6,8 @@ pub mod assets;
 pub mod bridge;
 pub mod cli;
 pub mod coexistence;
+#[cfg(all(test, unix))]
+mod coexistence_systems_tests;
 #[cfg(unix)]
 pub mod connection;
 #[cfg(unix)]
@@ -43,6 +45,8 @@ pub mod preview;
 pub mod secret_service;
 pub mod secrets;
 pub mod session;
+#[cfg(target_os = "linux")]
+pub mod single_instance;
 #[cfg(unix)]
 pub mod storage;
 #[cfg(target_os = "linux")]

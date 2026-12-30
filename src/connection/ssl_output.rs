@@ -75,6 +75,12 @@ pub(crate) const APP_LOG_NAMES: LogNames = LogNames {
 pub(crate) struct Observation {
     pub candidate: Option<InterfaceName>,
     pub failure: Option<SslFailure>,
+    /// One of the three fixed `VPN login interrupted:` lines was seen before
+    /// the tunnel came up: the login ended without a refusal. A later
+    /// `Interface … is UP.` line clears it, so a drop after a real login is
+    /// not an interruption. Kept apart from `failure` so the two failure
+    /// kinds already reported by the other consumers stay unchanged.
+    pub login_interrupted: bool,
     pub split: Vec<(Ipv4Addr, u8)>,
     pub split_count: Option<usize>,
     pub split_invalid: bool,
@@ -988,13 +994,24 @@ fn parse(line: &[u8], observed: &mut Observation) {
     }
     if line==b"ERROR:  Could not authenticate to gateway. Please check the password, client certificate, etc." {
         observed.failure=Some(SslFailure::CredentialsRejected);
+    } else if is_login_interrupted(line)
+        && !observed.login_interrupted
+        && observed.candidate.is_none()
+        && observed.confirmed_interface.is_none()
+    {
+        // Whole-line only, like the other login reasons: a phrase inside a
+        // longer line, or one seen after the tunnel came up, is not a login
+        // interruption.
+        observed.login_interrupted=true;
     } else if (line==b"ERROR:  connect: Connection timed out" || line==b"ERROR:  connect: Operation timed out") && observed.failure.is_none() {
         observed.failure=Some(SslFailure::GatewayTimeout);
     } else if let Some(value)=line.strip_prefix(b"INFO:   Interface ").and_then(|value|value.strip_suffix(b" is UP.")) {
+        let mut came_up = false;
         if let Some(expected)=observed.expected_interface.clone() {
             // Linux: the name is the one the supervisor configured, exactly.
             if value==expected.as_bytes() && !observed.interface_mismatch {
                 observed.confirmed_interface=Some(expected);
+                came_up = true;
             } else {
                 observed.interface_mismatch=true;
                 observed.confirmed_interface=None;
@@ -1003,8 +1020,24 @@ fn parse(line: &[u8], observed: &mut Observation) {
             && let Some(name)=InterfaceName::parse(name)
         {
             observed.candidate=Some(name);
+            came_up = true;
+        }
+        if came_up {
+            // The VPN came up after the interruption line: a later drop is
+            // not a login interruption.
+            observed.login_interrupted=false;
         }
     }
+}
+
+/// The three fixed interruption lines of the patched client, whole-line only.
+fn is_login_interrupted(line: &[u8]) -> bool {
+    matches!(
+        line,
+        b"ERROR:  VPN login interrupted: TLS error."
+            | b"ERROR:  VPN login interrupted: bad HTTP response."
+            | b"ERROR:  VPN login interrupted: HTTP server error."
+    )
 }
 
 #[cfg(test)]
@@ -1488,8 +1521,9 @@ mod tests {
     fn login_reason_lines_only_refuse_with_the_authenticate_line() {
         // The patched client prints one fixed reason line for every failed
         // login; only a refusal is followed by the `Could not authenticate`
-        // line the parser reads as CredentialsRejected. An interruption, a
-        // refusal without that line, or any near miss of either must not.
+        // line the parser reads as CredentialsRejected. Each interruption line
+        // sets `login_interrupted` and no failure; a refusal without that
+        // line, or any near miss of either, is not.
         const INTERRUPTED: [&str; 3] = [
             "ERROR:  VPN login interrupted: TLS error.",
             "ERROR:  VPN login interrupted: bad HTTP response.",
@@ -1505,20 +1539,44 @@ mod tests {
             let state = State::new();
             prepare_log(&state.directory, State::owner()).unwrap();
             let log = DiagnosticLog::open(&state.directory, State::owner());
-            run_drain(input, log).failure
+            run_drain(input, log)
         };
         for line in INTERRUPTED {
-            assert_eq!(drain(format!("{line}\n").as_bytes()), None, "{line}");
-            assert_eq!(
-                drain(format!("{line}\n{line}\n").as_bytes()),
-                None,
-                "{line} repeated"
-            );
+            let seen = drain(format!("{line}\n").as_bytes());
+            assert!(seen.login_interrupted, "{line}");
+            assert_eq!(seen.failure, None, "{line} is not a failure");
+            let seen = drain(format!("{line}\n{line}\n").as_bytes());
+            assert!(seen.login_interrupted, "{line} repeated");
+            assert_eq!(seen.failure, None, "{line} repeated");
+            // The tunnel coming up afterwards cancels the interruption: a
+            // later drop is not a login interruption.
+            let mut observed = Observation::default();
+            parse(line.as_bytes(), &mut observed);
+            assert!(observed.login_interrupted, "{line}");
+            parse(b"INFO:   Interface ppp12 is UP.", &mut observed);
+            assert!(!observed.login_interrupted, "{line} then up");
+            assert_eq!(observed.candidate.as_ref().unwrap().as_str(), "ppp12");
+            // An interruption after the tunnel came up never counts.
+            let mut observed = Observation::default();
+            parse(b"INFO:   Interface ppp12 is UP.", &mut observed);
+            parse(line.as_bytes(), &mut observed);
+            assert!(!observed.login_interrupted, "up then {line}");
+            // The Linux expected-interface path clears it the same way.
+            let mut observed = expecting("vpntp1");
+            parse(line.as_bytes(), &mut observed);
+            assert!(observed.login_interrupted, "{line}");
+            parse(b"INFO:   Interface vpntp1 is UP.", &mut observed);
+            assert!(!observed.login_interrupted, "{line} then expected up");
+            assert_eq!(observed.confirmed_interface.as_deref(), Some("vpntp1"));
         }
         for line in REFUSED {
-            assert_eq!(drain(format!("{line}\n").as_bytes()), None, "{line}");
+            let seen = drain(format!("{line}\n").as_bytes());
+            assert!(!seen.login_interrupted, "{line}");
+            assert_eq!(seen.failure, None, "{line}");
+            let seen = drain(format!("{line}\n{AUTHENTICATE}\n").as_bytes());
+            assert!(!seen.login_interrupted, "{line} then authenticate");
             assert_eq!(
-                drain(format!("{line}\n{AUTHENTICATE}\n").as_bytes()),
+                seen.failure,
                 Some(SslFailure::CredentialsRejected),
                 "{line} followed by the authenticate line"
             );
@@ -1534,11 +1592,9 @@ mod tests {
             "ERROR:  VPN login interrupted: TLS error.".to_ascii_uppercase(),
             "ERROR:  VPN login interrupted: TLS error.\r".to_owned(),
         ] {
-            assert_eq!(
-                drain(format!("{variant}\n").as_bytes()),
-                None,
-                "{variant:?}"
-            );
+            let seen = drain(format!("{variant}\n").as_bytes());
+            assert_eq!(seen.failure, None, "{variant:?}");
+            assert!(!seen.login_interrupted, "{variant:?}");
         }
     }
 

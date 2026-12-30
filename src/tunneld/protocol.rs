@@ -116,6 +116,7 @@ pub enum ErrorCode {
     FortinetRouteConflict,
     TunnelLeasePresent,
     CredentialsRejected,
+    FortinetLoginInterrupted,
 }
 
 /// Transport errors expose only the OS error kind, never frame contents.
