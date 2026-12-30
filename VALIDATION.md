@@ -62,7 +62,14 @@ de release, como as etapas `macos` (32 min) e `runtime-handoff` (6 min). Um
 grupo que já passou com o mesmo conteúdo fora de `docs/`, a mesma imagem e a
 mesma arquitetura é reaproveitado; ver o parágrafo de reaproveitamento abaixo.
 `scripts/macos/check_mutation_anchors.py` confere em segundos, a cada PR, se os
-defeitos plantados ainda se aplicam.
+defeitos plantados ainda se aplicam. As tabelas de `check-pfkey.py` (42 defeitos:
+40 de teste e 2 nativos) e de `check-ppp-supervisor-mutations.py` (16) ficam em
+módulos próprios (`pfkey_mutations.py` e `ppp_supervisor_mutations.py`) que a
+campanha e o conferidor leem sem pacote, sem baixar arquivo e sem compilar;
+ficam de fora só `check-askpass.py`, `check-charon-config.py`,
+`check-openvpn-runtime.py`, `check-pinentry-consumer.py`,
+`check-ppp-supervisor.py` e `check-transport-consumer.py`, por precisarem de
+programa preparado ou arquivo fixado.
 
 **O que nenhuma suíte cobre,** e quem publica confere no app instalado:
 

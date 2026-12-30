@@ -271,6 +271,73 @@ class AnchorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("check-empty.py: no defects applied", result.stdout)
 
+    def table_fixture(self, module_text, campaign_text,
+                      campaign="check-ppp-supervisor-mutations.py",
+                      module="ppp_supervisor_mutations.py",
+                      source="alpha = 1;\nbeta = 2;\n"):
+        return self.make_fixture({
+            campaign: campaign_text,
+            module: module_text,
+        }, source=source)
+
+    TABLE_MODULE = '''def replace(source, before, after):
+    if source.count(before) != 1:
+        raise RuntimeError(f"Changed mutation anchor: {before!r}")
+    return source.replace(before, after)
+
+
+MUTATIONS = [
+    ("alpha-off", "src/app.rs", lambda s: replace(s, "alpha = 1;", "alpha = 2;")),
+    ("beta-off", "src/app.rs", lambda s: replace(s, "beta = 2;", "beta = 3;")),
+]
+'''
+
+    def test_a_table_campaign_is_checked_without_running_it(self):
+        root = self.table_fixture(self.TABLE_MODULE, "import ppp_supervisor_mutations  # ppp_supervisor_mutations.py\n")
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("check-ppp-supervisor-mutations.py: checked (2 defects)", result.stdout)
+        self.assertIn("checked 1 campaigns, 2 defects", result.stdout)
+
+    def test_a_table_defect_whose_anchor_moved_is_a_failure(self):
+        module = self.TABLE_MODULE.replace('"alpha = 1;"', '"gamma = 1;"')
+        root = self.table_fixture(module, "import ppp_supervisor_mutations  # ppp_supervisor_mutations.py\n")
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("alpha-off: anchor changed: \"Changed mutation anchor: 'gamma = 1;'\"", result.stdout)
+        self.assertIn("check-ppp-supervisor-mutations.py: checked (1 defects)", result.stdout)
+
+    def test_a_table_defect_that_changes_nothing_is_a_failure(self):
+        module = self.TABLE_MODULE.replace('"alpha = 2;"', '"alpha = 1;"')
+        root = self.table_fixture(module, "import ppp_supervisor_mutations  # ppp_supervisor_mutations.py\n")
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("check-ppp-supervisor-mutations.py: alpha-off: the defect changes nothing", result.stdout)
+
+    def test_a_table_campaign_with_two_groups_counts_both(self):
+        module = '''def replace(source, before, after):
+    if source.count(before) != 1:
+        raise RuntimeError(f"Changed mutation anchor: {before!r}")
+    return source.replace(before, after)
+
+
+def mutations():
+    cases = [("alpha-off", "src/app.rs", lambda s: replace(s, "alpha = 1;", "alpha = 2;"), "t")]
+    native = [("beta-off", "src/app.rs", lambda s: replace(s, "beta = 2;", "beta = 3;"))]
+    return cases, native
+'''
+        root = self.table_fixture(module, "import pfkey_mutations  # pfkey_mutations.py\n",
+                                  campaign="check-pfkey.py", module="pfkey_mutations.py")
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("check-pfkey.py: checked (2 defects)", result.stdout)
+
+    def test_a_campaign_that_does_not_load_its_table_is_a_failure(self):
+        root = self.table_fixture(self.TABLE_MODULE, "# no table import\n")
+        result = self.run_script(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("the campaign does not load ppp_supervisor_mutations.py", result.stdout)
+
     def test_two_problems_in_two_campaigns_are_both_reported(self):
         first = campaign_source([mutation("alpha-off", "missing-one = 1;", "x")])
         second = campaign_source([mutation("beta-off", "missing-two = 2;", "y")])
