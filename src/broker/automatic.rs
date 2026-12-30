@@ -107,6 +107,33 @@ impl<S: SecretStore> Broker<S> {
         }
         #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "desktop"))]
         self.observe_arrival_command(command);
+        // `DisconnectAll` also disconnects the VPNs waiting for an automatic
+        // attempt, but the loop below forgets those waits: keep who was
+        // waiting before that. A second interruption (the actor, then
+        // `dispatch`) adds nothing twice.
+        if matches!(command, Command::DisconnectAll {}) {
+            for (id, connection) in &self.connections {
+                if connection.policy.redial.due().is_some()
+                    && !self.disconnect_all_waiting.iter().any(|seen| seen == id)
+                {
+                    self.disconnect_all_waiting.push(id.clone());
+                }
+            }
+        } else if matches!(
+            command,
+            Command::Connect { .. }
+                | Command::Disconnect { .. }
+                | Command::Toggle { .. }
+                | Command::Reconnect { .. }
+                | Command::RemoveProfile { .. }
+                | Command::SaveProfile { .. }
+                | Command::SaveSecrets { .. }
+                | Command::Quit {}
+                | Command::InstallHelper {}
+                | Command::RemoveHelper {}
+        ) {
+            self.disconnect_all_waiting.clear();
+        }
         let target = match command {
             Command::Connect { id }
             | Command::Disconnect { id }
@@ -653,6 +680,331 @@ mod tests {
                 "InstallHelper/RemoveHelper marked {id}'s policy as tried"
             );
         }
+    }
+
+    // VPT-178: `retry_at` in the portrait and `DisconnectAll` over a wait.
+    // The fixture drives the real dispatch, the real helper messages and the
+    // real `Redial` wait; only the wait clock is frozen.
+    struct RetrySecrets;
+    impl SecretStore for RetrySecrets {
+        fn contains(&self, _: &str, _: VpnKind) -> Result<bool, SecretError> {
+            Ok(true)
+        }
+        fn load(&self, _: &str, _: VpnKind) -> Result<Credentials, SecretError> {
+            Ok(Credentials {
+                password: "fixture-secret".into(),
+                psk: "fixture-psk".into(),
+            })
+        }
+        fn save(&self, _: &str, _: VpnKind, _: &Credentials) -> Result<(), SecretError> {
+            Ok(())
+        }
+        fn remove(&self, _: &str, _: VpnKind) -> Result<(), SecretError> {
+            Ok(())
+        }
+    }
+
+    fn retry_profile(id: &str, kind: &str) -> Profile {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "kind": kind, "gateway": "vpn.example.test",
+            "username": "fixture", "networks": [], "port": 443, "certificate": "",
+            "probeHost": "192.0.2.1", "probePort": 8443, "probeMethod": "tcp",
+        }))
+        .unwrap()
+    }
+
+    struct RetryFixture {
+        broker: Broker<RetrySecrets>,
+        requests: std::sync::mpsc::Receiver<Request>,
+        messages: std::sync::mpsc::SyncSender<Message>,
+    }
+
+    impl RetryFixture {
+        fn new(profiles: &[(&str, &str)]) -> Self {
+            let (requests, received) = std::sync::mpsc::sync_channel(32);
+            let (messages, output) = std::sync::mpsc::sync_channel(32);
+            let mut fixture = Self {
+                broker: Broker::new(
+                    Some(Client::fixture_channels(requests, output)),
+                    RetrySecrets,
+                ),
+                requests: received,
+                messages,
+            };
+            fixture.helper(Message::Snapshot {
+                id: protocol::WAIT_CAPABILITY_SNAPSHOT_ID.into(),
+                protocol_version: protocol::VERSION,
+                version: crate::identifiers::COMPONENT_VERSION.into(),
+                build: None,
+                profiles: profiles
+                    .iter()
+                    .map(|(id, kind)| retry_profile(id, kind))
+                    .collect(),
+                connections: profiles
+                    .iter()
+                    .map(|(id, _)| protocol::TunnelStatus {
+                        id: (*id).into(),
+                        generation: 0,
+                        state: State::Off,
+                        failures: 0,
+                        cleaning: false,
+                        failure: None,
+                    })
+                    .collect(),
+            });
+            fixture
+        }
+
+        fn helper(&mut self, message: Message) {
+            self.messages.send(message).unwrap();
+            self.broker.poll();
+        }
+
+        fn dispatch(&mut self, command: Command) -> Snapshot {
+            self.broker
+                .dispatch(command, Instant::now() + Duration::from_secs(30))
+                .unwrap()
+        }
+
+        fn changed(&mut self, id: &str, generation: u64, state: State) {
+            self.helper(Message::Changed {
+                profile_id: id.into(),
+                generation,
+                state,
+                failures: 0,
+                cleaning: false,
+                failure: None,
+            });
+        }
+
+        /// Drain the helper requests once, keeping the last connect
+        /// generation per profile.
+        fn connect_generations(&mut self) -> std::collections::BTreeMap<String, u64> {
+            let mut generations = std::collections::BTreeMap::new();
+            for request in self.requests.try_iter() {
+                if let protocol::Command::Connect { id, generation, .. } = request.command {
+                    generations.insert(id, generation);
+                }
+            }
+            generations
+        }
+
+        /// Bring `id` up, freeze the wait clock, then drop it: the first
+        /// wait after a drop is 15 seconds.
+        fn drop_waiting(&mut self, id: &str, generation: u64) {
+            self.changed(id, generation, State::Verifying);
+            self.changed(id, generation, State::Connected);
+            self.broker.test_now = Some(Instant::now());
+            self.changed(id, generation, State::Dropped);
+        }
+
+        fn retry_at(&mut self, id: &str) -> Option<u64> {
+            self.broker
+                .snapshot()
+                .vpns
+                .into_iter()
+                .find(|vpn| vpn.profile.id == id)
+                .and_then(|vpn| vpn.retry_at)
+        }
+    }
+
+    fn set_reconnect(fixture: &mut RetryFixture, reconnect: bool) {
+        fixture.dispatch(Command::SetPreferences {
+            preferences: Preferences {
+                interval: ProbeInterval::TEN,
+                notify: false,
+                reconnect,
+                startup: false,
+            },
+        });
+    }
+
+    #[test]
+    fn retry_at_is_the_next_try_15_seconds_ahead_and_stable() {
+        let mut fixture = RetryFixture::new(&[("one", "ssl"), ("two", "ssl")]);
+        set_reconnect(&mut fixture, true);
+        fixture.dispatch(Command::Connect { id: "one".into() });
+        let generation = *fixture
+            .connect_generations()
+            .get("one")
+            .expect("connect sent");
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        fixture.drop_waiting("one", generation);
+        let first = fixture.retry_at("one").expect("waiting VPN has retry_at");
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            first >= before + 15 && first <= after + 15,
+            "retry_at {first} is not 15 seconds ahead of the wall clock [{before}, {after}]"
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                fixture.retry_at("one"),
+                Some(first),
+                "five portraits in the same frozen second keep the same retry_at"
+            );
+        }
+        // Stability threshold, deterministically: a last-sent value one
+        // second away is repeated; two seconds away is replaced.
+        fixture
+            .broker
+            .connections
+            .get_mut("one")
+            .unwrap()
+            .view
+            .retry_at = Some(first - 1);
+        assert_eq!(
+            fixture.retry_at("one"),
+            Some(first - 1),
+            "within one second of the last sent value, repeat it"
+        );
+        fixture
+            .broker
+            .connections
+            .get_mut("one")
+            .unwrap()
+            .view
+            .retry_at = Some(first + 5);
+        assert_ne!(
+            fixture.retry_at("one"),
+            Some(first + 5),
+            "well away from the last sent value, the portrait recomputes"
+        );
+        assert_eq!(fixture.retry_at("two"), None, "an off VPN has no retry_at");
+    }
+
+    #[test]
+    fn retry_at_absent_when_reconnect_off_or_openvpn() {
+        let mut fixture = RetryFixture::new(&[("one", "ssl"), ("two", "ovpn")]);
+        set_reconnect(&mut fixture, true);
+        fixture.dispatch(Command::Connect { id: "one".into() });
+        fixture.dispatch(Command::Connect { id: "two".into() });
+        let generations = fixture.connect_generations();
+        fixture.drop_waiting("one", *generations.get("one").unwrap());
+        assert!(fixture.retry_at("one").is_some(), "control: ssl waits");
+        // The portrait gate itself: with the preference off, no `retry_at`,
+        // even while the wait is still scheduled.
+        fixture.broker.preferences.reconnect = false;
+        assert_eq!(fixture.retry_at("one"), None);
+        fixture.broker.preferences.reconnect = true;
+        // `two` is OpenVPN: it never waits for an automatic attempt.
+        fixture.drop_waiting("two", *generations.get("two").unwrap());
+        assert_eq!(fixture.retry_at("two"), None);
+        // Preference off: the wait never starts.
+        let mut fresh = RetryFixture::new(&[("one", "ssl")]);
+        set_reconnect(&mut fresh, false);
+        fresh.dispatch(Command::Connect { id: "one".into() });
+        let generation = *fresh
+            .connect_generations()
+            .get("one")
+            .expect("connect sent");
+        fresh.drop_waiting("one", generation);
+        assert_eq!(fresh.retry_at("one"), None);
+    }
+
+    #[test]
+    fn disconnect_all_disconnects_only_the_waiting_vpn() {
+        let mut fixture = RetryFixture::new(&[("one", "ssl"), ("two", "ssl")]);
+        set_reconnect(&mut fixture, true);
+        fixture.dispatch(Command::Connect { id: "one".into() });
+        let generation = *fixture
+            .connect_generations()
+            .get("one")
+            .expect("connect sent");
+        fixture.drop_waiting("one", generation);
+        assert!(
+            fixture.retry_at("one").is_some(),
+            "fixture precondition: waiting"
+        );
+        let snapshot = fixture.dispatch(Command::DisconnectAll {});
+        let disconnects: Vec<(String, u64)> = fixture
+            .requests
+            .try_iter()
+            .filter_map(|request| match request.command {
+                protocol::Command::Disconnect { id, generation } => Some((id, generation)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            disconnects.len(),
+            1,
+            "only the waiting VPN gets a disconnect: {disconnects:?}"
+        );
+        assert_eq!(disconnects[0].0, "one");
+        let one = snapshot
+            .vpns
+            .iter()
+            .find(|vpn| vpn.profile.id == "one")
+            .unwrap();
+        let two = snapshot
+            .vpns
+            .iter()
+            .find(|vpn| vpn.profile.id == "two")
+            .unwrap();
+        assert_eq!(one.state, State::Disconnecting);
+        assert_eq!(one.retry_at, None);
+        assert_eq!(two.state, State::Off);
+        assert_eq!(two.attempt, 0, "an off VPN gets no new generation");
+    }
+
+    #[test]
+    fn disconnect_ends_the_wait() {
+        let mut fixture = RetryFixture::new(&[("one", "ssl")]);
+        set_reconnect(&mut fixture, true);
+        fixture.dispatch(Command::Connect { id: "one".into() });
+        let generation = *fixture
+            .connect_generations()
+            .get("one")
+            .expect("connect sent");
+        fixture.drop_waiting("one", generation);
+        assert!(
+            fixture.retry_at("one").is_some(),
+            "fixture precondition: waiting"
+        );
+        fixture.broker.disconnect("one").unwrap();
+        assert_eq!(fixture.retry_at("one"), None, "disconnect ends the wait");
+        assert_eq!(
+            fixture.broker.connections["one"].policy.redial.due(),
+            None,
+            "no automatic attempt remains scheduled"
+        );
+    }
+
+    #[test]
+    fn disconnect_all_leaves_a_dropped_vpn_without_a_wait_alone() {
+        let mut fixture = RetryFixture::new(&[("one", "ssl"), ("two", "ssl")]);
+        // Drop `two` with the preference off first: it is dropped, not waiting.
+        set_reconnect(&mut fixture, false);
+        fixture.dispatch(Command::Connect { id: "two".into() });
+        let generation = *fixture
+            .connect_generations()
+            .get("two")
+            .expect("connect sent");
+        fixture.drop_waiting("two", generation);
+        set_reconnect(&mut fixture, true);
+        fixture.dispatch(Command::Connect { id: "one".into() });
+        let generation = *fixture
+            .connect_generations()
+            .get("one")
+            .expect("connect sent");
+        fixture.drop_waiting("one", generation);
+        assert!(fixture.retry_at("one").is_some(), "one still waits");
+        assert_eq!(fixture.retry_at("two"), None, "two is dropped, not waiting");
+        fixture.dispatch(Command::DisconnectAll {});
+        let disconnects: Vec<String> = fixture
+            .requests
+            .try_iter()
+            .filter_map(|request| match request.command {
+                protocol::Command::Disconnect { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(disconnects, ["one".to_owned()]);
     }
 
     /// Control: a command that really supersedes the background work still

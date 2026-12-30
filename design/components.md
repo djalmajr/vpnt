@@ -1,5 +1,16 @@
 ## Components
 
+Na espera após a queda (VPT-178, 2026-12-30), com “Reconectar sozinho” ligado, o
+retrato traz `retry_at` e o cartão mostra a hora da próxima tentativa: no aviso
+de `dropped` e `gateway_timeout`, depois do motivo, com `retryNotice`, e os
+botões `tryNow` (principal) e `stopTrying` no lugar de Reconectar/Tentar de novo
+e Ver log; com o aviso fechado, a linha de estado mostra `retryLine` com ponto
+cinza e `stopTrying` à direita, no estilo de Cancelar e sem spinner; em
+`offline`, a linha mantém “Sem rede no computador” e ganha `stopTrying`. Durante
+a limpeza, `tryNow` fica `aria-disabled` e `stopTrying` funciona; depois de
+`stopTrying`, o foco vai ao interruptor do cartão. “Desligar tudo” fica ativo
+também quando só há VPN esperando, na tela e na bandeja, e cancela a espera.
+
 Por indicação do Djalma em 2026-11-17, o cartão de limpeza não confirmada apresenta o aviso e a ação “Conferir de novo”, com loader durante a solicitação.
 
 Por indicação do Djalma em 2026-11-16, com uma sessão anterior terminando, o painel avisa com loader e não oferece instalar.

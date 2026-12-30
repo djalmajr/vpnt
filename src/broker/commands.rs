@@ -45,7 +45,7 @@ impl<S: SecretStore> Broker<S> {
         // Interrupt after poll so newly observed reconnect work is covered too.
         if matches!(
             &command,
-            Command::Connect { .. } | Command::Disconnect { .. }
+            Command::Connect { .. } | Command::Disconnect { .. } | Command::DisconnectAll {}
         ) {
             self.interrupt_automatic(&command);
         }
@@ -122,12 +122,19 @@ impl<S: SecretStore> Broker<S> {
             }
             Command::Reconnect { id } => self.connect(&id, true, expires)?,
             Command::DisconnectAll {} => {
-                let ids: Vec<_> = self
-                    .connections
-                    .iter()
-                    .filter(|(_, c)| c.view.state.active())
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                // Who was waiting was saved before `interrupt_automatic`
+                // forgot the waits; still-waiting VPNs (no interruption ran)
+                // join them. Active VPNs go too; a dropped VPN that is not
+                // waiting and an off VPN get no new generation.
+                let mut ids: Vec<_> = std::mem::take(&mut self.disconnect_all_waiting);
+                ids.retain(|id| self.connections.contains_key(id));
+                for (id, c) in self.connections.iter() {
+                    if (c.view.state.active() || c.policy.redial.due().is_some())
+                        && !ids.iter().any(|seen| seen == id)
+                    {
+                        ids.push(id.clone());
+                    }
+                }
                 for id in ids {
                     self.disconnect(&id)?;
                 }

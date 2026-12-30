@@ -214,7 +214,10 @@ impl MenuModel {
         entries.push(fixed_item(
             DISCONNECT_ALL_ID,
             &texts.disconnect_all,
-            !quit_dialog_open && vpns.iter().any(|vpn| vpn.state.active()),
+            !quit_dialog_open
+                && vpns
+                    .iter()
+                    .any(|vpn| vpn.state.active() || vpn.retry_at.is_some()),
         ));
         entries.push(fixed_item(OPEN_PANEL_ID, &texts.open_panel, true));
         entries.push(fixed_item(

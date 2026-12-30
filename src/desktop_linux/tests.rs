@@ -2372,6 +2372,27 @@ fn menu_model_disables_disconnect_all_when_nothing_is_active() {
 }
 
 #[test]
+fn menu_model_enables_disconnect_all_only_when_waiting() {
+    use crate::localization::Locale;
+    use crate::model::VpnKind::Ssl;
+    use crate::session::ConnectionState::Dropped;
+    // A dropped VPN carrying `retry_at` is waiting for an automatic try:
+    // Disconnect all acts on it, even with nothing active.
+    let mut waiting = tray_view("a", Ssl, Dropped, &[1]);
+    waiting.retry_at = Some(1_767_000_000);
+    let snap = tray_snapshot(vec![waiting]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    assert!(
+        model.item("disconnect-all").unwrap().enabled,
+        "a waiting VPN enables Disconnect all"
+    );
+    // The same state without `retry_at` stays inactive.
+    let snap = tray_snapshot(vec![tray_view("a", Ssl, Dropped, &[1])]);
+    let model = menu_model_of(&snap, Locale::PtBr, true);
+    assert!(!model.item("disconnect-all").unwrap().enabled);
+}
+
+#[test]
 fn menu_model_disables_vpns_the_broker_cannot_toggle() {
     use crate::localization::Locale;
     use crate::model::VpnKind::Ssl;

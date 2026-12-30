@@ -19,13 +19,14 @@ export function Footer({
   t: T;
 }) {
   const anyActive = snapshot.vpns.some((vpn) => active(vpn.state));
+  const anyWaiting = snapshot.vpns.some((vpn) => vpn.retryAt !== undefined);
   return (
     <footer className="footer">
       <small>{t("version", { version: snapshot.version })}</small>
       <Menu label={t("options")}>
         <MenuItem
           icon="power"
-          disabled={!anyActive}
+          disabled={!anyActive && !anyWaiting}
           onSelect={() => void run({ type: "disconnect_all" })}
         >
           {t("disconnectAll")}

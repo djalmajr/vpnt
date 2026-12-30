@@ -241,6 +241,31 @@ export function VpnCardBody({
           : vpn.failure
             ? { step: t(`step.${vpn.failure.step}`) }
             : {};
+  // The broker only sends `retryAt` while an automatic attempt is waiting.
+  const retryTime =
+    vpn.retryAt !== undefined &&
+    (state === "dropped" || state === "gateway_timeout" || state === "offline")
+      ? new Date(vpn.retryAt * 1000)
+          .toLocaleTimeString(
+            typeof document !== "undefined"
+              ? document.documentElement.lang || undefined
+              : undefined,
+            { hour: "numeric", minute: "2-digit" },
+          )
+          .replace(/ ([AP]M)$/, " $1")
+      : null;
+  const retryLine = retryTime !== null && dismissible && dismissed;
+  const noticeRetry =
+    retryTime !== null && (state === "dropped" || state === "gateway_timeout");
+  const stopTrying = (event?: { currentTarget: Element }) => {
+    void run({ type: "disconnect", id: profile.id });
+    // The button disappears with the next snapshot: keep the focus on the
+    // switch of this card, as the X of the notice already does.
+    event?.currentTarget
+      .closest(".vpn-card")
+      ?.querySelector<HTMLButtonElement>(".switch")
+      ?.focus();
+  };
   const toggle = () => {
     if (enrollmentBlocked || disabled || cancelable) return;
     if (missingSecret) {
@@ -308,9 +333,22 @@ export function VpnCardBody({
               <span className={color}>
                 <span className="dot" />
               </span>
-              <span>{t(`state.${shownState}`)}</span>
+              <span>
+                {retryLine && retryTime
+                  ? t("retryLine", { time: retryTime })
+                  : t(`state.${shownState}`)}
+              </span>
               {approvalWait && <Help text={t("ovpnApprovalHint")} />}
             </span>
+            {retryTime !== null && (retryLine || state === "offline") && (
+              <button
+                type="button"
+                className="card-cancel"
+                onClick={stopTrying}
+              >
+                {t("stopTrying")}
+              </button>
+            )}
             {cancelable && (
               <button
                 type="button"
@@ -345,6 +383,9 @@ export function VpnCardBody({
           {approvalNotReceived && <strong>{t("approvalTerminalTitle")}</strong>}
           <p>
             {t(hint, hintValues)}
+            {noticeRetry && retryTime && (
+              <> {t("retryNotice", { time: retryTime })}</>
+            )}
             {specificCode === "policy_reapproval_required" && (
               <>
                 <br />
@@ -387,22 +428,31 @@ export function VpnCardBody({
                 <button
                   type="button"
                   className="primary"
-                  disabled={enrollmentBlocked}
-                  {...pending}
+                  disabled={noticeRetry ? undefined : enrollmentBlocked}
+                  aria-disabled={
+                    cleaning || (noticeRetry && enrollmentBlocked) || undefined
+                  }
+                  aria-describedby={cleaning ? cleanupId : undefined}
                   onClick={() => {
                     if (!cleaning && !enrollmentBlocked)
                       void run({ type: "reconnect", id: profile.id });
                   }}
                 >
                   {t(
-                    state === "credentials_rejected" ||
-                      state === "gateway_timeout" ||
-                      approvalNotReceived
-                      ? "tryAgain"
-                      : "reconnect",
+                    noticeRetry
+                      ? "tryNow"
+                      : state === "credentials_rejected" ||
+                          state === "gateway_timeout" ||
+                          approvalNotReceived
+                        ? "tryAgain"
+                        : "reconnect",
                   )}
                 </button>
-                {state === "unresponsive" ? (
+                {noticeRetry ? (
+                  <button type="button" onClick={stopTrying}>
+                    {t("stopTrying")}
+                  </button>
+                ) : state === "unresponsive" ? (
                   <button
                     type="button"
                     onClick={() =>

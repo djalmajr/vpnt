@@ -433,7 +433,6 @@ impl Redial {
     pub fn announcing(&self) -> bool {
         self.announce.is_some()
     }
-    #[cfg(any(feature = "desktop", all(test, target_os = "macos")))]
     pub fn due(&self) -> Option<Instant> {
         match self.phase {
             Phase::Waiting { due, .. } => Some(due),
