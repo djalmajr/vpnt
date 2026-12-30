@@ -42,6 +42,10 @@ pub const SHOW_PANEL_TIMEOUT: Duration = Duration::from_secs(5);
 const SHOW_PANEL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Pause between show-panel attempts while the running copy is opening.
 const SHOW_PANEL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the running copy must keep the lock after its answer. A copy that
+/// was already told to quit still answers what was queued before, and then no
+/// app would be left.
+const SHOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// How often the inherited-child reaper retries while the children may
 /// still be shutting down.
@@ -54,12 +58,19 @@ const REAP_FIRST_WINDOW: Duration = Duration::from_secs(60);
 const LOCK_FILE_NAME: &str = "instance.lock";
 
 /// An acquired single-instance lock. Holding the `File` holds the
-/// `flock`; dropping it (process end or `exec`, via `CLOEXEC`) releases
-/// the lock. The file is left on disk.
+/// `flock`; the end of the process or an `exec` (via `CLOEXEC`) releases
+/// it, and so does dropping it. The file is left on disk.
 pub struct InstanceLock {
-    // The field is the lock: its drop releases the flock.
-    #[allow(dead_code)]
     file: File,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A child between `fork` and `exec` has a copy of the descriptor,
+        // and closing only ours would leave the lock with it.
+        // SAFETY: the descriptor is open for as long as `file` lives.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 pub enum InstanceLockOutcome {
@@ -172,6 +183,10 @@ fn show_error(frame: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(frame) else {
         return false;
     };
+    // The listener has no free slot right now: worth asking again.
+    if value.get("error").and_then(serde_json::Value::as_str) == Some("busy") {
+        return false;
+    }
     value.get("error").is_some()
         || value
             .get("reply")
@@ -187,7 +202,8 @@ enum ShowAttempt {
     /// command): do not retry.
     Error,
     /// No answer yet (connect refused, timeout, stalled peer, garbled
-    /// frame): the running copy may still be opening or exiting.
+    /// frame, every slot busy): the running copy may still be opening or
+    /// exiting.
     NoAnswer,
 }
 
@@ -206,8 +222,9 @@ fn request_show_panel_once(timeout: Duration) -> ShowAttempt {
 /// Decides the startup of a normal copy: take the lock, or, when it is
 /// held, ask the running copy to show the panel and retry the lock
 /// before each repeated request, so a copy started while the existing
-/// one is exiting opens normally instead of giving up. The caller only
-/// acts on the returned decision.
+/// one is exiting opens normally instead of giving up. An answer counts only
+/// if the running copy still holds the lock [`SHOWN_GRACE`] later. The caller
+/// only acts on the returned decision.
 pub fn acquire_or_show() -> SingleInstanceDecision {
     let mut try_lock = try_acquire_instance_lock;
     let mut request = request_show_panel_once;
@@ -231,8 +248,10 @@ fn acquire_or_show_with(
     let deadline = Instant::now() + deadline_duration;
     loop {
         match request(SHOW_PANEL_ATTEMPT_TIMEOUT) {
-            ShowAttempt::Shown => return SingleInstanceDecision::Shown,
-            ShowAttempt::Error => return SingleInstanceDecision::AlreadyOpen,
+            ShowAttempt::Shown => return confirmed(SingleInstanceDecision::Shown, try_lock),
+            ShowAttempt::Error => {
+                return confirmed(SingleInstanceDecision::AlreadyOpen, try_lock);
+            }
             ShowAttempt::NoAnswer => {}
         }
         if Instant::now() >= deadline {
@@ -254,6 +273,24 @@ fn acquire_or_show_with(
                 std::thread::sleep(SHOW_PANEL_RETRY_INTERVAL);
             }
         }
+    }
+}
+
+/// The answer of the running copy, or the lock when that copy quits right
+/// after answering.
+fn confirmed(
+    answer: SingleInstanceDecision,
+    try_lock: &mut dyn FnMut() -> InstanceLockOutcome,
+) -> SingleInstanceDecision {
+    let until = Instant::now() + SHOWN_GRACE;
+    loop {
+        if let InstanceLockOutcome::Acquired(lock) = try_lock() {
+            return SingleInstanceDecision::Open(Some(lock));
+        }
+        if Instant::now() >= until {
+            return answer;
+        }
+        std::thread::sleep(SHOW_PANEL_RETRY_INTERVAL);
     }
 }
 
@@ -501,20 +538,64 @@ mod tests {
 
     #[test]
     fn acquire_or_show_shows_and_stops_on_a_definitive_error() {
-        let mut locks = vec![InstanceLockOutcome::Held].into_iter();
-        let decision = acquire_or_show_with(
-            Duration::from_secs(5),
-            &mut || locks.next().unwrap(),
-            &mut |_timeout| ShowAttempt::Shown,
-        );
-        assert!(matches!(decision, SingleInstanceDecision::Shown));
-        let mut locks = vec![InstanceLockOutcome::Held].into_iter();
-        let decision = acquire_or_show_with(
-            Duration::from_secs(5),
-            &mut || locks.next().unwrap(),
-            &mut |_timeout| ShowAttempt::Error,
-        );
-        assert!(matches!(decision, SingleInstanceDecision::AlreadyOpen));
+        for (attempt, shown) in [(ShowAttempt::Shown, true), (ShowAttempt::Error, false)] {
+            let mut attempt = Some(attempt);
+            let decision = acquire_or_show_with(
+                Duration::from_secs(5),
+                &mut || InstanceLockOutcome::Held,
+                &mut |_timeout| attempt.take().expect("one request is enough"),
+            );
+            assert_eq!(matches!(decision, SingleInstanceDecision::Shown), shown);
+            assert_eq!(
+                matches!(decision, SingleInstanceDecision::AlreadyOpen),
+                !shown
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_quits_right_after_answering_leaves_the_new_one_open() {
+        for attempt in [ShowAttempt::Shown, ShowAttempt::Error] {
+            let mut attempt = Some(attempt);
+            // Still held when it answers and at the first look afterwards.
+            let mut locks = vec![
+                InstanceLockOutcome::Held,
+                InstanceLockOutcome::Held,
+                fake_acquired(),
+            ]
+            .into_iter();
+            let decision = acquire_or_show_with(
+                Duration::from_secs(5),
+                &mut || locks.next().unwrap(),
+                &mut |_timeout| attempt.take().expect("one request is enough"),
+            );
+            assert!(matches!(decision, SingleInstanceDecision::Open(Some(_))));
+        }
+    }
+
+    #[test]
+    fn only_a_busy_listener_is_asked_again() {
+        assert!(!show_error(r#"{"protocol":1,"error":"busy"}"#));
+        assert!(show_error(r#"{"protocol":1,"error":"not_allowed"}"#));
+        assert!(show_error(
+            r#"{"protocol":1,"reply":{"id":"a","error":"busy"}}"#
+        ));
+    }
+
+    #[test]
+    fn dropping_the_lock_releases_it_from_a_copied_descriptor() {
+        let scratch = Scratch::new();
+        let app_dir = scratch.app_dir();
+        let InstanceLockOutcome::Acquired(lock) = try_acquire_at(&app_dir) else {
+            panic!("the first copy takes the lock");
+        };
+        let copied = lock.file.try_clone().unwrap();
+        drop(lock);
+        assert!(matches!(
+            try_acquire_at(&app_dir),
+            InstanceLockOutcome::Acquired(_)
+        ));
+        drop(copied);
     }
 
     #[test]
@@ -637,23 +718,5 @@ mod tests {
         assert_eq!(waitpid_once(first.id() as i32), first.id() as i32);
         let _ = first.try_wait();
         let _ = second.try_wait();
-    }
-
-    #[test]
-    fn start_inherited_reaper_reaps_a_child_that_exits_after_start() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 1; exit 0"])
-            .spawn()
-            .unwrap();
-        start_inherited_reaper();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Path::new(&format!("/proc/{}", child.id())).exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            !Path::new(&format!("/proc/{}", child.id())).exists(),
-            "the delayed inherited child must be reaped"
-        );
-        let _ = child.try_wait();
     }
 }

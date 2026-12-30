@@ -196,13 +196,19 @@ fn wait_outcome(path: &Path) -> String {
     panic!("no outcome at {}", path.display());
 }
 
+/// One test at a time: they share the environment, and the production reaper
+/// collects every child of this process, also one the other test waits for.
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 #[test]
 fn lock_show_and_reap_against_real_processes() {
     let scratch = Scratch::new();
-    // The show request resolves its socket from the real environment;
-    // this binary has one test, so the setting is not raced.
-    // SAFETY: this binary runs one test; no other thread reads the
-    // environment while it is set.
+    let _alone = alone();
+    // The show request resolves its socket from the real environment.
+    // SAFETY: `alone` keeps the other test that uses the environment out.
     unsafe { std::env::set_var("XDG_RUNTIME_DIR", &scratch.0) };
     // E2: two openings at once leave exactly one holder.
     let (first, first_outcome) = spawn_holder(&scratch, "first");
@@ -279,12 +285,13 @@ fn lock_show_and_reap_against_real_processes() {
     assert_eq!(live.try_wait().unwrap(), None);
     live.kill().unwrap();
     let _ = live.wait();
-    // SAFETY: same single-test reason as the set above.
+    // SAFETY: same reason as the set above.
     unsafe { std::env::remove_var("XDG_RUNTIME_DIR") };
 }
 
 #[test]
 fn exec_reaps_the_inherited_child_and_keeps_new_children() {
+    let _alone = alone();
     let scratch = Scratch::new();
     let outcome = scratch.0.join("exec.outcome");
     let pid_path = scratch.0.join("exec.pid");
