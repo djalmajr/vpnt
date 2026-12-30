@@ -269,6 +269,7 @@ impl App {
                 | Command::OpenProject {}
                 | Command::Quit {}
                 | Command::QuitDialogClosed {}
+                | Command::SetDraft { .. }
         ) {
             return Ok(self.snapshot_at(now));
         }
@@ -294,6 +295,8 @@ impl App {
             return Err("not_implemented");
         }
         match command {
+            // The actor answers `SetDraft` before the demo sees it.
+            Command::SetDraft { .. } => return Ok(self.snapshot_at(now)),
             Command::Connect { id } => {
                 let state = self.connection(&id)?.session.state();
                 if matches!(

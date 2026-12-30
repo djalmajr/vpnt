@@ -316,6 +316,110 @@ fn an_invalid_update_record_loads_as_none_and_only_a_plain_file_is_replaced() {
 }
 
 #[test]
+fn the_auto_record_round_trips_in_a_private_file_beside_untouched_preferences() {
+    use crate::update::{AutoRecord, Store, Version};
+
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend("/usr/bin/vpnt");
+    assert_eq!(Store::load_auto(&mut backend), AutoRecord::default());
+    assert!(!backend.base.exists());
+    Backend::save(&mut backend, Preferences::default()).unwrap();
+    let directory = backend.base.join("vpnt");
+    let preferences = fs::read(directory.join("preferences.json")).unwrap();
+    for on in [false, true] {
+        for tried in [None, Version::parse("0.10.2")] {
+            let auto = AutoRecord { on, tried };
+            Store::save_auto(&mut backend, &auto).unwrap();
+            let mut restarted = fixture.backend("/usr/bin/vpnt");
+            assert_eq!(Store::load_auto(&mut restarted), auto);
+        }
+    }
+    let path = directory.join("update-auto.json");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        r#"{"on":true,"tried":"0.10.2"}"#
+    );
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read(directory.join("preferences.json")).unwrap(),
+        preferences
+    );
+    assert_eq!(
+        Backend::load(&mut backend),
+        Ok(Some(Preferences::default()))
+    );
+}
+
+#[test]
+fn replacing_the_auto_record_leaves_the_old_open_file_intact_and_no_temporary() {
+    use crate::update::{AutoRecord, Store, Version};
+
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend("/usr/bin/vpnt");
+    let before = AutoRecord::default();
+    Store::save_auto(&mut backend, &before).unwrap();
+    let directory = backend.base.join("vpnt");
+    let path = directory.join("update-auto.json");
+    let mut old = File::open(&path).unwrap();
+    let after = AutoRecord {
+        on: true,
+        tried: Some(Version::parse("0.10.2").unwrap()),
+    };
+    Store::save_auto(&mut backend, &after).unwrap();
+
+    let mut data = Vec::new();
+    old.read_to_end(&mut data).unwrap();
+    assert_eq!(data, serde_json::to_vec(&before).unwrap());
+    assert_ne!(
+        old.metadata().unwrap().ino(),
+        fs::metadata(&path).unwrap().ino()
+    );
+    assert_eq!(Store::load_auto(&mut backend), after);
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+}
+
+#[test]
+fn an_invalid_auto_record_loads_as_default_and_only_a_plain_file_is_replaced() {
+    use crate::update::{AutoRecord, Store};
+
+    let fixture = Fixture::new();
+    let mut backend = fixture.backend("/usr/bin/vpnt");
+    Store::save_auto(&mut backend, &AutoRecord::default()).unwrap();
+    let path = backend.base.join("vpnt/update-auto.json");
+    let valid = br#"{"on":true}"#;
+    let padded = |length: usize| {
+        let mut bytes = valid.to_vec();
+        bytes.resize(length, b' ');
+        bytes
+    };
+    fs::write(&path, padded(1024)).unwrap();
+    assert_eq!(
+        Store::load_auto(&mut backend),
+        AutoRecord {
+            on: true,
+            tried: None,
+        }
+    );
+    for invalid in [padded(1025), b"{}".to_vec(), vec![0xff]] {
+        fs::write(&path, invalid).unwrap();
+        assert_eq!(Store::load_auto(&mut backend), AutoRecord::default());
+        Store::save_auto(&mut backend, &AutoRecord::default()).unwrap();
+        assert_eq!(Store::load_auto(&mut backend), AutoRecord::default());
+    }
+    let other = fixture.0.join("foreign.json");
+    fs::write(&other, valid).unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink(&other, &path).unwrap();
+    assert_eq!(Store::load_auto(&mut backend), AutoRecord::default());
+    assert!(Store::save_auto(&mut backend, &AutoRecord::default()).is_err());
+    assert_eq!(fs::read(&other).unwrap(), valid);
+    // A version that is not a version is not a tried version.
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, br#"{"on":true,"tried":"0.10"}"#).unwrap();
+    assert_eq!(Store::load_auto(&mut backend), AutoRecord::default());
+}
+
+#[test]
 fn only_an_installed_binary_is_installed_app() {
     let fixture = Fixture::new();
     assert!(is_installed(&fixture.backend("/usr/bin/vpnt")));

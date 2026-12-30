@@ -129,6 +129,13 @@ pub enum Command {
     },
     /// Goes back to the notice. The package that was already checked is kept.
     CancelUpdate {},
+    /// The window reports whether a form is open, so the automatic mode
+    /// knows the person is typing. Answered like `GetSnapshot`: no state
+    /// changes, no intent, and the automatic mode may act again once it
+    /// closes. It is not a `ctl` or MCP command.
+    SetDraft {
+        open: bool,
+    },
 }
 
 /// The typed quit outcome carried by a confirmation or finalization reply.

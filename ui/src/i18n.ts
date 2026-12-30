@@ -89,6 +89,10 @@ const en = {
   later: "Later",
   updateMode: "When a new version is out",
   updateModeNotify: "Notify me",
+  updateModeAuto: "Update by itself",
+  updateModeAutoHint: "When the VPNs are off",
+  updateModeHelp:
+    "“Update by itself” changes the version when every VPN is off, this window is closed and no form was left half filled. If the new version needs the Mac password, the app only notifies you.",
   updateModeOff: "Don't check",
   appVersion: "Version {version}",
   updateIdle: "Not checked yet",
@@ -504,6 +508,10 @@ const pt: Record<MessageKey, string> = {
   later: "Depois",
   updateMode: "Ao sair versão nova",
   updateModeNotify: "Avisar",
+  updateModeAuto: "Atualizar sozinho",
+  updateModeAutoHint: "Com as VPNs desligadas",
+  updateModeHelp:
+    "“Atualizar sozinho” troca a versão quando todas as VPNs estão desligadas, esta janela está fechada e nenhum formulário ficou pela metade. Se a versão nova precisar da senha do Mac, o app só avisa.",
   updateModeOff: "Não verificar",
   appVersion: "Versão {version}",
   updateIdle: "Ainda não conferida",

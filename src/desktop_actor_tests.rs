@@ -33,6 +33,7 @@ type SharedQuitState = Arc<std::sync::Mutex<FixtureQuitState>>;
 struct FixtureRuntime {
     polls: Arc<AtomicUsize>,
     automatic: Arc<AtomicUsize>,
+    idle_calls: Arc<AtomicUsize>,
     started: Sender<(u64, Locale)>,
     completions: Receiver<(u64, ResultSnapshot)>,
     stopped: Sender<()>,
@@ -211,20 +212,25 @@ impl Runtime for FixtureRuntime {
         snapshot()
     }
 
-    // The updates of these tests install nothing: the flow has its own tests in
-    // `src/update/install/tests`, with the real broker.
     fn operation_in_progress(&self) -> bool {
-        unreachable!()
+        self.quit.lock().unwrap().admin_in_progress
+    }
+    fn idle_for_update(&mut self, _: Instant) -> bool {
+        self.idle_calls.fetch_add(1, Ordering::Relaxed);
+        true
     }
     fn begin_update(
         &mut self,
         _: &[String],
         _: Instant,
     ) -> Result<UpdateStop<QuitHandle>, &'static str> {
-        unreachable!()
+        Ok(UpdateStop::Waiting {
+            again: Vec::new(),
+            pending: None,
+        })
     }
     fn poll_update(&mut self, _: Option<&QuitHandle>, _: Instant) -> Result<bool, &'static str> {
-        unreachable!()
+        Ok(true)
     }
     fn come_back(&mut self, ids: Vec<String>) {
         assert!(ids.is_empty());
@@ -252,6 +258,7 @@ struct Fixture {
     stopped: Receiver<()>,
     polls: Arc<AtomicUsize>,
     automatic: Arc<AtomicUsize>,
+    idle_calls: Arc<AtomicUsize>,
     quit: SharedQuitState,
 }
 
@@ -267,6 +274,7 @@ impl Fixture {
         let (reply, replies) = mpsc::channel();
         let polls = Arc::new(AtomicUsize::new(0));
         let automatic = Arc::new(AtomicUsize::new(0));
+        let idle_calls = Arc::new(AtomicUsize::new(0));
         let quit = Arc::new(std::sync::Mutex::new(FixtureQuitState {
             targets: Vec::new(),
             error: None,
@@ -282,6 +290,7 @@ impl Fixture {
         let runtime = FixtureRuntime {
             polls: polls.clone(),
             automatic: automatic.clone(),
+            idle_calls: idle_calls.clone(),
             started,
             completions,
             stopped: stop,
@@ -305,6 +314,7 @@ impl Fixture {
             stopped,
             polls,
             automatic,
+            idle_calls,
             quit,
         }
     }
@@ -355,6 +365,15 @@ impl Fixture {
 
     fn automatic_calls(&self) -> usize {
         self.automatic.load(Ordering::Relaxed)
+    }
+
+    fn idle_calls(&self) -> usize {
+        self.idle_calls.load(Ordering::Relaxed)
+    }
+
+    fn claim_presence(&self) {
+        let actor = self.actor.as_ref().unwrap();
+        actor.presence.active.store(true, Ordering::SeqCst);
     }
 
     fn send(&self, id: &str, command: Command) {
@@ -504,6 +523,7 @@ fn blocked_certificate_listing_does_not_block_actor() {
     let runtime = FixtureRuntime {
         polls: polls.clone(),
         automatic: automatic.clone(),
+        idle_calls: Arc::new(AtomicUsize::new(0)),
         started,
         completions,
         stopped: stop,
@@ -1573,7 +1593,7 @@ fn a_selection_query_without_confirmation_does_not_suspend_the_automatic() {
 
 mod updates {
     use super::*;
-    use crate::update::{Failed, Fetch, Mode, Record, Release, Store, Version};
+    use crate::update::{AutoRecord, Failed, Fetch, Mode, Record, Release, State, Store, Version};
     use std::sync::atomic::AtomicBool;
 
     struct NoStore;
@@ -1582,6 +1602,12 @@ mod updates {
             None
         }
         fn save(&mut self, _: &Record) -> Result<(), Failed> {
+            Ok(())
+        }
+        fn load_auto(&mut self) -> AutoRecord {
+            AutoRecord::default()
+        }
+        fn save_auto(&mut self, _: &AutoRecord) -> Result<(), Failed> {
             Ok(())
         }
     }
@@ -1729,6 +1755,46 @@ mod updates {
         let json = serde_json::to_value(reply).unwrap();
         assert_eq!(json["snapshot"]["helper"], "installed");
         assert!(json["snapshot"].get("update").is_none());
+    }
+
+    #[test]
+    fn idle_turns_never_ask_the_broker_without_something_to_decide() {
+        // In `notify`, and in `auto` with no version announced, two
+        // hundred idle turns must not reach `idle_for_update` — and so
+        // not `quit_gate` — once more than before the trigger existed.
+        for on in [false, true] {
+            let auto = AutoRecord { on, tried: None };
+            let fixture = Fixture::with_updates(move || {
+                let state = State::new_with_auto(
+                    Version::current(),
+                    Record::default(),
+                    auto,
+                    Instant::now(),
+                );
+                Updates::with_state_no_threads(state, Box::new(NoStore), |_| {}).ok()
+            });
+            fixture.claim_presence();
+            // The limit is on a turn that never comes, not on the speed of
+            // the machine: 200 turns take 4 s at best, and more under load.
+            let (mut seen, mut moved) = (0, Instant::now());
+            while seen < 200 {
+                let turns = fixture
+                    .actor
+                    .as_ref()
+                    .unwrap()
+                    .idle_cycles
+                    .load(Ordering::Acquire);
+                if turns != seen {
+                    (seen, moved) = (turns, Instant::now());
+                }
+                assert!(
+                    moved.elapsed() < Duration::from_secs(10),
+                    "the actor stopped turning after {seen} turns"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(fixture.idle_calls(), 0, "on={on}");
+        }
     }
 
     #[test]

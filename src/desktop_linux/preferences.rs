@@ -23,6 +23,7 @@ use std::{
 
 const PREFERENCES: &CStr = c"preferences.json";
 const UPDATE: &CStr = c"update.json";
+const UPDATE_AUTO: &CStr = c"update-auto.json";
 const AUTOSTART: &CStr = c"vpnt.desktop";
 const DIRECTORY: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
 const PREFERENCES_LIMIT: u64 = 1024;
@@ -253,6 +254,22 @@ impl update::Store for LinuxBackend {
 
     fn save(&mut self, record: &Record) -> Result<(), update::Failed> {
         self.write_record(UPDATE, record.encode()?.as_bytes())
+            .map_err(|_| update::Failed)
+    }
+
+    fn load_auto(&mut self) -> update::AutoRecord {
+        let bytes = self
+            .read_record(UPDATE_AUTO, update::RECORD_LIMIT as u64)
+            .ok()
+            .flatten();
+        bytes
+            .as_deref()
+            .and_then(update::AutoRecord::decode)
+            .unwrap_or_default()
+    }
+
+    fn save_auto(&mut self, auto: &update::AutoRecord) -> Result<(), update::Failed> {
+        self.write_record(UPDATE_AUTO, auto.encode()?.as_bytes())
             .map_err(|_| update::Failed)
     }
 }

@@ -224,7 +224,10 @@ function destination(locale: Locale, origin: "home" | "preferences") {
   expect(dialog(locale, "discardTitle")).toBeNull();
 }
 const actions = () =>
-  commands.filter((command) => command.type !== "get_snapshot");
+  commands.filter(
+    (command) =>
+      command.type !== "get_snapshot" && command.type !== "set_draft",
+  );
 
 async function mountComponentScenario(
   initial: Snapshot,

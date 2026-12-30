@@ -23,7 +23,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 use tao::{
     dpi::LogicalSize,
@@ -82,6 +82,20 @@ fn reply_event(reply: Reply, pending: &Mutex<HashSet<String>>) -> UserEvent {
     }
 }
 
+/// Shows or hides the window and reports it to the actor in the same
+/// place, so no call site forgets the second half. The actor hears of it
+/// before the window shows and after it hides: it never takes a window that
+/// is on the screen for a closed one.
+fn set_visibility(window: &Window, presence: &Arc<crate::desktop_actor::Presence>, visible: bool) {
+    if visible {
+        presence.window.store(true, Ordering::SeqCst);
+    }
+    window.set_visible(visible);
+    if !visible {
+        presence.window.store(false, Ordering::SeqCst);
+    }
+}
+
 fn quit_reply_needs_panel(reply: &Reply, pending: &mut HashSet<String>) -> bool {
     pending.remove(&reply.id)
         && (matches!(reply.quit, Some(QuitResult::Confirm { .. })) || reply.error.is_some())
@@ -137,6 +151,23 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
         .with_always_on_top(true)
         .with_resizable(false)
         .build(&event_loop)?;
+    let reply_proxy = event_loop.create_proxy();
+    let pending_metadata = Arc::new(Mutex::new(HashSet::new()));
+    let reply_metadata = pending_metadata.clone();
+    let passage_proxy = event_loop.create_proxy();
+    let host = hand_over::MainLoop(move |request| {
+        let event = UserEvent::HandOver(request);
+        passage_proxy.send_event(event).is_ok()
+    });
+    let application = worker::Worker::new(demo, host, move |reply| {
+        let _ = reply_proxy.send_event(reply_event(reply, &reply_metadata));
+    })?;
+    // This host drives the actor's presence: the automatic mode acts
+    // only while the window is hidden and no form is open.
+    let presence = application.presence.clone();
+    presence.window.store(show, Ordering::SeqCst);
+    presence.active.store(true, Ordering::SeqCst);
+    let navigation_presence = presence.clone();
     let webview = WebViewBuilder::new()
         .with_transparent(true)
         .with_custom_protocol("vpnt".into(), |_id, request| {
@@ -163,21 +194,16 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = proxy.send_event(UserEvent::Ipc(body, std::time::Instant::now()));
             }
         })
-        .with_navigation_handler(|url| trusted_origin(&url))
+        .with_navigation_handler(move |url| {
+            // A reload starts the page over: whatever was typed is gone.
+            if url == "vpnt://localhost/index.html" {
+                navigation_presence.draft.store(false, Ordering::SeqCst);
+            }
+            trusted_origin(&url)
+        })
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .build(&window)?;
     popover::round_corners(&window, &webview)?;
-    let reply_proxy = event_loop.create_proxy();
-    let pending_metadata = Arc::new(Mutex::new(HashSet::new()));
-    let reply_metadata = pending_metadata.clone();
-    let passage_proxy = event_loop.create_proxy();
-    let host = hand_over::MainLoop(move |request| {
-        let event = UserEvent::HandOver(request);
-        passage_proxy.send_event(event).is_ok()
-    });
-    let application = worker::Worker::new(demo, host, move |reply| {
-        let _ = reply_proxy.send_event(reply_event(reply, &reply_metadata));
-    })?;
     // The local control socket lives as long as the event loop: bound after the
     // actor exists and unlinked on the way out. A bind failure never stops the
     // app, so a second instance or an unwritable home only prints one line.
@@ -230,7 +256,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 if show {
                     anchor = Some(placement::capture());
                     reposition(&window, anchor, height);
-                    window.set_visible(true);
+                    set_visibility(&window, &presence, true);
                     window.set_focus();
                     open = true;
                 }
@@ -252,7 +278,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     anchor = Some(click);
                     reposition(&window, anchor, height);
                 }
-                window.set_visible(open);
+                set_visibility(&window, &presence, open);
                 if open {
                     window.set_focus();
                 }
@@ -354,7 +380,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if matches!(request.command, Command::Hide {}) {
                         open = false;
-                        window.set_visible(false);
+                        set_visibility(&window, &presence, false);
                     }
                     if matches!(request.command, Command::OpenProject {}) {
                         // The bridge accepts no URL or executable from the webview.
@@ -426,7 +452,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                         // read as silence: keep the app open and readable.
                         if quit_request && !open {
                             reposition(&window, anchor, height);
-                            window.set_visible(true);
+                            set_visibility(&window, &presence, true);
                             window.set_focus();
                             open = true;
                         }
@@ -489,7 +515,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
             // sight before it opens. Nothing here waits.
             Event::UserEvent(UserEvent::HandOver(hand_over::Request::GiveWay(answer))) => {
                 open = false;
-                window.set_visible(false);
+                set_visibility(&window, &presence, false);
                 show_tray(&mut icons, false);
                 if let Err(std::sync::mpsc::SendError(listener)) = answer.send(ctl_listener.take())
                 {
@@ -567,7 +593,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                     let readable = quit_reply_needs_panel(&reply, &mut pending_quit);
                     if readable && !open {
                         reposition(&window, anchor, height);
-                        window.set_visible(true);
+                        set_visibility(&window, &presence, true);
                         window.set_focus();
                         open = true;
                     }
@@ -607,7 +633,7 @@ pub fn run(demo: bool, show: bool) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } => {
                 open = false;
-                window.set_visible(false);
+                set_visibility(&window, &presence, false);
             }
             Event::LoopDestroyed => {
                 // A normal quit unlinks the control socket; a crash leaves a
