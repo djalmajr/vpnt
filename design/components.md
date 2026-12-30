@@ -72,7 +72,17 @@ a própria porta: um tipo ainda não aberto começa na porta padrão dele, e vol
 a um tipo restaura a porta digitada, salva ou lida do `.ovpn` (VPT-143). O
 aviso do host continua a última linha: `invalid_profile` ganhou texto próprio no
 catálogo. Só na criação, uma dica informa que a senha e a chave são informadas
-no cartão da VPN depois de salvar.
+no cartão da VPN depois de salvar. A porta é recusada também com casa decimal,
+e gateway e endereço do teste leem IPv6 pela mesma regra do próprio
+formulário, nunca pelo leitor de endereços do navegador. Só no formulário
+novo, com Salvar desabilitado por campo obrigatório vazio, uma linha discreta
+de `hint` com `role="status"`, acima de Salvar, lista só os vazios do tipo
+escolhido, na ordem da tela e com os rótulos já exibidos; o endereço do teste
+aparece como "Endereço do teste". Um campo preenchido com valor inválido já
+tem o próprio erro e não entra na linha, que não aparece em perfil salvo.
+IPsec e Fortinet compartilham o gateway digitado; o do OpenVPN vem só do
+`.ovpn` (salvo ou último importado). Ir e voltar de tipo sem digitar não é
+mudança nem anuncia rascunho.
 
 Preferências, perfis, log e confirmações ocupam o mesmo popover. Controles têm
 nome acessível, foco visível e caminho por teclado. Diálogos usam dialog nativo,

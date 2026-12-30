@@ -81,6 +81,13 @@ export function Profile({
   // default, and leaving a kind stores its port — typed, saved or read from the
   // imported file — so going back restores it.
   const [ports, setPorts] = useState<Record<VpnKind, number>>(defaultPorts);
+  // The OpenVPN gateway comes only from the .ovpn, so the one typed for the
+  // other kinds, which IPsec and Fortinet share, never replaces it.
+  const [gateways, setGateways] = useState(() => ({
+    typed: "",
+    ovpn: "",
+    [gatewaySource(initial.kind)]: initial.gateway,
+  }));
   const [dnsDomains, setDnsDomains] = useState(
     (initial.dnsDomains ?? []).join(", "),
   );
@@ -171,6 +178,8 @@ export function Profile({
     (Object.keys(ports) as VpnKind[]).some(
       (kind) => kind !== initial.kind && ports[kind] !== defaultPorts[kind],
     ) ||
+    // So is a gateway kept for the other source.
+    gateways[initial.kind === "ovpn" ? "typed" : "ovpn"] !== "" ||
     dnsDomains !== (initial.dnsDomains ?? []).join(", ");
   // A form with unsaved edits holds the app from updating by itself.
   useDraft(dirty);
@@ -214,7 +223,10 @@ export function Profile({
     // src/model.rs:91-93 — the remote port is 1-65535; 0 is refused, for every
     // kind. The non-OVPN kinds edit it; OVPN shows the imported port as a
     // read-only row, which carries the message.
-    port: value.port >= 1 && value.port <= 65535 ? undefined : "invalidPort",
+    port:
+      Number.isInteger(value.port) && value.port >= 1 && value.port <= 65535
+        ? undefined
+        : "invalidPort",
     // src/model.rs:91-93 with 186-201 — the host refuses a gateway it cannot
     // parse, the same `valid_host` rule of the probe destination below. The
     // gateway input renders only for the non-OVPN kinds; on OVPN the gateway
@@ -318,6 +330,27 @@ export function Profile({
     !importing &&
     !listing &&
     !saving;
+  // New forms only: the required fields that are still empty, in screen
+  // order, under the labels the screen already shows; the test address says
+  // whose address it is. A field filled with
+  // an invalid value has its own error and is not listed; optional fields
+  // (username, networks, domains, the SSL certificate) are never listed.
+  // The OpenVPN gateway and port come from the .ovpn, so the missing file
+  // stands for both, and the certificate stands for the token choice.
+  const missing: Parameters<T>[0][] = [];
+  if (!vpn) {
+    if (!value.name.trim()) missing.push("name");
+    if (isOvpn) {
+      if (requiresImport && !importedFile) missing.push("ovpnConfiguration");
+      if (!ovpn.certificateId) missing.push("ovpnCertificates");
+      if (!ovpn.module) missing.push("ovpnModule");
+    } else {
+      if (!value.gateway) missing.push("gateway");
+      if (!value.port) missing.push("port");
+    }
+    if (!value.probeHost) missing.push("missingProbeHost");
+    if (!value.probePort) missing.push("tcpPort");
+  }
   const input = (
     key: "name" | "gateway" | "username" | "certificate" | "probeHost",
     label: Parameters<T>[0],
@@ -410,13 +443,19 @@ export function Profile({
                   ...current,
                   [value.kind]: value.port,
                 }));
+                const kept = {
+                  ...gateways,
+                  [gatewaySource(value.kind)]: value.gateway,
+                };
+                setGateways(kept);
+                // Switching to OpenVPN without a stored `ovpn` keeps it
+                // absent: the rendering derives a blank one, and adding
+                // one here would make a mere visit look like an edit.
                 setValue((profile) => ({
                   ...profile,
                   kind,
                   port: ports[kind],
-                  ...(kind === "ovpn" && !profile.ovpn
-                    ? { ovpn: blankOvpn() }
-                    : {}),
+                  gateway: kept[gatewaySource(kind)],
                 }));
               }}
             >
@@ -823,6 +862,13 @@ export function Profile({
             )}
           </p>
         )}
+        {!!missing.length && !canSave && (
+          <p className="hint" role="status">
+            {t("stillToFillIn", {
+              names: missing.map((key) => t(key)).join(", "),
+            })}
+          </p>
+        )}
         <div className="spread">
           {vpn ? (
             <button
@@ -1025,12 +1071,14 @@ function validDnsName(host: string): boolean {
   );
 }
 
+function gatewaySource(kind: VpnKind): "typed" | "ovpn" {
+  return kind === "ovpn" ? "ovpn" : "typed";
+}
+
 function validHost(host: string): boolean {
   if (validDnsName(host)) return true;
-  if (!host.includes(":") || !/^[0-9a-f:.]+$/i.test(host)) return false;
-  try {
-    return new URL(`http://[${host}]/`).hostname.startsWith("[");
-  } catch {
-    return false;
-  }
+  // The form's own IPv6 reader, not the browser's URL parser: the two
+  // disagree on trailing colons and IPv4 tails, and the form must give
+  // the same answer as the core's `IpAddr` parse for these cases.
+  return host.includes(":") && validIpv6(host);
 }
