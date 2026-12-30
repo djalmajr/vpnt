@@ -22,6 +22,13 @@ Invariantes conferidas sobre o estado que o broker expõe, após cada ação:
   perfil, um segundo Connect só sai depois que o anterior foi concluído
   (`Failed` do id, ou veredito inativo do helper na geração atual) e nenhum
   Connect é submetido durante teardown (`Disconnecting`);
+- dois pedidos sem resposta: um `Reconnect` (ou um `Disconnect`) enviado
+  antes da resposta do anterior deixa o anterior na fila do pendente atual.
+  `Accepted`/`Failed` respondem o mais antigo sem resposta: o `Accepted` da
+  fila só tira o pedido dela, e o `Failed` da fila só entrega o `previous`
+  da recusada ao pedido seguinte da fila, sem tocar no estado ou na
+  geração; as duas recusas devolvem o perfil ao estado e à geração de
+  antes do primeiro pedido (VPT-182);
 - id inexistente em `Accepted`/`Failed` é ignorado: nem pendente nem visão
   mudam.
 - cada transição de estado sobe `transitions` em 1 e acrescenta ao log uma
