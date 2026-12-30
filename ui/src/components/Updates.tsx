@@ -513,12 +513,24 @@ export function UpdateGroup({
   // lands. Automatic checks never set the flag, and `available` is
   // already announced by the notice in App, so neither speaks here.
   const manualCheckRef = useRef(false);
-  const previousStatusRef = useRef(update.status);
+  const previousRef = useRef({
+    status: update.status,
+    checkedAt: update.checkedAt,
+  });
   const [announced, setAnnounced] = useState("");
   useEffect(() => {
-    const previous = previousStatusRef.current;
-    previousStatusRef.current = update.status;
-    if (previous === update.status || !manualCheckRef.current) return;
+    const previous = previousRef.current;
+    previousRef.current = {
+      status: update.status,
+      checkedAt: update.checkedAt,
+    };
+    // The demo goes straight to the result: only the time changes.
+    if (
+      (previous.status === update.status &&
+        previous.checkedAt === update.checkedAt) ||
+      !manualCheckRef.current
+    )
+      return;
     if (update.status === "checking") {
       // Empty the region at the start, so a second check with the same
       // result still changes the text and is announced again.
