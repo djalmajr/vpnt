@@ -375,6 +375,10 @@ h2 {
   justify-content: space-between;
   gap: var(--space-sm);
 }
+/* An error takes its own line; without the wrap it covers the label. */
+.setting-row:has(> .field-error) {
+  flex-wrap: wrap;
+}
 .setting-row > span {
   flex: 1;
   min-width: 0;
