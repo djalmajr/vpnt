@@ -41,6 +41,7 @@ TRANSPORT_PATCH = ROOT / "scripts/macos/patches/openfortivpn-bound-transport.pat
 SUPERVISOR_PATCH = ROOT / "scripts/macos/patches/openfortivpn-ppp-supervisor.patch"
 SPLIT_PATCH = ROOT / "scripts/macos/patches/openfortivpn-split-routes.patch"
 DNS_PATCH = ROOT / "scripts/macos/patches/openfortivpn-split-dns.patch"
+LOGIN_PATCH = ROOT / "scripts/macos/patches/openfortivpn-login-failure.patch"
 
 
 def digest(path):
@@ -247,7 +248,7 @@ def verify_runtime(root, run_probes=True, team=None):
         raise RuntimeError("Runtime manifest does not declare the kernel-libipsec backend")
     if manifest["strongswan"]["patches"] != expected_swan_patches():
         raise RuntimeError("Runtime does not include the exact strongSwan patch set")
-    if manifest["openfortivpn"]["patches"] != {patch.name: digest(patch) for patch in [FORTI_PATCH, TRANSPORT_PATCH, SUPERVISOR_PATCH, SPLIT_PATCH, DNS_PATCH]}:
+    if manifest["openfortivpn"]["patches"] != {patch.name: digest(patch) for patch in [FORTI_PATCH, TRANSPORT_PATCH, SUPERVISOR_PATCH, SPLIT_PATCH, DNS_PATCH, LOGIN_PATCH]}:
         raise RuntimeError("Runtime does not include the expected Fortinet isolation patches")
     if manifest.get("openvpn") != {"version": OVPN_VERSION, "source": OVPN_URL, "sha256": OVPN_SHA}:
         raise RuntimeError("Runtime does not include the pinned OpenVPN source")
@@ -355,7 +356,7 @@ def runtime_manifest(payload, minimum):
             "version": FORTI_VERSION,
             "source": FORTI_URL,
             "sha256": FORTI_SHA,
-            "patches": {patch.name: digest(patch) for patch in [FORTI_PATCH, TRANSPORT_PATCH, SUPERVISOR_PATCH, SPLIT_PATCH, DNS_PATCH]},
+            "patches": {patch.name: digest(patch) for patch in [FORTI_PATCH, TRANSPORT_PATCH, SUPERVISOR_PATCH, SPLIT_PATCH, DNS_PATCH, LOGIN_PATCH]},
         },
         "openvpn": {"version": OVPN_VERSION, "source": OVPN_URL, "sha256": OVPN_SHA},
         "files": files,

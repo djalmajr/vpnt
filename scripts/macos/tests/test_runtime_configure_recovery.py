@@ -39,7 +39,7 @@ class RuntimeInventoryTest(unittest.TestCase):
             manifest = {
                 "format": 1, "appVersion": builder.VERSION, "prefix": str(builder.PREFIX),
                 "strongswan": {"backend": builder.SWAN_BACKEND, "patches": builder.expected_swan_patches()},
-                "openfortivpn": {"patches": {patch.name: builder.digest(patch) for patch in [builder.FORTI_PATCH, builder.TRANSPORT_PATCH, builder.SUPERVISOR_PATCH, builder.SPLIT_PATCH, builder.DNS_PATCH]}},
+                "openfortivpn": {"patches": {patch.name: builder.digest(patch) for patch in [builder.FORTI_PATCH, builder.TRANSPORT_PATCH, builder.SUPERVISOR_PATCH, builder.SPLIT_PATCH, builder.DNS_PATCH, builder.LOGIN_PATCH]}},
                 "openvpn": {"version": builder.OVPN_VERSION, "source": builder.OVPN_URL, "sha256": builder.OVPN_SHA},
                 "files": {},
             }
@@ -68,7 +68,7 @@ class RuntimeInventoryTest(unittest.TestCase):
             manifest = {
                 "format": 1, "appVersion": builder.VERSION, "prefix": str(builder.PREFIX),
                 "strongswan": {"backend": builder.SWAN_BACKEND, "patches": builder.expected_swan_patches()},
-                "openfortivpn": {"patches": {patch.name: builder.digest(patch) for patch in [builder.FORTI_PATCH, builder.TRANSPORT_PATCH, builder.SUPERVISOR_PATCH, builder.SPLIT_PATCH, builder.DNS_PATCH]}},
+                "openfortivpn": {"patches": {patch.name: builder.digest(patch) for patch in [builder.FORTI_PATCH, builder.TRANSPORT_PATCH, builder.SUPERVISOR_PATCH, builder.SPLIT_PATCH, builder.DNS_PATCH, builder.LOGIN_PATCH]}},
                 "openvpn": {"version": builder.OVPN_VERSION, "source": builder.OVPN_URL, "sha256": builder.OVPN_SHA},
                 "files": files,
                 # Correct metadata for the stand-ins, so that without the format

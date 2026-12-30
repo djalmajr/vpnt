@@ -15,8 +15,14 @@
 # throwaway CA and server certificate, a Python TLS server on 127.0.0.1, and
 # a fake pinentry. The server body carries the synthetic password and a body
 # marker, and neither may appear in the client's output. pppd is never
-# needed: the client stops at the login. No network, no sudo (an
-# unprivileged user namespace gives the client the uid 0 it checks for).
+# needed: the client stops at the login. No network, no sudo. The client
+# refuses a non-root effective uid, so on Linux an unprivileged user
+# namespace gives it uid 0, and on macOS a test-only library built here
+# in the throwaway directory interposes geteuid through the
+# __DATA,__interpose section and is passed only to the client process,
+# with DYLD_INSERT_LIBRARIES. It is not shipped, and the client under
+# test is never modified. A hardened client ignores the library and
+# fails with the client's own root message, as it should.
 #
 # Exit status: 0 when every case behaves as required, 1 when one does not
 # (a binary without the login-failure patch fails every case), 2 when the
@@ -28,12 +34,17 @@ if [ "$#" -ne 1 ] || [ ! -x "$1" ]; then
   echo "usage: $0 <path-to-openfortivpn>" >&2
   exit 2
 fi
-BIN=$(readlink -f -- "$1")
-for tool in openssl timeout mktemp readlink grep cut tr python3; do
+BIN=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1") || exit 2
+for tool in openssl mktemp grep cut tr python3; do
   command -v "$tool" > /dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 2; }
 done
+AS_ROOT=""
+SHIM=""
 if [ "$(id -u)" -eq 0 ]; then
   AS_ROOT=""
+elif [ "$(uname -s)" = Darwin ]; then
+  command -v cc > /dev/null 2>&1 || { echo "missing tool: cc" >&2; exit 2; }
+  # The interposing library is built below, inside the throwaway directory.
 else
   command -v unshare > /dev/null 2>&1 || { echo "missing tool: unshare" >&2; exit 2; }
   unshare -Ur true 2> /dev/null || { echo "unprivileged user namespaces are unavailable" >&2; exit 2; }
@@ -50,6 +61,21 @@ T=$(mktemp -d "$BASE/vpnt-ofv-login.XXXXXX") || exit 2
 cleanup() { rm -rf -- "$T"; }
 trap cleanup EXIT
 cd "$T" || exit 2
+
+if [ -z "$AS_ROOT" ] && [ "$(uname -s)" = Darwin ] && [ "$(id -u)" -ne 0 ]; then
+  # openfortivpn main.c refuses geteuid() != 0. Answer 0 for the client
+  # process only, through a library this test compiles and loads with
+  # DYLD_INSERT_LIBRARIES. A plain symbol does not interpose because of
+  # the two-level namespace; the __DATA,__interpose section does. It is
+  # not shipped, and the client under test is never modified.
+  cat > fake-root.c << 'C'
+#include <unistd.h>
+static uid_t root_uid(void) { return 0; }
+__attribute__((used, section("__DATA,__interpose"))) static const struct { const void *replacement, *original; } pairs[] = {{(const void *)root_uid, (const void *)geteuid}};
+C
+  /usr/bin/cc -dynamiclib -o fake-root.dylib fake-root.c || { echo "setup failed: fake-root shim" >&2; exit 2; }
+  SHIM="$T/fake-root.dylib"
+fi
 
 PASSWORD="synthetic-pw-$(openssl rand -hex 8)"
 BODY_MARKER="login-body-secret-$(openssl rand -hex 8)"
@@ -93,9 +119,9 @@ chmod +x pinentry
 # per <mode> (nocookie | status:NNN | tls-close | badres) and prints
 # `rc=<exit> login=<yes|no> logout=<yes|no> error=<text>`.
 drive() {
-  python3 - "$BIN" "$T" "$AS_ROOT" "$SRV_DIGEST" "$PASSWORD" "$BODY_MARKER" "$1" << 'PY'
-import re, socket, ssl, subprocess, sys, time
-binary, tmp, as_root, pin, password, marker, mode = sys.argv[1:8]
+  python3 - "$BIN" "$T" "$AS_ROOT" "$SRV_DIGEST" "$PASSWORD" "$BODY_MARKER" "$1" "$SHIM" << 'PY'
+import os, re, socket, ssl, subprocess, sys, time
+binary, tmp, as_root, pin, password, marker, mode, shim = sys.argv[1:9]
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(tmp + "/srv.pem", tmp + "/srv.key")
 listener = socket.socket()
@@ -105,9 +131,26 @@ listener.settimeout(15)
 argv = as_root.split() + [binary, "localhost:%d" % listener.getsockname()[1],
     "-c", tmp + "/empty.conf", "-u", "tester", "--pinentry=" + tmp + "/pinentry",
     "--ca-file", tmp + "/ca.pem", "--trusted-cert", pin, "--no-routes", "--no-dns"]
+child_env = {"HOME": tmp, "PATH": os.environ["PATH"]}
+if shim:
+    # The fake TLS server is this driver, so it never gets the library.
+    # The fake pinentry is spawned by the client and inherits the
+    # variable, but the library only changes the geteuid answer, which
+    # the pinentry never calls.
+    child_env["DYLD_INSERT_LIBRARIES"] = shim
+# A runtime built by scripts/macos/build-runtime.py references its installed
+# prefix for its private libraries; in staging that prefix does not exist,
+# so point dyld at the sibling lib/ the same way verify_runtime does. A
+# plain build has no sibling lib/ and is unaffected.
+libdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(binary))), "lib")
+if os.path.isdir(libdir):
+    child_env["DYLD_LIBRARY_PATH"] = libdir
+    if os.path.isdir(os.path.join(libdir, "ossl-modules")):
+        child_env["OPENSSL_MODULES"] = os.path.join(libdir, "ossl-modules")
+    child_env["OPENSSL_CONF"] = "/dev/null"
 child = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
     stdout=open(tmp + "/client.log", "w"), stderr=subprocess.STDOUT,
-    env={"HOME": tmp, "PATH": __import__("os").environ["PATH"]})
+    env=child_env)
 out = {"rc": 124, "login": "no", "logout": "no", "error": ""}
 try:
     while child.poll() is None:

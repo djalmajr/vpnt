@@ -714,6 +714,10 @@ jobs:
         run: brew install openssl@4 m4
       - name: Build the pinned strongSwan, openfortivpn and OpenVPN runtime without elevation
         run: python3 scripts/macos/build-runtime.py --jobs 2
+      - name: Check the Fortinet login failure lines in the built openfortivpn
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: bash scripts/linux/check-openfortivpn-login.sh "$GITHUB_WORKSPACE/target/vpnt-runtime/bin/openfortivpn"
       - name: Verify the OpenVPN management boundary without a tunnel
         run: python3 scripts/macos/check-openvpn-runtime.py
       - name: Verify permanent original-TU handoff fixture
