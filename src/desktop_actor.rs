@@ -406,6 +406,8 @@ impl Default for Presence {
 pub(crate) struct Actor {
     pub(crate) input: SyncSender<Work>,
     pub(crate) intent: Arc<AtomicU64>,
+    /// Only the macOS host drives it; elsewhere the actor keeps the default.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) presence: Arc<Presence>,
     #[cfg(test)]
     pub(crate) idle_cycles: Arc<AtomicU64>,
@@ -1235,6 +1237,7 @@ impl Actor {
         Ok(Self {
             input,
             intent,
+            #[cfg(any(target_os = "macos", test))]
             presence,
             #[cfg(test)]
             idle_cycles,

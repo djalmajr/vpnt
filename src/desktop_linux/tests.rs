@@ -2142,6 +2142,7 @@ fn the_request_quit_budget_matches_the_interactive_category() {
     let actor = Actor {
         input: send,
         intent: Arc::new(AtomicU64::new(1)),
+        presence: Arc::default(),
         idle_cycles: Arc::new(AtomicU64::new(0)),
     };
     let body = serde_json::json!({"id":"fixture","command":{"type":"request_quit"}}).to_string();
