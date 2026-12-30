@@ -6,6 +6,12 @@
 // The page must carry the counters of vite-istanbul.mjs. They are read just before
 // the page closes or opens another document, so nothing here changes what a test
 // sees. A page that leaves by itself loses its counters, and that is said.
+//
+// Our adaptation of the skill template: screens are headings of the page
+// (COVERAGE_TITLES), not URL paths, and the one playwright-core copy of the
+// e2e engine is named by COVERAGE_ENGINE. The template's COVERAGE_SCREENS /
+// COVERAGE_ORIGIN path reporting does not fit this page. From the template:
+// the `watchedForCoverage` guard in watchContext.
 import { appendFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { join } from "node:path"
@@ -91,6 +97,8 @@ function watchPage(page) {
 }
 
 async function watchContext(context) {
+  if (context.watchedForCoverage) return context
+  context.watchedForCoverage = true
   await context.addInitScript(watchScreens, JSON.parse(titles))
   context.pages().forEach(watchPage)
   context.on("page", watchPage)

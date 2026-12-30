@@ -40,3 +40,13 @@ Cadastrar uma VPN IPsec IKEv2 e guardar os segredos dela sem escrevê-los em um 
 ## Resultado esperado
 
 O painel lista "Matriz". Nenhum segredo está no arquivo do perfil.
+
+## Criteria
+
+- **C1** Clicar em "Adicionar VPN" abre a tela "Nova VPN" pedindo a escolha do tipo.
+- **C2** Escolher o tipo abre o formulário com "Salvar" desabilitado e sem nenhum aviso.
+- **C3** Com nome, gateway e endereço de teste preenchidos, "Salvar" fica habilitado e nenhum campo mostra erro.
+- **C4** Apagar o nome mostra "Informe um nome." e "Salvar" volta a ficar desabilitado.
+- **C5** Salvar grava o perfil e volta à tela de onde a pessoa veio.
+- **C6** Informar chave e senha fecha o diálogo e a seção "Segredos" passa a dizer "Guardada no chaveiro".
+- **C7** Nenhum segredo fica no arquivo do perfil.
