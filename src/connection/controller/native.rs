@@ -213,7 +213,16 @@ impl NativeAttempt<'_> {
             });
         }
         if update.exited {
-            return Err(at());
+            return Err(Failure {
+                // The gateway may have counted the password, so the broker
+                // spends this code from the short redial limit.
+                error: if update.login_interrupted && step == Step::Tunnel {
+                    ErrorCode::FortinetLoginInterrupted
+                } else {
+                    ErrorCode::BackendFailure
+                },
+                ..at()
+            });
         }
         Ok(())
     }

@@ -282,6 +282,7 @@ impl DiscoveryDriver for FixtureDriver {
         Ok(crate::connection::ssl::Update {
             candidate: None,
             failure: None,
+            login_interrupted: false,
             exited: self.exited,
             start_error: None,
         })
