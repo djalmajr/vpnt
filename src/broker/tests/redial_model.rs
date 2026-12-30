@@ -593,6 +593,24 @@ fn reconnect_fortinet_common_drops_keep_the_ten_attempt_limit() {
     assert_eq!(fx.base.notifier.sent().len(), 1, "um aviso só");
 }
 
+/// [E3] Uma queda comum no meio não zera a conta: a terceira interrupção para
+/// a religação mesmo com a queda entre elas.
+#[test]
+fn reconnect_fortinet_common_drop_keeps_the_interruption_count() {
+    let mut fx = Fx::new(&[("alpha", "ssl")]);
+    fx.up(0);
+    interrupted(&mut fx);
+    let ends = [interrupted, tunnel_drop, interrupted, interrupted];
+    for (wait, end) in WAITS.into_iter().zip(ends) {
+        assert_eq!(fx.notices("drop-gave-up"), 0, "ainda tentando");
+        fx.expect_attempt_after(0, secs(wait));
+        fx.reply(0, None);
+        end(&mut fx);
+    }
+    fx.expect_silence("três interrupções com uma queda comum no meio");
+    assert_eq!(fx.notices("drop-gave-up"), 1);
+}
+
 /// [E3] `Connected` recomeça a conta das interrupções Fortinet.
 #[test]
 fn reconnect_fortinet_connected_restarts_the_interruption_count() {
