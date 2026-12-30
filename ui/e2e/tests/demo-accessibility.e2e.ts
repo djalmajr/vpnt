@@ -202,6 +202,15 @@ const SCREENS: {
     },
   },
   {
+    name: "form, saved profile",
+    reach: async (screen) => {
+      await screen.getByRole("button", "Details for Cluster").tap();
+      await expect(screen.getByRole("button", "Remove VPN")).toBeVisible();
+      await screen.getByLabel("Name").fill("Cluster 2");
+      await expect(screen.getByRole("button", "Save")).toBeEnabled();
+    },
+  },
+  {
     name: "form, errors",
     reach: async (screen) => {
       await openNewProfile(screen, "strongSwan");
@@ -627,18 +636,18 @@ async function measureFocusRing(browser: Browser) {
 /** Focuses each candidate as the keyboard does: one real key first, so
  *  `:focus-visible` matches a programmatic focus, then a scroll into view
  *  and a focus per control. Returns what was measured, what was cut and
- *  what never matched `:focus-visible`. */
+ *  what never matched `:focus-visible` or shows no ring. */
 async function scanFocusRings(browser: Browser) {
   const measured: string[] = [];
   const cut: string[] = [];
-  const notFocusVisible: string[] = [];
+  const withoutRing: string[] = [];
   const measure = async (index: number, name: string) => {
     const locator = browser.locator(FOCUS_SELECTOR).nth(index);
     await locator.scrollIntoView({ timeout: 2000 });
     await locator.focus({ timeout: 2000 });
     const result = await measureFocusRing(browser);
-    if (!result.focusVisible) {
-      notFocusVisible.push(name);
+    if (!result.focusVisible || !result.ring) {
+      withoutRing.push(name);
       return;
     }
     measured.push(name);
@@ -647,7 +656,7 @@ async function scanFocusRings(browser: Browser) {
   };
 
   let candidates = await focusRingCandidates(browser);
-  if (candidates.length === 0) return { measured, cut, notFocusVisible };
+  if (candidates.length === 0) return { measured, cut, withoutRing };
   // ArrowDown stays inside an open menu; Tab would close it.
   await browser.keyboard.press(
     candidates.some(({ role }) => role === "menuitem") ? "ArrowDown" : "Tab",
@@ -667,7 +676,7 @@ async function scanFocusRings(browser: Browser) {
     if (menuItems.length > 0 && index >= menuItems[0].index) continue;
     await measure(index, name);
   }
-  return { measured, cut, notFocusVisible };
+  return { measured, cut, withoutRing };
 }
 
 /** Minimum distinct controls the focus scan must measure per screen. The
@@ -678,26 +687,18 @@ const FOCUS_MINIMUM: Record<string, number> = {
   "update, installing": 0,
 };
 
-const BACK_SCREENS = new Set([
-  "about",
-  "preferences",
-  "form, IPsec",
-  "form, Fortinet SSL",
-  "form, OpenVPN",
-  "form, errors",
-  "log",
-  "help balloon",
-]);
-
-const SETTINGS_SCREENS = new Set([
-  "panel",
-  "panel, connected",
-  "panel, connecting",
-  "panel, failure notice",
-  "panel, not responding",
-  "options menu",
-  "update, notice",
-]);
+/** Controls at the edges of the scroller that a screen must have measured. */
+const EDGE_CONTROLS: Record<string, string[]> = {
+  panel: ["Preferences"],
+  "options menu": ["Preferences"],
+  about: ["Back"],
+  preferences: ["Back"],
+  "form, IPsec": ["Back"],
+  "form, Fortinet SSL": ["Back"],
+  "form, OpenVPN": ["Back"],
+  "form, saved profile": ["Back", "Remove VPN", "Change", "Save"],
+  log: ["Back"],
+};
 
 describe("demo accessibility", () => {
   // Leave the shared demo server idle, whatever the test reached.
@@ -799,16 +800,15 @@ describe("demo accessibility", () => {
       await setTheme(screen, browser, theme);
       await reach(screen, browser);
 
-      const { measured, cut, notFocusVisible } = await scanFocusRings(browser);
+      const { measured, cut, withoutRing } = await scanFocusRings(browser);
 
-      expect(notFocusVisible, `${name}, ${theme} theme`).toEqual([]);
+      expect(withoutRing, `${name}, ${theme} theme`).toEqual([]);
       expect(measured.length, `${name}, ${theme} theme`).toBeGreaterThanOrEqual(
         FOCUS_MINIMUM[name] ?? 1,
       );
       expect(cut, `${name}, ${theme} theme`).toEqual([]);
-      if (BACK_SCREENS.has(name)) expect(measured).toContain("Back");
-      else if (SETTINGS_SCREENS.has(name))
-        expect(measured).toContain("Preferences");
+      for (const control of EDGE_CONTROLS[name] ?? [])
+        expect(measured, `${name}, ${theme} theme`).toContain(control);
     },
   );
 

@@ -260,6 +260,12 @@ textarea::placeholder {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  /* Room for the focus ring, which is drawn outside the control: the scroller
+     cuts what passes its padding box. The margin gives the padding back, so
+     no control moves. */
+  --ring-room: calc(2 * var(--focus-width));
+  margin: calc(-1 * var(--ring-room));
+  padding: var(--ring-room);
   /* The sticky header covers the top of the scroll area; keyboard focus must
      scroll a control below it, not under it. WebKit's focus path stops a few
      pixels short of the padding, so the layout gap is added on top. */
@@ -285,6 +291,8 @@ textarea::placeholder {
   top: 0;
   z-index: 1;
   background: var(--surface);
+  /* Covers the ring room above and beside the header, and nothing below it. */
+  box-shadow: 0 calc(-1 * var(--ring-room)) 0 var(--ring-room) var(--surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -977,17 +985,6 @@ summary::-webkit-details-marker {
 .profile-row:focus-visible,
 .link:focus-visible {
   background: var(--button-hover);
-}
-/* A control that touches a clipping edge draws the ring inside itself, so
-   the ring stays whole; width and colour stay the global ones. */
-.header :focus-visible,
-.group > .profile-row:focus-visible,
-.group > .link:focus-visible,
-details > summary:focus-visible,
-.demo-controls .field > select:focus-visible,
-.log-heading > .icon-button:focus-visible,
-[role="tabpanel"]:focus-visible {
-  outline-offset: calc(-1 * var(--focus-width));
 }
 /* The Radix separator is a `div role="separator"`, not an `hr`. */
 .menu-separator {
