@@ -870,6 +870,7 @@ impl App {
                 .as_secs(),
             state: connection.session.state(),
             failure: None,
+            restored: false,
         });
         if connection.log.len() > 60 {
             connection.log.remove(0);

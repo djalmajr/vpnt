@@ -81,21 +81,23 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
     let mut remotes = Vec::new();
     let mut block = None;
     let mut has_ca = false;
+    let mut names_tap = false;
+    let mut says_tun = false;
 
     for line in lines.split_terminator('\n') {
         let line = line.trim_end_matches([' ', '\t']);
         if line.len() > MAX_LINE_BYTES {
             return Err(ImportError::Malformed);
         }
-        normalized.push_str(line);
-        normalized.push('\n');
-        let line = line.trim_start_matches([' ', '\t']);
+        let trimmed = line.trim_start_matches([' ', '\t']);
 
         if let Some(open) = block {
-            if closing_tag(line) == Some(open) {
+            normalized.push_str(line);
+            normalized.push('\n');
+            if closing_tag(trimmed) == Some(open) {
                 has_ca |= open == "ca";
                 block = None;
-            } else if line.starts_with('<') || has_syntax_control(line) {
+            } else if trimmed.starts_with('<') || has_syntax_control(trimmed) {
                 // Tag-like boundaries must be exact. In particular, a close
                 // tag followed by more text cannot hide subsequent directives.
                 return Err(ImportError::Malformed);
@@ -103,10 +105,12 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
             continue;
         }
 
-        if line.is_empty() || line.starts_with(['#', ';']) {
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            normalized.push_str(line);
+            normalized.push('\n');
             if header
                 && !saw_name
-                && let Some(raw_name) = line.strip_prefix("# Name:")
+                && let Some(raw_name) = trimmed.strip_prefix("# Name:")
             {
                 saw_name = true;
                 let candidate = raw_name.trim_matches(' ');
@@ -120,12 +124,14 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
             continue;
         }
         header = false;
-        if has_syntax_control(line) {
+        if has_syntax_control(trimmed) {
             return Err(ImportError::Malformed);
         }
 
-        if line.starts_with('<') {
-            let tag = line
+        if trimmed.starts_with('<') {
+            normalized.push_str(line);
+            normalized.push('\n');
+            let tag = trimmed
                 .strip_prefix('<')
                 .and_then(|tag| tag.strip_suffix('>'))
                 .filter(|tag| directive_name(tag))
@@ -137,9 +143,9 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
             continue;
         }
 
-        let (word, rest) = line
+        let (word, rest) = trimmed
             .find([' ', '\t'])
-            .map_or((line, ""), |offset| line.split_at(offset));
+            .map_or((trimmed, ""), |offset| trimmed.split_at(offset));
         let directive = word.strip_prefix("--").unwrap_or(word);
         if !directive_name(directive) {
             return Err(ImportError::Malformed);
@@ -148,18 +154,36 @@ pub fn inspect(content: &[u8]) -> Result<Inspected, ImportError> {
             return Err(ImportError::Forbidden(forbidden_detail(directive)));
         }
         let args = arguments(rest)?;
+        // A setenv line with a name outside the allowlist leaves the
+        // normalized text instead of refusing the import: the app runs no
+        // user script, so such a line would have no effect. Every other
+        // directive keeps its line.
+        let mut keep = true;
         match directive {
             "remote" => remotes.push(parse_remote(&args)?),
-            "setenv" => check_setenv(&args)?,
+            "setenv" => keep = check_setenv(&args)?,
+            "dev" => names_tap |= check_dev(&args)?,
+            "dev-type" => {
+                check_dev_type(&args)?;
+                says_tun = true;
+            }
             "remote-cert-tls" if args.as_slice() != ["server"] => {
                 return Err(ImportError::Forbidden("remote-cert-tls".into()));
             }
             _ => {}
         }
+        if keep {
+            normalized.push_str(line);
+            normalized.push('\n');
+        }
     }
 
     if block.is_some() {
         return Err(ImportError::Malformed);
+    }
+    // OpenVPN takes the type from the name only without a `dev-type`.
+    if names_tap && !says_tun {
+        return Err(ImportError::Forbidden("dev".into()));
     }
     if remotes.is_empty() {
         return Err(ImportError::NoRemote);
@@ -357,7 +381,27 @@ fn arguments(input: &str) -> Result<Vec<String>, ImportError> {
     Ok(args)
 }
 
-fn check_setenv(args: &[String]) -> Result<(), ImportError> {
+/// Whether a `setenv` line with this name stays in the normalized text.
+/// OpenVPN passes the variables to the programs it runs, so only names the
+/// app itself uses, or a user variable under a fixed prefix, may stay. The
+/// prefix check is case-sensitive: `uv_` is not `UV_`.
+fn setenv_allowed(name: &str) -> bool {
+    matches!(
+        name,
+        "FORWARD_COMPATIBLE"
+            | "PUSH_PEER_INFO"
+            | "SERVER_POLL_TIMEOUT"
+            | "CLIENT_CERT"
+            | "GENERIC_CONFIG"
+            | "FRIENDLY_NAME"
+    ) || name.starts_with("UV_")
+        || name.starts_with("IV_")
+}
+
+/// Returns whether the line stays in the normalized text. A malformed name
+/// and `setenv opt` are still refused; a well-formed name outside the
+/// allowlist only drops its line.
+fn check_setenv(args: &[String]) -> Result<bool, ImportError> {
     let name = args.first().ok_or(ImportError::Malformed)?;
     if name == "opt" {
         return Err(ImportError::Forbidden("setenv opt".to_owned()));
@@ -369,6 +413,30 @@ fn check_setenv(args: &[String]) -> Result<(), ImportError> {
         || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
         return Err(ImportError::Malformed);
+    }
+    Ok(setenv_allowed(name))
+}
+
+/// Returns whether the name alone would select a tap device.
+fn check_dev(args: &[String]) -> Result<bool, ImportError> {
+    let [name] = args else {
+        return Err(ImportError::Forbidden("dev".into()));
+    };
+    if name.is_empty()
+        || name.len() > 15
+        || name == "null"
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(ImportError::Forbidden("dev".into()));
+    }
+    Ok(name.starts_with("tap"))
+}
+
+fn check_dev_type(args: &[String]) -> Result<(), ImportError> {
+    if !matches!(args, [name] if name == "tun") {
+        return Err(ImportError::Forbidden("dev-type".into()));
     }
     Ok(())
 }

@@ -367,9 +367,11 @@ const en = {
   addressInUseHint:
     "Could not connect: {address} is already on {interface}. See the Log.",
   reaprovalHint:
-    "This profile's policy needs an approved local IPv4 range. Run in a terminal",
+    "This VPN's network policy is not approved yet, or the profile changed since. Run in a terminal",
   reaprovalCommand:
     "vpnt tunnel-policy <id> --fortinet-local-cidr <range> | sudo /usr/lib/vpnt/vpnt-tunneld policy apply",
+  reaprovalCommandIpsec:
+    "vpnt tunnel-policy <id> | sudo /usr/lib/vpnt/vpnt-tunneld policy apply",
   addressDeniedHint:
     "The gateway assigned an address outside the approved range. Verify the new local range and approve the policy again.",
   leaseHint:
@@ -775,9 +777,11 @@ const pt: Record<MessageKey, string> = {
   addressInUseHint:
     "Não foi possível ligar: {address} já está em {interface}. Veja o Log.",
   reaprovalHint:
-    "A política deste perfil precisa de uma faixa IPv4 local aprovada. Rode no terminal",
+    "A política de rede desta VPN ainda não foi aprovada, ou o perfil mudou depois. Rode no terminal",
   reaprovalCommand:
     "vpnt tunnel-policy <id> --fortinet-local-cidr <faixa> | sudo /usr/lib/vpnt/vpnt-tunneld policy apply",
+  reaprovalCommandIpsec:
+    "vpnt tunnel-policy <id> | sudo /usr/lib/vpnt/vpnt-tunneld policy apply",
   addressDeniedHint:
     "O gateway atribuiu um endereço fora da faixa aprovada. Confira a nova faixa local e aprove a política novamente.",
   leaseHint:

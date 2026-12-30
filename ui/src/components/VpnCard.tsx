@@ -323,7 +323,13 @@ export function VpnCardBody({
             {linuxCode === "policy_reapproval_required" && (
               <>
                 <br />
-                <code>{t("reaprovalCommand")}</code>
+                <code>
+                  {t(
+                    profile.kind === "ipsec"
+                      ? "reaprovalCommandIpsec"
+                      : "reaprovalCommand",
+                  )}
+                </code>
               </>
             )}
           </p>

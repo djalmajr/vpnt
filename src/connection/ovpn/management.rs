@@ -1,6 +1,7 @@
 //! The subset of the OpenVPN management protocol the OVPN driver speaks.
 //! Lines from openvpn are untrusted: they are parsed into typed events with a
-//! hard length bound and their text is never retained.
+//! hard length bound. An event keeps only the values the driver needs, and
+//! its `Debug` never shows an environment value or the data to sign.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     fmt,
@@ -16,6 +17,10 @@ pub const VERSION: &str = "version 3\n";
 pub const STATE_ON: &str = "state on\n";
 pub const HOLD_RELEASE: &str = "hold release\n";
 pub const TERMINATE: &str = "signal SIGTERM\n";
+/// Restarts the negotiation in place, with a fresh session id, when a
+/// reconnect has made no progress: the server discards packets that arrive
+/// from a new source address after the egress route changes.
+pub const SIGNAL_USR1: &str = "signal SIGUSR1\n";
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum Event {
@@ -52,7 +57,7 @@ impl fmt::Debug for Event {
             Self::State(state) => f.debug_tuple("State").field(state).finish(),
             Self::Sign { data, algorithm } => f
                 .debug_struct("Sign")
-                .field("data", data)
+                .field("data", &format_args!("<{} bytes>", data.len()))
                 .field("algorithm", algorithm)
                 .finish(),
             Self::Up => f.write_str("Up"),
@@ -195,24 +200,42 @@ fn sign(payload: &str) -> Event {
     }
 }
 
-/// Reads one line of at most MAX_LINE bytes. Ok(false) means end of stream;
-/// a longer line is an error, so a misbehaving peer cannot grow the buffer.
-pub fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
-    line.clear();
-    let read = reader
-        .by_ref()
-        .take(MAX_LINE as u64 + 1)
-        .read_until(b'\n', line)?;
-    if read == 0 {
-        return Ok(false);
-    }
+/// What one read of the management socket produced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadLine {
+    Line,
+    /// The read timeout of the socket passed. The bytes read so far stay in
+    /// the caller's buffer, and the next read completes the line.
+    Timeout,
+    End,
+}
+
+/// Reads one line of at most MAX_LINE bytes into `line`, after what a timeout
+/// left there. The caller clears `line` once it has used it. A longer line is
+/// an error, so a misbehaving peer cannot grow the buffer.
+pub fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<ReadLine> {
+    let room = (MAX_LINE + 1).saturating_sub(line.len()) as u64;
+    let read = reader.by_ref().take(room).read_until(b'\n', line);
     if line.len() > MAX_LINE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "management line too long",
         ));
     }
-    Ok(true)
+    match read {
+        Ok(_) if line.is_empty() => Ok(ReadLine::End),
+        // The end of the stream also ends the last line.
+        Ok(_) => Ok(ReadLine::Line),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(ReadLine::Timeout)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn certificate(der: &[u8]) -> String {
