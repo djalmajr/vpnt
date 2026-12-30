@@ -54,6 +54,7 @@ fn slot<'scope>(id: &str, interval: u64) -> Slot<'scope> {
         failures: 0,
         cleaning: false,
         failure: None,
+        test: None,
         #[cfg(target_os = "linux")]
         evidence_terminal: None,
         interval: ProbeClock::new(Duration::from_secs(interval)),

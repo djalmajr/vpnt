@@ -42,7 +42,7 @@ use crate::{
         client::{Client, Error},
         protocol::{self, Message, Request},
     },
-    model::{FailureView, LogEntry, Snapshot, VpnKind, VpnView},
+    model::{FailureView, LogEntry, Snapshot, TunnelTest, VpnKind, VpnView},
     preferences::Preferences,
     secrets::{Credentials, SecretStore},
     session::ConnectionState as State,
@@ -109,7 +109,15 @@ struct Connection {
     /// The app itself wrote why this VPN stays off. The helper knows only that
     /// it is off.
     is_note_local: bool,
+    /// When the card's `test` (Running or a result) began, on the broker's
+    /// clock; drives the 30 s Running and 10 s result expiries in `snapshot`.
+    test_since: Option<Instant>,
 }
+
+/// A running manual tunnel test without a result goes away after this.
+const TEST_RUNNING_TIMEOUT: Duration = Duration::from_secs(30);
+/// A manual tunnel test result stays on the card for this long.
+const TEST_RESULT_TTL: Duration = Duration::from_secs(10);
 
 fn needs_credentials(kind: VpnKind) -> bool {
     !cfg!(any(target_os = "linux", target_os = "macos")) || kind != VpnKind::Ovpn
@@ -159,6 +167,10 @@ pub struct Broker<S: SecretStore> {
     cleanup_verify: Option<CleanupVerify>,
     /// The helper answered `FAILURE_NOTE_PROBE_SNAPSHOT_ID` with its ack.
     failure_capable: bool,
+    /// The helper answered the V4 probe with its ack: a `Changed` may
+    /// carry a tunnel test result. Only that ack sets it, and `lost`
+    /// clears it.
+    test_capable: bool,
     failure_probe: Option<BTreeMap<String, u64>>,
     /// The helper answered `OVPN_ROUTE_EVIDENCE_PROBE_SNAPSHOT_ID` with its ack.
     #[cfg(target_os = "linux")]
@@ -345,6 +357,7 @@ impl<S: SecretStore> Broker<S> {
             cleanup_refused: false,
             cleanup_verify: None,
             failure_capable: false,
+            test_capable: false,
             failure_probe: None,
             #[cfg(target_os = "linux")]
             route_evidence_capable: false,
@@ -455,6 +468,7 @@ impl<S: SecretStore> Broker<S> {
         self.cleanup_probe = None;
         self.cleanup_verify = None;
         self.failure_capable = false;
+        self.test_capable = false;
         self.failure_probe = None;
         #[cfg(target_os = "linux")]
         self.lose_route_evidence();
@@ -597,11 +611,17 @@ impl<S: SecretStore> Broker<S> {
                 failures,
                 cleaning,
                 failure,
+                test,
             } => {
                 // A note is only valid after the helper acknowledged the probe.
-                if !self.ready || (failure.is_some() && !self.failure_capable) {
+                // A test result is only valid after the V4 ack.
+                if !self.ready
+                    || (failure.is_some() && !self.failure_capable)
+                    || (test.is_some() && !self.test_capable)
+                {
                     return Err(());
                 }
+                let test_now = self.now();
                 let c = self.connections.get_mut(&profile_id).ok_or(())?;
                 if generation < c.generation {
                     if !state.active() {
@@ -623,6 +643,38 @@ impl<S: SecretStore> Broker<S> {
                 transition(c, state, failure);
                 c.failures = failures;
                 c.view.cleaning = cleaning;
+                if let Some(result) = test {
+                    // A result only lives in the three testable states, and
+                    // it is not a state change: the log entry goes after
+                    // any state-change entry `transition` just wrote, and
+                    // `transitions` does not move.
+                    if matches!(
+                        state,
+                        State::Connected | State::Verifying | State::Unresponsive
+                    ) {
+                        let tunnel_test = match result {
+                            crate::helper::protocol::TestResult::Passed => TunnelTest::Passed,
+                            crate::helper::protocol::TestResult::NoResponse => {
+                                TunnelTest::NoResponse
+                            }
+                        };
+                        c.view.test = Some(tunnel_test);
+                        c.test_since = Some(test_now);
+                        c.view.log.push(LogEntry {
+                            timestamp: SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs(),
+                            state,
+                            failure: None,
+                            restored: false,
+                            test: Some(tunnel_test),
+                        });
+                        if c.view.log.len() > 60 {
+                            c.view.log.remove(0);
+                        }
+                    }
+                }
                 self.refresh_actions();
                 #[cfg(target_os = "macos")]
                 if ended {
@@ -679,6 +731,11 @@ impl<S: SecretStore> Broker<S> {
                 {
                     self.failure_probe = None;
                     self.failure_capable = false;
+                    if id == protocol::FAILURE_NOTE_V4_PROBE_SNAPSHOT_ID
+                        || id == protocol::FAILURE_NOTE_V4_ACK_SNAPSHOT_ID
+                    {
+                        self.test_capable = false;
+                    }
                     return Ok(());
                 }
                 #[cfg(target_os = "linux")]
@@ -728,6 +785,11 @@ impl<S: SecretStore> Broker<S> {
                         // so its refusal has nothing to put back: what the
                         // helper said meanwhile is the state.
                         let moved = pending.previous.0 != generation;
+                        if !moved {
+                            // A refused Probe ends its Running card.
+                            c.view.test = None;
+                            c.test_since = None;
+                        }
                         if !pending.accepted && !moved {
                             rejected = true;
                         } else if !pending.accepted {
@@ -880,6 +942,24 @@ impl<S: SecretStore> Broker<S> {
     }
     pub fn snapshot(&mut self) -> Snapshot {
         self.poll();
+        // A Running test with no answer for 30 s, and a result older than
+        // 10 s, go away in this portrait.
+        let now = self.now();
+        for c in self.connections.values_mut() {
+            let expired = match c.view.test {
+                Some(TunnelTest::Running) => c
+                    .test_since
+                    .is_some_and(|since| now >= since + TEST_RUNNING_TIMEOUT),
+                Some(_) => c
+                    .test_since
+                    .is_some_and(|since| now >= since + TEST_RESULT_TTL),
+                None => false,
+            };
+            if expired {
+                c.view.test = None;
+                c.test_since = None;
+            }
+        }
         let verifying = self
             .cleanup_verify
             .as_ref()
@@ -952,6 +1032,15 @@ fn transition_with(c: &mut Connection, state: State, failure: Option<FailureView
     if state == State::Connected {
         c.token_module = None;
     }
+    // A test (running or a result) only lives in the three testable states;
+    // leaving them clears it at once, before the same-state return below.
+    if !matches!(
+        state,
+        State::Connected | State::Verifying | State::Unresponsive
+    ) {
+        c.view.test = None;
+        c.test_since = None;
+    }
     c.is_note_local = false;
     c.view.cleaning = false;
     c.view.failure = failure.clone();
@@ -983,6 +1072,9 @@ fn transition_with(c: &mut Connection, state: State, failure: Option<FailureView
 mod linux_log_tests;
 #[cfg(test)]
 mod preferences_tests;
+#[cfg(test)]
+#[path = "tests/test_result.rs"]
+mod test_result;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 // The arrival model on Linux, from the same file as the macOS suite: only

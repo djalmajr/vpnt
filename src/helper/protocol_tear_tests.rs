@@ -838,6 +838,7 @@ impl Reply {
                 failures: progress.failures,
                 cleaning: progress.cleaning,
                 failure: progress.failure.clone(),
+                test: None,
             },
             Self::Fatal(error) => Message::Fatal { error: *error },
             #[cfg(target_os = "linux")]
@@ -995,6 +996,7 @@ impl Reply {
                     failures,
                     cleaning,
                     failure,
+                    test,
                 },
             ) => {
                 prop_assert_eq!(got_id, profile_id, "round-trip-profile");
@@ -1003,6 +1005,7 @@ impl Reply {
                 prop_assert_eq!(failures, &progress.failures, "round-trip-failures");
                 prop_assert_eq!(cleaning, &progress.cleaning, "round-trip-cleaning");
                 prop_assert_eq!(failure, &progress.failure, "round-trip-failure");
+                prop_assert_eq!(test, &None, "round-trip-test");
             }
             (Self::Fatal(sent), Message::Fatal { error }) => {
                 prop_assert_eq!(error, sent, "round-trip-error");

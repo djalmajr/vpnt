@@ -1013,6 +1013,7 @@ fn apply_action_inner(fx: &mut PendingFixture, cx: &mut PropCx, action: &Action)
                 failures: *failures,
                 cleaning: *cleaning,
                 failure: note.clone(),
+                test: None,
             });
             cx.collect(if target < cur {
                 "changed-velha"
@@ -1250,6 +1251,7 @@ fn refused_reconnect_before_answer_restores_the_first_previous() {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
         }),
         Ok(())
     );
@@ -1342,6 +1344,7 @@ fn a_refused_probe_keeps_what_the_helper_said_meanwhile() {
         failures: 0,
         cleaning: false,
         failure,
+        test: None,
     };
     assert_eq!(fx.broker.receive(changed(State::Connected, None)), Ok(()));
     assert!(fx.dispatch(Command::Probe { id: id.into() }).is_ok());
@@ -1500,6 +1503,7 @@ fn real_transition_does_not_mark_the_log_entry() {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
         }),
         Ok(())
     );

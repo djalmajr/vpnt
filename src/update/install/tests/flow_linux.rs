@@ -480,6 +480,7 @@ impl Stage {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
         });
         self.view();
     }
@@ -636,6 +637,7 @@ impl ArrivalDesk {
                         failures: 0,
                         cleaning: false,
                         failure: None,
+                        test: None,
                     };
                     self.helper.send(off).unwrap();
                 }

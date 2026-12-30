@@ -101,6 +101,7 @@ impl Fx {
                 failures: 0,
                 cleaning,
                 failure,
+                test: None,
             })
             .expect("nota aceita");
         self.base.drain();
@@ -708,6 +709,7 @@ fn reconnect_token_vpn_unresponsive_still_only_notifies() {
             failures: 3,
             cleaning: false,
             failure: None,
+            test: None,
         })
         .unwrap();
     fx.expect_silence("a VPN com token espera a pessoa");
@@ -896,6 +898,7 @@ fn drop_while_saving(fx: &mut Fx, kind: &'static str) {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
         })
         .unwrap();
     actor_observe_request(&mut fx.base, || Command::SaveProfile {
@@ -1203,6 +1206,7 @@ fn reconnect_connected_note_before_the_toggle_does_not_restore_the_right() {
             failures: 0,
             cleaning: false,
             failure: None,
+            test: None,
         })
         .unwrap();
     fx.command(|| Command::Toggle { id: "alpha".into() })
@@ -1231,6 +1235,7 @@ fn reconnect_refused_toggle_ends_the_right_it_just_read() {
                     failures: 0,
                     cleaning: false,
                     failure: None,
+                    test: None,
                 })
                 .unwrap();
         }

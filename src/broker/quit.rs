@@ -340,6 +340,7 @@ mod tests {
                     failures: 0,
                     cleaning,
                     failure: None,
+                    test: None,
                 })
                 .unwrap();
             self.broker.poll();

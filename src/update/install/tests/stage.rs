@@ -609,6 +609,7 @@ impl Stage {
             failures: if state == State::Unresponsive { 3 } else { 0 },
             cleaning: false,
             failure: None,
+            test: None,
         });
         self.view();
     }

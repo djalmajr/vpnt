@@ -1,5 +1,15 @@
 ## Components
 
+Por indicação do Djalma em 2026-12-30 (VPT-144), o resultado de um teste do
+túnel pedido pela pessoa aparece na linha do cartão em `Connected` e em
+`Verifying`: em curso, o texto `state.verifying`, com o interruptor esmaecido
+como em `verifying` mas ainda operável; passou, `testPassed` com ponto verde;
+não passou, `testNoResponse` com ponto laranja (`warning-text`). O nome
+acessível do interruptor continua sendo o do estado. O resultado fica dez
+segundos e some sozinho; em `Unresponsive` o aviso atual não muda. No Log, a
+entrada do teste mostra só a hora e `logTestPassed` ou `logTestNoResponse`,
+sem o estado. O teste automático não escreve no cartão nem no Log.
+
 Por indicação do Djalma em 2026-11-17, o cartão de limpeza não confirmada apresenta o aviso e a ação “Conferir de novo”, com loader durante a solicitação.
 
 Por indicação do Djalma em 2026-11-16, com uma sessão anterior terminando, o painel avisa com loader e não oferece instalar.

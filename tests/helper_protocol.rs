@@ -380,6 +380,7 @@ fn a_failure_note_round_trips_and_an_older_helper_without_it_is_accepted() {
         failures: 0,
         cleaning: true,
         failure,
+        test: None,
     };
     for failure in [Some(note.clone()), None] {
         let frame = wire(&snapshot(failure.clone()));

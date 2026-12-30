@@ -113,6 +113,7 @@ impl<S: SecretStore> Fixture<S> {
             failures,
             cleaning: false,
             failure: None,
+            test: None,
         });
     }
 

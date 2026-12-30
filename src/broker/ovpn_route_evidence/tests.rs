@@ -86,6 +86,7 @@ fn changed(id: &str, generation: u64, state: State) -> Message {
         failures: 0,
         cleaning: false,
         failure: None,
+        test: None,
     }
 }
 

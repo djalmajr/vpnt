@@ -604,6 +604,7 @@ mod tests {
                     policy: behavior::Policy::default(),
                     transitions: 0,
                     is_note_local: false,
+                    test_since: None,
                 },
             );
             broker.automatic.push_back(Action::Reconnect {

@@ -155,6 +155,20 @@ impl<S: SecretStore> Broker<S> {
                     },
                     None,
                 )?;
+                // Only a V4-confirmed helper can report a result, so only
+                // then does the card show the test in progress.
+                if self.test_capable {
+                    let now = self.now();
+                    if let Some(c) = self.connections.get_mut(&id)
+                        && matches!(
+                            c.view.state,
+                            State::Connected | State::Verifying | State::Unresponsive
+                        )
+                    {
+                        c.view.test = Some(crate::model::TunnelTest::Running);
+                        c.test_since = Some(now);
+                    }
+                }
             }
             Command::SaveSecrets { id, password, psk } => {
                 if self.editing(&id) {
