@@ -746,6 +746,8 @@ describe("demo accessibility", () => {
       "form, Fortinet SSL | dark",
       "form, OpenVPN | light",
       "form, OpenVPN | dark",
+      "form, saved profile | light",
+      "form, saved profile | dark",
       "form, errors | light",
       "form, errors | dark",
       "log | light",
