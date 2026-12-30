@@ -136,6 +136,12 @@ pub enum Command {
     SetDraft {
         open: bool,
     },
+    /// Internal, Linux-only: a second copy of the app asks the running one
+    /// to show its panel. Accepted only over the local control channel and
+    /// handled by the Linux host before the actor; never a `vpnt ctl` or
+    /// MCP command, and never forwarded to the broker.
+    #[cfg(target_os = "linux")]
+    ShowPanel {},
 }
 
 /// The typed quit outcome carried by a confirmation or finalization reply.
@@ -328,6 +334,23 @@ mod explicit_intent_tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parser_accepts_show_panel_and_rejects_extra_fields() {
+        let request =
+            parse_request(r#"{"id":"request-1","command":{"type":"show_panel"}}"#).unwrap();
+        assert!(matches!(request.command, Command::ShowPanel {}));
+        for command in [
+            r#"{"type":"show_panel","extra":1}"#,
+            r#"{"type":"show_panel","show":true}"#,
+        ] {
+            assert!(
+                parse_request(&format!(r#"{{"id":"request-1","command":{command}}}"#)).is_err(),
+                "{command}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

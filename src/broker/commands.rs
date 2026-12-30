@@ -214,6 +214,10 @@ impl<S: SecretStore> Broker<S> {
             | Command::InstallHelper {}
             | Command::EnrollHelper {}
             | Command::RemoveHelper {} => return Err("not_implemented"),
+            // The Linux host answers the internal show-panel request before
+            // the actor; the broker never sees it.
+            #[cfg(target_os = "linux")]
+            Command::ShowPanel {} => return Err("not_implemented"),
         }
         self.refresh_actions();
         Ok(self.snapshot())

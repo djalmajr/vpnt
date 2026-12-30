@@ -468,6 +468,10 @@ impl App {
             // no such observation, so it refuses the command without effects.
             #[cfg(target_os = "linux")]
             Command::InspectOvpnRoute { .. } => return Err("unsupported"),
+            // The Linux host answers the internal show-panel request before
+            // the actor; the demo never sees it.
+            #[cfg(target_os = "linux")]
+            Command::ShowPanel {} => return Err("unsupported"),
             // The actor intercepts the typed contract before dispatch; the
             // bridge must never route it here. The arm keeps the enum's
             // exhaustiveness honest.

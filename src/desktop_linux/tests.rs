@@ -1,7 +1,8 @@
 use super::{
-    Route, TrayRoutes, backend::Backend, dispatch_reply_to_tray, icon, navigation_decision,
-    note_ipc_quit_dialog_closed, note_navigation_for_menu, note_reply_for_menu, placement,
-    replace_process, restart_command_args, restart_decision, tray_menu,
+    Route, TrayRoutes, backend::Backend, dispatch_reply_to_tray, icon, is_show_panel_request,
+    navigation_decision, note_ipc_quit_dialog_closed, note_navigation_for_menu,
+    note_reply_for_menu, placement, replace_process, restart_command_args, restart_decision,
+    tray_menu,
 };
 use crate::bridge::{Command, QuitResult, Reply, Request};
 use std::{
@@ -9,6 +10,20 @@ use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
+
+#[test]
+fn show_panel_request_is_detected_only_in_its_exact_shape() {
+    assert!(is_show_panel_request(
+        r#"{"id":"ctl-show-1-1","command":{"type":"show_panel"}}"#
+    ));
+    assert!(!is_show_panel_request(
+        r#"{"id":"ctl-1","command":{"type":"get_snapshot"}}"#
+    ));
+    assert!(!is_show_panel_request(
+        r#"{"id":"ctl-show-1-1","command":{"type":"show_panel","extra":1}}"#
+    ));
+    assert!(!is_show_panel_request("not a request"));
+}
 
 #[test]
 fn lua_targets_only_valid_lowercase_hex_addresses() {
